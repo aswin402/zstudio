@@ -1,10 +1,16 @@
-# ZStudio Launch Brand Kit
+# ZStudio
 
 - name: ZStudio
 - bpm: 120
 - safe_margin_px: 32
-- color.primary: #38bdf8
-- color.accent: #f59e0b
-- color.bg: #0b1120
-- font.display: builtin-sans
-- easing.hero: out_cubic
+
+## Colors
+- primary: #38bdf8
+- accent: #f59e0b
+- bg: #0b1120
+
+## Fonts
+- display: builtin-sans
+
+## Easings
+- hero: out_cubic

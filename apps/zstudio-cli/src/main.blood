@@ -402,7 +402,7 @@ priv fn render_frames_seq(
         }
         frames = seq
     } else {
-        let doc_json = session.export_journal_json()
+        let doc_json = active_doc_json(session)?
         let jobs: Vec<FrameJob> = Vec.with_capacity(count)
         for f in start_f..end_f {
             jobs.push(FrameJob {
@@ -600,6 +600,53 @@ priv fn export_output(
     fail cli_err("unsupported output extension for '$out_path'")
 }
 
+priv fn retime_comp_bpm(mut comp: zstudio.ir.Composition, eff_bpm: f64) {
+    if comp.sequences.is_empty() || std.f64.abs(eff_bpm - 120.0) < 1e-6 {
+        return ()
+    }
+    let old_spans = zmotion.resolve_timeline(comp.sequences.view_of(), 120.0) catch {
+        zmotion.Error { .. } => return (),
+    }
+    let new_spans = zmotion.resolve_timeline(comp.sequences.view_of(), eff_bpm) catch {
+        zmotion.Error { .. } => return (),
+    }
+    for li in 0..comp.layers.len() {
+        let base_op = comp.layers[li].opacity
+        for ti in 0..comp.layers[li].tracks.len() {
+            let tr = comp.layers[li].tracks[ti]
+            if tr.property != "opacity" || tr.blend != .Replace {
+                continue
+            }
+            let kfs = tr.keyframes.view_of()
+            let old_s: u64 = 0
+            let old_e: u64 = 0
+            if kfs.len() == 2 && kfs[0].easing is .Hold && kfs[1].easing is .Hold {
+                old_s = kfs[0].tick.value
+                old_e = kfs[1].tick.value
+            } else if kfs.len() == 3 && kfs[0].tick.value == 0 && kfs[0].easing is .Hold && kfs[1].easing is .Hold {
+                old_s = kfs[1].tick.value
+                old_e = kfs[2].tick.value
+            } else {
+                continue
+            }
+            for si in 0..old_spans.len() {
+                if old_spans[si].start.value == old_s && old_spans[si].end.value == old_e {
+                    let ns = new_spans[si].start.value
+                    let ne = new_spans[si].end.value
+                    let next_kfs: Vec<zmotion.Keyframe> = []
+                    if ns > 0 {
+                        next_kfs.push(zmotion.Keyframe { tick: zmotion.Tick { value: 0 }, value: 0.0, easing: .Hold })
+                    }
+                    next_kfs.push(zmotion.Keyframe { tick: zmotion.Tick { value: ns }, value: base_op.to_f64(), easing: .Hold })
+                    next_kfs.push(zmotion.Keyframe { tick: zmotion.Tick { value: ne }, value: 0.0, easing: .Hold })
+                    comp.layers[li].tracks[ti].keyframes = next_kfs
+                    break
+                }
+            }
+        }
+    }
+}
+
 priv fn load_source_and_prepare_session(
     file_opt: Option<str>,
     stdin_text: str,
@@ -617,20 +664,37 @@ priv fn load_source_and_prepare_session(
 
     let session = load_journal_or_empty(journal_path)?
 
+    // Collect BRAND.md, sibling overrides, --set params, and compiled DSL commands
+    // into ONE apply_batch call so each eval pushes exactly ONE undo entry.
+    let all_cmds: Vec<zstudio.ir.Command> = []
+    let base_params: std.OrderedMap<str, zstudio.ir.ParamValue> = std.OrderedMap.new()
+    let doc_v = session.doc_view()
+    for i in 0..doc_v.params.len() {
+        let ko = doc_v.params.key_view_at(i)
+        let vo = doc_v.params.value_view_at(i)
+        if ko is .Some(k) && vo is .Some(v) {
+            base_params.insert(k.to_owned(), clone_param(v))
+        }
+    }
+    let eff_bpm = zstudio.ir.resolve_effective_brand(doc_v).bpm
+
     if file_opt is .Some(path) {
         if load_sibling_brand(path)? is .Some(kit) {
-            let _ = session.apply(.SetBrand(kit), false) catch {
-                zstudio.ir.Error { detail, .. } => fail cli_err("failed to apply BRAND.md: $detail"),
-            }
+            eff_bpm = kit.bpm
+            all_cmds.push(.SetBrand(kit))
         }
         if load_sibling_overrides(path)? is .Some(patch) {
             for i in 0..patch.entries.len() {
                 let ko = patch.entries.key_view_at(i)
                 let vo = patch.entries.value_view_at(i)
                 if ko is .Some(k) && vo is .Some(v) {
-                    let _ = session.apply(.SetOverride { path: k.to_owned(), value: clone_param(v) }, false) catch {
-                        zstudio.ir.Error { detail, .. } => fail cli_err("failed to apply override '$k': $detail"),
+                    let ks = k.to_owned()
+                    if ks == "brand.bpm" {
+                        if v is .Number(n) && std.f64.is_finite(n) && n > 0.0 {
+                            eff_bpm = n
+                        }
                     }
+                    all_cmds.push(.SetOverride { path: ks, value: clone_param(v) })
                 }
             }
         }
@@ -638,20 +702,41 @@ priv fn load_source_and_prepare_session(
 
     for i in 0..sets.len() {
         let (k, v) = parse_param_kv(sets[i])?
-        let cmd: zstudio.ir.Command = if k.contains("(") || k.starts_with("brand.") {
-            .SetOverride { path: k, value: v }
+        if k.contains("(") || k.starts_with("brand.") {
+            if k == "brand.bpm" {
+                if v is .Number(n) && std.f64.is_finite(n) && n > 0.0 {
+                    eff_bpm = n
+                }
+            }
+            all_cmds.push(.SetOverride { path: k, value: v })
         } else {
-            .SetParam { key: k, value: v }
-        }
-        let _ = session.apply(cmd, false) catch {
-            zstudio.ir.Error { detail, .. } => fail cli_err("failed to apply --set '${sets[i]}': $detail"),
+            base_params.insert(k.clone(), clone_param(v))
+            all_cmds.push(.SetParam { key: k, value: v })
         }
     }
 
-    let delta = zstudio.dsl.eval_into_session(mut session, source, strict) catch {
+    let dsl_cmds = zstudio.dsl.compile_to_commands(source, base_params) catch {
         zstudio.dsl.Error { line, col, message, .. } => {
             fail cli_err("DSL error at $line:$col: $message")
         }
+    }
+    let rev_cmds: Vec<zstudio.ir.Command> = Vec.with_capacity(dsl_cmds.len())
+    while !dsl_cmds.is_empty() {
+        let cmd = dsl_cmds.pop() catch { NotFound => break }
+        rev_cmds.push(cmd)
+    }
+    while !rev_cmds.is_empty() {
+        let cmd = rev_cmds.pop() catch { NotFound => break }
+        match cmd {
+            .UpsertComp(comp) => {
+                retime_comp_bpm(mut comp, eff_bpm)
+                all_cmds.push(.UpsertComp(comp))
+            }
+            other => all_cmds.push(other),
+        }
+    }
+
+    let delta = session.apply_batch(all_cmds.view_of(), strict) catch {
         zstudio.ir.Error { detail, .. } => {
             fail cli_err("IR/strict error: $detail")
         }

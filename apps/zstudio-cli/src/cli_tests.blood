@@ -298,3 +298,134 @@ cap = cyl(5, 4, 24) | move(0, 0, 4)
         assert r_reset.exit_code == 0
     }
 }
+
+test "cli eval pushes single undo entry across hydration and dsl commands" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("zstudio_cli_")?
+        defer td.close_quiet()
+        let dir = td.path().clone()
+        let brand_path = std.path.join(dir, "BRAND.md")
+        let zs_path = std.path.join(dir, "step.zs")
+        let ov_path = "$zs_path.overrides.json"
+        let journal_path = std.path.join(std.path.join(dir, ".zstudio"), "tx.journal")
+
+        let brand_md = """
+# StudioBrand
+
+- name: StudioBrand
+- bpm: 120
+
+## Colors
+- primary: #38bdf8
+
+## Fonts
+- display: builtin-sans
+
+## Easings
+- hero: out_cubic
+"""
+        let ov_json = """
+{
+  "version": 1,
+  "entries": {
+    "brand.bpm": { "type": "number", "value": 128 }
+  }
+}
+"""
+        let script1 = """
+units("mm")
+p1 = box(10, 10, 2)
+"""
+        let script2 = """
+units("mm")
+p2 = cyl(4, 6, 16)
+"""
+        std.sys.Fs.write_atomic(brand_path, std.bytes.of_str(brand_md).view_of())?
+        std.sys.Fs.write_atomic(ov_path, std.bytes.of_str(ov_json).view_of())?
+        std.sys.Fs.write_atomic(zs_path, std.bytes.of_str(script1).view_of())?
+
+        let r1 = provide { std.tasks.PoolTasks } {
+            run_cli(["eval", "--set", "scale=2", "--set", "flag=true", "--journal", journal_path.clone(), zs_path.clone()], "")
+        }
+        assert r1.exit_code == 0
+
+        std.sys.Fs.write_atomic(zs_path, std.bytes.of_str(script2).view_of())?
+        let r2 = provide { std.tasks.PoolTasks } {
+            run_cli(["eval", "--set", "scale=3", "--set", "mode=alt", "--journal", journal_path.clone(), zs_path.clone()], "")
+        }
+        assert r2.exit_code == 0
+
+        // Single tx undo must revert the entire second eval (hydration + --set + DSL solids).
+        let r_undo = provide { std.tasks.PoolTasks } {
+            run_cli(["tx", "undo", "--journal", journal_path.clone()], "")
+        }
+        assert r_undo.exit_code == 0
+
+        let after_undo = load_journal_or_empty(journal_path) catch {
+            CliError { .. } => {
+                assert false
+                return ()
+            }
+        }
+        let d = after_undo.doc_view()
+        assert d.solids.parts.len() == 1
+        assert d.solids.parts[0].0 == "p1"
+        match d.params.get_view("scale") {
+            .Some(.Number(n)) => assert std.f64.abs(n - 2.0) < 1e-9,
+            _ => assert false,
+        }
+        assert !d.params.contains("mode")
+    }
+}
+
+test "kinetic-promo BRAND.md populates colors fonts and easings" {
+    provide { std.sys.Host } {
+        let md = std.sys.Fs.read_text("examples/kinetic-promo/BRAND.md")?
+        let kit = zmotion.parse_brand_md(md) catch {
+            zmotion.Error { .. } => {
+                assert false
+                return ()
+            }
+        }
+        assert !kit.colors.is_empty()
+        assert !kit.fonts.is_empty()
+        assert !kit.easings.is_empty()
+    }
+}
+
+test "active_doc_json omits history stacks and checkpoints" {
+    let sess = zstudio.ir.TxSession.new(empty_document())
+    let _ = sess.apply(.SetParam { key: "a", value: .Number(1.0) }, false) catch {
+        zstudio.ir.Error { .. } => {
+            assert false
+            return ()
+        }
+    }
+    sess.checkpoint("cp1")
+    let _ = sess.apply(.SetParam { key: "b", value: .Number(2.0) }, false) catch {
+        zstudio.ir.Error { .. } => {
+            assert false
+            return ()
+        }
+    }
+    let slim = active_doc_json(sess) catch {
+        CliError { .. } => {
+            assert false
+            return ()
+        }
+    }
+    assert !slim.contains("undo_stack")
+    assert !slim.contains("redo_stack")
+    assert !slim.contains("checkpoints")
+    assert !slim.contains("initial_doc")
+    assert slim.contains("\"doc\":")
+
+    let roundtrip = zstudio.ir.TxSession.import_journal_json(slim) catch {
+        zstudio.ir.Error { .. } => {
+            assert false
+            return ()
+        }
+    }
+    assert roundtrip.doc_view().params.contains("a")
+    assert roundtrip.doc_view().params.contains("b")
+}
