@@ -330,3 +330,177 @@ test "mcp invalid json unknown tool and missing params return jsonrpc errors" {
         assert(missing_path.contains("-32602"))
     }
 }
+
+test "mcp raw byte framing splits multibyte utf8 and isolates malformed line" {
+    let pending = std.bytes.Bytes.new()
+
+    // Chunk 1: prefix + first 2 bytes of 4-byte UTF-8 rocket emoji (F0 9F 9A 80)
+    let c1 = std.bytes.Bytes.new()
+    c1.push_str("{\"msg\":\"")
+    c1.push_byte(0xF0)
+    c1.push_byte(0x9F)
+    let r1 = feed_chunk_lines(mut pending, c1.view_of())
+    assert(r1.len() == 0)
+
+    // Chunk 2: last 2 bytes + closing JSON + newline + malformed line + newline + valid tail (no newline)
+    let c2 = std.bytes.Bytes.new()
+    c2.push_byte(0x9A)
+    c2.push_byte(0x80)
+    c2.push_str("\"}\n")
+    c2.push_byte(0xFF)
+    c2.push_byte(0xFE)
+    c2.push_byte(10)
+    c2.push_str("{\"ok\":true}")
+    let r2 = feed_chunk_lines(mut pending, c2.view_of())
+    assert(r2.len() == 2)
+    match r2[0] {
+        .Ok(line) => {
+            assert(line == "{\"msg\":\"🚀\"}")
+        }
+        .BadUtf8 => {
+            assert(false)
+        }
+    }
+    match r2[1] {
+        .BadUtf8 => {}
+        .Ok(_) => {
+            assert(false)
+        }
+    }
+
+    let tail_opt = flush_pending_tail(mut pending)
+    let .Some(tail) = tail_opt else { assert(false); return () }
+    match tail {
+        .Ok(line) => assert(line == "{\"ok\":true}"),
+        .BadUtf8 => assert(false),
+    }
+}
+
+test "mcp eval validates out before commit and preserves session and journal" {
+    provide { std.sys.Host } {
+        let td_res = try std.r#test.TempDir.with_prefix("zstudio_mcp_tx_")
+        let .Ok(td) = td_res else { assert(false); return () }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path()
+        let journal = std.path.join(std.path.join(dir, ".zstudio"), "tx.journal")
+        let other_journal = std.path.join(std.path.join(dir, ".zstudio"), "other.journal")
+        let bad_ext = std.path.join(dir, "nope.unsupported")
+
+        let srv = McpServer.new(.Some(journal.clone()))
+        let base_code = "flange = box(10.0, 10.0, 2.0) | mat(\"steel\", metallic=0.9)"
+        let .Some(ok_eval) = handle_message(
+            mut srv,
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"eval\",\"arguments\":{\"code\":${json_esc(base_code)}}}}",
+        ) else { assert(false); return () }
+        assert(!resp_is_tool_error(ok_eval))
+        let rev_before = srv.session.doc_view().revision
+        let journal_before = read_text_ok(journal)
+
+        // 1. Non-string out[] entry must return -32602 and leave session, journal_path, and file intact.
+        let .Some(bad_out_type) = handle_message(
+            mut srv,
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"eval\",\"arguments\":{\"code\":\"ghost = box(1,1,1)\",\"out\":[123],\"journal\":${json_esc(other_journal)}}}}",
+        ) else { assert(false); return () }
+        assert(bad_out_type.contains("\"error\""))
+        assert(bad_out_type.contains("-32602"))
+        assert(srv.session.doc_view().revision == rev_before)
+        assert(srv.session.doc_view().solids.parts.len() == 1)
+        match srv.journal_path {
+            .Some(jp) => assert(jp == journal),
+            .None => assert(false),
+        }
+        assert(read_text_ok(journal) == journal_before)
+
+        // 2. Failing export in out[] must return isError and leave session, journal_path, and file intact.
+        let .Some(bad_out_ext) = handle_message(
+            mut srv,
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"eval\",\"arguments\":{\"code\":\"ghost = box(1,1,1)\",\"out\":[${json_esc(bad_ext)}],\"journal\":${json_esc(other_journal)}}}}",
+        ) else { assert(false); return () }
+        assert(resp_is_tool_error(bad_out_ext))
+        assert(srv.session.doc_view().revision == rev_before)
+        assert(srv.session.doc_view().solids.parts.len() == 1)
+        match srv.journal_path {
+            .Some(jp) => assert(jp == journal),
+            .None => assert(false),
+        }
+        assert(read_text_ok(journal) == journal_before)
+    }
+}
+
+test "mcp export part precedence over default scene and svg fallback" {
+    provide { std.sys.Host } {
+        let td_res = try std.r#test.TempDir.with_prefix("zstudio_mcp_part_")
+        let .Ok(td) = td_res else { assert(false); return () }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path()
+        let obj_single = std.path.join(dir, "single.obj")
+        let obj_full = std.path.join(dir, "full.obj")
+        let svg_single = std.path.join(dir, "single.svg")
+        let obj_missing = std.path.join(dir, "missing.obj")
+        let svg_missing = std.path.join(dir, "missing.svg")
+        let glb_missing = std.path.join(dir, "missing.glb")
+
+        let srv = McpServer.new(.None)
+        let code = """
+        units("mm")
+        flange = box(12.0, 12.0, 3.0)
+        pin = cyl(2.0, 6.0, 12) | move(14, 0, 0)
+        comp "main" 64x48 @10fps 1s {
+          bg("#0e131b")
+          rect(x=2, y=2, w=16, h=8, fill="#38bdf8")
+        }
+        """
+        let .Some(ev) = handle_message(
+            mut srv,
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"eval\",\"arguments\":{\"code\":${json_esc(code)}}}}",
+        ) else { assert(false); return () }
+        assert(!resp_is_tool_error(ev))
+
+        // Single-part export with `scene` omitted (defaults to true) must export ONLY `flange`.
+        let .Some(r_single) = handle_message(
+            mut srv,
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"export\",\"arguments\":{\"path\":${json_esc(obj_single)},\"part\":\"flange\"}}}",
+        ) else { assert(false); return () }
+        assert(!resp_is_tool_error(r_single))
+        let single_txt = read_text_ok(obj_single)
+        assert(single_txt.contains("o flange"))
+        assert(!single_txt.contains("o pin"))
+
+        // Full-scene export without `part` must export BOTH `flange` and `pin`.
+        let .Some(r_full) = handle_message(
+            mut srv,
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"export\",\"arguments\":{\"path\":${json_esc(obj_full)},\"scene\":true}}}",
+        ) else { assert(false); return () }
+        assert(!resp_is_tool_error(r_full))
+        let full_txt = read_text_ok(obj_full)
+        assert(full_txt.contains("o flange"))
+        assert(full_txt.contains("o pin"))
+
+        // Explicit `part` on `.svg` must export blueprint for `flange` (not fall back to comp).
+        let .Some(r_svg) = handle_message(
+            mut srv,
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"export\",\"arguments\":{\"path\":${json_esc(svg_single)},\"part\":\"flange\"}}}",
+        ) else { assert(false); return () }
+        assert(!resp_is_tool_error(r_svg))
+        assert(read_text_ok(svg_single).contains("<svg"))
+
+        // Unknown `part` must fail cleanly across .obj, .glb, and .svg even when scene defaults true / comp exists.
+        let .Some(m_obj) = handle_message(
+            mut srv,
+            "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"export\",\"arguments\":{\"path\":${json_esc(obj_missing)},\"part\":\"nonexistent\"}}}",
+        ) else { assert(false); return () }
+        assert(resp_is_tool_error(m_obj))
+
+        let .Some(m_glb) = handle_message(
+            mut srv,
+            "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"export\",\"arguments\":{\"path\":${json_esc(glb_missing)},\"part\":\"nonexistent\"}}}",
+        ) else { assert(false); return () }
+        assert(resp_is_tool_error(m_glb))
+
+        let .Some(m_svg) = handle_message(
+            mut srv,
+            "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"export\",\"arguments\":{\"path\":${json_esc(svg_missing)},\"part\":\"nonexistent\"}}}",
+        ) else { assert(false); return () }
+        assert(resp_is_tool_error(m_svg))
+    }
+}
