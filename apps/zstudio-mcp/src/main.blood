@@ -1,0 +1,148 @@
+namespace zstudio_mcp
+
+priv fn parse_journal_arg(args: [str]) -> Option<str> {
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if (a == "--journal" || a == "--log") && i + 1 < args.len() {
+            return .Some(args[i + 1].clone())
+        }
+        if a.starts_with("--journal=") {
+            return .Some(a[10..a.len()].clone())
+        }
+        if a.starts_with("--log=") {
+            return .Some(a[6..a.len()].clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn write_line_stdout(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.with_capacity(line.len() + 1)
+    out.push_str(line)
+    out.push_byte(10)
+    std.sys.Stdio.write_out(out.view_of())?
+}
+
+priv enum FramedLine {
+    Ok(str),
+    BadUtf8,
+}
+
+priv fn decode_line_bytes(raw: [u8]) -> Option<FramedLine> {
+    let end = raw.len()
+    if end > 0 && raw[end - 1] == 13 {
+        end -= 1
+    }
+    if end == 0 {
+        return .None
+    }
+    let decoded = std.text.from_utf8_slice(raw[0..end]) catch {
+        std.Malformed { .. } => return .Some(.BadUtf8)
+    }
+    let trimmed = decoded.trim()
+    if trimmed.is_empty() {
+        .None
+    } else {
+        .Some(.Ok(trimmed))
+    }
+}
+
+priv fn feed_chunk_lines(mut pending: std.bytes.Bytes, chunk: [u8]) -> Vec<FramedLine> {
+    if chunk.len() > 0 {
+        pending.push_bytes(chunk)
+    }
+    let out: Vec<FramedLine> = []
+    let view = pending.view_of()
+    let start: u64 = 0
+    for i in 0..view.len() {
+        if view[i] == 10 {
+            if decode_line_bytes(view[start..i]) is .Some(line) {
+                out.push(line)
+            }
+            start = i + 1
+        }
+    }
+    if start > 0 {
+        let rem_len = view.len() - start
+        let rem = std.bytes.Bytes.with_capacity(rem_len)
+        if rem_len > 0 {
+            rem.push_bytes(view[start..view.len()])
+        }
+        pending = rem
+    }
+    out
+}
+
+priv fn flush_pending_tail(mut pending: std.bytes.Bytes) -> Option<FramedLine> {
+    let res = decode_line_bytes(pending.view_of())
+    pending.clear()
+    res
+}
+
+priv fn dispatch_framed_line(mut server: McpServer, item: FramedLine) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    match item {
+        .BadUtf8 => {
+            let err_resp = "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"invalid utf-8\"}}"
+            write_line_stdout(err_resp) catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("zstudio-mcp: stdout write error")
+                    return false
+                }
+            }
+            true
+        }
+        .Ok(line) => {
+            if handle_message(mut server, line) is .Some(resp) {
+                write_line_stdout(resp) catch {
+                    std.sys.IoError { .. } => {
+                        std.sys.Stdio.eprintln("zstudio-mcp: stdout write error")
+                        return false
+                    }
+                }
+            }
+            true
+        }
+    }
+}
+
+/// Entrypoint for the `zstudio-mcp` newline-delimited JSON-RPC 2.0 stdio MCP server.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let journal_opt = parse_journal_arg(args.view_of())
+        let server = McpServer.new(clone_opt_str(journal_opt))
+        if journal_opt is .Some(jpath) {
+            server.load_journal(jpath)
+        }
+
+        let buf = std.bytes.Bytes.with_capacity(8192)
+        let pending = std.bytes.Bytes.with_capacity(8192)
+        while true {
+            buf.clear()
+            let n = std.sys.Stdio.read_in(mut buf) catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("zstudio-mcp: stdin read error")
+                    return 1
+                }
+            }
+            if n == 0 {
+                break
+            }
+            let lines = feed_chunk_lines(mut pending, buf.view_of())
+            for i in 0..lines.len() {
+                if !dispatch_framed_line(mut server, lines[i]) {
+                    return 1
+                }
+            }
+        }
+        // Flush any trailing line without newline.
+        if flush_pending_tail(mut pending) is .Some(tail) {
+            if !dispatch_framed_line(mut server, tail) {
+                return 1
+            }
+        }
+        0
+    }
+}
