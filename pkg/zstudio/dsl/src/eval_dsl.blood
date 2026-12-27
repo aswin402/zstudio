@@ -26,6 +26,7 @@ priv struct Env {
     macros: std.OrderedMap<str, MacroDef>,
     materials: Vec<zcad.Material>,
     units: str,
+    bpm: f64,
     commands: Vec<zstudio.ir.Command>,
     depth: u32,
 }
@@ -509,11 +510,69 @@ priv fn assign_material(mut env: Env, mut solid: zcad.PolySolid, move mat: zcad.
 
 // --- Symbolic arg evaluation (allows bare `vertical`, `x`, `min`, `twist` without quotes) ---
 
+priv fn is_known_sym_keyword(name: str) -> bool {
+    let k = ascii_lower_str(name)
+    k == "x" || k == "y" || k == "z"
+        || k == "vertical" || k == "horizontal"
+        || k == "top" || k == "bottom" || k == "sides"
+        || k == "top_rim" || k == "toprim"
+        || k == "bottom_rim" || k == "bottomrim"
+        || k == "outer_rim" || k == "outerrim"
+        || k == "sharp" || k == "all"
+        || k == "min" || k == "center" || k == "mid" || k == "max"
+        || k == "bend" || k == "twist" || k == "taper"
+}
+
+priv fn is_sym_arg(fn_name: str, arg_name: Option<str>, pos_idx: Option<u64>, has_pipe: bool) -> bool {
+    match arg_name {
+        .Some(k) => {
+            if fn_name == "bevel" {
+                return k == "sel"
+            }
+            if fn_name == "rot" || fn_name == "rotate" || fn_name == "mirror" || fn_name == "radial" {
+                return k == "axis"
+            }
+            if fn_name == "align" {
+                return k == "axis" || k == "mode"
+            }
+            if fn_name == "deform" {
+                return k == "kind" || k == "axis"
+            }
+            return false
+        }
+        .None => {}
+    }
+    let .Some(raw_pos) = pos_idx else {
+        return false
+    }
+    let off: u64 = if has_pipe { 0 } else { 1 }
+    if raw_pos < off {
+        return false
+    }
+    let p = raw_pos - off
+    if fn_name == "bevel" || fn_name == "rot" || fn_name == "rotate" || fn_name == "mirror" {
+        return p == 0
+    }
+    if fn_name == "align" {
+        return p == 0 || p == 1
+    }
+    if fn_name == "radial" {
+        return p == 2
+    }
+    if fn_name == "deform" {
+        return p == 0 || p == 2
+    }
+    false
+}
+
 priv fn eval_sym_arg(prog: Program, mut env: Env, arg_expr: ExprId) -> Value fails { Error } {
     let idx = arg_expr.index.to_u64()
     if idx < prog.exprs.len() {
         match prog.exprs[idx].kind {
             .Ident(name) => {
+                if is_known_sym_keyword(name) {
+                    return .Str(name.clone())
+                }
                 if env.vars.get_view(name) is .Some(v) {
                     return clone_value(v)
                 }
@@ -531,18 +590,19 @@ priv fn eval_sym_arg(prog: Program, mut env: Env, arg_expr: ExprId) -> Value fai
     eval_expr(prog, mut env, arg_expr)?
 }
 
-priv fn eval_call_args(prog: Program, mut env: Env, fn_name: str, args: [Arg]) -> Vec<EvalArg> fails { Error } {
-    let is_sym_first = fn_name == "bevel" || fn_name == "rot" || fn_name == "rotate" || fn_name == "align" || fn_name == "mirror" || fn_name == "deform"
+priv fn eval_call_args(prog: Program, mut env: Env, fn_name: str, args: [Arg], has_pipe: bool) -> Vec<EvalArg> fails { Error } {
     let out: Vec<EvalArg> = Vec.with_capacity(args.len())
+    let pos_seen: u64 = 0
     for i in 0..args.len() {
         let a = args[i]
-        let val = if is_sym_first && (i == 0 || (fn_name == "align" && i == 1) || (fn_name == "deform" && a.name is .Some("axis")) || (fn_name == "radial" && a.name is .Some("axis"))) {
-            eval_sym_arg(prog, mut env, a.value)?
-        } else if fn_name == "radial" && a.name is .Some("axis") {
-            eval_sym_arg(prog, mut env, a.value)?
-        } else if fn_name == "align" && (i == 0 || i == 1) {
-            eval_sym_arg(prog, mut env, a.value)?
-        } else if fn_name == "deform" && (i == 0 || i == 2) {
+        let pos_idx: Option<u64> = if a.name is .None {
+            let p = pos_seen
+            pos_seen += 1
+            .Some(p)
+        } else {
+            .None
+        }
+        let val = if is_sym_arg(fn_name, a.name, pos_idx, has_pipe) {
             eval_sym_arg(prog, mut env, a.value)?
         } else {
             eval_expr(prog, mut env, a.value)?
@@ -1274,6 +1334,7 @@ priv fn invoke_call(
             fail make_error(.DepthLimit, line, col, "macro recursion depth limit ($MAX_EVAL_DEPTH) exceeded in '$name'")
         }
         let saved_vars = clone_value_map(env.vars)
+        errdefer { env.vars = saved_vars }
         let params = clone_param_defs(mdef.params.view_of())
         let body = mdef.body
         let pos_start: u64 = 0
@@ -1284,8 +1345,14 @@ priv fn invoke_call(
         }
         for pi in pos_start..params.len() {
             let pd = params[pi]
-            let bound_opt = get_arg(args, pos_off, pd.name)
-            pos_off += 1
+            let bound_opt: Option<Value> = if find_kw(args, pd.name) is .Some(v) {
+                .Some(v)
+            } else if get_pos(args, pos_off) is .Some(v) {
+                pos_off += 1
+                .Some(v)
+            } else {
+                .None
+            }
             let val = match bound_opt {
                 .Some(v) => v,
                 .None => match pd.default {
@@ -1302,10 +1369,7 @@ priv fn invoke_call(
             env.vars.insert(pd.name.clone(), val)
         }
         env.depth += 1
-        errdefer {
-            if env.depth > 0 { env.depth -= 1 }
-            env.vars = saved_vars
-        }
+        errdefer { if env.depth > 0 { env.depth -= 1 } }
         let res = eval_expr(prog, mut env, body)?
         if env.depth > 0 { env.depth -= 1 }
         env.vars = saved_vars
@@ -1439,7 +1503,7 @@ priv fn eval_expr(prog: Program, mut env: Env, id: ExprId) -> Value fails { Erro
             eval_binary(op, lv, rv, line, col)?
         }
         .Call { name, args } => {
-            let evaled = eval_call_args(prog, mut env, name, args.view_of())?
+            let evaled = eval_call_args(prog, mut env, name, args.view_of(), false)?
             invoke_call(prog, mut env, name, evaled.view_of(), .None, line, col)?
         }
         .Pipe { lhs, stage } => {
@@ -1451,7 +1515,7 @@ priv fn eval_expr(prog: Program, mut env: Env, id: ExprId) -> Value fails { Erro
             let s_node = prog.exprs[s_idx]
             match s_node.kind {
                 .Call { name, args } => {
-                    let evaled = eval_call_args(prog, mut env, name, args.view_of())?
+                    let evaled = eval_call_args(prog, mut env, name, args.view_of(), true)?
                     invoke_call(prog, mut env, name, evaled.view_of(), .Some(lv), s_node.line, s_node.col)?
                 }
                 .Ident(name) => {
@@ -1524,7 +1588,7 @@ priv fn eval_anchor(prog: Program, mut env: Env, anchor_opt: Option<ExprId>, fps
     let node = prog.exprs[idx]
     match node.kind {
         .Call { name, args } => {
-            let evaled = eval_call_args(prog, mut env, name, args.view_of())?
+            let evaled = eval_call_args(prog, mut env, name, args.view_of(), false)?
             if name == "after" {
                 let target = opt_str(evaled.view_of(), 0, "target", "", node.line, node.col, "after")?
                 let offset = match get_arg(evaled.view_of(), 1, "offset") {
@@ -1585,7 +1649,7 @@ priv fn eval_layer_call(
     col: u32,
     mut layer_seq_tags: Vec<Option<str>>,
 ) -> bool fails { Error } {
-    let evaled = eval_call_args(prog, mut env, name, args)?
+    let evaled = eval_call_args(prog, mut env, name, args, false)?
     let seq_tag: Option<str> = if seq_name.is_empty() { .None } else { .Some(seq_name.clone()) }
 
     if name == "bg" || name == "background" {
@@ -1965,7 +2029,7 @@ priv fn eval_root_stmt(prog: Program, mut env: Env, sid: StmtId) fails { Error }
             }
             // Attach sequence-scoped Hold opacity tracks so frames reflect active sequences.
             if !comp.sequences.is_empty() {
-                let resolved = zmotion.resolve_timeline(comp.sequences.view_of(), 120.0) catch {
+                let resolved = zmotion.resolve_timeline(comp.sequences.view_of(), env.bpm) catch {
                     zmotion.Error { detail, .. } => fail make_error(.EvalError, snode.line, snode.col, "timeline error: $detail"),
                 }
                 for li in 0..comp.layers.len() {
@@ -1991,11 +2055,10 @@ priv fn eval_root_stmt(prog: Program, mut env: Env, sid: StmtId) fails { Error }
     }
 }
 
-/// Compile a `.zs` source script into a list of typed `zstudio.ir.Command`s.
-/// Uses `std.OrderedMap` (pure `caps: []` safe; no `SecureMap`).
-pub fn compile_to_commands(
+priv fn compile_to_commands_with_bpm(
     source: str,
     base_params: std.OrderedMap<str, zstudio.ir.ParamValue>,
+    bpm: f64,
 ) -> Vec<zstudio.ir.Command> fails { Error } {
     let prog = parse(source)?
     let vars: std.OrderedMap<str, Value> = std.OrderedMap.new()
@@ -2013,6 +2076,7 @@ pub fn compile_to_commands(
         macros: std.OrderedMap.new(),
         materials: [],
         units: "mm",
+        bpm,
         commands: [],
         depth: 0,
     }
@@ -2020,6 +2084,15 @@ pub fn compile_to_commands(
         eval_root_stmt(prog, mut env, prog.root_stmts[i])?
     }
     env.commands
+}
+
+/// Compile a `.zs` source script into a list of typed `zstudio.ir.Command`s.
+/// Uses `std.OrderedMap` (pure `caps: []` safe; no `SecureMap`).
+pub fn compile_to_commands(
+    source: str,
+    base_params: std.OrderedMap<str, zstudio.ir.ParamValue>,
+) -> Vec<zstudio.ir.Command> fails { Error } {
+    compile_to_commands_with_bpm(source, base_params, 120.0)?
 }
 
 /// Parse, compile, and atomically apply a `.zs` script into a `zstudio.ir.TxSession`.
@@ -2037,6 +2110,7 @@ pub fn eval_into_session(
             base_params.insert(k.to_owned(), clone_ir_param(v))
         }
     }
-    let cmds = compile_to_commands(source, base_params)?
+    let eff_bpm = zstudio.ir.resolve_effective_brand(doc_v).bpm
+    let cmds = compile_to_commands_with_bpm(source, base_params, eff_bpm)?
     session.apply_batch(cmds.view_of(), strict)?
 }
