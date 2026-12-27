@@ -412,8 +412,84 @@ priv fn resolve_effective_comp(doc: Document, comp: Composition) -> (Composition
     (eff, visible)
 }
 
+/// Produce a non-destructive effective copy of `doc.brand` with `brand.*` overrides applied.
+pub fn resolve_effective_brand(doc: Document) -> zmotion.BrandKit {
+    let eff = clone_brand(doc.brand)
+    let entries = doc.overrides.entries
+    for i in 0..entries.len() {
+        let .Some(path) = entries.key_view_at(i) else {
+            continue
+        }
+        let .Some(val) = entries.value_view_at(i) else {
+            continue
+        }
+        let .Some(target) = parse_override_path(path) else {
+            continue
+        }
+        if target is .Brand { prop } {
+            if prop == "bpm" {
+                if val is .Number(n) && std.f64.is_finite(n) && n > 0.0 {
+                    eff.bpm = n
+                }
+            } else if prop == "safe_margin_px" {
+                if val is .Number(n) && std.f64.is_finite(n) && n >= 0.0 {
+                    eff.safe_margin_px = n.to_f32()
+                }
+            } else if prop.starts_with("color.") {
+                let key = prop[6..prop.len()].clone()
+                if !key.is_empty() {
+                    eff.colors.insert(key, param_to_str(val))
+                }
+            } else if prop.starts_with("font.") {
+                let key = prop[5..prop.len()].clone()
+                if !key.is_empty() {
+                    eff.fonts.insert(key, param_to_str(val))
+                }
+            }
+        }
+    }
+    eff
+}
+
+/// Produce a non-destructive effective copy of `doc.params` with `param(<key>)` overrides applied.
+pub fn resolve_effective_params(doc: Document) -> std.OrderedMap<str, ParamValue> {
+    let eff = clone_param_map(doc.params)
+    let entries = doc.overrides.entries
+    for i in 0..entries.len() {
+        let .Some(path) = entries.key_view_at(i) else {
+            continue
+        }
+        let .Some(val) = entries.value_view_at(i) else {
+            continue
+        }
+        let .Some(target) = parse_override_path(path) else {
+            continue
+        }
+        if target is .Param { key } {
+            eff.insert(key.clone(), clone_param_value(val))
+        }
+    }
+    eff
+}
+
+priv fn clone_or_default_material(mats: [zcad.Material], orig_idx: u32, solid_name: str) -> zcad.Material {
+    let idx = orig_idx.to_u64()
+    if idx < mats.len() {
+        let m = clone_material(mats[idx])
+        m.name = "override_${solid_name}_${orig_idx}"
+        m
+    } else {
+        zcad.Material {
+            name: "override_${solid_name}_${orig_idx}",
+            color: [0.8, 0.8, 0.8, 1.0],
+            metallic: 0.0,
+            roughness: 0.5,
+        }
+    }
+}
+
 /// Produce a non-destructive effective `zcad.Scene3D` subset containing `solid_names`,
-/// applying any matching `solid(<name>).*` overrides.
+/// applying any matching `solid(<name>).*` overrides with isolated per-solid material clones.
 priv fn resolve_effective_stage_scene(
     doc: Document,
     solid_names: [str],
@@ -431,6 +507,9 @@ priv fn resolve_effective_stage_scene(
         }
         let s = clone_solid(doc.solids.parts[si].1)
         let is_visible = true
+        let opt_color: Option<zvector.Color> = .None
+        let opt_metallic: Option<f32> = .None
+        let opt_roughness: Option<f32> = .None
         let entries = doc.overrides.entries
         for ei in 0..entries.len() {
             let .Some(path) = entries.key_view_at(ei) else {
@@ -453,32 +532,43 @@ priv fn resolve_effective_stage_scene(
                     }
                 } else if prop == "color" {
                     if val is .Color(c) {
-                        let mat_idx = mats.len().to_u32()
-                        mats.push(zcad.Material {
-                            name: "override_$name",
-                            color: [c.r, c.g, c.b, c.a],
-                            metallic: 0.0,
-                            roughness: 0.5,
-                        })
-                        for fi in 0..s.fmat.len() {
-                            s.fmat[fi] = mat_idx
-                        }
+                        opt_color = .Some(c)
                     }
                 } else if prop == "metallic" {
-                    if val is .Number(n) && mats.len() > 0 && s.fmat.len() > 0 {
-                        let mi = s.fmat[0].to_u64()
-                        if mi < mats.len() {
-                            mats[mi].metallic = clamp_f32(n.to_f32(), 0.0, 1.0)
-                        }
+                    if val is .Number(n) {
+                        opt_metallic = .Some(clamp_f32(n.to_f32(), 0.0, 1.0))
                     }
                 } else if prop == "roughness" {
-                    if val is .Number(n) && mats.len() > 0 && s.fmat.len() > 0 {
-                        let mi = s.fmat[0].to_u64()
-                        if mi < mats.len() {
-                            mats[mi].roughness = clamp_f32(n.to_f32(), 0.04, 1.0)
-                        }
+                    if val is .Number(n) {
+                        opt_roughness = .Some(clamp_f32(n.to_f32(), 0.04, 1.0))
                     }
                 }
+            }
+        }
+        if opt_color.is_some() || opt_metallic.is_some() || opt_roughness.is_some() {
+            let remap: std.OrderedMap<u32, u32> = std.OrderedMap.new()
+            for fi in 0..s.fmat.len() {
+                let orig_mi = s.fmat[fi]
+                let new_mi = match remap.get_cloned(orig_mi) {
+                    .Some(existing) => existing,
+                    .None => {
+                        let cloned = clone_or_default_material(mats.view_of(), orig_mi, name)
+                        if opt_color is .Some(c) {
+                            cloned.color = [c.r, c.g, c.b, c.a]
+                        }
+                        if opt_metallic is .Some(m) {
+                            cloned.metallic = m
+                        }
+                        if opt_roughness is .Some(r) {
+                            cloned.roughness = r
+                        }
+                        let dedicated = mats.len().to_u32()
+                        mats.push(cloned)
+                        remap.insert(orig_mi, dedicated)
+                        dedicated
+                    }
+                }
+                s.fmat[fi] = new_mi
             }
         }
         if is_visible {

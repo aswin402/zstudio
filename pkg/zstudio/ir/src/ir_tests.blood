@@ -634,3 +634,335 @@ test "solid override alters 3D render non-destructively and rename causes stale 
     }
     assert empty_undo
 }
+
+test "stage material override isolates shared materials and brand/param overrides resolve" {
+    let left_box = make_test_solid_box(2.0, 2.0, 2.0)
+    let right_box = zcad.translate(make_test_solid_box(2.0, 2.0, 2.0), zcad.Vec3.new(4.0, 0.0, 0.0))
+    let shared_mat = zcad.Material {
+        name: "shared",
+        color: [0.2, 0.8, 0.3, 1.0],
+        metallic: 0.1,
+        roughness: 0.7,
+        emissive: [0.05, 0.0, 0.0],
+        emissive_strength: 1.0,
+        transmission: 0.0,
+        ior: 1.5,
+        double_sided: false,
+    }
+    let scene = zcad.Scene3D {
+        units: "mm",
+        parts: [("left_box", left_box), ("right_box", right_box)],
+        materials: [shared_mat],
+    }
+    let comp = Composition {
+        name: "main",
+        width: 64,
+        height: 64,
+        fps: zmotion.FrameRate.fps_30(),
+        duration_ticks: zmotion.TICKS_PER_SEC * 3,
+        background: zvector.Color.rgb(0.0, 0.0, 0.0),
+        sequences: [
+            zmotion.SequenceSpec {
+                name: "beat_hit",
+                start: .Beat(4.0),
+                duration_ticks: zmotion.TICKS_PER_SEC / 4,
+            },
+        ],
+        layers: [],
+        audio_tracks: [],
+    }
+    let base_params: std.OrderedMap<str, ParamValue> = std.OrderedMap.new()
+    base_params.insert("headline", .Text("Old"))
+    let doc_a = Document {
+        brand: empty_brand(),
+        params: base_params,
+        solids: scene,
+        comps: [comp],
+        overrides: OverridePatch.new(),
+        revision: 0,
+    }
+
+    // Order A: metallic -> color -> roughness
+    doc_a.overrides.entries.insert("solid(left_box).metallic", .Number(0.85))
+    doc_a.overrides.entries.insert("solid(left_box).color", .Color(zvector.Color.rgb(0.9, 0.1, 0.2)))
+    doc_a.overrides.entries.insert("solid(left_box).roughness", .Number(0.22))
+
+    let eff_a = resolve_effective_stage_scene(doc_a, ["left_box", "right_box"]) catch {
+        Error { .. } => assert false
+    }
+    let left_mi_a = eff_a.parts[0].1.fmat[0].to_u64()
+    let right_mi_a = eff_a.parts[1].1.fmat[0].to_u64()
+    assert left_mi_a != right_mi_a
+    assert right_mi_a == 0
+    assert std.f32.abs(eff_a.materials[0].color[0] - 0.2) < 1e-5
+    assert std.f32.abs(eff_a.materials[0].metallic - 0.1) < 1e-5
+    assert std.f32.abs(eff_a.materials[0].roughness - 0.7) < 1e-5
+    assert std.f32.abs(eff_a.materials[left_mi_a].color[0] - 0.9) < 1e-5
+    assert std.f32.abs(eff_a.materials[left_mi_a].metallic - 0.85) < 1e-5
+    assert std.f32.abs(eff_a.materials[left_mi_a].roughness - 0.22) < 1e-5
+    assert std.f32.abs(eff_a.materials[left_mi_a].emissive[0] - 0.05) < 1e-5
+
+    // Order B: color -> roughness -> metallic yields identical effective material.
+    let doc_b = clone_document(doc_a)
+    doc_b.overrides = OverridePatch.new()
+    doc_b.overrides.entries.insert("solid(left_box).color", .Color(zvector.Color.rgb(0.9, 0.1, 0.2)))
+    doc_b.overrides.entries.insert("solid(left_box).roughness", .Number(0.22))
+    doc_b.overrides.entries.insert("solid(left_box).metallic", .Number(0.85))
+    let eff_b = resolve_effective_stage_scene(doc_b, ["left_box", "right_box"]) catch {
+        Error { .. } => assert false
+    }
+    let left_mi_b = eff_b.parts[0].1.fmat[0].to_u64()
+    assert std.f32.abs(eff_b.materials[left_mi_b].color[0] - eff_a.materials[left_mi_a].color[0]) < 1e-6
+    assert std.f32.abs(eff_b.materials[left_mi_b].metallic - eff_a.materials[left_mi_a].metallic) < 1e-6
+    assert std.f32.abs(eff_b.materials[left_mi_b].roughness - eff_a.materials[left_mi_a].roughness) < 1e-6
+
+    // Brand and param overrides resolve non-destructively; brand.bpm flows into lint_comp_timeline.
+    assert !has_code_any(lint_document(doc_a), "TIMELINE_EXCEEDS_COMP")
+    doc_a.overrides.entries.insert("brand.bpm", .Number(60.0))
+    doc_a.overrides.entries.insert("brand.safe_margin_px", .Number(24.0))
+    doc_a.overrides.entries.insert("brand.color.primary", .Color(zvector.Color.rgb(1.0, 0.0, 0.0)))
+    doc_a.overrides.entries.insert("brand.font.display", .Text("Inter"))
+    doc_a.overrides.entries.insert("param(headline)", .Text("New"))
+    assert has_code(lint_document(doc_a), "TIMELINE_EXCEEDS_COMP", .Warning)
+
+    let eff_brand = resolve_effective_brand(doc_a)
+    assert std.f64.abs(eff_brand.bpm - 60.0) < 1e-9
+    assert std.f32.abs(eff_brand.safe_margin_px - 24.0) < 1e-5
+    assert eff_brand.colors.get_cloned("primary") == .Some("#FF0000")
+    assert eff_brand.fonts.get_cloned("display") == .Some("Inter")
+    assert doc_a.brand.bpm == 120.0
+
+    let eff_params = resolve_effective_params(doc_a)
+    match eff_params.get_cloned("headline") {
+        .Some(.Text(s)) => assert s == "New"
+        _ => assert false
+    }
+    match doc_a.params.get_cloned("headline") {
+        .Some(.Text(s)) => assert s == "Old"
+        _ => assert false
+    }
+}
+
+test "display None and zero-sized Box/Stage3D are skipped during render" {
+    let base_doc = Document {
+        brand: empty_brand(),
+        params: std.OrderedMap.new(),
+        solids: zcad.Scene3D {
+            units: "mm",
+            parts: [("hero_box", make_test_solid_box(2.0, 2.0, 2.0))],
+            materials: [zcad.Material.matte("red", 1.0, 0.0, 0.0)],
+        },
+        comps: [
+            Composition {
+                name: "main",
+                width: 64,
+                height: 64,
+                fps: zmotion.FrameRate.fps_30(),
+                duration_ticks: zmotion.TICKS_PER_SEC,
+                background: zvector.Color.rgb(0.1, 0.2, 0.3),
+                sequences: [],
+                layers: [],
+                audio_tracks: [],
+            },
+        ],
+        overrides: OverridePatch.new(),
+        revision: 0,
+    }
+    let bg_res = render_frame(base_doc, "main", zmotion.Tick { value: 0 }, false) catch {
+        Error { .. } => assert false
+    }
+
+    let doc = clone_document(base_doc)
+    // Layer 0: hidden Box (display: .None)
+    doc.comps[0].layers.push(Layer {
+        name: "hidden_box",
+        layout: zlayout.Style {
+            display: .None,
+            position: .Absolute,
+            width: .Px(64.0),
+            height: .Px(64.0),
+        },
+        kind: .Box,
+        fill: .Some(.Solid(zvector.Color.rgb(1.0, 0.0, 0.0))),
+        stroke: .None,
+        opacity: 1.0,
+        blend: .Normal,
+        tracks: [],
+        children: [],
+    })
+    // Layer 1: hidden Group (display: .None) containing Layer 2 (visible child)
+    doc.comps[0].layers.push(Layer {
+        name: "hidden_group",
+        layout: zlayout.Style {
+            display: .None,
+            position: .Absolute,
+            width: .Px(64.0),
+            height: .Px(64.0),
+        },
+        kind: .Group,
+        fill: .None,
+        stroke: .None,
+        opacity: 1.0,
+        blend: .Normal,
+        tracks: [],
+        children: [2],
+    })
+    doc.comps[0].layers.push(Layer {
+        name: "child_of_hidden",
+        layout: zlayout.Style {
+            position: .Absolute,
+            width: .Px(64.0),
+            height: .Px(64.0),
+        },
+        kind: .Box,
+        fill: .Some(.Solid(zvector.Color.rgb(0.0, 1.0, 0.0))),
+        stroke: .None,
+        opacity: 1.0,
+        blend: .Normal,
+        tracks: [],
+        children: [],
+    })
+    // Layer 3: zero-sized Box
+    doc.comps[0].layers.push(Layer {
+        name: "zero_box",
+        layout: zlayout.Style {
+            position: .Absolute,
+            width: .Px(0.0),
+            height: .Px(0.0),
+        },
+        kind: .Box,
+        fill: .Some(.Solid(zvector.Color.rgb(1.0, 1.0, 0.0))),
+        stroke: .None,
+        opacity: 1.0,
+        blend: .Normal,
+        tracks: [],
+        children: [],
+    })
+    // Layer 4: zero-sized Stage3D
+    doc.comps[0].layers.push(Layer {
+        name: "zero_stage",
+        layout: zlayout.Style {
+            position: .Absolute,
+            width: .Px(0.0),
+            height: .Px(0.0),
+        },
+        kind: .Stage3D {
+            solid_names: ["hero_box"],
+            camera_eye: zcad.Vec3.new(4.0, -4.0, 3.0),
+            camera_target: zcad.Vec3.zero(),
+            fov_deg: 38.0,
+            view: .None,
+        },
+        fill: .None,
+        stroke: .None,
+        opacity: 1.0,
+        blend: .Normal,
+        tracks: [],
+        children: [],
+    })
+
+    let res = render_frame(doc, "main", zmotion.Tick { value: 0 }, false) catch {
+        Error { .. } => assert false
+    }
+    assert pixels_equal(bg_res.rgba.pixels.view_of(), res.rgba.pixels.view_of())
+    assert res.mrt is .None
+}
+
+test "lint catches tail audio clipping past 10s with mismatched sample rates" {
+    let doc = make_hybrid_doc()
+    // Track 0: quiet 48 kHz clip at t = 0
+    doc.comps[0].audio_tracks.push(zmedia.AudioTrack {
+        start_sample: 0,
+        gain: 0.2,
+        pan: 0.0,
+        fade_in_samples: 0,
+        fade_out_samples: 0,
+        buffer: zmedia.AudioBuffer {
+            sample_rate: 48000,
+            channels: 1,
+            samples: Vec.filled(64, 0.2),
+        },
+    })
+    // Track 1: 24 kHz clip placed at t = 12s (576000 samples at 48 kHz), clipping at the end.
+    let samples_24k: Vec<f32> = Vec.filled(1000, 0.1)
+    samples_24k[990] = 1.6
+    doc.comps[0].audio_tracks.push(zmedia.AudioTrack {
+        start_sample: 12 * 48000,
+        gain: 1.0,
+        pan: 0.0,
+        fade_in_samples: 0,
+        fade_out_samples: 0,
+        buffer: zmedia.AudioBuffer {
+            sample_rate: 24000,
+            channels: 1,
+            samples: samples_24k,
+        },
+    })
+
+    let findings = lint_document(doc)
+    assert has_code(findings, "AUDIO_CLIPPING", .Error)
+}
+
+test "journal JSON roundtrip preserves analytic B-Rep STEP provenance" {
+    let cyl_s = zcad.cyl(1.5, 4.0, 24) catch { zcad.Error { .. } => assert false }
+    let ext_s = zcad.extrude2d(
+        [(0.0, 0.0), (3.0, 0.0), (3.0, 2.0), (0.0, 2.0)],
+        [],
+        1.25,
+    ) catch { zcad.Error { .. } => assert false }
+    let rev_s = zcad.revolve(
+        [(0.5, 0.0), (1.5, 0.0), (1.2, 2.0), (0.5, 2.0)],
+        16,
+    ) catch { zcad.Error { .. } => assert false }
+
+    let doc = Document {
+        brand: empty_brand(),
+        params: std.OrderedMap.new(),
+        solids: zcad.Scene3D {
+            units: "mm",
+            parts: [("cyl_part", cyl_s), ("ext_part", ext_s), ("rev_part", rev_s)],
+            materials: [zcad.Material.default_metal()],
+        },
+        comps: [],
+        overrides: OverridePatch.new(),
+        revision: 3,
+    }
+
+    let session = TxSession.new(doc)
+    let journal = session.export_journal_json()
+    let restored = TxSession.import_journal_json(journal) catch { Error { .. } => assert false }
+    let parts = restored.doc_view().solids.parts
+
+    assert parts.len() == 3
+    match parts[0].1.analytic {
+        .Cylinder { radius, height, .. } => {
+            assert std.f64.abs(radius - 1.5) < 1e-12
+            assert std.f64.abs(height - 4.0) < 1e-12
+        }
+        _ => assert false
+    }
+    match parts[1].1.analytic {
+        .Extrude => {}
+        _ => assert false
+    }
+    match parts[1].1.extrude_spec {
+        .Some(e) => {
+            assert e.outer.len() == 4
+            assert std.f64.abs(e.height - 1.25) < 1e-12
+        }
+        .None => assert false
+    }
+    match parts[2].1.analytic {
+        .Revolve => {}
+        _ => assert false
+    }
+    match parts[2].1.revolve_spec {
+        .Some(r) => assert r.profile.len() == 4
+        .None => assert false
+    }
+
+    let step_txt = zcad.export_step(restored.doc_view().solids) catch {
+        zcad.Error { .. } => assert false
+    }
+    assert step_txt.contains("CYLINDRICAL_SURFACE")
+}
