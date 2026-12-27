@@ -1,0 +1,780 @@
+namespace zfont
+
+// Bounds-checked TrueType (sfnt) table parser.
+
+priv const MAX_COMPOSITE_DEPTH: u32 = 16
+
+@derive(Copy)
+priv struct CmapFormat4Seg {
+    start_code: u16,
+    end_code: u16,
+    id_delta: i16,
+    id_range_offset: u16,
+    range_offset_pos: u64,
+}
+
+@derive(Copy)
+priv struct CmapFormat12Group {
+    start_char_code: u32,
+    end_char_code: u32,
+    start_glyph_id: u32,
+}
+
+@derive(Copy)
+priv struct KernPair {
+    left: u16,
+    right: u16,
+    value: i16,
+}
+
+@derive(Copy)
+priv struct HMetric {
+    advance: u16,
+    lsb: i16,
+}
+
+priv struct TtfFont {
+    raw: Vec<u8>,
+    units_per_em: u16,
+    ascender: i16,
+    descender: i16,
+    line_gap: i16,
+    num_glyphs: u16,
+    glyf_offset: u64,
+    glyf_len: u64,
+    loca_offsets: Vec<u64>,
+    hmetrics: Vec<HMetric>,
+    cmap_format4_segs: Vec<CmapFormat4Seg>,
+    cmap_format12_groups: Vec<CmapFormat12Group>,
+    kern_pairs: Vec<KernPair>,
+}
+
+priv fn ttf_err(kind: Error.Kind, offset: u64) -> Error {
+    Error { kind, offset }
+}
+
+priv fn check_range(bytes: [u8], offset: u64, len: u64) fails { Error } {
+    if offset > bytes.len() || len > bytes.len() - offset {
+        fail ttf_err(.Truncated, offset)
+    }
+}
+
+priv fn read_u8(bytes: [u8], offset: u64) -> u8 fails { Error } {
+    check_range(bytes, offset, 1)?
+    bytes[offset]
+}
+
+priv fn read_u16_be(bytes: [u8], offset: u64) -> u16 fails { Error } {
+    check_range(bytes, offset, 2)?
+    std.bytes.load_u16_be(bytes, offset)
+}
+
+priv fn read_i16_be(bytes: [u8], offset: u64) -> i16 fails { Error } {
+    check_range(bytes, offset, 2)?
+    std.bytes.load_i16_be(bytes, offset)
+}
+
+priv fn read_u32_be(bytes: [u8], offset: u64) -> u32 fails { Error } {
+    check_range(bytes, offset, 4)?
+    std.bytes.load_u32_be(bytes, offset)
+}
+
+@derive(Copy)
+priv struct TableSpan {
+    offset: u64,
+    length: u64,
+}
+
+priv fn find_table(
+    bytes: [u8],
+    num_tables: u16,
+    t0: u8,
+    t1: u8,
+    t2: u8,
+    t3: u8,
+) -> Option<TableSpan> fails { Error } {
+    let count = num_tables.to_u64()
+    for i in 0u64..count {
+        let rec = 12 + i * 16
+        check_range(bytes, rec, 16)?
+        let b0 = bytes[rec]
+        let b1 = bytes[rec + 1]
+        let b2 = bytes[rec + 2]
+        let b3 = bytes[rec + 3]
+        let off = std.bytes.load_u32_be(bytes, rec + 8).to_u64()
+        let len = std.bytes.load_u32_be(bytes, rec + 12).to_u64()
+        if off > bytes.len() || len > bytes.len() - off {
+            fail ttf_err(.InvalidOffset, off)
+        }
+        if b0 == t0 && b1 == t1 && b2 == t2 && b3 == t3 {
+            return .Some(TableSpan { offset: off, length: len })
+        }
+    }
+    .None
+}
+
+priv fn require_table(
+    bytes: [u8],
+    num_tables: u16,
+    t0: u8,
+    t1: u8,
+    t2: u8,
+    t3: u8,
+) -> TableSpan fails { Error } {
+    match find_table(bytes, num_tables, t0, t1, t2, t3)? {
+        .Some(span) => span,
+        .None => fail ttf_err(.MissingTable, 0),
+    }
+}
+
+priv fn parse_loca(
+    bytes: [u8],
+    span: TableSpan,
+    num_glyphs: u16,
+    index_to_loc_format: i16,
+    glyf_len: u64,
+) -> Vec<u64> fails { Error } {
+    let n = num_glyphs.to_u64() + 1
+    let offsets = Vec.with_capacity<u64>(n)
+    if index_to_loc_format == 0 {
+        let need = n * 2
+        if span.length < need {
+            fail ttf_err(.Truncated, span.offset)
+        }
+        for i in 0u64..n {
+            let v = read_u16_be(bytes, span.offset + i * 2)?.to_u64() * 2
+            if v > glyf_len {
+                fail ttf_err(.InvalidOffset, span.offset + i * 2)
+            }
+            offsets.push(v)
+        }
+    } else if index_to_loc_format == 1 {
+        let need = n * 4
+        if span.length < need {
+            fail ttf_err(.Truncated, span.offset)
+        }
+        for i in 0u64..n {
+            let v = read_u32_be(bytes, span.offset + i * 4)?.to_u64()
+            if v > glyf_len {
+                fail ttf_err(.InvalidOffset, span.offset + i * 4)
+            }
+            offsets.push(v)
+        }
+    } else {
+        fail ttf_err(.UnsupportedFormat, span.offset)
+    }
+    offsets
+}
+
+priv fn parse_hmtx(
+    bytes: [u8],
+    span: TableSpan,
+    num_glyphs: u16,
+    num_hmetrics: u16,
+) -> Vec<HMetric> fails { Error } {
+    let ng = num_glyphs.to_u64()
+    let nh = num_hmetrics.to_u64()
+    if nh == 0 || nh > ng {
+        fail ttf_err(.InvalidOffset, span.offset)
+    }
+    let min_len = nh * 4 + (ng - nh) * 2
+    if span.length < min_len {
+        fail ttf_err(.Truncated, span.offset)
+    }
+    let out = Vec.with_capacity<HMetric>(ng)
+    let last_advance: u16 = 0
+    for i in 0u64..nh {
+        let pos = span.offset + i * 4
+        let adv = read_u16_be(bytes, pos)?
+        let lsb = read_i16_be(bytes, pos + 2)?
+        last_advance = adv
+        out.push(HMetric { advance: adv, lsb })
+    }
+    let tail_start = span.offset + nh * 4
+    for i in 0u64..(ng - nh) {
+        let lsb = read_i16_be(bytes, tail_start + i * 2)?
+        out.push(HMetric { advance: last_advance, lsb })
+    }
+    out
+}
+
+priv fn parse_cmap_format4(
+    bytes: [u8],
+    sub_off: u64,
+    table_end: u64,
+) -> Vec<CmapFormat4Seg> fails { Error } {
+    if sub_off + 14 > table_end {
+        fail ttf_err(.Truncated, sub_off)
+    }
+    let length = read_u16_be(bytes, sub_off + 2)?.to_u64()
+    if length < 16 || sub_off + length > table_end {
+        fail ttf_err(.InvalidOffset, sub_off)
+    }
+    let seg_count_x2 = read_u16_be(bytes, sub_off + 6)?.to_u64()
+    if seg_count_x2 == 0 || seg_count_x2 % 2 != 0 {
+        fail ttf_err(.UnsupportedFormat, sub_off + 6)
+    }
+    let seg_count = seg_count_x2 / 2
+    let end_base = sub_off + 14
+    let start_base = end_base + seg_count_x2 + 2
+    let delta_base = start_base + seg_count_x2
+    let range_base = delta_base + seg_count_x2
+    if range_base + seg_count_x2 > sub_off + length {
+        fail ttf_err(.Truncated, range_base)
+    }
+    let segs = Vec.with_capacity<CmapFormat4Seg>(seg_count)
+    for i in 0u64..seg_count {
+        let off = i * 2
+        let end_code = read_u16_be(bytes, end_base + off)?
+        let start_code = read_u16_be(bytes, start_base + off)?
+        let id_delta = read_i16_be(bytes, delta_base + off)?
+        let ro_pos = range_base + off
+        let id_range_offset = read_u16_be(bytes, ro_pos)?
+        segs.push(CmapFormat4Seg {
+            start_code,
+            end_code,
+            id_delta,
+            id_range_offset,
+            range_offset_pos: ro_pos,
+        })
+    }
+    segs
+}
+
+priv fn parse_cmap_format12(
+    bytes: [u8],
+    sub_off: u64,
+    table_end: u64,
+) -> Vec<CmapFormat12Group> fails { Error } {
+    if sub_off + 16 > table_end {
+        fail ttf_err(.Truncated, sub_off)
+    }
+    let length = read_u32_be(bytes, sub_off + 4)?.to_u64()
+    if length < 16 || sub_off + length > table_end {
+        fail ttf_err(.InvalidOffset, sub_off)
+    }
+    let num_groups = read_u32_be(bytes, sub_off + 12)?.to_u64()
+    if sub_off + 16 + num_groups * 12 > sub_off + length {
+        fail ttf_err(.Truncated, sub_off + 16)
+    }
+    let groups = Vec.with_capacity<CmapFormat12Group>(num_groups)
+    for i in 0u64..num_groups {
+        let pos = sub_off + 16 + i * 12
+        let start_char_code = read_u32_be(bytes, pos)?
+        let end_char_code = read_u32_be(bytes, pos + 4)?
+        let start_glyph_id = read_u32_be(bytes, pos + 8)?
+        groups.push(CmapFormat12Group {
+            start_char_code,
+            end_char_code,
+            start_glyph_id,
+        })
+    }
+    groups
+}
+
+priv fn parse_kern(bytes: [u8], span: TableSpan) -> Vec<KernPair> fails { Error } {
+    let pairs: Vec<KernPair> = []
+    if span.length < 4 {
+        return pairs
+    }
+    let version = read_u16_be(bytes, span.offset)?
+    if version != 0 {
+        return pairs
+    }
+    let n_tables = read_u16_be(bytes, span.offset + 2)?.to_u64()
+    let table_end = span.offset + span.length
+    let cursor = span.offset + 4
+    for _ in 0u64..n_tables {
+        if cursor + 6 > table_end {
+            break
+        }
+        let sub_len = read_u16_be(bytes, cursor + 2)?.to_u64()
+        let coverage = read_u16_be(bytes, cursor + 4)?
+        if sub_len < 6 || cursor + sub_len > table_end {
+            break
+        }
+        let format = (coverage >> 8) & 0xFF
+        let horizontal = (coverage & 0x01) != 0
+        if format == 0 && horizontal && sub_len >= 14 {
+            let n_pairs = read_u16_be(bytes, cursor + 6)?.to_u64()
+            let max_pairs = (sub_len - 14) / 6
+            let count = if n_pairs < max_pairs { n_pairs } else { max_pairs }
+            let pair_base = cursor + 14
+            for p in 0u64..count {
+                let pos = pair_base + p * 6
+                let left = read_u16_be(bytes, pos)?
+                let right = read_u16_be(bytes, pos + 2)?
+                let value = read_i16_be(bytes, pos + 4)?
+                pairs.push(KernPair { left, right, value })
+            }
+        }
+        cursor += sub_len
+    }
+    pairs
+}
+
+priv fn parse_ttf_font(bytes: [u8]) -> TtfFont fails { Error } {
+    if bytes.len() < 12 {
+        fail ttf_err(.Truncated, 0)
+    }
+    let magic = read_u32_be(bytes, 0)?
+    // Reject CFF/OpenType 'OTTO' explicitly with UnsupportedFormat.
+    if magic == 0x4F54544F {
+        fail ttf_err(.UnsupportedFormat, 0)
+    }
+    // Accept standard TrueType 0x00010000 and Apple 'true' (0x74727565).
+    if magic != 0x00010000 && magic != 0x74727565 {
+        fail ttf_err(.BadMagic, 0)
+    }
+
+    let num_tables = read_u16_be(bytes, 4)?
+    let dir_end = 12 + num_tables.to_u64() * 16
+    if dir_end > bytes.len() {
+        fail ttf_err(.Truncated, 12)
+    }
+
+    // Validate all table directory entries eagerly so corrupt offsets always fail.
+    let head_span = require_table(bytes, num_tables, 104, 101, 97, 100)?
+    let hhea_span = require_table(bytes, num_tables, 104, 104, 101, 97)?
+    let maxp_span = require_table(bytes, num_tables, 109, 97, 120, 112)?
+    let hmtx_span = require_table(bytes, num_tables, 104, 109, 116, 120)?
+    let cmap_span = require_table(bytes, num_tables, 99, 109, 97, 112)?
+    let loca_span = require_table(bytes, num_tables, 108, 111, 99, 97)?
+    let glyf_span = require_table(bytes, num_tables, 103, 108, 121, 102)?
+
+    // Parse head (54 bytes required).
+    if head_span.length < 54 {
+        fail ttf_err(.Truncated, head_span.offset)
+    }
+    let head_magic = read_u32_be(bytes, head_span.offset + 12)?
+    if head_magic != 0x5F0F3CF5 {
+        fail ttf_err(.BadMagic, head_span.offset + 12)
+    }
+    let units_per_em = read_u16_be(bytes, head_span.offset + 18)?
+    if units_per_em == 0 {
+        fail ttf_err(.UnsupportedFormat, head_span.offset + 18)
+    }
+    let index_to_loc_format = read_i16_be(bytes, head_span.offset + 50)?
+
+    // Parse hhea (36 bytes required).
+    if hhea_span.length < 36 {
+        fail ttf_err(.Truncated, hhea_span.offset)
+    }
+    let ascender = read_i16_be(bytes, hhea_span.offset + 4)?
+    let descender = read_i16_be(bytes, hhea_span.offset + 6)?
+    let line_gap = read_i16_be(bytes, hhea_span.offset + 8)?
+    let num_hmetrics = read_u16_be(bytes, hhea_span.offset + 34)?
+
+    // Parse maxp (at least 6 bytes).
+    if maxp_span.length < 6 {
+        fail ttf_err(.Truncated, maxp_span.offset)
+    }
+    let num_glyphs = read_u16_be(bytes, maxp_span.offset + 4)?
+    if num_glyphs == 0 {
+        fail ttf_err(.UnsupportedFormat, maxp_span.offset + 4)
+    }
+
+    let hmetrics = parse_hmtx(bytes, hmtx_span, num_glyphs, num_hmetrics)?
+    let loca_offsets = parse_loca(bytes, loca_span, num_glyphs, index_to_loc_format, glyf_span.length)?
+
+    // Parse cmap header and pick format 12 and/or format 4 Unicode subtables.
+    if cmap_span.length < 4 {
+        fail ttf_err(.Truncated, cmap_span.offset)
+    }
+    let cmap_num = read_u16_be(bytes, cmap_span.offset + 2)?.to_u64()
+    if cmap_span.length < 4 + cmap_num * 8 {
+        fail ttf_err(.Truncated, cmap_span.offset + 4)
+    }
+    let cmap_end = cmap_span.offset + cmap_span.length
+    let cmap_format4_segs: Vec<CmapFormat4Seg> = []
+    let cmap_format12_groups: Vec<CmapFormat12Group> = []
+    for i in 0u64..cmap_num {
+        let rec = cmap_span.offset + 4 + i * 8
+        let platform_id = read_u16_be(bytes, rec)?
+        let encoding_id = read_u16_be(bytes, rec + 2)?
+        let rel_off = read_u32_be(bytes, rec + 4)?.to_u64()
+        if rel_off > cmap_span.length {
+            fail ttf_err(.InvalidOffset, rec + 4)
+        }
+        let sub_off = cmap_span.offset + rel_off
+        if sub_off + 2 > cmap_end {
+            fail ttf_err(.Truncated, sub_off)
+        }
+        let is_unicode = platform_id == 0
+            || (platform_id == 3 && (encoding_id == 1 || encoding_id == 10))
+        if is_unicode {
+            let fmt = read_u16_be(bytes, sub_off)?
+            if fmt == 4 && cmap_format4_segs.is_empty() {
+                cmap_format4_segs = parse_cmap_format4(bytes, sub_off, cmap_end)?
+            } else if fmt == 12 && cmap_format12_groups.is_empty() {
+                cmap_format12_groups = parse_cmap_format12(bytes, sub_off, cmap_end)?
+            }
+        }
+    }
+
+    // Optional kern table.
+    let kern_pairs: Vec<KernPair> = match find_table(bytes, num_tables, 107, 101, 114, 110)? {
+        .Some(kspan) => parse_kern(bytes, kspan)?,
+        .None => [],
+    }
+
+    let raw = Vec.with_capacity<u8>(bytes.len())
+    for i in 0u64..bytes.len() {
+        raw.push(bytes[i])
+    }
+
+    TtfFont {
+        raw,
+        units_per_em,
+        ascender,
+        descender,
+        line_gap,
+        num_glyphs,
+        glyf_offset: glyf_span.offset,
+        glyf_len: glyf_span.length,
+        loca_offsets,
+        hmetrics,
+        cmap_format4_segs,
+        cmap_format12_groups,
+        kern_pairs,
+    }
+}
+
+priv fn ttf_lookup_glyph(ttf: TtfFont, codepoint: u32) -> u16 {
+    // Prefer format 12 for full Unicode range when present.
+    for g in ttf.cmap_format12_groups {
+        if codepoint >= g.start_char_code && codepoint <= g.end_char_code {
+            let delta = codepoint - g.start_char_code
+            let gid = g.start_glyph_id + delta
+            if gid < ttf.num_glyphs.to_u32() {
+                return gid.to_u16()
+            }
+            return 0
+        }
+    }
+    if codepoint > 0xFFFF {
+        return 0
+    }
+    let cp = codepoint.to_u16()
+    let raw = ttf.raw.view_of()
+    for seg in ttf.cmap_format4_segs {
+        if cp <= seg.end_code {
+            if cp < seg.start_code {
+                return 0
+            }
+            if seg.id_range_offset == 0 {
+                let gid = std.u16.wrapping_add(cp, seg.id_delta.to_u16())
+                if gid < ttf.num_glyphs {
+                    return gid
+                }
+                return 0
+            }
+            let addr = seg.range_offset_pos
+                + seg.id_range_offset.to_u64()
+                + (cp - seg.start_code).to_u64() * 2
+            if addr + 2 > raw.len() {
+                return 0
+            }
+            let raw_gid = std.bytes.load_u16_be(raw, addr)
+            if raw_gid == 0 {
+                return 0
+            }
+            let gid = std.u16.wrapping_add(raw_gid, seg.id_delta.to_u16())
+            if gid < ttf.num_glyphs {
+                return gid
+            }
+            return 0
+        }
+    }
+    0
+}
+
+priv fn ttf_lookup_kerning(ttf: TtfFont, left: u16, right: u16) -> i16 {
+    for p in ttf.kern_pairs {
+        if p.left == left && p.right == right {
+            return p.value
+        }
+    }
+    0
+}
+
+priv fn f2dot14_to_f32(raw: i16) -> f32 {
+    raw.to_f32() / 16384.0
+}
+
+priv fn ttf_read_simple_glyph(
+    bytes: [u8],
+    pos: u64,
+    end: u64,
+    num_contours: u64,
+    tx_a: f32,
+    tx_b: f32,
+    tx_c: f32,
+    tx_d: f32,
+    tx_e: f32,
+    tx_f: f32,
+    mut out_commands: Vec<PathCommand>,
+) fails { Error } {
+    if num_contours == 0 {
+        return ()
+    }
+    let end_pts_end = pos + num_contours * 2
+    if end_pts_end + 2 > end {
+        fail ttf_err(.InvalidGlyph, pos)
+    }
+    let end_pts = Vec.with_capacity<u16>(num_contours)
+    let max_end: u16 = 0
+    for i in 0u64..num_contours {
+        let ep = read_u16_be(bytes, pos + i * 2)?
+        if i > 0 && ep < max_end {
+            fail ttf_err(.InvalidGlyph, pos + i * 2)
+        }
+        max_end = ep
+        end_pts.push(ep)
+    }
+    let num_points = max_end.to_u64() + 1
+    let instr_len = read_u16_be(bytes, end_pts_end)?.to_u64()
+    let cursor = end_pts_end + 2 + instr_len
+    if cursor > end {
+        fail ttf_err(.InvalidGlyph, end_pts_end)
+    }
+
+    // Decode flags (with REPEAT_FLAG 0x08).
+    let flags = Vec.with_capacity<u8>(num_points)
+    while flags.len() < num_points {
+        if cursor >= end {
+            fail ttf_err(.InvalidGlyph, cursor)
+        }
+        let flag = read_u8(bytes, cursor)?
+        cursor += 1
+        flags.push(flag)
+        if (flag & 0x08) != 0 {
+            if cursor >= end {
+                fail ttf_err(.InvalidGlyph, cursor)
+            }
+            let repeat = read_u8(bytes, cursor)?.to_u64()
+            cursor += 1
+            for _ in 0u64..repeat {
+                if flags.len() >= num_points {
+                    fail ttf_err(.InvalidGlyph, cursor)
+                }
+                flags.push(flag)
+            }
+        }
+    }
+
+    // Decode X coordinates (delta-encoded).
+    let xs = Vec.with_capacity<f32>(num_points)
+    let cur_x: i32 = 0
+    for i in 0u64..num_points {
+        let flag = flags[i]
+        let short_x = (flag & 0x02) != 0
+        let same_or_pos = (flag & 0x10) != 0
+        if short_x {
+            if cursor >= end {
+                fail ttf_err(.InvalidGlyph, cursor)
+            }
+            let d = read_u8(bytes, cursor)?.to_i32()
+            cursor += 1
+            if same_or_pos {
+                cur_x += d
+            } else {
+                cur_x -= d
+            }
+        } else if !same_or_pos {
+            if cursor + 2 > end {
+                fail ttf_err(.InvalidGlyph, cursor)
+            }
+            let d = read_i16_be(bytes, cursor)?.to_i32()
+            cursor += 2
+            cur_x += d
+        }
+        xs.push(cur_x.to_f32())
+    }
+
+    // Decode Y coordinates (delta-encoded).
+    let ys = Vec.with_capacity<f32>(num_points)
+    let cur_y: i32 = 0
+    for i in 0u64..num_points {
+        let flag = flags[i]
+        let short_y = (flag & 0x04) != 0
+        let same_or_pos = (flag & 0x20) != 0
+        if short_y {
+            if cursor >= end {
+                fail ttf_err(.InvalidGlyph, cursor)
+            }
+            let d = read_u8(bytes, cursor)?.to_i32()
+            cursor += 1
+            if same_or_pos {
+                cur_y += d
+            } else {
+                cur_y -= d
+            }
+        } else if !same_or_pos {
+            if cursor + 2 > end {
+                fail ttf_err(.InvalidGlyph, cursor)
+            }
+            let d = read_i16_be(bytes, cursor)?.to_i32()
+            cursor += 2
+            cur_y += d
+        }
+        ys.push(cur_y.to_f32())
+    }
+
+    // Transform points and emit contour PathCommands with implicit on-curve midpoints.
+    let start_idx: u64 = 0
+    for c in 0u64..num_contours {
+        let end_idx = end_pts[c].to_u64()
+        let count = end_idx - start_idx + 1
+        let c_pts: Vec<ContourPoint> = Vec.with_capacity<ContourPoint>(count)
+        for p in 0u64..count {
+            let idx = start_idx + p
+            let rx = xs[idx]
+            let ry = ys[idx]
+            let px = tx_a * rx + tx_c * ry + tx_e
+            let py = tx_b * rx + tx_d * ry + tx_f
+            let on_curve = (flags[idx] & 0x01) != 0
+            c_pts.push(ContourPoint { x: px, y: py, on_curve })
+        }
+        emit_ttf_contour(c_pts.view_of(), mut out_commands)
+        start_idx = end_idx + 1
+    }
+}
+
+priv fn ttf_append_glyph(
+    ttf: TtfFont,
+    glyph_id: u16,
+    tx_a: f32,
+    tx_b: f32,
+    tx_c: f32,
+    tx_d: f32,
+    tx_e: f32,
+    tx_f: f32,
+    depth: u32,
+    mut out_commands: Vec<PathCommand>,
+) fails { Error } {
+    if depth > MAX_COMPOSITE_DEPTH {
+        fail ttf_err(.InvalidGlyph, glyph_id.to_u64())
+    }
+    let gid = glyph_id.to_u64()
+    if gid >= ttf.num_glyphs.to_u64() || gid + 1 >= ttf.loca_offsets.len() {
+        fail ttf_err(.InvalidGlyph, gid)
+    }
+    let g_start = ttf.loca_offsets[gid]
+    let g_end = ttf.loca_offsets[gid + 1]
+    if g_end <= g_start {
+        return ()
+    }
+    if g_end > ttf.glyf_len || g_end - g_start < 10 {
+        fail ttf_err(.InvalidGlyph, ttf.glyf_offset + g_start)
+    }
+    let raw = ttf.raw.view_of()
+    let abs_start = ttf.glyf_offset + g_start
+    let abs_end = ttf.glyf_offset + g_end
+    let num_contours = read_i16_be(raw, abs_start)?
+
+    if num_contours >= 0 {
+        ttf_read_simple_glyph(
+            raw,
+            abs_start + 10,
+            abs_end,
+            num_contours.to_u64(),
+            tx_a,
+            tx_b,
+            tx_c,
+            tx_d,
+            tx_e,
+            tx_f,
+            mut out_commands,
+        )?
+        return ()
+    }
+
+    // Composite glyph (num_contours < 0).
+    let cursor = abs_start + 10
+    let more_components = true
+    while more_components {
+        if cursor + 4 > abs_end {
+            fail ttf_err(.InvalidGlyph, cursor)
+        }
+        let comp_flags = read_u16_be(raw, cursor)?
+        let comp_gid = read_u16_be(raw, cursor + 2)?
+        cursor += 4
+
+        let args_are_words = (comp_flags & 0x0001) != 0
+        let args_are_xy = (comp_flags & 0x0002) != 0
+        let dx: f32 = 0.0
+        let dy: f32 = 0.0
+        if args_are_words {
+            if cursor + 4 > abs_end {
+                fail ttf_err(.InvalidGlyph, cursor)
+            }
+            if args_are_xy {
+                dx = read_i16_be(raw, cursor)?.to_f32()
+                dy = read_i16_be(raw, cursor + 2)?.to_f32()
+            }
+            cursor += 4
+        } else {
+            if cursor + 2 > abs_end {
+                fail ttf_err(.InvalidGlyph, cursor)
+            }
+            if args_are_xy {
+                dx = read_u8(raw, cursor)?.to_i8().to_f32()
+                dy = read_u8(raw, cursor + 1)?.to_i8().to_f32()
+            }
+            cursor += 2
+        }
+
+        let ca: f32 = 1.0
+        let cb: f32 = 0.0
+        let cc: f32 = 0.0
+        let cd: f32 = 1.0
+        if (comp_flags & 0x0008) != 0 {
+            if cursor + 2 > abs_end {
+                fail ttf_err(.InvalidGlyph, cursor)
+            }
+            let s = f2dot14_to_f32(read_i16_be(raw, cursor)?)
+            cursor += 2
+            ca = s
+            cd = s
+        } else if (comp_flags & 0x0040) != 0 {
+            if cursor + 4 > abs_end {
+                fail ttf_err(.InvalidGlyph, cursor)
+            }
+            ca = f2dot14_to_f32(read_i16_be(raw, cursor)?)
+            cd = f2dot14_to_f32(read_i16_be(raw, cursor + 2)?)
+            cursor += 4
+        } else if (comp_flags & 0x0080) != 0 {
+            if cursor + 8 > abs_end {
+                fail ttf_err(.InvalidGlyph, cursor)
+            }
+            ca = f2dot14_to_f32(read_i16_be(raw, cursor)?)
+            cb = f2dot14_to_f32(read_i16_be(raw, cursor + 2)?)
+            cc = f2dot14_to_f32(read_i16_be(raw, cursor + 4)?)
+            cd = f2dot14_to_f32(read_i16_be(raw, cursor + 6)?)
+            cursor += 8
+        }
+
+        // Compose parent transform T * component transform C.
+        let na = tx_a * ca + tx_c * cb
+        let nb = tx_b * ca + tx_d * cb
+        let nc = tx_a * cc + tx_c * cd
+        let nd = tx_b * cc + tx_d * cd
+        let ne = tx_a * dx + tx_c * dy + tx_e
+        let nf = tx_b * dx + tx_d * dy + tx_f
+
+        ttf_append_glyph(ttf, comp_gid, na, nb, nc, nd, ne, nf, depth + 1, mut out_commands)?
+        more_components = (comp_flags & 0x0020) != 0
+    }
+}
+
+priv fn ttf_extract_outline(ttf: TtfFont, glyph_id: u16, scale: f32) -> GlyphOutline fails { Error } {
+    let gid = glyph_id.to_u64()
+    if gid >= ttf.num_glyphs.to_u64() {
+        fail ttf_err(.InvalidGlyph, gid)
+    }
+    let hm = ttf.hmetrics[gid]
+    let commands: Vec<PathCommand> = []
+    ttf_append_glyph(ttf, glyph_id, scale, 0.0, 0.0, scale, 0.0, 0.0, 0, mut commands)?
+    build_glyph_outline(glyph_id, hm.advance.to_f32() * scale, hm.lsb.to_f32() * scale, move commands)
+}

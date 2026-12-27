@@ -1,0 +1,210 @@
+namespace zfont
+
+// 3-channel edge-colored Multi-channel Signed Distance Field (MSDF) generator.
+// Channel bits: R = 1, G = 2, B = 4.
+// Colors: Yellow (R|G = 3), Cyan (G|B = 6), Magenta (R|B = 5), White (R|G|B = 7).
+
+@derive(Copy)
+priv struct ColoredEdge {
+    seg: Segment,
+    color: u8,
+}
+
+priv fn seg_dir_norm(s: Segment) -> (f32, f32) {
+    let dx = s.x1 - s.x0
+    let dy = s.y1 - s.y0
+    let len = std.f32.sqrt(dx * dx + dy * dy)
+    if len <= 1e-8 {
+        return (1.0, 0.0)
+    }
+    (dx / len, dy / len)
+}
+
+priv fn is_sharp_corner(a: Segment, b: Segment) -> bool {
+    let da = seg_dir_norm(a)
+    let db = seg_dir_norm(b)
+    let dot = da.0 * db.0 + da.1 * db.1
+    let cross = std.f32.abs(da.0 * db.1 - da.1 * db.0)
+    // Angle > ~17 degrees (cross > sin(17°) ≈ 0.3) or sharp reversal (dot < 0.95).
+    cross > 0.3 || dot < 0.95
+}
+
+priv fn switch_edge_color(cur: u8, step: u32) -> u8 {
+    // Alternate between Cyan (6), Magenta (5), and Yellow (3) so adjacent sharp edges
+    // always differ in at least one channel.
+    let idx = step % 3
+    if idx == 0 {
+        if cur == 6 { 5 } else { 6 }
+    } else if idx == 1 {
+        if cur == 3 { 6 } else { 3 }
+    } else {
+        if cur == 5 { 3 } else { 5 }
+    }
+}
+
+priv fn color_segments(segs: [Segment]) -> Vec<ColoredEdge> {
+    let out: Vec<ColoredEdge> = Vec.with_capacity<ColoredEdge>(segs.len())
+    let cur_color: u8 = 6 // start Cyan
+    let step: u32 = 0
+    let prev_contour: u32 = 0
+    let first_of_contour = true
+
+    for i in 0u64..segs.len() {
+        let s = segs[i]
+        if first_of_contour || s.contour_id != prev_contour {
+            cur_color = 7 // start each contour White unless corner splits it
+            step = 0
+            first_of_contour = false
+            prev_contour = s.contour_id
+        } else {
+            let prev = segs[i - 1]
+            if is_sharp_corner(prev, s) {
+                cur_color = switch_edge_color(cur_color, step)
+                step += 1
+            }
+        }
+        out.push(ColoredEdge { seg: s, color: cur_color })
+    }
+
+    // If a contour has sharp corners, avoid leaving the very first segment White when it meets a corner.
+    let i: u64 = 0
+    while i < out.len() {
+        let cid = out[i].seg.contour_id
+        let j = i
+        while j < out.len() && out[j].seg.contour_id == cid {
+            j += 1
+        }
+        let count = j - i
+        if count >= 2 {
+            let has_corner = for k in i..j {
+                let next_k = if k + 1 < j { k + 1 } else { i }
+                if is_sharp_corner(out[k].seg, out[next_k].seg) {
+                    break true
+                }
+            } else {
+                false
+            }
+            if has_corner && out[i].color == 7 {
+                // Reassign starting edge to Yellow (3) so all 3 channels carry corner edges.
+                out[i] = ColoredEdge { seg: out[i].seg, color: 3 }
+            }
+        }
+        i = j
+    }
+    out
+}
+
+priv fn pseudo_orthogonality(px: f32, py: f32, s: Segment) -> f32 {
+    let dx = s.x1 - s.x0
+    let dy = s.y1 - s.y0
+    let len_sq = dx * dx + dy * dy
+    if len_sq <= 1e-12 {
+        return 0.0
+    }
+    let len = std.f32.sqrt(len_sq)
+    let t = clamp_f32(((px - s.x0) * dx + (py - s.y0) * dy) / len_sq, 0.0, 1.0)
+    let qx = s.x0 + t * dx
+    let qy = s.y0 + t * dy
+    let vx = px - qx
+    let vy = py - qy
+    let vlen = std.f32.sqrt(vx * vx + vy * vy)
+    if vlen <= 1e-8 {
+        return 1.0
+    }
+    std.f32.abs((dx / len) * (vy / vlen) - (dy / len) * (vx / vlen))
+}
+
+priv fn channel_distance_at(edges: [ColoredEdge], px: f32, py: f32, mask: u8, inside: bool) -> f32 {
+    let best_dist: f32 = 1e15
+    let best_ortho: f32 = -1.0
+    let found = false
+
+    for e in edges {
+        if (e.color & mask) == 0 {
+            continue
+        }
+        let dsq = point_segment_dist_sq(px, py, e.seg)
+        let d = std.f32.sqrt(dsq)
+        let ortho = pseudo_orthogonality(px, py, e.seg)
+        if !found || d < best_dist - 1e-4 || (std.f32.abs(d - best_dist) <= 1e-4 && ortho > best_ortho) {
+            best_dist = d
+            best_ortho = ortho
+            found = true
+        }
+    }
+
+    if !found {
+        return if inside { 1e15 } else { -1e15 }
+    }
+    if inside { best_dist } else { -best_dist }
+}
+
+priv fn encode_msdf_byte(signed_dist: f32, spread: f32) -> u8 {
+    let norm = clamp_f32(0.5 + 0.5 * (signed_dist / spread), 0.0, 1.0)
+    std.f32.round(norm * 255.0).to_u8()
+}
+
+priv fn rasterize_outline_msdf(outline: GlyphOutline, spread_px: f32) -> GlyphBitmap {
+    if outline.commands.is_empty() {
+        return GlyphBitmap {
+            width: 0,
+            height: 0,
+            channels: 3,
+            offset_x: 0,
+            offset_y: 0,
+            pixels: [],
+        }
+    }
+    let spread = if spread_px > 0.5 { spread_px } else { 1.0 }
+    let pad = std.f32.ceil(spread).to_i32()
+    let min_xi = std.f32.floor(outline.min_x).to_i32() - pad
+    let max_xi = std.f32.ceil(outline.max_x).to_i32() + pad
+    let min_yi = std.f32.floor(outline.min_y).to_i32() - pad
+    let max_yi = std.f32.ceil(outline.max_y).to_i32() + pad
+    let w_i = max_xi - min_xi
+    let h_i = max_yi - min_yi
+    if w_i <= 0 || h_i <= 0 {
+        return GlyphBitmap {
+            width: 0,
+            height: 0,
+            channels: 3,
+            offset_x: min_xi,
+            offset_y: max_yi,
+            pixels: [],
+        }
+    }
+    let width = w_i.to_u32()
+    let height = h_i.to_u32()
+    let w_u64 = width.to_u64()
+    let h_u64 = height.to_u64()
+
+    let origin_x = min_xi.to_f32()
+    let top_y = max_yi.to_f32()
+    let segs = flatten_outline(outline, origin_x, top_y)
+    let colored = color_segments(segs.view_of())
+    let pixels = Vec.filled<u8>(w_u64 * h_u64 * 3, 0)
+
+    for row in 0u64..h_u64 {
+        let py = row.to_f32() + 0.5
+        for col in 0u64..w_u64 {
+            let px = col.to_f32() + 0.5
+            let inside = winding_at(segs.view_of(), px, py) != 0
+            let dr = channel_distance_at(colored.view_of(), px, py, 1, inside)
+            let dg = channel_distance_at(colored.view_of(), px, py, 2, inside)
+            let db = channel_distance_at(colored.view_of(), px, py, 4, inside)
+            let idx = (row * w_u64 + col) * 3
+            pixels[idx] = encode_msdf_byte(dr, spread)
+            pixels[idx + 1] = encode_msdf_byte(dg, spread)
+            pixels[idx + 2] = encode_msdf_byte(db, spread)
+        }
+    }
+
+    GlyphBitmap {
+        width,
+        height,
+        channels: 3,
+        offset_x: min_xi,
+        offset_y: max_yi,
+        pixels,
+    }
+}
