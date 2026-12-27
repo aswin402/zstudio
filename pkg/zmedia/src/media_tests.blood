@@ -307,16 +307,41 @@ test "flac lossless roundtrip" {
 
 test "ffv1 intra frame encoding" {
     let img = make_gradient_rgba(16, 16)
-    let frame = encode_ffv1_frame(img)?
-    assert frame.len() > 16
-    // Verify IEEE CRC-32 trailer over frame payload matches RFC 9043 EC=1
-    let payload_end = frame.len() - 4
-    let expected_crc = std.hash.crc32(frame[0..payload_end])
-    let stored_crc = (frame[payload_end].to_u32())
-        | (frame[payload_end + 1].to_u32() << 8)
-        | (frame[payload_end + 2].to_u32() << 16)
-        | (frame[payload_end + 3].to_u32() << 24)
-    assert stored_crc == expected_crc
+    let packet = encode_ffv1_frame(img)?
+    assert packet.len() > 24
+
+    // Parse separate configuration record: [len: u32_be][payload][crc32: u32_le]
+    let cfg_len = read_u32_be_at(packet, 0).to_u64()
+    assert cfg_len > 4
+    assert 4 + cfg_len + 8 < packet.len()
+    let cfg_start: u64 = 4
+    let cfg_payload_end = cfg_start + cfg_len - 4
+    let cfg_crc_expected = std.hash.crc32(packet[cfg_start..cfg_payload_end])
+    let cfg_crc_stored = packet[cfg_payload_end].to_u32()
+        | (packet[cfg_payload_end + 1].to_u32() << 8)
+        | (packet[cfg_payload_end + 2].to_u32() << 16)
+        | (packet[cfg_payload_end + 3].to_u32() << 24)
+    assert cfg_crc_stored == cfg_crc_expected
+
+    // Parse slice payload + RFC 9043 v3 slice footer:
+    //   [slice_payload][slice_size: u24_be][error_status: u8][slice_crc32: u32_le]
+    let slice_start = cfg_start + cfg_len
+    let footer_start = packet.len() - 8
+    assert footer_start > slice_start
+    let slice_size = (packet[footer_start].to_u64() << 16)
+        | (packet[footer_start + 1].to_u64() << 8)
+        | packet[footer_start + 2].to_u64()
+    let expected_slice_size = footer_start - slice_start
+    assert slice_size == expected_slice_size
+    let error_status = packet[footer_start + 3]
+    assert error_status == 0
+
+    let slice_crc_expected = std.hash.crc32(packet[slice_start..(footer_start + 4)])
+    let slice_crc_stored = packet[footer_start + 4].to_u32()
+        | (packet[footer_start + 5].to_u32() << 8)
+        | (packet[footer_start + 6].to_u32() << 16)
+        | (packet[footer_start + 7].to_u32() << 24)
+    assert slice_crc_stored == slice_crc_expected
 }
 
 test "jpeg and mp4 mjpeg container" {
@@ -464,4 +489,103 @@ test "hostile and degenerate media inputs" {
 
     let r_ffv1_zero = try encode_ffv1_frame(empty_img)
     assert r_ffv1_zero.is_err()
+
+    // Overflowing dimensions must return .InvalidDimensions instead of trapping
+    let huge_rgba = ImageRgba { width: 0x80000000, height: 0x80000000, pixels: [] }
+    let r_huge_png = try encode_png(huge_rgba)
+    assert r_huge_png is .Err(e) && e.kind == .InvalidDimensions
+
+    let huge_f32 = ImageRgbaF32 { width: 0x80000000, height: 0x80000000, pixels: [] }
+    let r_huge_exr = try encode_exr(huge_f32, .None)
+    assert r_huge_exr is .Err(e) && e.kind == .InvalidDimensions
+
+    // Crafted PNG with valid CRC-32 IHDR claiming 0xFFFFFFFF x 0xFFFFFFFF RGBA
+    let hostile_png = std.bytes.Writer.new()
+    hostile_png.push_bytes(b"\x89PNG\r\n\x1a\n")
+    let hostile_ihdr = std.bytes.Writer.new()
+    hostile_ihdr.push_u32_be(0xFFFFFFFF)
+    hostile_ihdr.push_u32_be(0xFFFFFFFF)
+    hostile_ihdr.push_u8(8) // bit depth
+    hostile_ihdr.push_u8(6) // RGBA
+    hostile_ihdr.push_u8(0)
+    hostile_ihdr.push_u8(0)
+    hostile_ihdr.push_u8(0)
+    write_png_chunk(mut hostile_png, b"IHDR", hostile_ihdr.view_of())
+    write_png_chunk(mut hostile_png, b"IEND", b"")
+    let r_hostile_png = try decode_png(hostile_png.view_of())
+    assert r_hostile_png is .Err(e) && e.kind == .InvalidDimensions
+}
+
+priv fn build_custom_flac_stream(
+    streaminfo_bps: u32,
+    channels: u16,
+    ch_assign: u8,
+    frame_bps_code: u8,
+    sample_bytes: [u8],
+) -> Vec<u8> {
+    let out = std.bytes.Writer.new()
+    out.push_bytes(b"fLaC")
+    out.push_u8(0x80)
+    out.push_u8(0x00)
+    out.push_u8(0x00)
+    out.push_u8(34)
+    out.push_u16_be(16)
+    out.push_u16_be(16)
+    out.push_u8(0)
+    out.push_u8(0)
+    out.push_u8(0)
+    out.push_u8(0)
+    out.push_u8(0)
+    out.push_u8(0)
+    let sr: u64 = 48000
+    let packed: u64 = (sr << 44)
+        | (((channels.to_u64() - 1) & 0x07) << 41)
+        | (((streaminfo_bps.to_u64() - 1) & 0x1F) << 36)
+        | 1
+    out.push_u64_be(packed)
+    for _ in 0..16 {
+        out.push_u8(0)
+    }
+
+    let frame_start = out.len()
+    out.push_u8(0xFF)
+    out.push_u8(0xF8)
+    out.push_u8(0x70) // 16-bit block_size-1, sample rate from STREAMINFO
+    out.push_u8((ch_assign << 4) | (frame_bps_code << 1))
+    out.push_u8(0)    // frame number 0
+    out.push_u16_be(0) // block_size - 1 = 0 (1 sample)
+    let crc8 = flac_crc8(out.view_of()[frame_start..out.len()])
+    out.push_u8(crc8)
+
+    for _ in 0..channels {
+        out.push_u8(0x02) // verbatim subframe
+        out.push_bytes(sample_bytes)
+    }
+    let crc16 = flac_crc16(out.view_of()[frame_start..out.len()])
+    out.push_u16_be(crc16)
+    out.into_vec()
+}
+
+test "flac frame bps override and unsupported modes" {
+    // STREAMINFO declares 24-bit, frame declares 16-bit (bps_code = 4) with sample = 16384 (~0.5)
+    let s16_bytes: [u8; 2] = [0x40, 0x00]
+    let flac_mismatch = build_custom_flac_stream(24, 1, 0, 4, s16_bytes)
+    let decoded = decode_flac(flac_mismatch)?
+    assert decoded.samples.len() == 1
+    assert std.f32.abs(decoded.samples[0] - (16384.0 / 32767.0)) < 0.001
+
+    // Non-byte-aligned 12-bit frame (bps_code = 2) rejected with .UnsupportedFormat
+    let flac_12 = build_custom_flac_stream(16, 1, 0, 2, s16_bytes)
+    let r_12 = try decode_flac(flac_12)
+    assert r_12 is .Err(e) && e.kind == .UnsupportedFormat
+
+    // Stereo left-side decorrelation (ch_assign = 8) rejected with .UnsupportedFormat
+    let flac_ls = build_custom_flac_stream(16, 2, 8, 4, s16_bytes)
+    let r_ls = try decode_flac(flac_ls)
+    assert r_ls is .Err(e) && e.kind == .UnsupportedFormat
+
+    // Mismatched independent channel assignment (ch_assign = 0 on 2-channel stream) rejected
+    let flac_bad_ch = build_custom_flac_stream(16, 2, 0, 4, s16_bytes)
+    let r_bad_ch = try decode_flac(flac_bad_ch)
+    assert r_bad_ch is .Err(e) && e.kind == .BadHeader
 }
