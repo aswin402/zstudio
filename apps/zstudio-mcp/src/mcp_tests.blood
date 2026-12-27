@@ -1,0 +1,332 @@
+namespace zstudio_mcp
+
+priv fn json_esc(s: str) -> str {
+    let w = std.json.Writer.new()
+    w.str(s)
+    w.finish()
+}
+
+priv fn assert_png_magic(bytes: [u8]) {
+    assert(bytes.len() >= 8)
+    assert(bytes[0] == 0x89)
+    assert(bytes[1] == 0x50)
+    assert(bytes[2] == 0x4E)
+    assert(bytes[3] == 0x47)
+    assert(bytes[4] == 0x0D)
+    assert(bytes[5] == 0x0A)
+    assert(bytes[6] == 0x1A)
+    assert(bytes[7] == 0x0A)
+}
+
+priv fn assert_glb_magic(bytes: [u8]) {
+    assert(bytes.len() >= 12)
+    assert(bytes[0] == 0x67) // g
+    assert(bytes[1] == 0x6C) // l
+    assert(bytes[2] == 0x54) // T
+    assert(bytes[3] == 0x46) // F
+}
+
+priv fn assert_gif_magic(bytes: [u8]) {
+    assert(bytes.len() >= 6)
+    assert(bytes[0] == 0x47) // G
+    assert(bytes[1] == 0x49) // I
+    assert(bytes[2] == 0x46) // F
+    assert(bytes[3] == 0x38) // 8
+    assert(bytes[4] == 0x39) // 9
+    assert(bytes[5] == 0x61) // a
+}
+
+priv fn assert_mp4_magic(bytes: [u8]) {
+    assert(bytes.len() >= 12)
+    assert(bytes[4] == 0x66) // f
+    assert(bytes[5] == 0x74) // t
+    assert(bytes[6] == 0x79) // y
+    assert(bytes[7] == 0x70) // p
+}
+
+priv fn assert_3mf_magic(bytes: [u8]) {
+    assert(bytes.len() >= 4)
+    assert(bytes[0] == 0x50) // P
+    assert(bytes[1] == 0x4B) // K
+    assert(bytes[2] == 0x03)
+    assert(bytes[3] == 0x04)
+}
+
+priv fn first_content_text(resp_json: str) -> str {
+    let parsed = std.json.Doc.parse(resp_json) catch { std.json.Bad { .. } => return "" }
+    let root = parsed.root()
+    let .Some(res) = root.get("result") else { return "" }
+    let .Some(content) = res.get("content") else { return "" }
+    let .Some(first) = content.at(0) else { return "" }
+    let .Some(txt) = first.get("text") else { return "" }
+    txt.as_str() ?? ""
+}
+
+priv fn resp_is_tool_error(resp_json: str) -> bool {
+    let parsed = std.json.Doc.parse(resp_json) catch { std.json.Bad { .. } => return false }
+    let root = parsed.root()
+    let .Some(res) = root.get("result") else { return false }
+    let .Some(flag) = res.get("isError") else { return false }
+    flag.as_bool() ?? false
+}
+
+test "mcp initialize and tools_list schema budget" {
+    provide { std.sys.Host } {
+        let srv = McpServer.new(.None)
+
+        let init_opt = handle_message(
+            mut srv,
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}",
+        )
+        let .Some(init_resp) = init_opt else { assert(false); return () }
+        let init_doc = std.json.Doc.parse(init_resp) catch { std.json.Bad { .. } => { assert(false); return () } }
+        let init_root = init_doc.root()
+        let .Some(init_res) = init_root.get("result") else { assert(false); return () }
+        let .Some(pv) = init_res.get("protocolVersion") else { assert(false); return () }
+        assert((pv.as_str() ?? "") == "2024-11-05")
+        let .Some(info) = init_res.get("serverInfo") else { assert(false); return () }
+        let .Some(sname) = info.get("name") else { assert(false); return () }
+        assert((sname.as_str() ?? "") == "zstudio-mcp")
+        let .Some(caps) = init_res.get("capabilities") else { assert(false); return () }
+        let .Some(tools_cap) = caps.get("tools") else { assert(false); return () }
+        assert(tools_cap.is_object())
+
+        // Notification must return no response.
+        let notif_opt = handle_message(
+            mut srv,
+            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}",
+        )
+        assert(notif_opt.is_none())
+
+        // tools/list must return EXACTLY 5 tools and serialized tools JSON <= 4400 chars.
+        let list_opt = handle_message(
+            mut srv,
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}",
+        )
+        let .Some(list_resp) = list_opt else { assert(false); return () }
+        let list_doc = std.json.Doc.parse(list_resp) catch { std.json.Bad { .. } => { assert(false); return () } }
+        let list_root = list_doc.root()
+        let .Some(list_res) = list_root.get("result") else { assert(false); return () }
+        let .Some(tools) = list_res.get("tools") else { assert(false); return () }
+        assert(tools.is_array())
+        assert(tools.len() == 5)
+
+        let expected = ["eval", "inspect", "tx", "lint", "export"]
+        for i in 0..5 {
+            let .Some(t) = tools.at(i) else { assert(false); return () }
+            let .Some(n) = t.get("name") else { assert(false); return () }
+            assert((n.as_str() ?? "") == expected[i])
+        }
+
+        // Measure exact serialized tools array JSON length from list_resp.
+        let tools_start = list_resp.find("\"tools\":") catch { NotFound => { assert(false); return () } }
+        let arr_start = tools_start + 8
+        let res_len = list_resp.len() - arr_start
+        // Full serialized tools JSON (even including trailing braces) must stay <= 4400 chars.
+        assert(res_len <= 4400)
+    }
+}
+
+priv fn read_bytes_ok(path: str) -> Vec<u8> needs { std.sys.Fs } {
+    std.sys.Fs.read(path) catch { std.sys.IoError { .. } => [] }
+}
+
+priv fn read_text_ok(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => {
+            assert(false)
+            ""
+        }
+        std.Malformed { .. } => {
+            assert(false)
+            ""
+        }
+    }
+}
+
+test "mcp full 5-tool roundtrip and strict rollback" {
+    provide { std.sys.Host } {
+        let td_res = try std.r#test.TempDir.with_prefix("zstudio_mcp_")
+        let .Ok(td) = td_res else { assert(false); return () }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path()
+        let journal = std.path.join(std.path.join(dir, ".zstudio"), "tx.journal")
+        let preview_png = std.path.join(dir, "preview.png")
+        let flange_glb = std.path.join(dir, "flange.glb")
+        let out_svg = std.path.join(dir, "draw.svg")
+        let out_step = std.path.join(dir, "flange.step")
+        let out_gif = std.path.join(dir, "anim.gif")
+        let out_mp4 = std.path.join(dir, "clip.mp4")
+        let out_lottie = std.path.join(dir, "vec.lottie.json")
+        let out_stl = std.path.join(dir, "flange.stl")
+        let out_obj = std.path.join(dir, "flange.obj")
+        let out_3mf = std.path.join(dir, "flange.3mf")
+        let overrides_path = std.path.join(dir, "scene.zs.overrides.json")
+
+        let srv = McpServer.new(.Some(journal.clone()))
+
+        let code = """
+        units("mm")
+        _hole = cyl(2.0, 10.0, 16) | move(0, 0, -5)
+        flange = box(20.0, 20.0, 4.0) | cut(_hole) | mat("steel", metallic=0.9, roughness=0.25)
+        pin = cyl(1.5, 6.0, 16) | move(16, 0, 0) | mat("brass", metallic=0.85, roughness=0.3)
+        comp "main" 64x48 @10fps 1s {
+          bg("#0e131b")
+          rect(x=4, y=4, w=20, h=8, fill="#38bdf8")
+          text("ZS", size=14, x=6, y=20, color="#ffffff")
+          stage3d("flange", view="iso")
+        }
+        """
+
+        // 1. eval with 1-turn out export
+        let eval_req = "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"eval\",\"arguments\":{\"code\":${json_esc(code)},\"out\":[${json_esc(preview_png)},${json_esc(flange_glb)}],\"comp\":\"main\",\"at\":0.0,\"view\":\"iso\",\"width\":64,\"height\":48,\"journal\":${json_esc(journal)}}}}"
+        let .Some(eval_resp) = handle_message(mut srv, eval_req) else { assert(false); return () }
+        assert(!resp_is_tool_error(eval_resp))
+        let eval_txt = first_content_text(eval_resp)
+        assert(eval_txt.contains("rev="))
+        assert(eval_txt.contains("WT=ok"))
+        assert(eval_txt.contains("NM=0"))
+        assert(eval_txt.contains("flange"))
+        assert(eval_txt.contains("main"))
+
+        assert_png_magic(read_bytes_ok(preview_png).view_of())
+        assert_glb_magic(read_bytes_ok(flange_glb).view_of())
+        let journal_after_eval = read_text_ok(journal)
+        assert(journal_after_eval.contains("flange"))
+        let rev_before = srv.session.doc_view().revision
+
+        // 2. inspect part, clearance, section, pick, recipes, topics
+        let .Some(ins_part) = handle_message(
+            mut srv,
+            "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"inspect\",\"arguments\":{\"part\":\"flange\"}}}",
+        ) else { assert(false); return () }
+        let part_txt = first_content_text(ins_part)
+        assert(part_txt.contains("WT=ok"))
+        assert(part_txt.contains("NM=0"))
+        assert(part_txt.contains("genus="))
+        assert(part_txt.contains("vol="))
+        assert(part_txt.contains("bbox="))
+
+        let .Some(ins_clr) = handle_message(
+            mut srv,
+            "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"inspect\",\"arguments\":{\"clearance\":[\"flange\",\"pin\"]}}}",
+        ) else { assert(false); return () }
+        assert(first_content_text(ins_clr).contains("clearance"))
+
+        let .Some(ins_sec) = handle_message(
+            mut srv,
+            "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/call\",\"params\":{\"name\":\"inspect\",\"arguments\":{\"section\":{\"part\":\"flange\",\"z\":0}}}}",
+        ) else { assert(false); return () }
+        assert(first_content_text(ins_sec).contains("area="))
+
+        let .Some(ins_pick) = handle_message(
+            mut srv,
+            "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"tools/call\",\"params\":{\"name\":\"inspect\",\"arguments\":{\"pick\":{\"x\":32,\"y\":24,\"view\":\"iso\",\"width\":64,\"height\":48}}}}",
+        ) else { assert(false); return () }
+        assert(first_content_text(ins_pick).contains("pick"))
+
+        let .Some(ins_rec) = handle_message(
+            mut srv,
+            "{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"tools/call\",\"params\":{\"name\":\"inspect\",\"arguments\":{\"recipes\":true}}}",
+        ) else { assert(false); return () }
+        assert(first_content_text(ins_rec).contains("title_kinetic"))
+
+        let .Some(ins_core) = handle_message(
+            mut srv,
+            "{\"jsonrpc\":\"2.0\",\"id\":16,\"method\":\"tools/call\",\"params\":{\"name\":\"inspect\",\"arguments\":{\"topic\":\"core\"}}}",
+        ) else { assert(false); return () }
+        assert(first_content_text(ins_core).contains(".zs"))
+
+        // 3. tx checkpoint -> failing strict eval -> automatic rollback keeps session & journal intact
+        let .Some(tx_cp) = handle_message(
+            mut srv,
+            "{\"jsonrpc\":\"2.0\",\"id\":17,\"method\":\"tools/call\",\"params\":{\"name\":\"tx\",\"arguments\":{\"action\":\"checkpoint\",\"tag\":\"clean\",\"journal\":${json_esc(journal)}}}}",
+        ) else { assert(false); return () }
+        assert(!resp_is_tool_error(tx_cp))
+        let journal_after_cp = read_text_ok(journal)
+        assert(journal_after_cp.contains("clean"))
+
+        let bad_code = """
+        comp "broken" 64x48 @10fps 1s {
+          stage3d("does_not_exist", view="iso")
+        }
+        """
+        let .Some(bad_eval) = handle_message(
+            mut srv,
+            "{\"jsonrpc\":\"2.0\",\"id\":18,\"method\":\"tools/call\",\"params\":{\"name\":\"eval\",\"arguments\":{\"code\":${json_esc(bad_code)},\"strict\":true,\"journal\":${json_esc(journal)}}}}",
+        ) else { assert(false); return () }
+        assert(resp_is_tool_error(bad_eval))
+        assert(srv.session.doc_view().revision == rev_before)
+        let journal_after_fail = read_text_ok(journal)
+        assert(journal_after_fail == journal_after_cp)
+
+        // 4. lint surfacing STALE_OVERRIDE_PATH cleanly
+        let patch = zstudio.ir.OverridePatch.new()
+        patch.entries.insert("comp(main).layer(renamed_missing).opacity", .Number(0.5))
+        let wr_res = try std.sys.Fs.write_atomic(overrides_path, std.bytes.of_str(patch.to_json()).view_of())
+        assert(wr_res.is_ok())
+        let .Some(lint_resp) = handle_message(
+            mut srv,
+            "{\"jsonrpc\":\"2.0\",\"id\":19,\"method\":\"tools/call\",\"params\":{\"name\":\"lint\",\"arguments\":{\"overrides\":${json_esc(overrides_path)}}}}",
+        ) else { assert(false); return () }
+        assert(!resp_is_tool_error(lint_resp))
+        let lint_txt = first_content_text(lint_resp)
+        assert(lint_txt.contains("STALE_OVERRIDE_PATH"))
+
+        // 5. batch export across vector, CAD, GIF, MP4, Lottie
+        let exp_req = "{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"tools/call\",\"params\":{\"name\":\"export\",\"arguments\":{\"paths\":[${json_esc(out_svg)},${json_esc(out_step)},${json_esc(out_gif)},${json_esc(out_mp4)},${json_esc(out_lottie)},${json_esc(out_stl)},${json_esc(out_obj)},${json_esc(out_3mf)}],\"comp\":\"main\",\"frames\":\"0..2\",\"scene\":true,\"part\":\"flange\",\"view\":\"iso\",\"width\":64,\"height\":48}}}"
+        let .Some(exp_resp) = handle_message(mut srv, exp_req) else { assert(false); return () }
+        assert(!resp_is_tool_error(exp_resp))
+
+        let svg_txt = read_text_ok(out_svg)
+        assert(svg_txt.contains("<svg"))
+        let step_txt = read_text_ok(out_step)
+        assert(step_txt.contains("ISO-10303-21"))
+        assert_gif_magic(read_bytes_ok(out_gif).view_of())
+        assert_mp4_magic(read_bytes_ok(out_mp4).view_of())
+        let lottie_txt = read_text_ok(out_lottie)
+        assert(lottie_txt.contains("\"v\""))
+        assert(read_bytes_ok(out_stl).len() >= 84)
+        let obj_txt = read_text_ok(out_obj)
+        assert(obj_txt.contains("v "))
+        assert_3mf_magic(read_bytes_ok(out_3mf).view_of())
+    }
+}
+
+test "mcp invalid json unknown tool and missing params return jsonrpc errors" {
+    provide { std.sys.Host } {
+        let srv = McpServer.new(.None)
+
+        let .Some(bad_json) = handle_message(mut srv, "{not valid json") else { assert(false); return () }
+        assert(bad_json.contains("\"error\""))
+        assert(bad_json.contains("-32700"))
+
+        let .Some(bad_method) = handle_message(
+            mut srv,
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"unknown/method\"}",
+        ) else { assert(false); return () }
+        assert(bad_method.contains("\"error\""))
+        assert(bad_method.contains("-32601"))
+
+        let .Some(bad_tool) = handle_message(
+            mut srv,
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"nope\",\"arguments\":{}}}",
+        ) else { assert(false); return () }
+        assert(bad_tool.contains("\"error\""))
+        assert(bad_tool.contains("-32602"))
+
+        let .Some(missing_action) = handle_message(
+            mut srv,
+            "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"tx\",\"arguments\":{}}}",
+        ) else { assert(false); return () }
+        assert(missing_action.contains("\"error\""))
+        assert(missing_action.contains("-32602"))
+
+        let .Some(missing_path) = handle_message(
+            mut srv,
+            "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"export\",\"arguments\":{}}}",
+        ) else { assert(false); return () }
+        assert(missing_path.contains("\"error\""))
+        assert(missing_path.contains("-32602"))
+    }
+}
