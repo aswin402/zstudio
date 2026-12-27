@@ -1,0 +1,330 @@
+namespace zstudio.dsl
+
+priv fn empty_test_doc() -> zstudio.ir.Document {
+    zstudio.ir.Document {
+        brand: zmotion.BrandKit {
+            name: "default",
+            colors: std.OrderedMap.new(),
+            fonts: std.OrderedMap.new(),
+            easings: std.OrderedMap.new(),
+            bpm: 120.0,
+            safe_margin_px: 32.0,
+        },
+        params: std.OrderedMap.new(),
+        solids: zcad.Scene3D {
+            units: "mm",
+            parts: [],
+            materials: [],
+        },
+        comps: [],
+        overrides: zstudio.ir.OverridePatch.new(),
+        revision: 0,
+    }
+}
+
+test "sculta-style 3D pipe script builds watertight flange without local helpers" {
+    let script = """
+// Parametric 5-hole mounting flange
+units("mm")
+w = 24
+d = 24
+h = 3
+bolt_r = 8.5
+hole_r = 2.0
+center_r = 3.5
+
+def ring(n, r, z=0) = [[r * cos(i * 2 * pi / n), r * sin(i * 2 * pi / n), z] for i in range(n)]
+
+_hole = cyl(hole_r, h + 2, 16) | move(0, 0, -1)
+_center_bore = cyl(center_r, h + 2, 24) | move(0, 0, -1)
+
+flange = box(w, d, h) | bevel(vertical, 0.2) | cut(_center_bore) | cut(_hole, at=ring(4, bolt_r)) | mat("steel", metallic=0.9, roughness=0.28)
+"""
+    let session = zstudio.ir.TxSession.new(empty_test_doc())
+    let delta = eval_into_session(mut session, script, true) catch {
+        Error { .. } => {
+            assert false
+            return ()
+        }
+        zstudio.ir.Error { .. } => {
+            assert false
+            return ()
+        }
+    }
+    assert delta.changed_solids.len() == 1
+    assert delta.changed_solids[0] == "flange"
+
+    let doc = session.doc_view()
+    assert doc.solids.parts.len() == 1
+    assert doc.solids.parts[0].0 == "flange"
+    let report = zcad.verify_manifold(doc.solids.parts[0].1)
+    assert report.watertight
+    assert report.open_edges == 0
+    assert report.non_manifold_edges == 0
+    assert report.face_count > 12
+}
+
+test "2D + 3D anchored timeline script renders frames 0 and 45" {
+    let script = """
+# Flange + 2D promo composition with anchored sequences
+units("mm")
+flange = cyl(10, 3, 24) | mat("steel", metallic=0.85, roughness=0.3)
+
+comp "promo" 640x360 @30fps 3s {
+  bg("#0e131b")
+  seq "intro" 1.5s {
+    text("ZStudio", size=48, split="words", x=40, y=140, color="#ffffff")
+    recipe("title_kinetic", rise_px=32, tracking=0.05)
+  }
+  seq "hero" after("intro", -0.25s) 1.75s {
+    stage3d("flange", view="iso")
+    rect(x=24, y=24, w=120, h=6, fill="#38bdf8")
+  }
+}
+"""
+    let prog = parse(script) catch {
+        Error { .. } => {
+            assert false
+            return ()
+        }
+    }
+    let formatted = format(prog)
+    assert formatted.contains("comp \"promo\"")
+    assert formatted.contains("stage3d")
+
+    let session = zstudio.ir.TxSession.new(empty_test_doc())
+    let _delta = eval_into_session(mut session, script, true) catch {
+        Error { .. } => {
+            assert false
+            return ()
+        }
+        zstudio.ir.Error { .. } => {
+            assert false
+            return ()
+        }
+    }
+
+    let doc = session.doc_view()
+    assert doc.comps.len() == 1
+    assert doc.comps[0].name == "promo"
+    assert doc.comps[0].width == 640
+    assert doc.comps[0].height == 360
+    assert doc.comps[0].sequences.len() == 2
+
+    let fps = doc.comps[0].fps
+    let f0 = zstudio.ir.render_frame(doc, "promo", zmotion.Tick.from_frame(0, fps), false) catch {
+        zstudio.ir.Error { .. } => {
+            assert false
+            return ()
+        }
+    }
+    assert f0.rgba.width == 640 && f0.rgba.height == 360
+    assert f0.rgba.pixels.len() == 640u64 * 360u64 * 4u64
+
+    let f45 = zstudio.ir.render_frame(doc, "promo", zmotion.Tick.from_frame(45, fps), false) catch {
+        zstudio.ir.Error { .. } => {
+            assert false
+            return ()
+        }
+    }
+    assert f45.rgba.width == 640 && f45.rgba.height == 360
+    assert f45.rgba.pixels.len() == 640u64 * 360u64 * 4u64
+    let diff: u64 = 0
+    for pi in 0..f0.rgba.pixels.len() {
+        if f0.rgba.pixels[pi] != f45.rgba.pixels[pi] {
+            diff += 1
+        }
+    }
+    assert diff > 0
+}
+
+test "spec budget topics and GBNF grammar" {
+    let spec = core_spec()
+    assert spec.len() > 0
+    assert spec.len() <= 2400
+
+    let topics: Vec<str> = ["2d", "3d", "motion", "shaders", "recipes", "audio"]
+    for i in 0..topics.len() {
+        let doc = topic_spec(topics[i]) catch {
+            Error { .. } => {
+                assert false
+                return ()
+            }
+        }
+        assert doc.len() > 0
+    }
+
+    let bad = try topic_spec("nonexistent_topic")
+    assert bad is .Err(_)
+
+    let grammar = gbnf_grammar()
+    assert grammar.contains("root ::=")
+    assert grammar.contains("pipe")
+    assert grammar.contains("string ::= \"\\\"\"")
+    assert grammar.contains("nl ::= \"\\n\"")
+    assert !grammar.contains("!.")
+    assert !grammar.contains("eof ::=")
+    assert grammar.contains("block ::= \"{\" ws (stmt (sep stmt)* sep?)? ws \"}\"")
+}
+
+test "syntax errors report exact line and col and macro recursion hits DepthLimit" {
+    let bad_src = "a = 1\nb = 2\nc = (1 + )\n"
+    let parsed = try parse(bad_src)
+    match parsed {
+        .Err(err) => {
+            assert err.kind == .ParseError
+            assert err.line == 3
+            assert err.col >= 9
+        }
+        .Ok(_) => assert false,
+    }
+
+    let rec_src = "def loop_fn(n) = loop_fn(n + 1)\nx = loop_fn(0)\n"
+    let base: std.OrderedMap<str, zstudio.ir.ParamValue> = std.OrderedMap.new()
+    let evaled = try compile_to_commands(rec_src, base)
+    match evaled {
+        .Err(err) => {
+            assert err.kind == .DepthLimit
+        }
+        .Ok(_) => assert false,
+    }
+}
+
+test "non-120 BPM brand kit syncs beat() sequence timing in eval_into_session" {
+    let doc = empty_test_doc()
+    doc.overrides.entries.insert("brand.bpm", .Number(60.0))
+    let script = """
+comp "bpm_test" 320x180 @30fps 4s {
+  seq "s1" beat(2) 1s {
+    rect(x=0, y=0, w=320, h=180, fill="#ff0000")
+  }
+}
+"""
+    let session = zstudio.ir.TxSession.new(doc)
+    let _delta = eval_into_session(mut session, script, false) catch {
+        Error { .. } => {
+            assert false
+            return ()
+        }
+        zstudio.ir.Error { .. } => {
+            assert false
+            return ()
+        }
+    }
+    let out_doc = session.doc_view()
+    assert out_doc.comps.len() == 1
+    assert out_doc.comps[0].layers.len() == 1
+    let tracks = out_doc.comps[0].layers[0].tracks.view_of()
+    assert tracks.len() >= 1
+    let kfs = tracks[0].keyframes.view_of()
+    // At 60 BPM, beat(2) starts at 2.0s and lasts 1.0s (ends at 3.0s).
+    let expected_start = zmotion.Tick.from_seconds(2.0).value
+    let expected_end = zmotion.Tick.from_seconds(3.0).value
+    assert kfs.len() == 3
+    assert kfs[0].tick.value == 0
+    assert kfs[1].tick.value == expected_start
+    assert kfs[2].tick.value == expected_end
+}
+
+test "symbolic keywords override scalar vars for rot and radial" {
+    let script = """
+x = 10
+z = 3
+r1 = box(4, 2, 1) | rot(x, 90)
+r2 = box(4, 2, 1) | rot(deg=90, axis=x)
+r3 = rot(box(4, 2, 1), x, 90)
+rad = box(1, 1, 1) | radial(6, 10, axis=z)
+"""
+    let session = zstudio.ir.TxSession.new(empty_test_doc())
+    let delta = eval_into_session(mut session, script, true) catch {
+        Error { .. } => {
+            assert false
+            return ()
+        }
+        zstudio.ir.Error { .. } => {
+            assert false
+            return ()
+        }
+    }
+    assert delta.changed_solids.len() == 4
+    let doc = session.doc_view()
+    for i in 0..doc.solids.parts.len() {
+        let rep = zcad.verify_manifold(doc.solids.parts[i].1)
+        assert rep.watertight
+    }
+    // Check rotated bounds: box(4,2,1) rotated 90 deg around X has height ~2 along Z.
+    let s1 = doc.solids.parts[0].1
+    let s2 = doc.solids.parts[1].1
+    let s3 = doc.solids.parts[2].1
+    let b1 = s1.bbox()
+    let b2 = s2.bbox()
+    let b3 = s3.bbox()
+    assert std.f64.abs((b1.max.z - b1.min.z) - 2.0) < 1e-4
+    assert std.f64.abs((b2.max.z - b2.min.z) - 2.0) < 1e-4
+    assert std.f64.abs((b3.max.z - b3.min.z) - 2.0) < 1e-4
+}
+
+test "macro mixed keyword and positional args and failed call does not leak env" {
+    let script = """
+def f(a=1, b=2) = a + b
+res = f(a=5, 10)
+"""
+    let base: std.OrderedMap<str, zstudio.ir.ParamValue> = std.OrderedMap.new()
+    let cmds = compile_to_commands(script, base) catch {
+        Error { .. } => {
+            assert false
+            return ()
+        }
+    }
+    assert cmds.len() == 1
+    match cmds[0] {
+        .SetParam { key, value } => {
+            assert key == "res"
+            match value {
+                .Number(n) => assert std.f64.abs(n - 15.0) < 1e-9,
+                _ => assert false,
+            }
+        }
+        _ => assert false,
+    }
+
+    // Verify failed macro call after binding first parameter does not leak into env.vars.
+    let fail_src = """
+a = 99
+def g(a, b) = a + b
+bad = g(5)
+"""
+    let prog = parse(fail_src) catch {
+        Error { .. } => {
+            assert false
+            return ()
+        }
+    }
+    let env = Env {
+        vars: std.OrderedMap.new(),
+        macros: std.OrderedMap.new(),
+        materials: [],
+        units: "mm",
+        bpm: 120.0,
+        commands: [],
+        depth: 0,
+    }
+    eval_root_stmt(prog, mut env, prog.root_stmts[0]) catch {
+        Error { .. } => {
+            assert false
+            return ()
+        }
+    }
+    eval_root_stmt(prog, mut env, prog.root_stmts[1]) catch {
+        Error { .. } => {
+            assert false
+            return ()
+        }
+    }
+    let bad_res = try eval_root_stmt(prog, mut env, prog.root_stmts[2])
+    assert bad_res is .Err(_)
+    match env.vars.get_view("a") {
+        .Some(.Num(n)) => assert std.f64.abs(n - 99.0) < 1e-9,
+        _ => assert false,
+    }
+}

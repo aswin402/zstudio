@@ -1,0 +1,630 @@
+namespace zstudio.dsl
+
+priv const MAX_PARSE_DEPTH: u32 = 128
+
+priv struct Parser {
+    tokens: Vec<Token>,
+    pos: u64,
+    prog: Program,
+    depth: u32,
+}
+
+priv fn peek(p: Parser) -> view Token from { p } {
+    if p.pos < p.tokens.len() {
+        p.tokens[p.pos]
+    } else {
+        p.tokens[p.tokens.len() - 1]
+    }
+}
+
+priv fn peek_at(p: Parser, offset: u64) -> view Token from { p } {
+    let idx = p.pos + offset
+    if idx < p.tokens.len() {
+        p.tokens[idx]
+    } else {
+        p.tokens[p.tokens.len() - 1]
+    }
+}
+
+priv fn is_eof(p: Parser) -> bool {
+    peek(p).kind is .Eof
+}
+
+priv fn advance(mut p: Parser) {
+    if p.pos + 1 < p.tokens.len() {
+        p.pos += 1
+    }
+}
+
+priv fn skip_newlines(mut p: Parser) {
+    while peek(p).kind is .Newline || peek(p).kind is .Semicolon {
+        advance(mut p)
+    }
+}
+
+priv fn skip_newlines_only(mut p: Parser) {
+    while peek(p).kind is .Newline {
+        advance(mut p)
+    }
+}
+
+priv fn enter_depth(mut p: Parser, line: u32, col: u32) fails { Error } {
+    if p.depth >= MAX_PARSE_DEPTH {
+        fail make_error(.DepthLimit, line, col, "parser recursion depth limit exceeded")
+    }
+    p.depth += 1
+}
+
+priv fn leave_depth(mut p: Parser) {
+    if p.depth > 0 {
+        p.depth -= 1
+    }
+}
+
+priv fn expect_ident_name(mut p: Parser, context: str) -> (str, u32, u32) fails { Error } {
+    let line = peek(p).line
+    let col = peek(p).col
+    let res: (str, u32, u32) = match peek(p).kind {
+        .Ident(name) => (name.clone(), line, col),
+        _ => fail make_error(.ParseError, line, col, "expected identifier for $context"),
+    }
+    advance(mut p)
+    res
+}
+
+priv fn expect_str_lit(mut p: Parser, context: str) -> (str, u32, u32) fails { Error } {
+    let line = peek(p).line
+    let col = peek(p).col
+    let res: (str, u32, u32) = match peek(p).kind {
+        .StrLit(s) => (s.clone(), line, col),
+        _ => fail make_error(.ParseError, line, col, "expected string literal for $context"),
+    }
+    advance(mut p)
+    res
+}
+
+priv fn expect_lparen(mut p: Parser) fails { Error } {
+    let tok = peek(p)
+    if tok.kind is .LParen {
+        advance(mut p)
+    } else {
+        fail make_error(.ParseError, tok.line, tok.col, "expected '('")
+    }
+}
+
+priv fn expect_rparen(mut p: Parser) fails { Error } {
+    let tok = peek(p)
+    if tok.kind is .RParen {
+        advance(mut p)
+    } else {
+        fail make_error(.ParseError, tok.line, tok.col, "expected ')'")
+    }
+}
+
+priv fn expect_rbracket(mut p: Parser) fails { Error } {
+    let tok = peek(p)
+    if tok.kind is .RBracket {
+        advance(mut p)
+    } else {
+        fail make_error(.ParseError, tok.line, tok.col, "expected ']'")
+    }
+}
+
+priv fn expect_lbrace(mut p: Parser) fails { Error } {
+    let tok = peek(p)
+    if tok.kind is .LBrace {
+        advance(mut p)
+    } else {
+        fail make_error(.ParseError, tok.line, tok.col, "expected '{'")
+    }
+}
+
+priv fn expect_rbrace(mut p: Parser) fails { Error } {
+    let tok = peek(p)
+    if tok.kind is .RBrace {
+        advance(mut p)
+    } else {
+        fail make_error(.ParseError, tok.line, tok.col, "expected '}'")
+    }
+}
+
+priv fn expect_eq(mut p: Parser) fails { Error } {
+    let tok = peek(p)
+    if tok.kind is .Eq {
+        advance(mut p)
+    } else {
+        fail make_error(.ParseError, tok.line, tok.col, "expected '='")
+    }
+}
+
+priv fn parse_call_args(mut p: Parser) -> Vec<Arg> fails { Error } {
+    let args: Vec<Arg> = []
+    expect_lparen(mut p)?
+    skip_newlines_only(mut p)
+    if peek(p).kind is .RParen {
+        advance(mut p)
+        return args
+    }
+    while true {
+        skip_newlines_only(mut p)
+        let is_kw = false
+        if peek(p).kind is .Ident(_) && peek_at(p, 1).kind is .Eq {
+            is_kw = true
+        }
+        if is_kw {
+            let (name, _, _) = expect_ident_name(mut p, "keyword argument")?
+            expect_eq(mut p)?
+            skip_newlines_only(mut p)
+            let val = parse_expr(mut p)?
+            args.push(Arg { name: .Some(name), value: val })
+        } else {
+            let val = parse_expr(mut p)?
+            args.push(Arg { name: .None, value: val })
+        }
+        skip_newlines_only(mut p)
+        if peek(p).kind is .Comma {
+            advance(mut p)
+            skip_newlines_only(mut p)
+            if peek(p).kind is .RParen {
+                advance(mut p)
+                break
+            }
+            continue
+        }
+        expect_rparen(mut p)?
+        break
+    }
+    args
+}
+
+priv fn parse_list_or_comp(mut p: Parser) -> ExprId fails { Error } {
+    let start_tok = peek(p)
+    let line = start_tok.line
+    let col = start_tok.col
+    advance(mut p)
+    skip_newlines_only(mut p)
+    if peek(p).kind is .RBracket {
+        advance(mut p)
+        return push_expr(mut p.prog, .List { items: [] }, line, col)
+    }
+
+    let first = parse_expr(mut p)?
+    skip_newlines_only(mut p)
+
+    // Comprehension: `[expr for var in iter (if cond)?]`
+    if peek(p).kind is .KwFor {
+        advance(mut p)
+        let (var_name, _, _) = expect_ident_name(mut p, "comprehension variable")?
+        let in_tok = peek(p)
+        if !(in_tok.kind is .KwIn) {
+            fail make_error(.ParseError, in_tok.line, in_tok.col, "expected 'in' in list comprehension")
+        }
+        advance(mut p)
+        let iter_expr = parse_expr(mut p)?
+        skip_newlines_only(mut p)
+        let filter: Option<ExprId> = if peek(p).kind is .KwIf {
+            advance(mut p)
+            .Some(parse_expr(mut p)?)
+        } else {
+            .None
+        }
+        skip_newlines_only(mut p)
+        expect_rbracket(mut p)?
+        return push_expr(mut p.prog, .ListComp { body: first, var_name, iter: iter_expr, filter }, line, col)
+    }
+
+    let items: Vec<ExprId> = [first]
+    while peek(p).kind is .Comma {
+        advance(mut p)
+        skip_newlines_only(mut p)
+        if peek(p).kind is .RBracket {
+            break
+        }
+        items.push(parse_expr(mut p)?)
+        skip_newlines_only(mut p)
+    }
+    expect_rbracket(mut p)?
+    push_expr(mut p.prog, .List { items }, line, col)
+}
+
+priv fn parse_primary(mut p: Parser) -> ExprId fails { Error } {
+    let line = peek(p).line
+    let col = peek(p).col
+    enter_depth(mut p, line, col)?
+    errdefer leave_depth(mut p)
+
+    let result: ExprId = match peek(p).kind {
+        .Num(v) => {
+            advance(mut p)
+            push_expr(mut p.prog, .Num(v), line, col)
+        }
+        .StrLit(s) => {
+            let owned = s.clone()
+            advance(mut p)
+            push_expr(mut p.prog, .Str(owned), line, col)
+        }
+        .KwTrue => {
+            advance(mut p)
+            push_expr(mut p.prog, .Bool(true), line, col)
+        }
+        .KwFalse => {
+            advance(mut p)
+            push_expr(mut p.prog, .Bool(false), line, col)
+        }
+        .DurationSec(sec) => {
+            advance(mut p)
+            push_expr(mut p.prog, .DurationSec(sec), line, col)
+        }
+        .DurationFrames(frames) => {
+            advance(mut p)
+            push_expr(mut p.prog, .DurationFrames(frames), line, col)
+        }
+        .Ident(name) => {
+            let owned = name.clone()
+            advance(mut p)
+            if peek(p).kind is .LParen {
+                let args = parse_call_args(mut p)?
+                push_expr(mut p.prog, .Call { name: owned, args }, line, col)
+            } else {
+                push_expr(mut p.prog, .Ident(owned), line, col)
+            }
+        }
+        .LParen => {
+            advance(mut p)
+            skip_newlines_only(mut p)
+            let inner = parse_expr(mut p)?
+            skip_newlines_only(mut p)
+            expect_rparen(mut p)?
+            inner
+        }
+        .LBracket => parse_list_or_comp(mut p)?,
+        _ => fail make_error(.ParseError, line, col, "unexpected token in expression"),
+    }
+
+    leave_depth(mut p)
+    result
+}
+
+priv fn parse_unary(mut p: Parser) -> ExprId fails { Error } {
+    let line = peek(p).line
+    let col = peek(p).col
+    if peek(p).kind is .Minus {
+        enter_depth(mut p, line, col)?
+        errdefer leave_depth(mut p)
+        advance(mut p)
+        let operand = parse_unary(mut p)?
+        leave_depth(mut p)
+        return push_expr(mut p.prog, .Unary { op: .Neg, operand }, line, col)
+    }
+    if peek(p).kind is .Bang {
+        enter_depth(mut p, line, col)?
+        errdefer leave_depth(mut p)
+        advance(mut p)
+        let operand = parse_unary(mut p)?
+        leave_depth(mut p)
+        return push_expr(mut p.prog, .Unary { op: .Not, operand }, line, col)
+    }
+    parse_primary(mut p)?
+}
+
+priv fn parse_mul(mut p: Parser) -> ExprId fails { Error } {
+    let lhs = parse_unary(mut p)?
+    while true {
+        let tok = peek(p)
+        let op_opt: Option<BinOp> = match tok.kind {
+            .Star => .Some(.Mul),
+            .Slash => .Some(.Div),
+            .Percent => .Some(.Mod),
+            _ => .None,
+        }
+        let .Some(op) = op_opt else { break }
+        let line = tok.line
+        let col = tok.col
+        advance(mut p)
+        let rhs = parse_unary(mut p)?
+        lhs = push_expr(mut p.prog, .Binary { op, lhs, rhs }, line, col)
+    }
+    lhs
+}
+
+priv fn parse_add(mut p: Parser) -> ExprId fails { Error } {
+    let lhs = parse_mul(mut p)?
+    while true {
+        let tok = peek(p)
+        let op_opt: Option<BinOp> = match tok.kind {
+            .Plus => .Some(.Add),
+            .Minus => .Some(.Sub),
+            _ => .None,
+        }
+        let .Some(op) = op_opt else { break }
+        let line = tok.line
+        let col = tok.col
+        advance(mut p)
+        let rhs = parse_mul(mut p)?
+        lhs = push_expr(mut p.prog, .Binary { op, lhs, rhs }, line, col)
+    }
+    lhs
+}
+
+priv fn parse_cmp(mut p: Parser) -> ExprId fails { Error } {
+    let lhs = parse_add(mut p)?
+    while true {
+        let tok = peek(p)
+        let op_opt: Option<BinOp> = match tok.kind {
+            .Lt => .Some(.Lt),
+            .Le => .Some(.Le),
+            .Gt => .Some(.Gt),
+            .Ge => .Some(.Ge),
+            _ => .None,
+        }
+        let .Some(op) = op_opt else { break }
+        let line = tok.line
+        let col = tok.col
+        advance(mut p)
+        let rhs = parse_add(mut p)?
+        lhs = push_expr(mut p.prog, .Binary { op, lhs, rhs }, line, col)
+    }
+    lhs
+}
+
+priv fn parse_eq(mut p: Parser) -> ExprId fails { Error } {
+    let lhs = parse_cmp(mut p)?
+    while true {
+        let tok = peek(p)
+        let op_opt: Option<BinOp> = match tok.kind {
+            .EqEq => .Some(.Eq),
+            .BangEq => .Some(.Ne),
+            _ => .None,
+        }
+        let .Some(op) = op_opt else { break }
+        let line = tok.line
+        let col = tok.col
+        advance(mut p)
+        let rhs = parse_cmp(mut p)?
+        lhs = push_expr(mut p.prog, .Binary { op, lhs, rhs }, line, col)
+    }
+    lhs
+}
+
+priv fn parse_and(mut p: Parser) -> ExprId fails { Error } {
+    let lhs = parse_eq(mut p)?
+    while peek(p).kind is .And {
+        let tok = peek(p)
+        let line = tok.line
+        let col = tok.col
+        advance(mut p)
+        let rhs = parse_eq(mut p)?
+        lhs = push_expr(mut p.prog, .Binary { op: .And, lhs, rhs }, line, col)
+    }
+    lhs
+}
+
+priv fn parse_or(mut p: Parser) -> ExprId fails { Error } {
+    let lhs = parse_and(mut p)?
+    while peek(p).kind is .Or {
+        let tok = peek(p)
+        let line = tok.line
+        let col = tok.col
+        advance(mut p)
+        let rhs = parse_and(mut p)?
+        lhs = push_expr(mut p.prog, .Binary { op: .Or, lhs, rhs }, line, col)
+    }
+    lhs
+}
+
+priv fn parse_cond(mut p: Parser) -> ExprId fails { Error } {
+    let expr = parse_or(mut p)?
+    if peek(p).kind is .KwIf {
+        let tok = peek(p)
+        let line = tok.line
+        let col = tok.col
+        advance(mut p)
+        let cond = parse_or(mut p)?
+        let else_tok = peek(p)
+        if !(else_tok.kind is .KwElse) {
+            fail make_error(.ParseError, else_tok.line, else_tok.col, "expected 'else' in conditional expression")
+        }
+        advance(mut p)
+        let else_expr = parse_cond(mut p)?
+        return push_expr(mut p.prog, .IfExpr { cond, then_expr: expr, else_expr }, line, col)
+    }
+    expr
+}
+
+priv fn parse_pipe(mut p: Parser) -> ExprId fails { Error } {
+    let lhs = parse_cond(mut p)?
+    while peek(p).kind is .Pipe {
+        let tok = peek(p)
+        let line = tok.line
+        let col = tok.col
+        advance(mut p)
+        skip_newlines_only(mut p)
+        let stage = parse_primary(mut p)?
+        lhs = push_expr(mut p.prog, .Pipe { lhs, stage }, line, col)
+    }
+    lhs
+}
+
+priv fn parse_expr(mut p: Parser) -> ExprId fails { Error } {
+    parse_pipe(mut p)?
+}
+
+priv fn parse_block_stmts(mut p: Parser) -> Vec<StmtId> fails { Error } {
+    expect_lbrace(mut p)?
+    let stmts: Vec<StmtId> = []
+    skip_newlines(mut p)
+    while !(peek(p).kind is .RBrace) && !is_eof(p) {
+        stmts.push(parse_stmt(mut p)?)
+        skip_newlines(mut p)
+    }
+    expect_rbrace(mut p)?
+    stmts
+}
+
+priv fn parse_def_stmt(mut p: Parser) -> StmtId fails { Error } {
+    let kw = peek(p)
+    let line = kw.line
+    let col = kw.col
+    advance(mut p)
+    let (name, _, _) = expect_ident_name(mut p, "macro name")?
+    expect_lparen(mut p)?
+    let params: Vec<ParamDef> = []
+    skip_newlines_only(mut p)
+    if !(peek(p).kind is .RParen) {
+        while true {
+            skip_newlines_only(mut p)
+            let (pname, _, _) = expect_ident_name(mut p, "parameter name")?
+            let default_expr: Option<ExprId> = if peek(p).kind is .Eq {
+                advance(mut p)
+                .Some(parse_expr(mut p)?)
+            } else {
+                .None
+            }
+            params.push(ParamDef { name: pname, default: default_expr })
+            skip_newlines_only(mut p)
+            if peek(p).kind is .Comma {
+                advance(mut p)
+                skip_newlines_only(mut p)
+                if peek(p).kind is .RParen {
+                    break
+                }
+                continue
+            }
+            break
+        }
+    }
+    expect_rparen(mut p)?
+    expect_eq(mut p)?
+    skip_newlines_only(mut p)
+    let body = parse_expr(mut p)?
+    push_stmt(mut p.prog, .FuncDef { name, params, body }, line, col)
+}
+
+priv fn parse_comp_stmt(mut p: Parser) -> StmtId fails { Error } {
+    let kw = peek(p)
+    let line = kw.line
+    let col = kw.col
+    advance(mut p)
+    let (name, _, _) = expect_str_lit(mut p, "comp name")?
+
+    let dim_line = peek(p).line
+    let dim_col = peek(p).col
+    let (width, height) = match peek(p).kind {
+        .Dim(w, h) => (w, h),
+        _ => fail make_error(.ParseError, dim_line, dim_col, "expected dimensions like 1920x1080"),
+    }
+    advance(mut p)
+
+    let fps_line = peek(p).line
+    let fps_col = peek(p).col
+    let fps = match peek(p).kind {
+        .Fps(v) => v,
+        _ => fail make_error(.ParseError, fps_line, fps_col, "expected frame rate like @30fps"),
+    }
+    advance(mut p)
+
+    let dur_line = peek(p).line
+    let dur_col = peek(p).col
+    let (duration_val, duration_is_frames) = match peek(p).kind {
+        .DurationSec(s) => (s, false),
+        .DurationFrames(f) => (f, true),
+        _ => fail make_error(.ParseError, dur_line, dur_col, "expected duration like 3s or 90f"),
+    }
+    advance(mut p)
+
+    skip_newlines_only(mut p)
+    let body = parse_block_stmts(mut p)?
+    push_stmt(
+        mut p.prog,
+        .CompBlock { name, width, height, fps, duration_val, duration_is_frames, body },
+        line,
+        col,
+    )
+}
+
+priv fn parse_seq_stmt(mut p: Parser) -> StmtId fails { Error } {
+    let kw = peek(p)
+    let line = kw.line
+    let col = kw.col
+    advance(mut p)
+    let (name, _, _) = expect_str_lit(mut p, "seq name")?
+
+    let anchor: Option<ExprId> = .None
+    let duration_expr: ExprId = ExprId { index: 0 }
+
+    // Either `seq "name" <dur> { ... }` or `seq "name" <anchor_call> <dur> { ... }`
+    if peek(p).kind is .Ident(_) {
+        anchor = .Some(parse_primary(mut p)?)
+    }
+    let dur_line = peek(p).line
+    let dur_col = peek(p).col
+    let (dur_val, dur_is_frames) = match peek(p).kind {
+        .DurationSec(s) => (s, false),
+        .DurationFrames(f) => (f, true),
+        _ => fail make_error(.ParseError, dur_line, dur_col, "expected sequence duration like 1.5s or 45f"),
+    }
+    advance(mut p)
+    duration_expr = if dur_is_frames {
+        push_expr(mut p.prog, .DurationFrames(dur_val), dur_line, dur_col)
+    } else {
+        push_expr(mut p.prog, .DurationSec(dur_val), dur_line, dur_col)
+    }
+
+    skip_newlines_only(mut p)
+    let body = parse_block_stmts(mut p)?
+    push_stmt(mut p.prog, .SeqBlock { name, anchor, duration_expr, body }, line, col)
+}
+
+priv fn parse_stmt(mut p: Parser) -> StmtId fails { Error } {
+    let line = peek(p).line
+    let col = peek(p).col
+    enter_depth(mut p, line, col)?
+    errdefer leave_depth(mut p)
+
+    let out: StmtId = match peek(p).kind {
+        .KwDef => parse_def_stmt(mut p)?,
+        .KwComp => parse_comp_stmt(mut p)?,
+        .KwSeq => parse_seq_stmt(mut p)?,
+        .Ident(_) => {
+            if peek_at(p, 1).kind is .Eq {
+                let (name, _, _) = expect_ident_name(mut p, "assignment target")?
+                expect_eq(mut p)?
+                skip_newlines_only(mut p)
+                let val = parse_expr(mut p)?
+                push_stmt(mut p.prog, .Assign { name, value: val }, line, col)
+            } else {
+                let expr = parse_expr(mut p)?
+                push_stmt(mut p.prog, .ExprStmt { expr }, line, col)
+            }
+        }
+        _ => {
+            let expr = parse_expr(mut p)?
+            push_stmt(mut p.prog, .ExprStmt { expr }, line, col)
+        }
+    }
+
+    leave_depth(mut p)
+    out
+}
+
+/// Parse a `.zs` source string into a flat arena-backed `Program`.
+pub fn parse(source: str) -> Program fails { Error } {
+    let tokens = tokenize(source)?
+    let p = Parser {
+        tokens,
+        pos: 0,
+        prog: Program {
+            exprs: [],
+            stmts: [],
+            root_stmts: [],
+        },
+        depth: 0,
+    }
+    skip_newlines(mut p)
+    while !is_eof(p) {
+        let sid = parse_stmt(mut p)?
+        p.prog.root_stmts.push(sid)
+        skip_newlines(mut p)
+    }
+    p.prog
+}
