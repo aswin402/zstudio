@@ -1,0 +1,375 @@
+namespace zlayout
+
+priv struct Node {
+    style: Style
+    parent: Option<NodeId> = .None
+    children: Vec<NodeId> = []
+    rect: Rect = zero_rect()
+    dirty: bool = true
+}
+
+/// Arena-backed layout tree storing styles, hierarchy, dirty flags, and computed rects.
+pub struct Tree {
+    priv nodes: Vec<Node> = []
+}
+
+/// Creates an empty layout tree.
+pub fn Tree.new() -> Tree {
+    Tree { nodes: [] }
+}
+
+/// Inserts a leaf node and returns its handle.
+pub fn Tree.add_leaf(mut t: Tree, move style: Style) -> NodeId {
+    let id = NodeId { index: t.nodes.len().to_u32() }
+    t.nodes.push(Node { style: move style })
+    id
+}
+
+/// Inserts a node with the given initial children and returns its handle.
+pub fn Tree.add_node(mut t: Tree, move style: Style, children: [NodeId]) -> NodeId fails { Error } {
+    for child in children {
+        if !node_valid(t.nodes.view_of(), child) {
+            fail Error { kind: .InvalidNode, node: child }
+        }
+    }
+    let id = NodeId { index: t.nodes.len().to_u32() }
+    let child_vec: Vec<NodeId> = []
+    for child in children {
+        if child == id {
+            fail Error { kind: .CycleDetected, node: child }
+        }
+        child_vec.push(child)
+    }
+    t.nodes.push(Node { style: move style, children: move child_vec })
+    let idx = id.index.to_u64()
+    let ci: u64 = 0
+    while ci < t.nodes[idx].children.len() {
+        let child = t.nodes[idx].children[ci]
+        let cidx = child.index.to_u64()
+        t.nodes[cidx].parent = .Some(id)
+        mark_dirty_up(mut t.nodes, child)
+        ci += 1
+    }
+    id
+}
+
+/// Replaces a node's style and marks the node and its ancestors dirty.
+pub fn Tree.set_style(mut t: Tree, id: NodeId, move style: Style) fails { Error } {
+    if !node_valid(t.nodes.view_of(), id) {
+        fail Error { kind: .InvalidNode, node: id }
+    }
+    let idx = id.index.to_u64()
+    t.nodes[idx].style = move style
+    mark_dirty_up(mut t.nodes, id)
+}
+
+/// Appends `child` to `parent`, rejecting invalid handles and parent cycles.
+pub fn Tree.append_child(mut t: Tree, parent: NodeId, child: NodeId) fails { Error } {
+    if !node_valid(t.nodes.view_of(), parent) {
+        fail Error { kind: .InvalidNode, node: parent }
+    }
+    if !node_valid(t.nodes.view_of(), child) {
+        fail Error { kind: .InvalidNode, node: child }
+    }
+    if parent == child || would_create_cycle(t.nodes.view_of(), parent, child) {
+        fail Error { kind: .CycleDetected, node: child }
+    }
+    let pidx = parent.index.to_u64()
+    t.nodes[pidx].children.push(child)
+    let cidx = child.index.to_u64()
+    t.nodes[cidx].parent = .Some(parent)
+    mark_dirty_up(mut t.nodes, parent)
+}
+
+/// Returns whether a node needs layout recomputation.
+pub fn Tree.is_dirty(t: Tree, id: NodeId) -> bool {
+    if !node_valid(t.nodes.view_of(), id) {
+        return false
+    }
+    t.nodes[id.index.to_u64()].dirty
+}
+
+/// Returns the last computed layout rect for `id`.
+pub fn Tree.rect(t: Tree, id: NodeId) -> Rect fails { Error } {
+    if !node_valid(t.nodes.view_of(), id) {
+        fail Error { kind: .InvalidNode, node: id }
+    }
+    t.nodes[id.index.to_u64()].rect
+}
+
+/// Computes layout for `root` inside `viewport` using a zero-size default measure callback.
+pub fn Tree.compute(mut t: Tree, root: NodeId, viewport: Size) fails { Error } {
+    t.compute_with(root, viewport, { _id, _known =>
+        Size { width: 0.0, height: 0.0 }
+    })?
+}
+
+/// Computes layout for `root` inside `viewport`, invoking `measure` for leaf nodes.
+pub fn Tree.compute_with(mut t: Tree, root: NodeId, viewport: Size, measure: (NodeId, KnownSize) -> Size) fails { Error } {
+    if !node_valid(t.nodes.view_of(), root) {
+        fail Error { kind: .InvalidNode, node: root }
+    }
+    if !std.f32.is_finite(viewport.width) || !std.f32.is_finite(viewport.height) {
+        fail Error { kind: .NonFiniteInput, node: root }
+    }
+    let state = Vec.filled<u8>(t.nodes.len(), 0)
+    validate_subtree(t.nodes.view_of(), root, mut state)?
+
+    let vp_w = std.f32.max(0.0, viewport.width)
+    let vp_h = std.f32.max(0.0, viewport.height)
+    let root_idx = root.index.to_u64()
+    let (rw_opt, rh_opt) = apply_aspect_ratio(
+        resolve_dim(t.nodes[root_idx].style.width, .Some(vp_w)),
+        resolve_dim(t.nodes[root_idx].style.height, .Some(vp_h)),
+        t.nodes[root_idx].style.aspect_ratio,
+    )
+    let root_w = clamp_axis(
+        rw_opt ?? vp_w,
+        t.nodes[root_idx].style.min_width,
+        t.nodes[root_idx].style.max_width,
+        .Some(vp_w),
+    )
+    let root_h = clamp_axis(
+        rh_opt ?? vp_h,
+        t.nodes[root_idx].style.min_height,
+        t.nodes[root_idx].style.max_height,
+        .Some(vp_h),
+    )
+    layout_node(mut t.nodes, root, 0.0, 0.0, root_w, root_h, measure)
+    clear_dirty_subtree(mut t.nodes, root)
+}
+
+priv fn node_valid(nodes: [Node], id: NodeId) -> bool {
+    id.index.to_u64() < nodes.len()
+}
+
+priv fn would_create_cycle(nodes: [Node], parent: NodeId, child: NodeId) -> bool {
+    let steps: u64 = 0
+    let limit = nodes.len() + 1
+    let cur: Option<NodeId> = .Some(parent)
+    while cur is .Some(nid) && steps < limit {
+        if nid == child {
+            return true
+        }
+        if !node_valid(nodes, nid) {
+            return false
+        }
+        cur = nodes[nid.index.to_u64()].parent
+        steps += 1
+    }
+    steps >= limit
+}
+
+priv fn mark_dirty_up(mut nodes: Vec<Node>, start: NodeId) {
+    let steps: u64 = 0
+    let limit = nodes.len() + 1
+    let cur: Option<NodeId> = .Some(start)
+    while cur is .Some(nid) && steps < limit {
+        let idx = nid.index.to_u64()
+        if idx >= nodes.len() {
+            return
+        }
+        nodes[idx].dirty = true
+        cur = nodes[idx].parent
+        steps += 1
+    }
+}
+
+priv fn validate_subtree(nodes: [Node], id: NodeId, mut state: Vec<u8>) fails { Error } {
+    if !node_valid(nodes, id) {
+        fail Error { kind: .InvalidNode, node: id }
+    }
+    let idx = id.index.to_u64()
+    if state[idx] == 1 {
+        fail Error { kind: .CycleDetected, node: id }
+    }
+    if state[idx] == 2 {
+        return
+    }
+    if !style_is_finite(nodes[idx].style) {
+        fail Error { kind: .NonFiniteInput, node: id }
+    }
+    state[idx] = 1
+    for child in nodes[idx].children {
+        validate_subtree(nodes, child, mut state)?
+    }
+    state[idx] = 2
+}
+
+priv fn clear_dirty_subtree(mut nodes: Vec<Node>, id: NodeId) {
+    let idx = id.index.to_u64()
+    if idx >= nodes.len() {
+        return
+    }
+    nodes[idx].dirty = false
+    let ci: u64 = 0
+    while ci < nodes[idx].children.len() {
+        let child = nodes[idx].children[ci]
+        clear_dirty_subtree(mut nodes, child)
+        ci += 1
+    }
+}
+
+priv fn sanitize_measured(sz: Size) -> Size {
+    let w = if std.f32.is_finite(sz.width) { std.f32.max(0.0, sz.width) } else { 0.0 }
+    let h = if std.f32.is_finite(sz.height) { std.f32.max(0.0, sz.height) } else { 0.0 }
+    Size { width: w, height: h }
+}
+
+priv fn measure_node(mut nodes: Vec<Node>, id: NodeId, known: KnownSize, parent_w: Option<f32>, parent_h: Option<f32>, measure: (NodeId, KnownSize) -> Size) -> Size {
+    let idx = id.index.to_u64()
+    if nodes[idx].style.display == .None {
+        return Size { width: 0.0, height: 0.0 }
+    }
+    let is_leaf = nodes[idx].children.len() == 0
+    let (w_opt, h_opt) = apply_aspect_ratio(
+        if known.width.is_some() { known.width } else { resolve_dim(nodes[idx].style.width, parent_w) },
+        if known.height.is_some() { known.height } else { resolve_dim(nodes[idx].style.height, parent_h) },
+        nodes[idx].style.aspect_ratio,
+    )
+    if is_leaf {
+        let measured = if w_opt.is_none() || h_opt.is_none() {
+            sanitize_measured(measure(id, KnownSize { width: w_opt, height: h_opt }))
+        } else {
+            Size { width: w_opt ?? 0.0, height: h_opt ?? 0.0 }
+        }
+        let w = clamp_axis(w_opt ?? measured.width, nodes[idx].style.min_width, nodes[idx].style.max_width, parent_w)
+        let h = clamp_axis(h_opt ?? measured.height, nodes[idx].style.min_height, nodes[idx].style.max_height, parent_h)
+        return Size { width: w, height: h }
+    }
+    let extra_x = inner_extra_x(nodes[idx].style)
+    let extra_y = inner_extra_y(nodes[idx].style)
+    let gap_x = std.f32.max(0.0, nodes[idx].style.gap_x)
+    let gap_y = std.f32.max(0.0, nodes[idx].style.gap_y)
+    let is_row = nodes[idx].style.display == .Flex
+        && (nodes[idx].style.direction == .Row || nodes[idx].style.direction == .RowReverse)
+    let content_w: f32 = 0.0
+    let content_h: f32 = 0.0
+    let flow_count: u64 = 0
+    let ci: u64 = 0
+    while ci < nodes[idx].children.len() {
+        let child = nodes[idx].children[ci]
+        let cidx = child.index.to_u64()
+        if nodes[cidx].style.display != .None && nodes[cidx].style.position != .Absolute {
+            let cs = measure_node(mut nodes, child, KnownSize { width: .None, height: .None }, w_opt, h_opt, measure)
+            let mw = cs.width + nodes[cidx].style.margin.left + nodes[cidx].style.margin.right
+            let mh = cs.height + nodes[cidx].style.margin.top + nodes[cidx].style.margin.bottom
+            if is_row {
+                if flow_count > 0 {
+                    content_w += gap_x
+                }
+                content_w += mw
+                content_h = std.f32.max(content_h, mh)
+            } else {
+                if flow_count > 0 {
+                    content_h += gap_y
+                }
+                content_h += mh
+                content_w = std.f32.max(content_w, mw)
+            }
+            flow_count += 1
+        }
+        ci += 1
+    }
+    let w = clamp_axis(w_opt ?? (content_w + extra_x), nodes[idx].style.min_width, nodes[idx].style.max_width, parent_w)
+    let h = clamp_axis(h_opt ?? (content_h + extra_y), nodes[idx].style.min_height, nodes[idx].style.max_height, parent_h)
+    Size { width: w, height: h }
+}
+
+priv fn layout_absolute_children(mut nodes: Vec<Node>, id: NodeId, inner_x: f32, inner_y: f32, inner_w: f32, inner_h: f32, measure: (NodeId, KnownSize) -> Size) {
+    let idx = id.index.to_u64()
+    let ci: u64 = 0
+    while ci < nodes[idx].children.len() {
+        let child = nodes[idx].children[ci]
+        let cidx = child.index.to_u64()
+        if nodes[cidx].style.display == .None {
+            nodes[cidx].rect = zero_rect()
+        } else if nodes[cidx].style.position == .Absolute {
+            let measured = measure_node(mut nodes, child, KnownSize { width: .None, height: .None }, .Some(inner_w), .Some(inner_h), measure)
+            let (ax, aw) = resolve_abs_axis(
+                nodes[cidx].style.inset.left,
+                nodes[cidx].style.inset.right,
+                nodes[cidx].style.width,
+                inner_w,
+                measured.width,
+                nodes[cidx].style.min_width,
+                nodes[cidx].style.max_width,
+            )
+            let (ay, ah) = resolve_abs_axis(
+                nodes[cidx].style.inset.top,
+                nodes[cidx].style.inset.bottom,
+                nodes[cidx].style.height,
+                inner_h,
+                measured.height,
+                nodes[cidx].style.min_height,
+                nodes[cidx].style.max_height,
+            )
+            layout_node(mut nodes, child, inner_x + ax, inner_y + ay, aw, ah, measure)
+        }
+        ci += 1
+    }
+}
+
+priv fn layout_node(mut nodes: Vec<Node>, id: NodeId, x: f32, y: f32, width: f32, height: f32, measure: (NodeId, KnownSize) -> Size) {
+    let idx = id.index.to_u64()
+    if nodes[idx].style.display == .None {
+        nodes[idx].rect = zero_rect()
+        return
+    }
+    let w = std.f32.max(0.0, width)
+    let h = std.f32.max(0.0, height)
+    if nodes[idx].children.len() == 0 {
+        let measured = sanitize_measured(measure(id, KnownSize { width: .Some(w), height: .Some(h) }))
+        let cw = if measured.width > 0.0 { measured.width } else { w }
+        let ch = if measured.height > 0.0 { measured.height } else { h }
+        nodes[idx].rect = make_rect(x, y, w, h, cw, ch, nodes[idx].style)
+        return
+    }
+    let content = match nodes[idx].style.display {
+        .Flex => layout_flex(mut nodes, id, w, h, measure)
+        .Grid => layout_grid(mut nodes, id, w, h, measure)
+        .Block => layout_block(mut nodes, id, w, h, measure)
+        .None => Size { width: 0.0, height: 0.0 }
+    }
+    let ix = inner_offset_x(nodes[idx].style)
+    let iy = inner_offset_y(nodes[idx].style)
+    let iw = std.f32.max(0.0, w - inner_extra_x(nodes[idx].style))
+    let ih = std.f32.max(0.0, h - inner_extra_y(nodes[idx].style))
+    layout_absolute_children(mut nodes, id, ix, iy, iw, ih, measure)
+    nodes[idx].rect = make_rect(x, y, w, h, content.width, content.height, nodes[idx].style)
+}
+
+priv fn layout_block(mut nodes: Vec<Node>, id: NodeId, width: f32, height: f32, measure: (NodeId, KnownSize) -> Size) -> Size {
+    let idx = id.index.to_u64()
+    let ix = inner_offset_x(nodes[idx].style)
+    let iy = inner_offset_y(nodes[idx].style)
+    let iw = std.f32.max(0.0, width - inner_extra_x(nodes[idx].style))
+    let ih = std.f32.max(0.0, height - inner_extra_y(nodes[idx].style))
+    let cursor_y: f32 = 0.0
+    let max_w: f32 = 0.0
+    let ci: u64 = 0
+    while ci < nodes[idx].children.len() {
+        let child = nodes[idx].children[ci]
+        let cidx = child.index.to_u64()
+        if nodes[cidx].style.display != .None && nodes[cidx].style.position != .Absolute {
+            let m = nodes[cidx].style.margin
+            let avail_w = std.f32.max(0.0, iw - m.left - m.right)
+            let measured = measure_node(mut nodes, child, KnownSize { width: .None, height: .None }, .Some(iw), .Some(ih), measure)
+            let cw = match resolve_dim(nodes[cidx].style.width, .Some(iw)) {
+                .Some(vw) => clamp_axis(vw, nodes[cidx].style.min_width, nodes[cidx].style.max_width, .Some(iw))
+                .None => clamp_axis(avail_w, nodes[cidx].style.min_width, nodes[cidx].style.max_width, .Some(iw))
+            }
+            let ch = match resolve_dim(nodes[cidx].style.height, .Some(ih)) {
+                .Some(vh) => clamp_axis(vh, nodes[cidx].style.min_height, nodes[cidx].style.max_height, .Some(ih))
+                .None => clamp_axis(measured.height, nodes[cidx].style.min_height, nodes[cidx].style.max_height, .Some(ih))
+            }
+            let cx = ix + m.left
+            let cy = iy + cursor_y + m.top
+            layout_node(mut nodes, child, cx, cy, cw, ch, measure)
+            cursor_y += m.top + ch + m.bottom
+            max_w = std.f32.max(max_w, m.left + cw + m.right)
+        }
+        ci += 1
+    }
+    Size { width: max_w, height: cursor_y }
+}
