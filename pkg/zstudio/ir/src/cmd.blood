@@ -1,0 +1,233 @@
+namespace zstudio.ir
+
+/// Typed mutation command dispatched through the `zstudio.ir` Command Bus.
+pub enum Command {
+    SetParam { key: str, value: ParamValue },
+    SetOverride { path: str, value: ParamValue },
+    ClearOverride { path: str },
+    UpsertSolid { name: str, solid: zcad.PolySolid },
+    DeleteSolid { name: str },
+    UpsertComp(Composition),
+    AddSequence { comp: str, spec: zmotion.SequenceSpec },
+    SetBrand(zmotion.BrandKit),
+    ReplaceDocument(Document),
+}
+
+/// Compact delta summary returned by `apply_command` and `TxSession.apply*`.
+pub struct CommandDelta {
+    pub revision: u64,
+    pub changed_solids: Vec<str>,
+    pub changed_comps: Vec<str>,
+    pub stale_outputs: Vec<str>,
+    pub summary: str,
+}
+
+priv fn push_unique_str(mut xs: Vec<str>, val: str) {
+    for i in 0..xs.len() {
+        if xs[i] == val {
+            return ()
+        }
+    }
+    xs.push(val.clone())
+}
+
+priv fn comp_refs_solid(comp: Composition, solid_name: str) -> bool {
+    for i in 0..comp.layers.len() {
+        if comp.layers[i].kind is .Stage3D { solid_names, .. } {
+            for j in 0..solid_names.len() {
+                if solid_names[j] == solid_name {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn mark_comps_for_solid(doc: Document, solid_name: str, mut changed_comps: Vec<str>, mut stale: Vec<str>) {
+    for i in 0..doc.comps.len() {
+        if comp_refs_solid(doc.comps[i], solid_name) {
+            let cname = doc.comps[i].name
+            push_unique_str(mut changed_comps, cname)
+            push_unique_str(mut stale, "comp:$cname")
+        }
+    }
+}
+
+priv fn mark_all_comps(doc: Document, mut changed_comps: Vec<str>, mut stale: Vec<str>) {
+    for i in 0..doc.comps.len() {
+        let cname = doc.comps[i].name
+        push_unique_str(mut changed_comps, cname)
+        push_unique_str(mut stale, "comp:$cname")
+    }
+}
+
+/// Apply a single `Command` to `doc` in place and return its compact `CommandDelta`.
+pub fn apply_command(mut doc: Document, cmd: Command) -> CommandDelta fails { Error } {
+    let changed_solids: Vec<str> = []
+    let changed_comps: Vec<str> = []
+    let stale_outputs: Vec<str> = []
+    let summary = ""
+
+    match cmd {
+        .SetParam { key, value } => {
+            if key.trim().is_empty() {
+                fail make_error(.UnknownNode, "parameter key cannot be empty")
+            }
+            validate_param_value_finite(value)?
+            doc.params.insert(key.clone(), clone_param_value(value))
+            doc.revision += 1
+            mark_all_comps(doc, mut changed_comps, mut stale_outputs)
+            push_unique_str(mut stale_outputs, "param:$key")
+            summary = "set param '$key'"
+        }
+        .SetOverride { path, value } => {
+            let .Some(target) = parse_override_path(path) else {
+                fail make_error(.InvalidOverride, "invalid override path '$path'")
+            }
+            validate_param_value_finite(value)?
+            doc.overrides.entries.insert(path.trim().clone(), clone_param_value(value))
+            doc.revision += 1
+            match target {
+                .CompLayer { comp, .. } => {
+                    push_unique_str(mut changed_comps, comp)
+                    push_unique_str(mut stale_outputs, "comp:$comp")
+                }
+                .Comp { comp, .. } => {
+                    push_unique_str(mut changed_comps, comp)
+                    push_unique_str(mut stale_outputs, "comp:$comp")
+                }
+                .Solid { solid, .. } => {
+                    push_unique_str(mut changed_solids, solid)
+                    push_unique_str(mut stale_outputs, "solid:$solid")
+                    mark_comps_for_solid(doc, solid, mut changed_comps, mut stale_outputs)
+                }
+                .Param { key } => {
+                    push_unique_str(mut stale_outputs, "param:$key")
+                    mark_all_comps(doc, mut changed_comps, mut stale_outputs)
+                }
+                .Brand { .. } => {
+                    mark_all_comps(doc, mut changed_comps, mut stale_outputs)
+                }
+            }
+            summary = "set override '$path'"
+        }
+        .ClearOverride { path } => {
+            let key = path.trim()
+            let removed = doc.overrides.entries.remove(key)
+            if removed is .Some(_) {
+                doc.revision += 1
+                if parse_override_path(key) is .Some(target) {
+                    match target {
+                        .CompLayer { comp, .. } => {
+                            push_unique_str(mut changed_comps, comp)
+                            push_unique_str(mut stale_outputs, "comp:$comp")
+                        }
+                        .Comp { comp, .. } => {
+                            push_unique_str(mut changed_comps, comp)
+                            push_unique_str(mut stale_outputs, "comp:$comp")
+                        }
+                        .Solid { solid, .. } => {
+                            push_unique_str(mut changed_solids, solid)
+                            push_unique_str(mut stale_outputs, "solid:$solid")
+                            mark_comps_for_solid(doc, solid, mut changed_comps, mut stale_outputs)
+                        }
+                        _ => mark_all_comps(doc, mut changed_comps, mut stale_outputs),
+                    }
+                }
+                summary = "cleared override '$key'"
+            } else {
+                summary = "override '$key' absent (no-op)"
+            }
+        }
+        .UpsertSolid { name, solid } => {
+            if name.trim().is_empty() {
+                fail make_error(.UnknownSolid, "solid name cannot be empty")
+            }
+            match find_solid_index(doc.solids, name) {
+                .Some(idx) => {
+                    doc.solids.parts[idx] = (name.clone(), clone_solid(solid))
+                }
+                .None => {
+                    doc.solids.parts.push((name.clone(), clone_solid(solid)))
+                }
+            }
+            doc.revision += 1
+            push_unique_str(mut changed_solids, name)
+            push_unique_str(mut stale_outputs, "solid:$name")
+            mark_comps_for_solid(doc, name, mut changed_comps, mut stale_outputs)
+            summary = "upserted solid '$name'"
+        }
+        .DeleteSolid { name } => {
+            let .Some(idx) = find_solid_index(doc.solids, name) else {
+                fail make_error(.UnknownSolid, "unknown solid '$name'")
+            }
+            let next_parts: Vec<(str, zcad.PolySolid)> = Vec.with_capacity(doc.solids.parts.len() - 1)
+            for i in 0..doc.solids.parts.len() {
+                if i != idx {
+                    next_parts.push((doc.solids.parts[i].0.clone(), clone_solid(doc.solids.parts[i].1)))
+                }
+            }
+            doc.solids.parts = next_parts
+            doc.revision += 1
+            push_unique_str(mut changed_solids, name)
+            push_unique_str(mut stale_outputs, "solid:$name")
+            mark_comps_for_solid(doc, name, mut changed_comps, mut stale_outputs)
+            summary = "deleted solid '$name'"
+        }
+        .UpsertComp(comp) => {
+            if comp.name.trim().is_empty() {
+                fail make_error(.UnknownComp, "composition name cannot be empty")
+            }
+            let cname = comp.name.clone()
+            match find_comp_index(doc, cname) {
+                .Some(idx) => doc.comps[idx] = clone_comp(comp),
+                .None => doc.comps.push(clone_comp(comp)),
+            }
+            doc.revision += 1
+            push_unique_str(mut changed_comps, cname)
+            push_unique_str(mut stale_outputs, "comp:$cname")
+            summary = "upserted comp '$cname'"
+        }
+        .AddSequence { comp, spec } => {
+            let .Some(idx) = find_comp_index(doc, comp) else {
+                fail make_error(.UnknownComp, "unknown comp '$comp'")
+            }
+            doc.comps[idx].sequences.push(clone_sequence(spec))
+            doc.revision += 1
+            push_unique_str(mut changed_comps, comp)
+            push_unique_str(mut stale_outputs, "comp:$comp")
+            summary = "added sequence '${spec.name}' to comp '$comp'"
+        }
+        .SetBrand(brand) => {
+            doc.brand = clone_brand(brand)
+            doc.revision += 1
+            mark_all_comps(doc, mut changed_comps, mut stale_outputs)
+            summary = "updated brand kit '${doc.brand.name}'"
+        }
+        .ReplaceDocument(next_doc) => {
+            let next_rev = if next_doc.revision > doc.revision {
+                next_doc.revision
+            } else {
+                doc.revision + 1
+            }
+            doc = clone_document(next_doc)
+            doc.revision = next_rev
+            for i in 0..doc.solids.parts.len() {
+                let sname = doc.solids.parts[i].0
+                push_unique_str(mut changed_solids, sname)
+                push_unique_str(mut stale_outputs, "solid:$sname")
+            }
+            mark_all_comps(doc, mut changed_comps, mut stale_outputs)
+            summary = "replaced document"
+        }
+    }
+
+    CommandDelta {
+        revision: doc.revision,
+        changed_solids,
+        changed_comps,
+        stale_outputs,
+        summary,
+    }
+}

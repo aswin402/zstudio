@@ -1,0 +1,237 @@
+namespace zstudio.ir
+
+/// Transactional editing session with copy-on-write checkpoints, undo/redo stacks,
+/// strict lint auto-rollback, and JSON journal persistence.
+pub struct TxSession {
+    priv initial_doc: Document,
+    priv doc: Document,
+    priv undo_stack: Vec<Document>,
+    priv redo_stack: Vec<Document>,
+    priv checkpoints: std.OrderedMap<str, Document>,
+}
+
+/// Start a new transactional session rooted at `doc`.
+pub fn TxSession.new(move doc: Document) -> TxSession {
+    let initial = clone_document(doc)
+    TxSession {
+        initial_doc: initial,
+        doc,
+        undo_stack: [],
+        redo_stack: [],
+        checkpoints: std.OrderedMap.new(),
+    }
+}
+
+/// Read-only view of the active document.
+pub fn TxSession.doc_view(s: TxSession) -> view Document from { s } {
+    s.doc
+}
+
+priv fn first_lint_error(findings: [LintFinding]) -> Option<str> {
+    for i in 0..findings.len() {
+        if findings[i].severity == .Error {
+            return .Some("${findings[i].code} at ${findings[i].path}: ${findings[i].message}")
+        }
+    }
+    .None
+}
+
+priv fn merge_unique(mut dst: Vec<str>, src: [str]) {
+    for i in 0..src.len() {
+        push_unique_str(mut dst, src[i])
+    }
+}
+
+/// Apply one command atomically. When `strict` is true, any `Severity.Error` lint finding
+/// aborts the transaction and leaves session state byte-identical.
+pub fn TxSession.apply(mut s: TxSession, cmd: Command, strict: bool) -> CommandDelta fails { Error } {
+    let working = clone_document(s.doc)
+    let delta = apply_command(mut working, cmd)?
+    if strict {
+        let findings = lint_document(working)
+        if first_lint_error(findings.view_of()) is .Some(msg) {
+            fail make_error(.StrictLintFailed, msg)
+        }
+    }
+    let prev = clone_document(s.doc)
+    s.undo_stack.push(prev)
+    s.redo_stack.clear()
+    s.doc = working
+    delta
+}
+
+/// Apply a batch of commands atomically. On any command error or `strict` lint failure,
+/// the entire batch rolls back so `doc_view()` and the journal are byte-identical to before.
+pub fn TxSession.apply_batch(mut s: TxSession, cmds: [Command], strict: bool) -> CommandDelta fails { Error } {
+    let working = clone_document(s.doc)
+    let changed_solids: Vec<str> = []
+    let changed_comps: Vec<str> = []
+    let stale_outputs: Vec<str> = []
+    let summaries: Vec<str> = []
+
+    for i in 0..cmds.len() {
+        let d = apply_command(mut working, cmds[i])?
+        merge_unique(mut changed_solids, d.changed_solids.view_of())
+        merge_unique(mut changed_comps, d.changed_comps.view_of())
+        merge_unique(mut stale_outputs, d.stale_outputs.view_of())
+        summaries.push(d.summary)
+    }
+
+    if strict {
+        let findings = lint_document(working)
+        if first_lint_error(findings.view_of()) is .Some(msg) {
+            fail make_error(.StrictLintFailed, msg)
+        }
+    }
+
+    let prev = clone_document(s.doc)
+    s.undo_stack.push(prev)
+    s.redo_stack.clear()
+    s.doc = working
+
+    CommandDelta {
+        revision: s.doc.revision,
+        changed_solids,
+        changed_comps,
+        stale_outputs,
+        summary: std.text.join(summaries, "; "),
+    }
+}
+
+/// Record a named copy-on-write snapshot checkpoint of the current document.
+pub fn TxSession.checkpoint(mut s: TxSession, tag: str) {
+    s.checkpoints.insert(tag.clone(), clone_document(s.doc))
+}
+
+/// Restore the document to a previously named checkpoint (pushing the prior state to undo).
+pub fn TxSession.rollback(mut s: TxSession, tag: str) fails { Error } {
+    let .Some(snap) = s.checkpoints.get_view(tag) else {
+        fail make_error(.UnknownCheckpoint, "unknown checkpoint '$tag'")
+    }
+    let next_doc = clone_document(snap)
+    let prev = clone_document(s.doc)
+    s.undo_stack.push(prev)
+    s.redo_stack.clear()
+    s.doc = next_doc
+}
+
+/// Undo the most recent committed mutation or rollback.
+pub fn TxSession.undo(mut s: TxSession) fails { Error } {
+    if s.undo_stack.is_empty() {
+        fail make_error(.EmptyHistory, "undo stack is empty")
+    }
+    let prev = s.undo_stack.pop() catch {
+        NotFound => fail make_error(.EmptyHistory, "undo stack is empty")
+    }
+    let cur = clone_document(s.doc)
+    s.redo_stack.push(cur)
+    s.doc = prev
+}
+
+/// Redo the most recently undone mutation.
+pub fn TxSession.redo(mut s: TxSession) fails { Error } {
+    if s.redo_stack.is_empty() {
+        fail make_error(.EmptyHistory, "redo stack is empty")
+    }
+    let next = s.redo_stack.pop() catch {
+        NotFound => fail make_error(.EmptyHistory, "redo stack is empty")
+    }
+    let cur = clone_document(s.doc)
+    s.undo_stack.push(cur)
+    s.doc = next
+}
+
+/// Reset the session back to its initial document and clear history and checkpoints.
+pub fn TxSession.reset(mut s: TxSession) {
+    s.doc = clone_document(s.initial_doc)
+    s.undo_stack.clear()
+    s.redo_stack.clear()
+    s.checkpoints.clear()
+}
+
+/// Export the full session state (document, checkpoints, undo/redo stacks) as deterministic JSON.
+pub fn TxSession.export_journal_json(s: TxSession) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("version", 1)
+    w.key("initial_doc")
+    write_document(mut w, s.initial_doc)
+    w.key("doc")
+    write_document(mut w, s.doc)
+    w.key("undo_stack")
+    w.begin_array()
+    for i in 0..s.undo_stack.len() {
+        write_document(mut w, s.undo_stack[i])
+    }
+    w.end_array()
+    w.key("redo_stack")
+    w.begin_array()
+    for i in 0..s.redo_stack.len() {
+        write_document(mut w, s.redo_stack[i])
+    }
+    w.end_array()
+    w.key("checkpoints")
+    w.begin_object()
+    for i in 0..s.checkpoints.len() {
+        let k_opt = s.checkpoints.key_view_at(i)
+        let v_opt = s.checkpoints.value_view_at(i)
+        if k_opt is .Some(k) && v_opt is .Some(v) {
+            w.key(k)
+            write_document(mut w, v)
+        }
+    }
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+/// Restore a `TxSession` from a JSON journal produced by `export_journal_json`.
+pub fn TxSession.import_journal_json(json: str) -> TxSession fails { Error } {
+    let parsed = std.json.Doc.parse(json) catch {
+        std.json.Bad { .. } => fail make_error(.EvalFailed, "invalid journal JSON syntax")
+    }
+    let root = parsed.root()
+    if !root.is_object() {
+        fail make_error(.EvalFailed, "journal root must be JSON object")
+    }
+    let ver = root.get("version").map { move v => v.as_u64() ?? 0 } ?? 0
+    if ver != 1 {
+        fail make_error(.EvalFailed, "unsupported journal version $ver")
+    }
+    let .Some(doc_node) = root.get("doc") else {
+        fail make_error(.EvalFailed, "journal missing 'doc'")
+    }
+    let doc = read_document(doc_node)?
+    let initial_doc = match root.get("initial_doc") {
+        .Some(init_node) => read_document(init_node)?,
+        .None => clone_document(doc),
+    }
+    let undo_stack: Vec<Document> = []
+    if root.get("undo_stack") is .Some(arr) && arr.is_array() {
+        let it = arr.elems()
+        while it.next(arr) is .Some(el) {
+            undo_stack.push(read_document(el)?)
+        }
+    }
+    let redo_stack: Vec<Document> = []
+    if root.get("redo_stack") is .Some(arr) && arr.is_array() {
+        let it = arr.elems()
+        while it.next(arr) is .Some(el) {
+            redo_stack.push(read_document(el)?)
+        }
+    }
+    let checkpoints: std.OrderedMap<str, Document> = std.OrderedMap.new()
+    if root.get("checkpoints") is .Some(cp_node) && cp_node.is_object() {
+        let it = cp_node.fields()
+        while it.next(cp_node) is .Some(f) {
+            checkpoints.insert(f.key_str(), read_document(f.value)?)
+        }
+    }
+    TxSession {
+        initial_doc,
+        doc,
+        undo_stack,
+        redo_stack,
+        checkpoints,
+    }
+}

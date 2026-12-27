@@ -1,0 +1,402 @@
+namespace zstudio.ir
+
+/// Output bundle returned by `render_frame`.
+pub struct RenderResult {
+    pub rgba: zmedia.ImageRgba,
+    pub svg: Option<str>,
+    pub mrt: Option<zcad.FrameMrt>,
+}
+
+@derive(Copy)
+priv struct PaintEntry {
+    layer_idx: u64,
+    z_index: i32,
+    abs_x: f32,
+    abs_y: f32,
+    width: f32,
+    height: f32,
+}
+
+priv fn collect_paint_entries(
+    comp: Composition,
+    tree: zlayout.Tree,
+    node_ids: [zlayout.NodeId],
+    layer_idx: u64,
+    parent_x: f32,
+    parent_y: f32,
+    mut out: Vec<PaintEntry>,
+) {
+    if layer_idx >= comp.layers.len() {
+        return ()
+    }
+    let rect = tree.rect(node_ids[layer_idx]) catch { zlayout.Error { .. } => return () }
+    let ax = parent_x + rect.x
+    let ay = parent_y + rect.y
+    out.push(PaintEntry {
+        layer_idx,
+        z_index: comp.layers[layer_idx].layout.z_index,
+        abs_x: ax,
+        abs_y: ay,
+        width: rect.width,
+        height: rect.height,
+    })
+    let children = comp.layers[layer_idx].children.view_of()
+    for i in 0..children.len() {
+        let ci = children[i].to_u64()
+        if ci < comp.layers.len() {
+            collect_paint_entries(comp, tree, node_ids, ci, ax, ay, mut out)
+        }
+    }
+}
+
+priv fn camera_up_for(eye: zcad.Vec3, target: zcad.Vec3) -> zcad.Vec3 {
+    let dx = eye.x - target.x
+    let dy = eye.y - target.y
+    if dx * dx + dy * dy < 1e-6 {
+        zcad.Vec3.new(0.0, 1.0, 0.0)
+    } else {
+        zcad.Vec3.new(0.0, 0.0, 1.0)
+    }
+}
+
+priv fn collect_eval_tracks(comp: Composition, layer: Layer) -> Vec<zmotion.Track> {
+    let tracks = clone_tracks(layer.tracks.view_of())
+    if layer.kind is .RecipeRef { recipe_id, params } {
+        let dur = if comp.duration_ticks > 0 { comp.duration_ticks } else { 1 }
+        let exp = try zmotion.expand_recipe(
+            recipe_id,
+            layer.name,
+            .Absolute(zmotion.Tick { value: 0 }),
+            dur,
+            params,
+        )
+        if exp is .Ok(e) {
+            for i in 0..e.tracks.len() {
+                tracks.push(clone_track(e.tracks[i]))
+            }
+        }
+    }
+    tracks
+}
+
+priv fn eval_prop(tracks: [zmotion.Track], prop: str, tick: zmotion.Tick, base: f64) -> f64 {
+    let matching: Vec<zmotion.Track> = []
+    for i in 0..tracks.len() {
+        if tracks[i].property == prop {
+            matching.push(clone_track(tracks[i]))
+        }
+    }
+    if matching.is_empty() {
+        base
+    } else {
+        zmotion.evaluate_tracks(matching.view_of(), tick, base)
+    }
+}
+
+priv fn solid_paint_color(fill: Option<zvector.Paint>, fallback: zvector.Color) -> zvector.Color {
+    match fill {
+        .Some(.Solid(c)) => c,
+        .Some(.LinearGradient { stops, .. }) => if stops.len() > 0 { stops[0].1 } else { fallback },
+        .Some(.RadialGradient { stops, .. }) => if stops.len() > 0 { stops[0].1 } else { fallback },
+        .Some(.ConicGradient { stops, .. }) => if stops.len() > 0 { stops[0].1 } else { fallback },
+        .None => fallback,
+    }
+}
+
+priv fn apply_canvas_node_style(
+    mut canvas: zvector.Canvas2D,
+    id: u32,
+    xf: zvector.Transform2D,
+    opacity: f32,
+    blend: zvector.BlendMode,
+) fails { Error } {
+    canvas.set_node_transform(id, xf) catch {
+        zvector.Error { detail, .. } => fail make_error(.EvalFailed, detail)
+    }
+    canvas.set_node_opacity(id, opacity) catch {
+        zvector.Error { detail, .. } => fail make_error(.EvalFailed, detail)
+    }
+    canvas.set_node_blend(id, blend) catch {
+        zvector.Error { detail, .. } => fail make_error(.EvalFailed, detail)
+    }
+}
+
+/// Deterministically evaluate and composite one frame of `comp_name` at `tick`.
+/// Non-destructive: never mutates `doc`.
+pub fn render_frame(
+    doc: Document,
+    comp_name: str,
+    tick: zmotion.Tick,
+    include_svg: bool,
+) -> RenderResult fails { Error } {
+    let .Some(ci) = find_comp_index(doc, comp_name) else {
+        fail make_error(.UnknownComp, "unknown composition '$comp_name'")
+    }
+    let (comp, visible) = resolve_effective_comp(doc, doc.comps[ci])
+    if comp.width == 0 || comp.height == 0 {
+        fail make_error(.EvalFailed, "composition '$comp_name' has zero dimensions")
+    }
+
+    let n = comp.layers.len()
+    let canvas = zvector.Canvas2D.new(comp.width, comp.height, comp.background) catch {
+        zvector.Error { detail, .. } => fail make_error(.EvalFailed, detail)
+    }
+
+    let entries: Vec<PaintEntry> = []
+    if n > 0 {
+        let is_child: Vec<bool> = Vec.filled(n, false)
+        for i in 0..n {
+            for j in 0..comp.layers[i].children.len() {
+                let child_idx = comp.layers[i].children[j].to_u64()
+                if child_idx < n {
+                    is_child[child_idx] = true
+                }
+            }
+        }
+        let tree = zlayout.Tree.new()
+        let root_id = tree.add_leaf(zlayout.Style {
+            display: .Block,
+            width: .Px(comp.width.to_f32()),
+            height: .Px(comp.height.to_f32()),
+        })
+        let node_ids: Vec<zlayout.NodeId> = Vec.with_capacity(n)
+        let nid_to_layer: Vec<u64> = [n]
+        for i in 0..n {
+            node_ids.push(tree.add_leaf(clone_style(comp.layers[i].layout)))
+            nid_to_layer.push(i)
+        }
+        for i in 0..n {
+            for j in 0..comp.layers[i].children.len() {
+                let child_idx = comp.layers[i].children[j].to_u64()
+                if child_idx < n {
+                    tree.append_child(node_ids[i], node_ids[child_idx]) catch {
+                        zlayout.Error { .. } => fail make_error(.EvalFailed, "layer hierarchy cycle")
+                    }
+                }
+            }
+        }
+        for i in 0..n {
+            if !is_child[i] {
+                tree.append_child(root_id, node_ids[i]) catch {
+                    zlayout.Error { .. } => fail make_error(.EvalFailed, "failed to attach root layer")
+                }
+            }
+        }
+
+        let font = zfont.Font.builtin_sans()
+        let vp = zlayout.Size { width: comp.width.to_f32(), height: comp.height.to_f32() }
+        tree.compute_with(root_id, vp, { nid, known =>
+            let slot = nid.index.to_u64()
+            if slot >= nid_to_layer.len() {
+                return zlayout.Size { width: 0.0, height: 0.0 }
+            }
+            let li = nid_to_layer[slot]
+            if li >= n {
+                return zlayout.Size { width: 0.0, height: 0.0 }
+            }
+            match comp.layers[li].kind {
+                .Text { content, font_size, .. } => {
+                    let tl = font.layout_text(
+                        content,
+                        zfont.TextOptions { size_px: font_size, max_width: known.width },
+                    )
+                    zlayout.Size { width: tl.width, height: tl.height }
+                }
+                _ => zlayout.Size { width: 0.0, height: 0.0 },
+            }
+        }) catch {
+            zlayout.Error { .. } => fail make_error(.EvalFailed, "layout computation failed")
+        }
+
+        for i in 0..n {
+            if !is_child[i] {
+                collect_paint_entries(comp, tree, node_ids.view_of(), i, 0.0, 0.0, mut entries)
+            }
+        }
+
+        // Stable sort ascending by (z_index, layer_idx).
+        entries.sort_by { a, b =>
+            if a.z_index < b.z_index {
+                .Less
+            } else if a.z_index > b.z_index {
+                .Greater
+            } else if a.layer_idx < b.layer_idx {
+                .Less
+            } else if a.layer_idx > b.layer_idx {
+                .Greater
+            } else {
+                .Equal
+            }
+        }
+    }
+
+    let last_mrt: Option<zcad.FrameMrt> = .None
+    let font = zfont.Font.builtin_sans()
+
+    for ei in 0..entries.len() {
+        let entry = entries[ei]
+        let li = entry.layer_idx
+        if !visible[li] {
+            continue
+        }
+        let layer = comp.layers[li]
+        // Negative z-index layers are hidden behind an opaque composition background.
+        if comp.background.a >= 0.999 && entry.z_index < 0 {
+            continue
+        }
+
+        let tracks = collect_eval_tracks(comp, layer)
+        let eff_opacity = clamp_f32(
+            eval_prop(tracks.view_of(), "opacity", tick, layer.opacity.to_f64()).to_f32(),
+            0.0,
+            1.0,
+        )
+        let tx = eval_prop(tracks.view_of(), "x", tick, 0.0).to_f32()
+            + eval_prop(tracks.view_of(), "tx", tick, 0.0).to_f32()
+        let ty = eval_prop(tracks.view_of(), "y", tick, 0.0).to_f32()
+            + eval_prop(tracks.view_of(), "ty", tick, 0.0).to_f32()
+        let sx = eval_prop(tracks.view_of(), "scale_x", tick, eval_prop(tracks.view_of(), "scale", tick, 1.0)).to_f32()
+        let sy = eval_prop(tracks.view_of(), "scale_y", tick, eval_prop(tracks.view_of(), "scale", tick, 1.0)).to_f32()
+        let rot_deg = eval_prop(tracks.view_of(), "rotation_deg", tick, 0.0).to_f32()
+        let rot_rad = rot_deg * (std.f32.PI / 180.0)
+        let layer_xf = zvector.Transform2D.translate(tx, ty)
+            .mul(zvector.Transform2D.rotate(rot_rad))
+            .mul(zvector.Transform2D.scale(sx, sy))
+
+        let px = entry.abs_x
+        let py = entry.abs_y
+        let pw = if entry.width > 0.0 { entry.width } else { comp.width.to_f32() }
+        let ph = if entry.height > 0.0 { entry.height } else { comp.height.to_f32() }
+
+        match layer.kind {
+            .Group => {}
+            .RecipeRef { .. } => {}
+            .Image(_) => {
+                // Pure evaluator has no filesystem capability; skip external image paths cleanly.
+            }
+            .Box => {
+                let path = zvector.VectorPath.rect(px, py, pw, ph)
+                let _id = canvas.add_shape_styled(
+                    layer.name,
+                    path,
+                    clone_opt_paint(layer.fill),
+                    .NonZero,
+                    clone_opt_stroke(layer.stroke),
+                    layer_xf,
+                    eff_opacity,
+                    layer.blend,
+                )
+            }
+            .Path(vp) => {
+                let moved = vp.transform(zvector.Transform2D.translate(px, py))
+                let _id = canvas.add_shape_styled(
+                    layer.name,
+                    moved,
+                    clone_opt_paint(layer.fill),
+                    .NonZero,
+                    clone_opt_stroke(layer.stroke),
+                    layer_xf,
+                    eff_opacity,
+                    layer.blend,
+                )
+            }
+            .Text { content, font_size, split } => {
+                let col = solid_paint_color(layer.fill, zvector.Color.rgb(1.0, 1.0, 1.0))
+                let opts = zfont.TextOptions { size_px: font_size, max_width: .Some(pw) }
+                match split {
+                    .Some(mode) => {
+                        let spans = font.split_text(content, mode, opts)
+                        for si in 0..spans.len() {
+                            let sp = spans[si]
+                            let tid = canvas.add_text(
+                                sp.text,
+                                px + sp.x,
+                                py + sp.y,
+                                font_size,
+                                col,
+                                .Left,
+                            )
+                            apply_canvas_node_style(mut canvas, tid, layer_xf, eff_opacity, layer.blend)?
+                        }
+                    }
+                    .None => {
+                        let tid = canvas.add_text(content, px, py, font_size, col, .Left)
+                        apply_canvas_node_style(mut canvas, tid, layer_xf, eff_opacity, layer.blend)?
+                    }
+                }
+            }
+            .Stage3D { solid_names, camera_eye, camera_target, fov_deg, view } => {
+                let stage_scene = resolve_effective_stage_scene(doc, solid_names.view_of())?
+                let rw = std.num.max(std.f32.round(pw).to_u32(), 1)
+                let rh = std.num.max(std.f32.round(ph).to_u32(), 1)
+                let mrt = match view {
+                    .Some(vp) => zcad.render_studio(stage_scene, rw, rh, vp) catch {
+                        zcad.Error { detail, .. } => fail make_error(.EvalFailed, detail)
+                    },
+                    .None => {
+                        let up = camera_up_for(camera_eye, camera_target)
+                        zcad.render_camera(stage_scene, rw, rh, camera_eye, camera_target, up, fov_deg) catch {
+                            zcad.Error { detail, .. } => fail make_error(.EvalFailed, detail)
+                        }
+                    }
+                }
+                let plate = clone_image_rgba(mrt.rgba)
+                let rid = canvas.add_raster(plate, px, py, pw, ph)
+                apply_canvas_node_style(mut canvas, rid, layer_xf, eff_opacity, layer.blend)?
+                last_mrt = .Some(mrt)
+            }
+        }
+    }
+
+    let rgba = zvector.render_rgba(canvas) catch {
+        zvector.Error { detail, .. } => fail make_error(.EvalFailed, detail)
+    }
+    let svg: Option<str> = if include_svg {
+        .Some(zvector.export_svg(canvas))
+    } else {
+        .None
+    }
+
+    RenderResult { rgba, svg, mrt: last_mrt }
+}
+
+/// Render a deterministic frame sequence `[start_frame, end_frame)` for `comp_name`.
+pub fn render_sequence(
+    doc: Document,
+    comp_name: str,
+    start_frame: u64,
+    end_frame: u64,
+) -> Vec<zmedia.ImageRgba> fails { Error } {
+    if end_frame < start_frame {
+        fail make_error(.EvalFailed, "end_frame ($end_frame) < start_frame ($start_frame)")
+    }
+    let .Some(ci) = find_comp_index(doc, comp_name) else {
+        fail make_error(.UnknownComp, "unknown composition '$comp_name'")
+    }
+    let fps = doc.comps[ci].fps
+    let count = end_frame - start_frame
+    let frames: Vec<zmedia.ImageRgba> = Vec.with_capacity(count)
+    for f in start_frame..end_frame {
+        let tick = zmotion.Tick.from_frame(f, fps)
+        let res = render_frame(doc, comp_name, tick, false)?
+        frames.push(res.rgba)
+    }
+    frames
+}
+
+/// Mix and render a composition's audio tracks into a stereo `zmedia.AudioBuffer`.
+pub fn render_audio(doc: Document, comp_name: str) -> zmedia.AudioBuffer fails { Error } {
+    let .Some(ci) = find_comp_index(doc, comp_name) else {
+        fail make_error(.UnknownComp, "unknown composition '$comp_name'")
+    }
+    let comp = doc.comps[ci]
+    let sr: u32 = if comp.audio_tracks.len() > 0 {
+        comp.audio_tracks[0].buffer.sample_rate
+    } else {
+        48000
+    }
+    let total_samples = (zmotion.Tick { value: comp.duration_ticks }.to_seconds() * sr.to_f64()).to_u64()
+    zmedia.mix_tracks(comp.audio_tracks.view_of(), sr, total_samples) catch {
+        zmedia.Error { detail, .. } => fail make_error(.EvalFailed, detail)
+    }
+}
