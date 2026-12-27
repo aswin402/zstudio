@@ -1,0 +1,412 @@
+namespace zmotion
+
+priv fn approx_eq(a: f64, b: f64, tol: f64) -> bool {
+    std.f64.abs(a - b) <= tol
+}
+
+priv fn find_span(spans: [ResolvedSpan], name: str) -> Option<ResolvedSpan> {
+    for i in 0..spans.len() {
+        if spans[i].name == name {
+            return .Some(ResolvedSpan {
+                name: spans[i].name.clone(),
+                start: spans[i].start,
+                end: spans[i].end,
+            })
+        }
+    }
+    .None
+}
+
+test "exact rational ticks round-trip without drift" {
+    assert TICKS_PER_SEC == 141_120_000
+    assert TICKS_PER_SEC % 48000 == 0
+    assert TICKS_PER_SEC % 44100 == 0
+
+    let rates: Vec<FrameRate> = [
+        FrameRate.fps_24(),
+        FrameRate.fps_30(),
+        FrameRate.fps_60(),
+        FrameRate.fps_120(),
+        FrameRate.fps_2997(),
+        FrameRate.fps_23976(),
+    ]
+
+    for r_idx in 0..rates.len() {
+        let fps = rates[r_idx]
+        for f in 0..10_000 {
+            let t = Tick.from_frame(f, fps)
+            let back = t.to_frame(fps)
+            assert back == f
+        }
+    }
+
+    let one_sec = Tick.from_seconds(1.5)
+    assert one_sec.value == 211_680_000
+    assert approx_eq(one_sec.to_seconds(), 1.5, 1e-12)
+
+    let neg = Tick.from_seconds(-3.0)
+    assert neg.value == 0
+
+    let beats = zmedia.BeatAnalysis {
+        bpm: 120.0,
+        onset_seconds: [0.0, 0.5],
+        beat_seconds: [0.0, 0.5, 1.0],
+    }
+    let beat_ticks = beat_analysis_to_ticks(beats)
+    assert beat_ticks.len() == 3
+    assert beat_ticks[0].value == 0
+    assert beat_ticks[1].value == TICKS_PER_SEC / 2
+    assert beat_ticks[2].value == TICKS_PER_SEC
+}
+
+test "anchored timeline topological resolution out of order" {
+    let s1 = TICKS_PER_SEC
+    let s2 = TICKS_PER_SEC * 2
+    let s3 = TICKS_PER_SEC * 3
+    let half_s_neg: i64 = -(TICKS_PER_SEC / 2).to_i64()
+
+    // Intentionally out of topological order: outro -> body -> intro
+    let specs: Vec<SequenceSpec> = [
+        SequenceSpec {
+            name: "outro",
+            start: .After { target: "body", offset_ticks: 0 },
+            duration_ticks: s1,
+        },
+        SequenceSpec {
+            name: "body",
+            start: .After { target: "intro", offset_ticks: half_s_neg },
+            duration_ticks: s3,
+        },
+        SequenceSpec {
+            name: "intro",
+            start: .Absolute(Tick { value: 0 }),
+            duration_ticks: s2,
+        },
+        SequenceSpec {
+            name: "badge",
+            start: .With { target: "body", offset_ticks: (TICKS_PER_SEC / 4).to_i64() },
+            duration_ticks: s1,
+        },
+        SequenceSpec {
+            name: "beat_hit",
+            start: .Beat(2.0),
+            duration_ticks: s1,
+        },
+    ]
+
+    let spans = resolve_timeline(specs, 120.0)?
+    assert spans.len() == 5
+
+    let .Some(intro) = find_span(spans, "intro") else { assert false }
+    assert intro.start.value == 0
+    assert intro.end.value == s2
+
+    let .Some(body) = find_span(spans, "body") else { assert false }
+    assert body.start.value == TICKS_PER_SEC + TICKS_PER_SEC / 2
+    assert body.end.value == TICKS_PER_SEC * 4 + TICKS_PER_SEC / 2
+
+    let .Some(outro) = find_span(spans, "outro") else { assert false }
+    assert outro.start.value == TICKS_PER_SEC * 4 + TICKS_PER_SEC / 2
+    assert outro.end.value == TICKS_PER_SEC * 5 + TICKS_PER_SEC / 2
+
+    let .Some(badge) = find_span(spans, "badge") else { assert false }
+    assert badge.start.value == body.start.value + TICKS_PER_SEC / 4
+    assert badge.end.value == badge.start.value + s1
+
+    let .Some(beat_hit) = find_span(spans, "beat_hit") else { assert false }
+    assert beat_hit.start.value == s1
+    assert beat_hit.end.value == s2
+}
+
+test "timeline rejects cycles, unknown anchors, negative start, and zero duration" {
+    let s1 = TICKS_PER_SEC
+    let s2 = TICKS_PER_SEC * 2
+
+    // Mutual cycle a -> b -> a
+    let cycle_specs: Vec<SequenceSpec> = [
+        SequenceSpec {
+            name: "a",
+            start: .After { target: "b", offset_ticks: 0 },
+            duration_ticks: s1,
+        },
+        SequenceSpec {
+            name: "b",
+            start: .After { target: "a", offset_ticks: 0 },
+            duration_ticks: s1,
+        },
+    ]
+    let r_cycle = try resolve_timeline(cycle_specs, 120.0)
+    assert r_cycle is .Err(e) && e.kind == .AnchorCycle
+
+    // Self cycle
+    let self_cycle: Vec<SequenceSpec> = [
+        SequenceSpec {
+            name: "solo",
+            start: .With { target: "solo", offset_ticks: 0 },
+            duration_ticks: s1,
+        },
+    ]
+    let r_self = try resolve_timeline(self_cycle, 120.0)
+    assert r_self is .Err(e) && e.kind == .AnchorCycle
+
+    // Unknown anchor
+    let unknown_specs: Vec<SequenceSpec> = [
+        SequenceSpec {
+            name: "orphan",
+            start: .After { target: "missing", offset_ticks: 0 },
+            duration_ticks: s1,
+        },
+    ]
+    let r_unknown = try resolve_timeline(unknown_specs, 120.0)
+    assert r_unknown is .Err(e) && e.kind == .UnknownAnchor
+
+    // Negative start underflow guard: after("intro", -10s) when intro ends at 2s
+    let neg_offset: i64 = -(TICKS_PER_SEC * 10).to_i64()
+    let neg_specs: Vec<SequenceSpec> = [
+        SequenceSpec {
+            name: "intro",
+            start: .Absolute(Tick { value: 0 }),
+            duration_ticks: s2,
+        },
+        SequenceSpec {
+            name: "early",
+            start: .After { target: "intro", offset_ticks: neg_offset },
+            duration_ticks: s1,
+        },
+    ]
+    let r_neg = try resolve_timeline(neg_specs, 120.0)
+    assert r_neg is .Err(e) && e.kind == .NegativeStartTime
+
+    // Extreme i64.MIN offset guard
+    let min_specs: Vec<SequenceSpec> = [
+        SequenceSpec {
+            name: "intro",
+            start: .Absolute(Tick { value: 0 }),
+            duration_ticks: s2,
+        },
+        SequenceSpec {
+            name: "way_early",
+            start: .With { target: "intro", offset_ticks: std.i64.MIN },
+            duration_ticks: s1,
+        },
+    ]
+    let r_min = try resolve_timeline(min_specs, 120.0)
+    assert r_min is .Err(e) && e.kind == .NegativeStartTime
+
+    // Zero duration
+    let zero_specs: Vec<SequenceSpec> = [
+        SequenceSpec {
+            name: "empty",
+            start: .Absolute(Tick { value: 0 }),
+            duration_ticks: 0,
+        },
+    ]
+    let r_zero = try resolve_timeline(zero_specs, 120.0)
+    assert r_zero is .Err(e) && e.kind == .NonPositiveDuration
+}
+
+test "spring easing, cubic bezier, additive tracks, stagger grids, and noise" {
+    let spring = Easing.Spring { stiffness: 180.0, damping: 20.0, mass: 1.0 }
+    let s0 = evaluate_easing(spring, 0.0)
+    let smid = evaluate_easing(spring, 0.25)
+    let s1 = evaluate_easing(spring, 1.0)
+    assert approx_eq(s0, 0.0, 1e-9)
+    assert std.f64.is_finite(smid) && !std.f64.is_nan(smid) && smid > 0.5
+    assert std.f64.is_finite(s1) && approx_eq(s1, 1.0, 0.01)
+
+    // Critically damped and overdamped springs
+    let crit = Easing.Spring { stiffness: 100.0, damping: 20.0, mass: 1.0 }
+    assert approx_eq(evaluate_easing(crit, 1.0), 1.0, 0.01)
+    let over = Easing.Spring { stiffness: 100.0, damping: 30.0, mass: 1.0 }
+    assert approx_eq(evaluate_easing(over, 1.0), 1.0, 0.05)
+
+    // Cubic bezier endpoints and midpoint
+    let ease = Easing.CubicBezier(0.25, 0.1, 0.25, 1.0)
+    assert approx_eq(evaluate_easing(ease, 0.0), 0.0, 1e-9)
+    assert approx_eq(evaluate_easing(ease, 1.0), 1.0, 1e-9)
+    assert evaluate_easing(ease, 0.5) > 0.5
+
+    // Two additive tracks targeting "x" sum cleanly on top of base 10.0
+    let tracks: Vec<Track> = [
+        Track {
+            property: "x",
+            blend: .Add,
+            keyframes: [
+                Keyframe { tick: Tick { value: 0 }, value: 0.0, easing: .Linear },
+                Keyframe { tick: Tick { value: 100 }, value: 20.0, easing: .Linear },
+            ],
+        },
+        Track {
+            property: "x",
+            blend: .Add,
+            keyframes: [
+                Keyframe { tick: Tick { value: 0 }, value: 0.0, easing: .Linear },
+                Keyframe { tick: Tick { value: 100 }, value: 6.0, easing: .Linear },
+            ],
+        },
+    ]
+    assert approx_eq(evaluate_tracks(tracks, Tick { value: 0 }, 10.0), 10.0, 1e-9)
+    assert approx_eq(evaluate_tracks(tracks, Tick { value: 50 }, 10.0), 23.0, 1e-9)
+    assert approx_eq(evaluate_tracks(tracks, Tick { value: 100 }, 10.0), 36.0, 1e-9)
+
+    // 1D stagger
+    let d1 = stagger_1d(3, 100, .Center, .Linear)
+    assert d1.len() == 3
+    assert d1[1] == 0
+    assert d1[0] == 100 && d1[2] == 100
+
+    // 2D stagger grid 3x3 from center
+    let g = stagger_grid(3, 3, 100, .Center)
+    assert g.len() == 9
+    assert g[4] == 0 // center (1, 1)
+    let c00 = g[0]
+    let c20 = g[2]
+    let c02 = g[6]
+    let c22 = g[8]
+    assert c00 == c20 && c20 == c02 && c02 == c22
+    assert c00 > g[1] && g[1] > g[4]
+
+    // 3D stagger grid 3x3x3 from center
+    let g3 = stagger_grid_3d(3, 3, 3, 100, .Center)
+    assert g3.len() == 27
+    assert g3[13] == 0 // center (1, 1, 1)
+    assert g3[0] == g3[26]
+
+    // Deterministic gradient noise & wiggle
+    let n1 = seeded_noise_1d(1.25, 42)
+    let n2 = seeded_noise_1d(1.25, 42)
+    assert n1 == n2
+    assert n1 >= -1.0 && n1 <= 1.0
+    let w = wiggle(0.75, 2.0, 12.0, 99)
+    assert std.f64.is_finite(w) && std.f64.abs(w) <= 12.0
+    assert seeded_noise_2d(0.4, 0.9, 7) == seeded_noise_2d(0.4, 0.9, 7)
+}
+
+test "brand markdown parser and shotbook recipes" {
+    let md = """
+# ZStudio Launch Kit
+
+## Colors
+- $$brand.accent: #FF5A36
+- $$brand.surface: #0F1117
+
+## Fonts
+- $$brand.font_display: Inter
+- $$brand.font_mono: JetBrains Mono
+
+## Timing
+- bpm: 128
+- safe_margin_px: 64
+
+## Easings
+- snap: cubic-bezier(0.2, 0.0, 0.0, 1.0)
+- bounce: spring(180, 18, 1)
+- smooth: in_out_cubic
+"""
+
+    let kit = parse_brand_md(md)?
+    assert kit.name == "ZStudio Launch Kit"
+    assert approx_eq(kit.bpm, 128.0, 1e-9)
+    assert std.f32.abs(kit.safe_margin_px - 64.0) < 1e-5
+    assert kit.colors.get("accent")? == "#FF5A36"
+    assert kit.colors.get("surface")? == "#0F1117"
+    assert kit.fonts.get("font_display")? == "Inter"
+    assert kit.fonts.get("font_mono")? == "JetBrains Mono"
+    assert lookup_brand_token(kit, "$$brand.accent") is .Some(v) && v == "#FF5A36"
+    assert lookup_brand_token(kit, "$$brand.font_display") is .Some(f) && f == "Inter"
+    assert kit.easings.contains("snap")
+    assert kit.easings.contains("bounce")
+    assert kit.easings.contains("smooth")
+
+    // Invalid brand doc
+    let r_bad = try parse_brand_md("   \n  ")
+    assert r_bad is .Err(e) && e.kind == .InvalidBrandDoc
+
+    // All 16+ SHOTBOOK recipes
+    let catalog = list_recipes()
+    assert catalog.len() >= 16
+
+    let empty_params: std.OrderedMap<str, str> = std.OrderedMap.new()
+    for i in 0..catalog.len() {
+        let exp = expand_recipe(
+            catalog[i].id,
+            catalog[i].id,
+            .Absolute(Tick { value: 0 }),
+            TICKS_PER_SEC * 2,
+            empty_params,
+        )?
+        assert !exp.tracks.is_empty()
+        assert exp.sequence.duration_ticks == TICKS_PER_SEC * 2
+    }
+
+    // CAD turntable deterministic 0 -> 360 rotation
+    let tt = expand_recipe(
+        "cad_turntable",
+        "hero_spin",
+        .Absolute(Tick { value: 0 }),
+        TICKS_PER_SEC * 4,
+        empty_params,
+    )?
+    let found_rot = false
+    for i in 0..tt.tracks.len() {
+        if tt.tracks[i].property == "rotation_y" {
+            found_rot = true
+            let kfs = tt.tracks[i].keyframes
+            assert kfs.len() >= 2
+            assert approx_eq(kfs[0].value, 0.0, 1e-9)
+            assert approx_eq(kfs[kfs.len() - 1].value, 360.0, 1e-9)
+        }
+    }
+    assert found_rot
+
+    // Unknown recipe fails .UnknownRecipe
+    let r_unknown_recipe = try expand_recipe(
+        "no_such_recipe",
+        "x",
+        .Absolute(Tick { value: 0 }),
+        TICKS_PER_SEC,
+        empty_params,
+    )
+    assert r_unknown_recipe is .Err(e) && e.kind == .UnknownRecipe
+}
+
+test "edge cases for frame rates, beats integration, stagger, and brand validation" {
+    let r_bad_fps = try FrameRate.new(0, 1)
+    assert r_bad_fps is .Err(e) && e.kind == .InvalidParameter
+
+    let r_bad_fps2 = try FrameRate.new(30, 0)
+    assert r_bad_fps2 is .Err(e) && e.kind == .InvalidParameter
+
+    let beats = zmedia.BeatAnalysis {
+        bpm: 120.0,
+        onset_seconds: [0.0],
+        beat_seconds: [0.0, 0.5],
+    }
+    let beat_specs: Vec<SequenceSpec> = [
+        SequenceSpec {
+            name: "drop",
+            start: .Beat(4.0),
+            duration_ticks: TICKS_PER_SEC,
+        },
+    ]
+    let beat_spans = resolve_timeline_with_beats(beat_specs, beats)?
+    assert beat_spans.len() == 1
+    assert beat_spans[0].start.value == TICKS_PER_SEC * 2
+    assert beat_spans[0].end.value == TICKS_PER_SEC * 3
+
+    // Invalid BPM in brand doc
+    let r_bad_bpm = try parse_brand_md("# Kit\n## Timing\n- bpm: 0\n")
+    assert r_bad_bpm is .Err(e) && e.kind == .InvalidBrandDoc
+
+    // Invalid easing in brand doc
+    let r_bad_ease = try parse_brand_md("# Kit\n## Easings\n- bad: spring(0, 10, 1)\n")
+    assert r_bad_ease is .Err(e) && e.kind == .InvalidBrandDoc
+
+    // Stagger empty & end/index modes
+    assert stagger_1d(0, 100, .Start, .Linear).is_empty()
+    let d_end = stagger_1d(3, 50, .End, .Linear)
+    assert d_end[0] == 100 && d_end[1] == 50 && d_end[2] == 0
+    assert stagger_grid(0, 3, 100, .Center).is_empty()
+    let g_idx = stagger_grid(3, 3, 100, .Index(0))
+    assert g_idx[0] == 0 && g_idx[8] > g_idx[1]
+}

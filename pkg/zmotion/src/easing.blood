@@ -1,0 +1,289 @@
+namespace zmotion
+
+@derive(Copy)
+pub enum Easing {
+    Linear,
+    Hold,
+    InQuad,
+    OutQuad,
+    InOutQuad,
+    InCubic,
+    OutCubic,
+    InOutCubic,
+    InQuint,
+    OutQuint,
+    InOutQuint,
+    InOutExpo,
+    CubicBezier(f64, f64, f64, f64),
+    Spring { stiffness: f64, damping: f64, mass: f64 },
+    Steps(u32),
+}
+
+@derive(Copy)
+pub struct Keyframe {
+    pub tick: Tick,
+    pub value: f64,
+    pub easing: Easing,
+}
+
+@derive(Copy, Eq)
+pub enum TrackBlend {
+    Replace,
+    Add,
+}
+
+pub struct Track {
+    pub property: str,
+    pub blend: TrackBlend = .Replace,
+    pub keyframes: Vec<Keyframe>,
+}
+
+priv fn cubic_bezier_sample(u: f64, p1: f64, p2: f64) -> f64 {
+    let inv = 1.0 - u
+    3.0 * inv * inv * u * p1 + 3.0 * inv * u * u * p2 + u * u * u
+}
+
+priv fn cubic_bezier_slope(u: f64, p1: f64, p2: f64) -> f64 {
+    let inv = 1.0 - u
+    3.0 * inv * inv * p1 + 6.0 * inv * u * (p2 - p1) + 3.0 * u * u * (1.0 - p2)
+}
+
+priv fn solve_cubic_bezier(t: f64, x1_raw: f64, y1: f64, x2_raw: f64, y2: f64) -> f64 {
+    let x1 = std.f64.clamp(x1_raw, 0.0, 1.0)
+    let x2 = std.f64.clamp(x2_raw, 0.0, 1.0)
+    if t <= 0.0 {
+        return 0.0
+    }
+    if t >= 1.0 {
+        return 1.0
+    }
+
+    let lo: f64 = 0.0
+    let hi: f64 = 1.0
+    let u = t
+
+    for _ in 0..10 {
+        let x = cubic_bezier_sample(u, x1, x2)
+        let err = x - t
+        if std.f64.abs(err) < 1e-9 {
+            return cubic_bezier_sample(u, y1, y2)
+        }
+        if err < 0.0 {
+            lo = u
+        } else {
+            hi = u
+        }
+        let d = cubic_bezier_slope(u, x1, x2)
+        if std.f64.abs(d) > 1e-7 {
+            let next = u - err / d
+            if next > lo && next < hi {
+                u = next
+            } else {
+                u = 0.5 * (lo + hi)
+            }
+        } else {
+            u = 0.5 * (lo + hi)
+        }
+    }
+
+    // Refine with bisection if Newton did not hit tolerance
+    for _ in 0..24 {
+        let x = cubic_bezier_sample(u, x1, x2)
+        if std.f64.abs(x - t) < 1e-9 {
+            break
+        }
+        if x < t {
+            lo = u
+        } else {
+            hi = u
+        }
+        u = 0.5 * (lo + hi)
+    }
+    cubic_bezier_sample(u, y1, y2)
+}
+
+priv fn evaluate_spring(stiffness: f64, damping_raw: f64, mass: f64, t: f64) -> f64 {
+    if !std.f64.is_finite(t) || t <= 0.0 {
+        return 0.0
+    }
+    if !std.f64.is_finite(stiffness) || !std.f64.is_finite(damping_raw) || !std.f64.is_finite(mass) {
+        return std.f64.clamp(t, 0.0, 1.0)
+    }
+    if stiffness <= 0.0 || mass <= 0.0 {
+        return std.f64.clamp(t, 0.0, 1.0)
+    }
+
+    let damping = std.f64.max(damping_raw, 0.0)
+    let omega0 = std.f64.sqrt(stiffness / mass)
+    let zeta = damping / (2.0 * std.f64.sqrt(stiffness * mass))
+
+    let val: f64 = if zeta < 1.0 - 1e-6 {
+        let omega_d = omega0 * std.f64.sqrt(1.0 - zeta * zeta)
+        let decay = std.f64.exp(-zeta * omega0 * t)
+        let c = std.f64.cos(omega_d * t)
+        let s = std.f64.sin(omega_d * t)
+        1.0 - decay * (c + (zeta * omega0 / omega_d) * s)
+    } else if zeta <= 1.0 + 1e-6 {
+        let decay = std.f64.exp(-omega0 * t)
+        1.0 - decay * (1.0 + omega0 * t)
+    } else {
+        // Stable overdamped form with both eigenvalues strictly negative
+        let root = std.f64.sqrt(zeta * zeta - 1.0)
+        let l1 = -omega0 * (zeta + root)
+        let l2 = -omega0 * (zeta - root)
+        1.0 - (l2 * std.f64.exp(l1 * t) - l1 * std.f64.exp(l2 * t)) / (l2 - l1)
+    }
+
+    if std.f64.is_finite(val) { val } else { 1.0 }
+}
+
+pub fn evaluate_easing(easing: Easing, t_raw: f64) -> f64 {
+    if !std.f64.is_finite(t_raw) {
+        return 0.0
+    }
+    match easing {
+        .Spring { stiffness, damping, mass } => evaluate_spring(stiffness, damping, mass, t_raw),
+        .Hold => if t_raw >= 1.0 { 1.0 } else { 0.0 },
+        .Steps(n) => {
+            if t_raw <= 0.0 {
+                return 0.0
+            }
+            if t_raw >= 1.0 {
+                return 1.0
+            }
+            if n == 0 {
+                return 0.0
+            }
+            let nf = n.to_f64()
+            std.f64.clamp(std.f64.floor(t_raw * nf) / nf, 0.0, 1.0)
+        }
+        _ => {
+            let t = std.f64.clamp(t_raw, 0.0, 1.0)
+            if t <= 0.0 {
+                return 0.0
+            }
+            if t >= 1.0 {
+                return 1.0
+            }
+            match easing {
+                .Linear => t,
+                .InQuad => t * t,
+                .OutQuad => 1.0 - (1.0 - t) * (1.0 - t),
+                .InOutQuad => {
+                    if t < 0.5 {
+                        2.0 * t * t
+                    } else {
+                        let k = -2.0 * t + 2.0
+                        1.0 - k * k * 0.5
+                    }
+                }
+                .InCubic => t * t * t,
+                .OutCubic => {
+                    let inv = 1.0 - t
+                    1.0 - inv * inv * inv
+                }
+                .InOutCubic => {
+                    if t < 0.5 {
+                        4.0 * t * t * t
+                    } else {
+                        let k = -2.0 * t + 2.0
+                        1.0 - k * k * k * 0.5
+                    }
+                }
+                .InQuint => t * t * t * t * t,
+                .OutQuint => {
+                    let inv = 1.0 - t
+                    let inv2 = inv * inv
+                    1.0 - inv2 * inv2 * inv
+                }
+                .InOutQuint => {
+                    if t < 0.5 {
+                        16.0 * t * t * t * t * t
+                    } else {
+                        let k = -2.0 * t + 2.0
+                        let k2 = k * k
+                        1.0 - k2 * k2 * k * 0.5
+                    }
+                }
+                .InOutExpo => {
+                    if t < 0.5 {
+                        std.f64.pow(2.0, 20.0 * t - 10.0) * 0.5
+                    } else {
+                        (2.0 - std.f64.pow(2.0, -20.0 * t + 10.0)) * 0.5
+                    }
+                }
+                .CubicBezier(x1, y1, x2, y2) => solve_cubic_bezier(t, x1, y1, x2, y2),
+                _ => t,
+            }
+        }
+    }
+}
+
+priv fn sample_keyframes(keyframes: [Keyframe], tick: Tick) -> f64 {
+    let n = keyframes.len()
+    if n == 0 {
+        return 0.0
+    }
+    if n == 1 {
+        return keyframes[0].value
+    }
+
+    // Find bounding keyframes without requiring callers to pre-sort
+    let has_prev = false
+    let prev_idx: u64 = 0
+    let has_next = false
+    let next_idx: u64 = 0
+
+    for i in 0..n {
+        let kt = keyframes[i].tick.value
+        if kt <= tick.value {
+            if !has_prev || kt >= keyframes[prev_idx].tick.value {
+                has_prev = true
+                prev_idx = i
+            }
+        }
+        if kt >= tick.value {
+            if !has_next || kt < keyframes[next_idx].tick.value {
+                has_next = true
+                next_idx = i
+            }
+        }
+    }
+
+    if !has_prev {
+        return keyframes[next_idx].value
+    }
+    if !has_next {
+        return keyframes[prev_idx].value
+    }
+
+    let p = keyframes[prev_idx]
+    let q = keyframes[next_idx]
+    if p.tick.value == q.tick.value {
+        return p.value
+    }
+
+    let span = (q.tick.value - p.tick.value).to_f64()
+    let raw_t = (tick.value - p.tick.value).to_f64() / span
+    let eased = evaluate_easing(p.easing, raw_t)
+    p.value + (q.value - p.value) * eased
+}
+
+pub fn evaluate_tracks(tracks: [Track], tick: Tick, base: f64) -> f64 {
+    let acc = base
+    for i in 0..tracks.len() {
+        if tracks[i].keyframes.is_empty() {
+            continue
+        }
+        let val = sample_keyframes(tracks[i].keyframes, tick)
+        match tracks[i].blend {
+            .Replace => {
+                acc = val
+            }
+            .Add => {
+                acc += val
+            }
+        }
+    }
+    acc
+}
