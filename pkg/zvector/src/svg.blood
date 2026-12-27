@@ -1,0 +1,755 @@
+namespace zvector
+
+// SVG serializer, SMIL animated SVG exporter, and pure-Blood SVG subset importer.
+
+priv fn escape_xml(s: str) -> str {
+    let b = std.text.Builder.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == 38 {
+            b.push_str("&amp;")
+        } else if c == 60 {
+            b.push_str("&lt;")
+        } else if c == 62 {
+            b.push_str("&gt;")
+        } else if c == 34 {
+            b.push_str("&quot;")
+        } else if c == 39 {
+            b.push_str("&apos;")
+        } else {
+            b.push_byte(c)
+        }
+    }
+    b.finish()
+}
+
+priv fn collect_paint_defs(paint: Paint, mut defs: std.text.Builder, mut grad_count: u32) -> str {
+    match paint {
+        .Solid(c) => c.to_hex_rgb(),
+        .LinearGradient { x0, y0, x1, y1, stops } => {
+            let gid = "g$grad_count"
+            grad_count += 1
+            defs.push_str("  <linearGradient id=\"$gid\" gradientUnits=\"userSpaceOnUse\" x1=\"")
+            push_f32_fmt(mut defs, x0)
+            defs.push_str("\" y1=\"")
+            push_f32_fmt(mut defs, y0)
+            defs.push_str("\" x2=\"")
+            push_f32_fmt(mut defs, x1)
+            defs.push_str("\" y2=\"")
+            push_f32_fmt(mut defs, y1)
+            defs.push_str("\">\n")
+            for (off, col) in stops {
+                defs.push_str("    <stop offset=\"")
+                push_f32_fmt(mut defs, off)
+                defs.push_str("\" stop-color=\"")
+                defs.push_str(col.to_hex_rgb())
+                defs.push_str("\" stop-opacity=\"")
+                push_f32_fmt(mut defs, col.a)
+                defs.push_str("\"/>\n")
+            }
+            defs.push_str("  </linearGradient>\n")
+            "url(#$gid)"
+        }
+        .RadialGradient { cx, cy, r, stops } => {
+            let gid = "g$grad_count"
+            grad_count += 1
+            defs.push_str("  <radialGradient id=\"$gid\" gradientUnits=\"userSpaceOnUse\" cx=\"")
+            push_f32_fmt(mut defs, cx)
+            defs.push_str("\" cy=\"")
+            push_f32_fmt(mut defs, cy)
+            defs.push_str("\" r=\"")
+            push_f32_fmt(mut defs, r)
+            defs.push_str("\">\n")
+            for (off, col) in stops {
+                defs.push_str("    <stop offset=\"")
+                push_f32_fmt(mut defs, off)
+                defs.push_str("\" stop-color=\"")
+                defs.push_str(col.to_hex_rgb())
+                defs.push_str("\" stop-opacity=\"")
+                push_f32_fmt(mut defs, col.a)
+                defs.push_str("\"/>\n")
+            }
+            defs.push_str("  </radialGradient>\n")
+            "url(#$gid)"
+        }
+        .ConicGradient { stops, .. } => {
+            // Fallback to first stop solid color in SVG 1.1 export.
+            if stops.len() > 0 { stops[0].1.to_hex_rgb() } else { "#000000" }
+        }
+    }
+}
+
+priv fn push_transform_attr(mut b: std.text.Builder, xf: Transform2D) {
+    if transform_is_identity(xf) {
+        return
+    }
+    b.push_str(" transform=\"matrix(")
+    push_f32_fmt(mut b, xf.a)
+    b.push_byte(32)
+    push_f32_fmt(mut b, xf.b)
+    b.push_byte(32)
+    push_f32_fmt(mut b, xf.c)
+    b.push_byte(32)
+    push_f32_fmt(mut b, xf.d)
+    b.push_byte(32)
+    push_f32_fmt(mut b, xf.tx)
+    b.push_byte(32)
+    push_f32_fmt(mut b, xf.ty)
+    b.push_str(")\"")
+}
+
+priv fn emit_svg_node(
+    canvas: Canvas2D,
+    node_id: u32,
+    mut defs: std.text.Builder,
+    mut body: std.text.Builder,
+    mut grad_count: u32,
+    mut clip_count: u32,
+    depth: u32,
+) {
+    if depth > 64 || node_id.to_u64() >= canvas.nodes.len() {
+        return
+    }
+    let node = canvas.nodes[node_id.to_u64()]
+    if !node.visible {
+        return
+    }
+    match node.kind {
+        .Shape { path, fill, fill_rule, stroke } => {
+            body.push_str("  <path d=\"")
+            body.push_str(path.to_svg_d())
+            body.push_byte(34)
+            match fill {
+                .Some(p) => {
+                    let fref = collect_paint_defs(p, mut defs, mut grad_count)
+                    body.push_str(" fill=\"$fref\"")
+                    match p {
+                        .Solid(c) => {
+                            if c.a < 0.9999 {
+                                body.push_str(" fill-opacity=\"")
+                                push_f32_fmt(mut body, c.a)
+                                body.push_byte(34)
+                            }
+                        }
+                        _ => (),
+                    }
+                    if fill_rule is .EvenOdd {
+                        body.push_str(" fill-rule=\"evenodd\"")
+                    }
+                }
+                .None => body.push_str(" fill=\"none\""),
+            }
+            match stroke {
+                .Some(st) => {
+                    let sref = collect_paint_defs(st.paint, mut defs, mut grad_count)
+                    body.push_str(" stroke=\"$sref\" stroke-width=\"")
+                    push_f32_fmt(mut body, st.width)
+                    body.push_byte(34)
+                }
+                .None => (),
+            }
+            if node.opacity < 0.9999 {
+                body.push_str(" opacity=\"")
+                push_f32_fmt(mut body, node.opacity)
+                body.push_byte(34)
+            }
+            if !(node.blend is .Normal) {
+                let bm = blend_mode_to_svg(node.blend)
+                body.push_str(" style=\"mix-blend-mode:$bm\"")
+            }
+            push_transform_attr(mut body, node.transform)
+            body.push_str("/>\n")
+        }
+        .Group { children } => {
+            body.push_str("  <g")
+            if node.opacity < 0.9999 {
+                body.push_str(" opacity=\"")
+                push_f32_fmt(mut body, node.opacity)
+                body.push_byte(34)
+            }
+            push_transform_attr(mut body, node.transform)
+            body.push_str(">\n")
+            for cid in children {
+                emit_svg_node(canvas, cid, mut defs, mut body, mut grad_count, mut clip_count, depth + 1)
+            }
+            body.push_str("  </g>\n")
+        }
+        .ClipMask { mask_path, children } => {
+            let cid_name = "cp$clip_count"
+            clip_count += 1
+            defs.push_str("  <clipPath id=\"$cid_name\"><path d=\"")
+            defs.push_str(mask_path.to_svg_d())
+            defs.push_str("\"/></clipPath>\n")
+            body.push_str("  <g clip-path=\"url(#$cid_name)\"")
+            push_transform_attr(mut body, node.transform)
+            body.push_str(">\n")
+            for ch in children {
+                emit_svg_node(canvas, ch, mut defs, mut body, mut grad_count, mut clip_count, depth + 1)
+            }
+            body.push_str("  </g>\n")
+        }
+        .Text { text, font_size, color, x, y, align } => {
+            let anchor = match align {
+                .Left => "start",
+                .Center => "middle",
+                .Right => "end",
+            }
+            body.push_str("  <text x=\"")
+            push_f32_fmt(mut body, x)
+            body.push_str("\" y=\"")
+            push_f32_fmt(mut body, y)
+            body.push_str("\" font-size=\"")
+            push_f32_fmt(mut body, font_size)
+            body.push_str("\" fill=\"")
+            body.push_str(color.to_hex_rgb())
+            body.push_str("\" text-anchor=\"$anchor\"")
+            push_transform_attr(mut body, node.transform)
+            body.push_str(">")
+            body.push_str(escape_xml(text))
+            body.push_str("</text>\n")
+        }
+        .RasterPlate { .. } => (),
+    }
+}
+
+/// Export a static `Canvas2D` scene as a self-contained SVG document string.
+pub fn export_svg(canvas: Canvas2D) -> str {
+    let defs = std.text.Builder.new()
+    let body = std.text.Builder.new()
+    let grad_count: u32 = 0
+    let clip_count: u32 = 0
+    for rid in canvas.roots {
+        emit_svg_node(canvas, rid, mut defs, mut body, mut grad_count, mut clip_count, 0)
+    }
+    let out = std.text.Builder.new()
+    out.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"")
+    out.push_u64(canvas.width.to_u64())
+    out.push_str("\" height=\"")
+    out.push_u64(canvas.height.to_u64())
+    out.push_str("\" viewBox=\"0 0 ")
+    out.push_u64(canvas.width.to_u64())
+    out.push_byte(32)
+    out.push_u64(canvas.height.to_u64())
+    out.push_str("\">\n")
+    let defs_s = defs.finish()
+    if defs_s.len() > 0 {
+        out.push_str("<defs>\n")
+        out.push_str(defs_s)
+        out.push_str("</defs>\n")
+    }
+    if canvas.background.a > 0.001 {
+        out.push_str("  <rect x=\"0\" y=\"0\" width=\"")
+        out.push_u64(canvas.width.to_u64())
+        out.push_str("\" height=\"")
+        out.push_u64(canvas.height.to_u64())
+        out.push_str("\" fill=\"")
+        out.push_str(canvas.background.to_hex_rgb())
+        out.push_str("\" fill-opacity=\"")
+        push_f32_fmt(mut out, canvas.background.a)
+        out.push_str("\"/>\n")
+    }
+    out.push_str(body.finish())
+    out.push_str("</svg>\n")
+    out.finish()
+}
+
+/// Export keyframed canvases as an SVG with SMIL `<animate>` tags.
+pub fn export_animated_svg(frames: [(f64, Canvas2D)], duration_s: f64) -> str {
+    if frames.len() == 0 {
+        return "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1\" height=\"1\"></svg>\n"
+    }
+    let dur = max_f64(0.001, duration_s)
+    let first_c = frames[0].1
+    let defs = std.text.Builder.new()
+    let grad_count: u32 = 0
+    let out = std.text.Builder.new()
+    let body = std.text.Builder.new()
+
+    // Collect keyTimes string once.
+    let kt = std.text.Builder.new()
+    for fi in 0..frames.len() {
+        if fi > 0 {
+            kt.push_byte(59) // ';'
+        }
+        let kt_val = clamp_f64(frames[fi].0 / dur, 0.0, 1.0)
+        push_f64_fmt(mut kt, kt_val, 3)
+    }
+    let key_times = kt.finish()
+
+    // Emit each root shape in frame 0 with animated `d` and `opacity` across keyframes.
+    for ri in 0..first_c.roots.len() {
+        let rid = first_c.roots[ri]
+        let node = first_c.nodes[rid.to_u64()]
+        match node.kind {
+            .Shape { path, fill, .. } => {
+                let d_vals = std.text.Builder.new()
+                let op_vals = std.text.Builder.new()
+                for fi in 0..frames.len() {
+                    if fi > 0 {
+                        d_vals.push_byte(59)
+                        op_vals.push_byte(59)
+                    }
+                    let fc = frames[fi].1
+                    if ri < fc.roots.len() {
+                        let fn0 = fc.nodes[fc.roots[ri].to_u64()]
+                        match fn0.kind {
+                            .Shape { path: fp, .. } => d_vals.push_str(fp.to_svg_d()),
+                            _ => d_vals.push_str(path.to_svg_d()),
+                        }
+                        push_f32_fmt(mut op_vals, fn0.opacity)
+                    } else {
+                        d_vals.push_str(path.to_svg_d())
+                        push_f32_fmt(mut op_vals, node.opacity)
+                    }
+                }
+                let fref = match fill {
+                    .Some(p) => collect_paint_defs(p, mut defs, mut grad_count),
+                    .None => "none",
+                }
+                body.push_str("  <path d=\"")
+                body.push_str(path.to_svg_d())
+                body.push_str("\" fill=\"$fref\">\n")
+                body.push_str("    <animate attributeName=\"d\" dur=\"")
+                push_f64_fmt(mut body, dur, 3)
+                body.push_str("s\" repeatCount=\"indefinite\" keyTimes=\"$key_times\" values=\"")
+                body.push_str(d_vals.finish())
+                body.push_str("\"/>\n")
+                body.push_str("    <animate attributeName=\"opacity\" dur=\"")
+                push_f64_fmt(mut body, dur, 3)
+                body.push_str("s\" repeatCount=\"indefinite\" keyTimes=\"$key_times\" values=\"")
+                body.push_str(op_vals.finish())
+                body.push_str("\"/>\n")
+                body.push_str("  </path>\n")
+            }
+            _ => (),
+        }
+    }
+
+    out.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"")
+    out.push_u64(first_c.width.to_u64())
+    out.push_str("\" height=\"")
+    out.push_u64(first_c.height.to_u64())
+    out.push_str("\" viewBox=\"0 0 ")
+    out.push_u64(first_c.width.to_u64())
+    out.push_byte(32)
+    out.push_u64(first_c.height.to_u64())
+    out.push_str("\">\n")
+    let defs_s = defs.finish()
+    if defs_s.len() > 0 {
+        out.push_str("<defs>\n")
+        out.push_str(defs_s)
+        out.push_str("</defs>\n")
+    }
+    out.push_str(body.finish())
+    out.push_str("</svg>\n")
+    out.finish()
+}
+
+// --- Pure-Blood SVG XML subset parser ---
+
+priv struct XmlAttr {
+    name: str,
+    value: str,
+}
+
+priv fn find_attr(attrs: [XmlAttr], name: str) -> Option<str> {
+    for a in attrs {
+        if a.name == name {
+            return .Some(a.value.clone())
+        }
+    }
+    .None
+}
+
+priv fn parse_svg_f32(s: str, fallback: f32) -> f32 {
+    let t = s.trim()
+    let end = t.len()
+    while end > 0 {
+        let c = t.byte(end - 1)
+        if is_ascii_alpha(c) || c == 37 {
+            end -= 1
+        } else {
+            break
+        }
+    }
+    if end == 0 {
+        return fallback
+    }
+    let val = std.num.parse_f64(t[0..end]) catch { std.Malformed { .. } => return fallback }
+    if std.f64.is_nan(val) || std.f64.is_infinite(val) { fallback } else { val.to_f32() }
+}
+
+priv fn unescape_xml(s: str) -> str {
+    s.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+priv fn is_xml_ws(c: u8) -> bool {
+    c == 32 || c == 9 || c == 10 || c == 13
+}
+
+priv fn parse_svg_transform(s: str) -> Transform2D {
+    let xf = Transform2D.identity()
+    let t = s.trim()
+    let pos: u64 = 0
+    let n = t.len()
+    while pos < n {
+        while pos < n && (is_xml_ws(t.byte(pos)) || t.byte(pos) == 44) {
+            pos += 1
+        }
+        if pos >= n {
+            break
+        }
+        let name_start = pos
+        while pos < n && is_ascii_alpha(t.byte(pos)) {
+            pos += 1
+        }
+        let name = t[name_start..pos]
+        while pos < n && is_xml_ws(t.byte(pos)) {
+            pos += 1
+        }
+        if pos >= n || t.byte(pos) != 40 {
+            break
+        }
+        pos += 1
+        let arg_start = pos
+        while pos < n && t.byte(pos) != 41 {
+            pos += 1
+        }
+        if pos >= n {
+            break
+        }
+        let arg_str = t[arg_start..pos]
+        pos += 1
+        let nums: Vec<f32> = []
+        let apos: u64 = 0
+        while apos < arg_str.len() {
+            let (v, next_p) = parse_path_num(arg_str, apos) catch { Error { .. } => break }
+            nums.push(v)
+            apos = next_p
+        }
+        if name == "matrix" && nums.len() >= 6 {
+            xf = xf.mul(Transform2D { a: nums[0], b: nums[1], c: nums[2], d: nums[3], tx: nums[4], ty: nums[5] })
+        } else if name == "translate" && nums.len() >= 1 {
+            let ty = if nums.len() >= 2 { nums[1] } else { 0.0 }
+            xf = xf.mul(Transform2D.translate(nums[0], ty))
+        } else if name == "scale" && nums.len() >= 1 {
+            let sy = if nums.len() >= 2 { nums[1] } else { nums[0] }
+            xf = xf.mul(Transform2D.scale(nums[0], sy))
+        } else if name == "rotate" && nums.len() >= 1 {
+            let rad = nums[0] * (std.f32.PI / 180.0)
+            xf = xf.mul(Transform2D.rotate(rad))
+        }
+    }
+    xf
+}
+
+priv fn parse_svg_paint(val: str, defs_map: Map<str, Paint>, opacity_mult: f32) -> Option<Paint> {
+    let t = val.trim()
+    if t == "" || t == "none" {
+        return .None
+    }
+    if t.starts_with("url(#") && t.ends_with(")") && t.len() > 6 {
+        let key = t[5..(t.len() - 1)]
+        match defs_map.lookup(key) {
+            .Some(p) => return .Some(clone_paint(p)),
+            .None => return .None,
+        }
+    }
+    let col = Color.from_hex(t) catch { Error { .. } => {
+        if t == "black" {
+            Color.rgb(0.0, 0.0, 0.0)
+        } else if t == "white" {
+            Color.rgb(1.0, 1.0, 1.0)
+        } else if t == "red" {
+            Color.rgb(1.0, 0.0, 0.0)
+        } else if t == "green" {
+            Color.rgb(0.0, 0.5, 0.0)
+        } else if t == "blue" {
+            Color.rgb(0.0, 0.0, 1.0)
+        } else {
+            return .None
+        }
+    } }
+    .Some(.Solid(Color { r: col.r, g: col.g, b: col.b, a: col.a * opacity_mult }))
+}
+
+priv fn parse_xml_tag(s: str, start_lt: u64) -> (bool, bool, str, Vec<XmlAttr>, u64) fails { Error } {
+    // Returns (is_closing, is_self_closing, tag_name, attrs, next_pos_after_gt)
+    let n = s.len()
+    let pos = start_lt + 1
+    if pos >= n {
+        fail make_error(.InvalidSvg, "unclosed XML tag")
+    }
+    let is_closing = false
+    if s.byte(pos) == 47 {
+        is_closing = true
+        pos += 1
+    }
+    while pos < n && is_xml_ws(s.byte(pos)) {
+        pos += 1
+    }
+    let name_start = pos
+    while pos < n && !is_xml_ws(s.byte(pos)) && s.byte(pos) != 62 && s.byte(pos) != 47 {
+        pos += 1
+    }
+    if pos == name_start {
+        fail make_error(.InvalidSvg, "empty XML tag name")
+    }
+    let tag_name = s[name_start..pos].clone()
+    let attrs: Vec<XmlAttr> = []
+    let self_close = false
+    while pos < n {
+        while pos < n && is_xml_ws(s.byte(pos)) {
+            pos += 1
+        }
+        if pos >= n {
+            fail make_error(.InvalidSvg, "unterminated XML tag")
+        }
+        let ch = s.byte(pos)
+        if ch == 62 {
+            return (is_closing, self_close, tag_name, attrs, pos + 1)
+        }
+        if ch == 47 {
+            pos += 1
+            if pos < n && s.byte(pos) == 62 {
+                return (is_closing, true, tag_name, attrs, pos + 1)
+            }
+            fail make_error(.InvalidSvg, "expected '>' after '/' in XML tag")
+        }
+        let a_start = pos
+        while pos < n && s.byte(pos) != 61 && !is_xml_ws(s.byte(pos)) && s.byte(pos) != 62 {
+            pos += 1
+        }
+        let a_name = s[a_start..pos].clone()
+        while pos < n && is_xml_ws(s.byte(pos)) {
+            pos += 1
+        }
+        if pos >= n || s.byte(pos) != 61 {
+            fail make_error(.InvalidSvg, "expected '=' in XML attribute")
+        }
+        pos += 1
+        while pos < n && is_xml_ws(s.byte(pos)) {
+            pos += 1
+        }
+        if pos >= n {
+            fail make_error(.InvalidSvg, "missing XML attribute value")
+        }
+        let quote = s.byte(pos)
+        if quote != 34 && quote != 39 {
+            fail make_error(.InvalidSvg, "XML attribute value must be quoted")
+        }
+        pos += 1
+        let v_start = pos
+        while pos < n && s.byte(pos) != quote {
+            pos += 1
+        }
+        if pos >= n {
+            fail make_error(.InvalidSvg, "unterminated XML attribute value")
+        }
+        let v_str = unescape_xml(s[v_start..pos].clone())
+        pos += 1
+        attrs.push(XmlAttr { name: a_name, value: v_str })
+    }
+    fail make_error(.InvalidSvg, "unterminated XML tag")
+}
+
+/// Import a static SVG subset into a `Canvas2D` scene graph.
+pub fn import_svg(svg_text: str) -> Canvas2D fails { Error } {
+    let n = svg_text.len()
+    let pos: u64 = 0
+    let seen_svg = false
+    let width: u32 = 100
+    let height: u32 = 100
+    let canvas = Canvas2D.new(100, 100, Color.transparent())?
+
+    let defs_map: Map<str, Paint> = Map.new()
+    let active_grad_id = ""
+    let active_grad_is_radial = false
+    let active_gx0: f32 = 0.0
+    let active_gy0: f32 = 0.0
+    let active_gx1: f32 = 1.0
+    let active_gy1: f32 = 0.0
+    let active_gr: f32 = 1.0
+    let active_stops: Vec<(f32, Color)> = []
+    let in_defs = false
+    let group_stack: Vec<u32> = []
+    let open_tags: Vec<str> = []
+
+    while pos < n {
+        if svg_text.byte(pos) != 60 {
+            pos += 1
+            continue
+        }
+        // Skip XML declaration <?...?> and comments <!--...-->
+        if pos + 1 < n && svg_text.byte(pos + 1) == 63 {
+            let end_q = svg_text.find_from("?>", pos + 2) catch { NotFound { .. } => fail make_error(.InvalidSvg, "unclosed XML declaration") }
+            pos = end_q + 2
+            continue
+        }
+        if pos + 3 < n && svg_text.byte(pos + 1) == 33 && svg_text.byte(pos + 2) == 45 && svg_text.byte(pos + 3) == 45 {
+            let end_c = svg_text.find_from("-->", pos + 4) catch { NotFound { .. } => fail make_error(.InvalidSvg, "unclosed XML comment") }
+            pos = end_c + 3
+            continue
+        }
+
+        let (is_closing, self_close, tag, attrs, next_pos) = parse_xml_tag(svg_text, pos)?
+        pos = next_pos
+
+        if is_closing {
+            if open_tags.len() == 0 {
+                fail make_error(.InvalidSvg, "unexpected closing tag")
+            }
+            let popped = open_tags.pop() catch { NotFound { .. } => fail make_error(.InvalidSvg, "tag stack underflow") }
+            if popped != tag {
+                fail make_error(.InvalidSvg, "mismatched XML closing tag")
+            }
+            if tag == "defs" {
+                in_defs = false
+            } else if tag == "linearGradient" || tag == "radialGradient" {
+                if active_grad_id.len() > 0 {
+                    let p: Paint = if active_grad_is_radial {
+                        .RadialGradient { cx: active_gx0, cy: active_gy0, r: active_gr, stops: clone_stops(active_stops) }
+                    } else {
+                        .LinearGradient { x0: active_gx0, y0: active_gy0, x1: active_gx1, y1: active_gy1, stops: clone_stops(active_stops) }
+                    }
+                    defs_map.insert(active_grad_id.clone(), p)
+                }
+                active_grad_id = ""
+                active_stops = []
+            } else if tag == "g" && group_stack.len() > 0 {
+                let _g = group_stack.pop() catch { NotFound { .. } => fail make_error(.InvalidSvg, "group stack underflow") }
+            }
+            continue
+        }
+
+        if !self_close {
+            open_tags.push(tag.clone())
+        }
+
+        if tag == "svg" {
+            seen_svg = true
+            let w_val = match find_attr(attrs, "width") {
+                .Some(ws) => parse_svg_f32(ws, 100.0),
+                .None => 100.0,
+            }
+            let h_val = match find_attr(attrs, "height") {
+                .Some(hs) => parse_svg_f32(hs, 100.0),
+                .None => 100.0,
+            }
+            width = max_f32(1.0, std.f32.round(w_val)).to_u32_sat()
+            height = max_f32(1.0, std.f32.round(h_val)).to_u32_sat()
+            canvas = Canvas2D.new(width, height, Color.transparent())?
+        } else if tag == "defs" {
+            if !self_close {
+                in_defs = true
+            }
+        } else if tag == "linearGradient" {
+            active_grad_id = find_attr(attrs, "id") ?? ""
+            active_grad_is_radial = false
+            active_gx0 = match find_attr(attrs, "x1") { .Some(v) => parse_svg_f32(v, 0.0), .None => 0.0 }
+            active_gy0 = match find_attr(attrs, "y1") { .Some(v) => parse_svg_f32(v, 0.0), .None => 0.0 }
+            active_gx1 = match find_attr(attrs, "x2") { .Some(v) => parse_svg_f32(v, 1.0), .None => 1.0 }
+            active_gy1 = match find_attr(attrs, "y2") { .Some(v) => parse_svg_f32(v, 0.0), .None => 0.0 }
+            active_stops = []
+        } else if tag == "radialGradient" {
+            active_grad_id = find_attr(attrs, "id") ?? ""
+            active_grad_is_radial = true
+            active_gx0 = match find_attr(attrs, "cx") { .Some(v) => parse_svg_f32(v, 0.0), .None => 0.0 }
+            active_gy0 = match find_attr(attrs, "cy") { .Some(v) => parse_svg_f32(v, 0.0), .None => 0.0 }
+            active_gr = match find_attr(attrs, "r") { .Some(v) => parse_svg_f32(v, 1.0), .None => 1.0 }
+            active_stops = []
+        } else if tag == "stop" {
+            let off = match find_attr(attrs, "offset") { .Some(v) => parse_svg_f32(v, 0.0), .None => 0.0 }
+            let sc_str = find_attr(attrs, "stop-color") ?? "#000000"
+            let so = match find_attr(attrs, "stop-opacity") { .Some(v) => parse_svg_f32(v, 1.0), .None => 1.0 }
+            let col = Color.from_hex(sc_str) catch { Error { .. } => Color.rgb(0.0, 0.0, 0.0) }
+            active_stops.push((off, Color { r: col.r, g: col.g, b: col.b, a: col.a * so }))
+        } else if tag == "g" && !in_defs {
+            let op = match find_attr(attrs, "opacity") { .Some(v) => parse_svg_f32(v, 1.0), .None => 1.0 }
+            let xf = match find_attr(attrs, "transform") { .Some(v) => parse_svg_transform(v), .None => Transform2D.identity() }
+            let gid = canvas.add_group("", xf, op, .Normal)
+            if group_stack.len() > 0 {
+                canvas.append_child(group_stack[group_stack.len() - 1], gid)?
+            }
+            if !self_close {
+                group_stack.push(gid)
+            }
+        } else if !in_defs && (tag == "path" || tag == "rect" || tag == "circle" || tag == "ellipse") {
+            let p_res = if tag == "path" {
+                let d = find_attr(attrs, "d") ?? ""
+                VectorPath.from_svg_d(d)?
+            } else if tag == "rect" {
+                let x = match find_attr(attrs, "x") { .Some(v) => parse_svg_f32(v, 0.0), .None => 0.0 }
+                let y = match find_attr(attrs, "y") { .Some(v) => parse_svg_f32(v, 0.0), .None => 0.0 }
+                let w = match find_attr(attrs, "width") { .Some(v) => parse_svg_f32(v, 0.0), .None => 0.0 }
+                let h = match find_attr(attrs, "height") { .Some(v) => parse_svg_f32(v, 0.0), .None => 0.0 }
+                let rx = match find_attr(attrs, "rx") { .Some(v) => parse_svg_f32(v, 0.0), .None => 0.0 }
+                let ry = match find_attr(attrs, "ry") { .Some(v) => parse_svg_f32(v, rx), .None => rx }
+                if rx > 0.0 || ry > 0.0 { VectorPath.rounded_rect(x, y, w, h, rx, ry) } else { VectorPath.rect(x, y, w, h) }
+            } else if tag == "circle" {
+                let cx = match find_attr(attrs, "cx") { .Some(v) => parse_svg_f32(v, 0.0), .None => 0.0 }
+                let cy = match find_attr(attrs, "cy") { .Some(v) => parse_svg_f32(v, 0.0), .None => 0.0 }
+                let r = match find_attr(attrs, "r") { .Some(v) => parse_svg_f32(v, 0.0), .None => 0.0 }
+                VectorPath.circle(cx, cy, r)
+            } else {
+                let cx = match find_attr(attrs, "cx") { .Some(v) => parse_svg_f32(v, 0.0), .None => 0.0 }
+                let cy = match find_attr(attrs, "cy") { .Some(v) => parse_svg_f32(v, 0.0), .None => 0.0 }
+                let rx = match find_attr(attrs, "rx") { .Some(v) => parse_svg_f32(v, 0.0), .None => 0.0 }
+                let ry = match find_attr(attrs, "ry") { .Some(v) => parse_svg_f32(v, 0.0), .None => 0.0 }
+                VectorPath.ellipse(cx, cy, rx, ry)
+            }
+            let fop = match find_attr(attrs, "fill-opacity") { .Some(v) => parse_svg_f32(v, 1.0), .None => 1.0 }
+            let fill: Option<Paint> = match find_attr(attrs, "fill") {
+                .Some(fv) => parse_svg_paint(fv, defs_map, fop),
+                .None => .Some(.Solid(Color.rgb(0.0, 0.0, 0.0))),
+            }
+            let stroke: Option<StrokeStyle> = match find_attr(attrs, "stroke") {
+                .Some(sv) => {
+                    let sw = match find_attr(attrs, "stroke-width") { .Some(v) => parse_svg_f32(v, 1.0), .None => 1.0 }
+                    match parse_svg_paint(sv, defs_map, 1.0) {
+                        .Some(sp) => .Some(StrokeStyle { paint: sp, width: sw }),
+                        .None => .None,
+                    }
+                }
+                .None => .None,
+            }
+            let rule: FillRule = match find_attr(attrs, "fill-rule") {
+                .Some(rv) => if rv == "evenodd" { .EvenOdd } else { .NonZero },
+                .None => .NonZero,
+            }
+            let op = match find_attr(attrs, "opacity") { .Some(v) => parse_svg_f32(v, 1.0), .None => 1.0 }
+            let xf = match find_attr(attrs, "transform") { .Some(v) => parse_svg_transform(v), .None => Transform2D.identity() }
+            let sid = canvas.add_shape_styled("", p_res, fill, rule, stroke, xf, op, .Normal)
+            if group_stack.len() > 0 {
+                canvas.append_child(group_stack[group_stack.len() - 1], sid)?
+            }
+        } else if !in_defs && tag == "text" && !self_close {
+            let x = match find_attr(attrs, "x") { .Some(v) => parse_svg_f32(v, 0.0), .None => 0.0 }
+            let y = match find_attr(attrs, "y") { .Some(v) => parse_svg_f32(v, 0.0), .None => 0.0 }
+            let fs = match find_attr(attrs, "font-size") { .Some(v) => parse_svg_f32(v, 16.0), .None => 16.0 }
+            let fill_str = find_attr(attrs, "fill") ?? "#000000"
+            let col = Color.from_hex(fill_str) catch { Error { .. } => Color.rgb(0.0, 0.0, 0.0) }
+            let align: zfont.TextAlign = match find_attr(attrs, "text-anchor") {
+                .Some(a) => if a == "middle" { .Center } else if a == "end" { .Right } else { .Left },
+                .None => .Left,
+            }
+            let close_idx = svg_text.find_from("</text>", pos) catch { NotFound { .. } => fail make_error(.InvalidSvg, "unclosed <text> tag") }
+            let txt = unescape_xml(svg_text[pos..close_idx].clone())
+            pos = close_idx + 7
+            let _pop = open_tags.pop() catch { NotFound { .. } => fail make_error(.InvalidSvg, "tag stack underflow") }
+            let tid = canvas.add_text(txt, x, y, fs, col, align)
+            if group_stack.len() > 0 {
+                canvas.append_child(group_stack[group_stack.len() - 1], tid)?
+            }
+        }
+    }
+
+    if !seen_svg || open_tags.len() != 0 {
+        fail make_error(.InvalidSvg, "missing <svg> root or unclosed tags")
+    }
+    canvas
+}

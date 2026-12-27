@@ -1,0 +1,515 @@
+namespace zvector
+
+/// Non-fatal diagnostic emitted when importing unsupported Lottie features.
+pub struct LottieWarning {
+    pub path: str,
+    pub reason: str,
+}
+
+/// Result of importing a Lottie JSON document.
+pub struct LottieImport {
+    pub canvas: Canvas2D,
+    pub fps: f64,
+    pub duration_frames: f64,
+    pub warnings: Vec<LottieWarning>,
+}
+
+priv fn push_json_str(mut b: std.text.Builder, s: str) {
+    let bytes = std.bytes.Bytes.new()
+    std.json.push_str_with(mut bytes, s, std.json.PutStrOptions {})
+    let enc = bytes.to_str() catch { std.Malformed { .. } => "\"\"" }
+    b.push_str(enc)
+}
+
+priv fn paint_solid_color(p: Paint) -> Color {
+    match p {
+        .Solid(c) => c,
+        .LinearGradient { stops, .. } => if stops.len() > 0 { stops[0].1 } else { Color.rgb(0.0, 0.0, 0.0) },
+        .RadialGradient { stops, .. } => if stops.len() > 0 { stops[0].1 } else { Color.rgb(0.0, 0.0, 0.0) },
+        .ConicGradient { stops, .. } => if stops.len() > 0 { stops[0].1 } else { Color.rgb(0.0, 0.0, 0.0) },
+    }
+}
+
+// Convert VectorPath into Lottie shape vertices (v), in-tangents (i), out-tangents (o), closed (c).
+priv fn push_lottie_shape_ks(mut b: std.text.Builder, path: VectorPath) {
+    let vx: Vec<f32> = []
+    let vy: Vec<f32> = []
+    let ix: Vec<f32> = []
+    let iy: Vec<f32> = []
+    let ox: Vec<f32> = []
+    let oy: Vec<f32> = []
+    let closed = false
+
+    let cx: f32 = 0.0
+    let cy: f32 = 0.0
+    for cmd in path.commands {
+        match cmd {
+            .MoveTo(x, y) => {
+                vx.push(x)
+                vy.push(y)
+                ix.push(0.0)
+                iy.push(0.0)
+                ox.push(0.0)
+                oy.push(0.0)
+                cx = x
+                cy = y
+            }
+            .LineTo(x, y) => {
+                vx.push(x)
+                vy.push(y)
+                ix.push(0.0)
+                iy.push(0.0)
+                ox.push(0.0)
+                oy.push(0.0)
+                cx = x
+                cy = y
+            }
+            .QuadTo(qx, qy, x, y) => {
+                let c = flatten_quad_to_cubic(cx, cy, qx, qy, x, y)
+                if ox.len() > 0 {
+                    let last = ox.len() - 1
+                    ox[last] = c.p1x - vx[last]
+                    oy[last] = c.p1y - vy[last]
+                }
+                vx.push(x)
+                vy.push(y)
+                ix.push(c.p2x - x)
+                iy.push(c.p2y - y)
+                ox.push(0.0)
+                oy.push(0.0)
+                cx = x
+                cy = y
+            }
+            .CubicTo(x1, y1, x2, y2, x, y) => {
+                if ox.len() > 0 {
+                    let last = ox.len() - 1
+                    ox[last] = x1 - vx[last]
+                    oy[last] = y1 - vy[last]
+                }
+                vx.push(x)
+                vy.push(y)
+                ix.push(x2 - x)
+                iy.push(y2 - y)
+                ox.push(0.0)
+                oy.push(0.0)
+                cx = x
+                cy = y
+            }
+            .Close => closed = true,
+        }
+    }
+
+    b.push_str("{\"c\":")
+    b.push_str(if closed { "true" } else { "false" })
+    b.push_str(",\"v\":[")
+    for k in 0..vx.len() {
+        if k > 0 { b.push_byte(44) }
+        b.push_byte(91)
+        push_f32_fmt(mut b, vx[k])
+        b.push_byte(44)
+        push_f32_fmt(mut b, vy[k])
+        b.push_byte(93)
+    }
+    b.push_str("],\"i\":[")
+    for k in 0..ix.len() {
+        if k > 0 { b.push_byte(44) }
+        b.push_byte(91)
+        push_f32_fmt(mut b, ix[k])
+        b.push_byte(44)
+        push_f32_fmt(mut b, iy[k])
+        b.push_byte(93)
+    }
+    b.push_str("],\"o\":[")
+    for k in 0..ox.len() {
+        if k > 0 { b.push_byte(44) }
+        b.push_byte(91)
+        push_f32_fmt(mut b, ox[k])
+        b.push_byte(44)
+        push_f32_fmt(mut b, oy[k])
+        b.push_byte(93)
+    }
+    b.push_str("]}")
+}
+
+priv fn push_lottie_transform(mut b: std.text.Builder, xf: Transform2D, opacity: f32) {
+    let sx = std.f32.sqrt(xf.a * xf.a + xf.b * xf.b) * 100.0
+    let sy = std.f32.sqrt(xf.c * xf.c + xf.d * xf.d) * 100.0
+    let rot_deg = std.f32.atan2(xf.b, xf.a) * (180.0 / std.f32.PI)
+    b.push_str("{\"o\":{\"a\":0,\"k\":")
+    push_f32_fmt(mut b, opacity * 100.0)
+    b.push_str("},\"r\":{\"a\":0,\"k\":")
+    push_f32_fmt(mut b, rot_deg)
+    b.push_str("},\"p\":{\"a\":0,\"k\":[")
+    push_f32_fmt(mut b, xf.tx)
+    b.push_byte(44)
+    push_f32_fmt(mut b, xf.ty)
+    b.push_str(",0]},\"a\":{\"a\":0,\"k\":[0,0,0]},\"s\":{\"a\":0,\"k\":[")
+    push_f32_fmt(mut b, sx)
+    b.push_byte(44)
+    push_f32_fmt(mut b, sy)
+    b.push_str(",100]}}")
+}
+
+/// Export a `Canvas2D` scene as a Lottie 5.7 JSON subset document.
+pub fn export_lottie(canvas: Canvas2D, fps: f64, duration_frames: f64) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("{\"v\":\"5.7.4\",\"fr\":")
+    push_f64_fmt(mut b, fps, 3)
+    b.push_str(",\"ip\":0,\"op\":")
+    push_f64_fmt(mut b, duration_frames, 3)
+    b.push_str(",\"w\":")
+    b.push_u64(canvas.width.to_u64())
+    b.push_str(",\"h\":")
+    b.push_u64(canvas.height.to_u64())
+    b.push_str(",\"layers\":[")
+
+    let emitted: u32 = 0
+    for rid in canvas.roots {
+        let node = canvas.nodes[rid.to_u64()]
+        match node.kind {
+            .Shape { path, fill, stroke, .. } => {
+                if emitted > 0 { b.push_byte(44) }
+                emitted += 1
+                b.push_str("{\"ddd\":0,\"ind\":")
+                b.push_u64(emitted.to_u64())
+                b.push_str(",\"ty\":4,\"nm\":")
+                push_json_str(mut b, node.name)
+                b.push_str(",\"ks\":")
+                push_lottie_transform(mut b, node.transform, node.opacity)
+                b.push_str(",\"shapes\":[{\"ty\":\"sh\",\"ks\":{\"a\":0,\"k\":")
+                push_lottie_shape_ks(mut b, path)
+                b.push_str("}}")
+                match fill {
+                    .Some(p) => {
+                        let c = paint_solid_color(p)
+                        b.push_str(",{\"ty\":\"fl\",\"c\":{\"a\":0,\"k\":[")
+                        push_f32_fmt(mut b, c.r)
+                        b.push_byte(44)
+                        push_f32_fmt(mut b, c.g)
+                        b.push_byte(44)
+                        push_f32_fmt(mut b, c.b)
+                        b.push_byte(44)
+                        push_f32_fmt(mut b, c.a)
+                        b.push_str("]},\"o\":{\"a\":0,\"k\":")
+                        push_f32_fmt(mut b, c.a * 100.0)
+                        b.push_str("}}")
+                    }
+                    .None => (),
+                }
+                match stroke {
+                    .Some(st) => {
+                        let c = paint_solid_color(st.paint)
+                        b.push_str(",{\"ty\":\"st\",\"c\":{\"a\":0,\"k\":[")
+                        push_f32_fmt(mut b, c.r)
+                        b.push_byte(44)
+                        push_f32_fmt(mut b, c.g)
+                        b.push_byte(44)
+                        push_f32_fmt(mut b, c.b)
+                        b.push_byte(44)
+                        push_f32_fmt(mut b, c.a)
+                        b.push_str("]},\"o\":{\"a\":0,\"k\":")
+                        push_f32_fmt(mut b, c.a * 100.0)
+                        b.push_str("},\"w\":{\"a\":0,\"k\":")
+                        push_f32_fmt(mut b, st.width)
+                        b.push_str("}}")
+                    }
+                    .None => (),
+                }
+                b.push_str("]}")
+            }
+            _ => (),
+        }
+    }
+    b.push_str("]}")
+    b.finish()
+}
+
+// --- Lottie JSON importer with warn-and-skip ---
+
+priv fn lottie_err(msg: str) -> Error {
+    make_error(.InvalidLottie, msg)
+}
+
+priv fn warn_expr_if_present(c: std.json.Cursor, path: str, mut warnings: Vec<LottieWarning>) {
+    let x_opt = c.opt_field("x") catch { std.json.Bad { .. } => return }
+    if x_opt.is_some() {
+        warnings.push(LottieWarning {
+            path: path.clone(),
+            reason: "unsupported JS expression ('x') skipped",
+        })
+    }
+}
+
+priv fn read_f32_array(c: std.json.Cursor) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let cur = c
+    while true {
+        let elem = cur.next_elem() catch { std.json.Bad { .. } => break }
+        match elem {
+            .Some(ec) => {
+                let v = ec.as_f64() catch { std.json.Bad { .. } => 0.0 }
+                out.push(v.to_f32())
+            }
+            .None => break,
+        }
+    }
+    out
+}
+
+priv fn read_pt_array(c: std.json.Cursor) -> Vec<(f32, f32)> {
+    let out: Vec<(f32, f32)> = []
+    let cur = c
+    while true {
+        let elem = cur.next_elem() catch { std.json.Bad { .. } => break }
+        match elem {
+            .Some(ec) => {
+                let coords = read_f32_array(ec)
+                if coords.len() >= 2 {
+                    out.push((coords[0], coords[1]))
+                } else {
+                    out.push((0.0, 0.0))
+                }
+            }
+            .None => break,
+        }
+    }
+    out
+}
+
+priv fn parse_lottie_shape_path(ks_obj: std.json.Cursor, path_label: str, mut warnings: Vec<LottieWarning>) -> VectorPath {
+    warn_expr_if_present(ks_obj, "$path_label.ks", mut warnings)
+    let k_opt = ks_obj.opt_field("k") catch { std.json.Bad { .. } => return VectorPath.new() }
+    let .Some(k) = k_opt else { return VectorPath.new() }
+    let closed = k.bool_or("c", false) catch { std.json.Bad { .. } => false }
+    let v_pts = match k.opt_field("v") catch { std.json.Bad { .. } => .None } {
+        .Some(vc) => read_pt_array(vc),
+        .None => [],
+    }
+    let i_pts = match k.opt_field("i") catch { std.json.Bad { .. } => .None } {
+        .Some(ic) => read_pt_array(ic),
+        .None => [],
+    }
+    let o_pts = match k.opt_field("o") catch { std.json.Bad { .. } => .None } {
+        .Some(oc) => read_pt_array(oc),
+        .None => [],
+    }
+    let n = v_pts.len()
+    if n == 0 {
+        return VectorPath.new()
+    }
+    let cmds: Vec<zfont.PathCommand> = [.MoveTo(v_pts[0].0, v_pts[0].1)]
+    for idx in 1..n {
+        let prev = v_pts[idx - 1]
+        let curr = v_pts[idx]
+        let po: (f32, f32) = if idx - 1 < o_pts.len() { o_pts[idx - 1] } else { (0.0, 0.0) }
+        let ci: (f32, f32) = if idx < i_pts.len() { i_pts[idx] } else { (0.0, 0.0) }
+        if abs_f32(po.0) < 1e-5 && abs_f32(po.1) < 1e-5 && abs_f32(ci.0) < 1e-5 && abs_f32(ci.1) < 1e-5 {
+            cmds.push(.LineTo(curr.0, curr.1))
+        } else {
+            cmds.push(.CubicTo(prev.0 + po.0, prev.1 + po.1, curr.0 + ci.0, curr.1 + ci.1, curr.0, curr.1))
+        }
+    }
+    if closed {
+        cmds.push(.Close)
+    }
+    VectorPath { commands: cmds }
+}
+
+priv fn parse_lottie_color(c_obj: std.json.Cursor, path_label: str, mut warnings: Vec<LottieWarning>) -> Color {
+    warn_expr_if_present(c_obj, path_label, mut warnings)
+    let k_opt = c_obj.opt_field("k") catch { std.json.Bad { .. } => return Color.rgb(0.0, 0.0, 0.0) }
+    let .Some(k) = k_opt else { return Color.rgb(0.0, 0.0, 0.0) }
+    let arr = read_f32_array(k)
+    if arr.len() >= 4 {
+        Color.rgba(arr[0], arr[1], arr[2], arr[3])
+    } else if arr.len() >= 3 {
+        Color.rgb(arr[0], arr[1], arr[2])
+    } else {
+        Color.rgb(0.0, 0.0, 0.0)
+    }
+}
+
+priv fn parse_lottie_transform(ks: std.json.Cursor, prefix: str, mut warnings: Vec<LottieWarning>) -> (Transform2D, f32) {
+    let tx: f32 = 0.0
+    let ty: f32 = 0.0
+    let sx: f32 = 1.0
+    let sy: f32 = 1.0
+    let rot_deg: f32 = 0.0
+    let opacity: f32 = 1.0
+
+    match ks.opt_field("o") catch { std.json.Bad { .. } => .None } {
+        .Some(o) => {
+            warn_expr_if_present(o, "$prefix.o", mut warnings)
+            let ok = o.f64_or("k", 100.0) catch { std.json.Bad { .. } => 100.0 }
+            opacity = clamp_f32((ok / 100.0).to_f32(), 0.0, 1.0)
+        }
+        .None => (),
+    }
+    match ks.opt_field("r") catch { std.json.Bad { .. } => .None } {
+        .Some(r) => {
+            warn_expr_if_present(r, "$prefix.r", mut warnings)
+            let rk = r.f64_or("k", 0.0) catch { std.json.Bad { .. } => 0.0 }
+            rot_deg = rk.to_f32()
+        }
+        .None => (),
+    }
+    match ks.opt_field("p") catch { std.json.Bad { .. } => .None } {
+        .Some(p) => {
+            warn_expr_if_present(p, "$prefix.p", mut warnings)
+            match p.opt_field("k") catch { std.json.Bad { .. } => .None } {
+                .Some(pk) => {
+                    let arr = read_f32_array(pk)
+                    if arr.len() >= 2 {
+                        tx = arr[0]
+                        ty = arr[1]
+                    }
+                }
+                .None => (),
+            }
+        }
+        .None => (),
+    }
+    match ks.opt_field("s") catch { std.json.Bad { .. } => .None } {
+        .Some(s) => {
+            warn_expr_if_present(s, "$prefix.s", mut warnings)
+            match s.opt_field("k") catch { std.json.Bad { .. } => .None } {
+                .Some(sk) => {
+                    let arr = read_f32_array(sk)
+                    if arr.len() >= 2 {
+                        sx = arr[0] / 100.0
+                        sy = arr[1] / 100.0
+                    }
+                }
+                .None => (),
+            }
+        }
+        .None => (),
+    }
+    match ks.opt_field("a") catch { std.json.Bad { .. } => .None } {
+        .Some(a) => warn_expr_if_present(a, "$prefix.a", mut warnings),
+        .None => (),
+    }
+
+    let rad = rot_deg * (std.f32.PI / 180.0)
+    let xf = Transform2D.translate(tx, ty)
+        .mul(Transform2D.rotate(rad))
+        .mul(Transform2D.scale(sx, sy))
+    (xf, opacity)
+}
+
+/// Import a Lottie JSON subset document, warning-and-skipping unsupported expressions and 3D layers.
+pub fn import_lottie(json_text: str) -> LottieImport fails { Error } {
+    let bytes = std.bytes.of_str(json_text)
+    let root = std.json.Cursor.new(bytes)
+    let root_kind = root.kind() catch { e => fail lottie_err(e.format()) }
+    if !(root_kind is .Object) {
+        fail lottie_err("Lottie root must be a JSON object")
+    }
+    let w_f = root.f64_or("w", 100.0) catch { e => fail lottie_err(e.format()) }
+    let h_f = root.f64_or("h", 100.0) catch { e => fail lottie_err(e.format()) }
+    let fr = root.f64_or("fr", 30.0) catch { e => fail lottie_err(e.format()) }
+    let ip = root.f64_or("ip", 0.0) catch { e => fail lottie_err(e.format()) }
+    let op = root.f64_or("op", 60.0) catch { e => fail lottie_err(e.format()) }
+    if !std.f64.is_finite(w_f) || !std.f64.is_finite(h_f) || w_f <= 0.0 || h_f <= 0.0 {
+        fail lottie_err("Lottie width and height must be finite and > 0")
+    }
+    let w = max_f64(1.0, w_f).to_u32_sat()
+    let h = max_f64(1.0, h_f).to_u32_sat()
+    let canvas = Canvas2D.new(w, h, Color.transparent())?
+    let warnings: Vec<LottieWarning> = []
+
+    match root.opt_field("layers") catch { e => fail lottie_err(e.format()) } {
+        .Some(layers_cur) => {
+            let l_cur = layers_cur
+            let li: u64 = 0
+            while true {
+                let next_l = l_cur.next_elem() catch { e => fail lottie_err(e.format()) }
+                let .Some(layer) = next_l else { break }
+                let lpath = "layers[$li]"
+                li += 1
+
+                let ddd = layer.i64_or("ddd", 0) catch { e => fail lottie_err(e.format()) }
+                if ddd != 0 {
+                    warnings.push(LottieWarning {
+                        path: "$lpath.ddd",
+                        reason: "3D layer (ddd=1) unsupported; flattened/skipped",
+                    })
+                }
+                let ty = layer.i64_or("ty", -1) catch { e => fail lottie_err(e.format()) }
+                let nm = layer.str_or("nm", "") catch { e => fail lottie_err(e.format()) }
+
+                let (xf, opacity): (Transform2D, f32) = match layer.opt_field("ks") catch { e => fail lottie_err(e.format()) } {
+                    .Some(ks) => parse_lottie_transform(ks, "$lpath.ks", mut warnings),
+                    .None => (Transform2D.identity(), 1.0),
+                }
+
+                if ty == 4 {
+                    // Shape layer.
+                    let shape_path = VectorPath.new()
+                    let fill: Option<Paint> = .None
+                    let stroke: Option<StrokeStyle> = .None
+                    match layer.opt_field("shapes") catch { e => fail lottie_err(e.format()) } {
+                        .Some(shapes_cur) => {
+                            let s_cur = shapes_cur
+                            let si: u64 = 0
+                            while true {
+                                let next_s = s_cur.next_elem() catch { e => fail lottie_err(e.format()) }
+                                let .Some(sh) = next_s else { break }
+                                let spath = "$lpath.shapes[$si]"
+                                si += 1
+                                let sty = sh.str_or("ty", "") catch { e => fail lottie_err(e.format()) }
+                                if sty == "sh" {
+                                    match sh.opt_field("ks") catch { e => fail lottie_err(e.format()) } {
+                                        .Some(ks_obj) => shape_path = parse_lottie_shape_path(ks_obj, spath, mut warnings),
+                                        .None => (),
+                                    }
+                                } else if sty == "fl" {
+                                    let col = match sh.opt_field("c") catch { e => fail lottie_err(e.format()) } {
+                                        .Some(c_obj) => parse_lottie_color(c_obj, "$spath.c", mut warnings),
+                                        .None => Color.rgb(0.0, 0.0, 0.0),
+                                    }
+                                    fill = .Some(.Solid(col))
+                                } else if sty == "st" {
+                                    let col = match sh.opt_field("c") catch { e => fail lottie_err(e.format()) } {
+                                        .Some(c_obj) => parse_lottie_color(c_obj, "$spath.c", mut warnings),
+                                        .None => Color.rgb(0.0, 0.0, 0.0),
+                                    }
+                                    let sw = match sh.opt_field("w") catch { e => fail lottie_err(e.format()) } {
+                                        .Some(w_obj) => {
+                                            warn_expr_if_present(w_obj, "$spath.w", mut warnings)
+                                            (w_obj.f64_or("k", 1.0) catch { e => fail lottie_err(e.format()) }).to_f32()
+                                        }
+                                        .None => 1.0,
+                                    }
+                                    stroke = .Some(StrokeStyle { paint: .Solid(col), width: sw })
+                                } else {
+                                    warnings.push(LottieWarning {
+                                        path: spath,
+                                        reason: "unsupported shape item type '$sty' skipped",
+                                    })
+                                }
+                            }
+                        }
+                        .None => (),
+                    }
+                    if shape_path.commands.len() > 0 {
+                        let _id = canvas.add_shape_styled(nm, shape_path, fill, .NonZero, stroke, xf, opacity, .Normal)
+                    }
+                } else {
+                    warnings.push(LottieWarning {
+                        path: lpath,
+                        reason: "unsupported layer type $ty skipped",
+                    })
+                }
+            }
+        }
+        .None => (),
+    }
+
+    LottieImport {
+        canvas,
+        fps: fr,
+        duration_frames: max_f64(0.0, op - ip),
+        warnings,
+    }
+}
