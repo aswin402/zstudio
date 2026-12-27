@@ -1,0 +1,405 @@
+namespace zmedia
+
+// CRC-8 with polynomial 0x07 (x^8 + x^2 + x + 1) used in FLAC frame headers
+@overflow(wrap)
+priv fn flac_crc8(data: [u8]) -> u8 {
+    let crc: u8 = 0
+    for b in data {
+        crc = crc ^ b
+        for _ in 0..8 {
+            if (crc & 0x80) != 0 {
+                crc = (crc << 1) ^ 0x07
+            } else {
+                crc = crc << 1
+            }
+        }
+    }
+    crc
+}
+
+// CRC-16 with polynomial 0x8005 (x^16 + x^15 + x^2 + 1) used in FLAC frame footers
+@overflow(wrap)
+priv fn flac_crc16(data: [u8]) -> u16 {
+    let crc: u16 = 0
+    for b in data {
+        crc = crc ^ (b.to_u16() << 8)
+        for _ in 0..8 {
+            if (crc & 0x8000) != 0 {
+                crc = (crc << 1) ^ 0x8005
+            } else {
+                crc = crc << 1
+            }
+        }
+    }
+    crc
+}
+
+// UTF-8 coded frame number per RFC 9639 §9.1.5
+priv fn flac_write_utf8_num(mut out: std.bytes.Writer, n: u64) {
+    if n < 0x80 {
+        out.push_u8(n.to_u8())
+    } else if n < 0x800 {
+        out.push_u8((0xC0 | (n >> 6)).to_u8())
+        out.push_u8((0x80 | (n & 0x3F)).to_u8())
+    } else if n < 0x10000 {
+        out.push_u8((0xE0 | (n >> 12)).to_u8())
+        out.push_u8((0x80 | ((n >> 6) & 0x3F)).to_u8())
+        out.push_u8((0x80 | (n & 0x3F)).to_u8())
+    } else if n < 0x200000 {
+        out.push_u8((0xF0 | (n >> 18)).to_u8())
+        out.push_u8((0x80 | ((n >> 12) & 0x3F)).to_u8())
+        out.push_u8((0x80 | ((n >> 6) & 0x3F)).to_u8())
+        out.push_u8((0x80 | (n & 0x3F)).to_u8())
+    } else {
+        out.push_u8((0xF8 | (n >> 24)).to_u8())
+        out.push_u8((0x80 | ((n >> 18) & 0x3F)).to_u8())
+        out.push_u8((0x80 | ((n >> 12) & 0x3F)).to_u8())
+        out.push_u8((0x80 | ((n >> 6) & 0x3F)).to_u8())
+        out.push_u8((0x80 | (n & 0x3F)).to_u8())
+    }
+}
+
+priv fn flac_read_utf8_num(bytes: [u8], mut pos: u64) -> Option<u64> {
+    if pos >= bytes.len() {
+        return .None
+    }
+    let first = bytes[pos]
+    pos += 1
+    if (first & 0x80) == 0 {
+        return .Some(first.to_u64())
+    }
+    let extra: u64 = 0
+    let val: u64 = 0
+    if (first & 0xE0) == 0xC0 {
+        extra = 1
+        val = (first & 0x1F).to_u64()
+    } else if (first & 0xF0) == 0xE0 {
+        extra = 2
+        val = (first & 0x0F).to_u64()
+    } else if (first & 0xF8) == 0xF0 {
+        extra = 3
+        val = (first & 0x07).to_u64()
+    } else if (first & 0xFC) == 0xF8 {
+        extra = 4
+        val = (first & 0x03).to_u64()
+    } else if (first & 0xFE) == 0xFC {
+        extra = 5
+        val = (first & 0x01).to_u64()
+    } else if first == 0xFE {
+        extra = 6
+        val = 0
+    } else {
+        return .None
+    }
+    if pos + extra > bytes.len() {
+        return .None
+    }
+    for _ in 0..extra {
+        let b = bytes[pos]
+        if (b & 0xC0) != 0x80 {
+            return .None
+        }
+        val = (val << 6) | (b & 0x3F).to_u64()
+        pos += 1
+    }
+    .Some(val)
+}
+
+pub fn encode_flac(audio: AudioBuffer) -> Vec<u8> fails { Error } {
+    validate_audio(audio)?
+    if audio.channels > 8 {
+        fail make_error(.UnsupportedFormat, "FLAC supports 1..8 channels")
+    }
+    let ch = audio.channels.to_u64()
+    let total_frames = audio.samples.len() / ch
+    let block_size: u64 = 4096
+    let bps: u64 = 24
+
+    let out = std.bytes.Writer.with_capacity(64 + audio.samples.len() * 3)
+    out.push_bytes(b"fLaC")
+
+    // Mandatory STREAMINFO metadata block (last=1, type=0, length=34)
+    out.push_u8(0x80)
+    out.push_u8(0x00)
+    out.push_u8(0x00)
+    out.push_u8(34)
+
+    let min_blk = std.num.min(total_frames, block_size).to_u16()
+    let max_blk = std.num.min(std.num.max(total_frames, 1), block_size).to_u16()
+    let si_blk = if min_blk < 16 { 16u16 } else { min_blk }
+    let si_max = if max_blk < 16 { 16u16 } else { max_blk }
+    out.push_u16_be(si_blk)
+    out.push_u16_be(si_max)
+    // min_frame_size (24-bit = 0 unknown)
+    out.push_u8(0)
+    out.push_u8(0)
+    out.push_u8(0)
+    // max_frame_size (24-bit = 0 unknown)
+    out.push_u8(0)
+    out.push_u8(0)
+    out.push_u8(0)
+
+    // 20-bit sample_rate | 3-bit (channels - 1) | 5-bit (bps - 1) | 36-bit total_samples
+    let sr = (audio.sample_rate.to_u64()) & 0xFFFFF
+    let packed: u64 = (sr << 44)
+        | (((ch - 1) & 0x07) << 41)
+        | (((bps - 1) & 0x1F) << 36)
+        | (total_frames & 0xFFFFFFFFF)
+    out.push_u64_be(packed)
+
+    // 16-byte MD5 signature (all zeros = unset, permitted by RFC 9639)
+    for _ in 0..16 {
+        out.push_u8(0)
+    }
+
+    // Encode audio frames using lossless verbatim 24-bit subframes
+    let frame_idx: u64 = 0
+    let pos: u64 = 0
+    while pos < total_frames {
+        let count = std.num.min(block_size, total_frames - pos)
+        let frame_start = out.len()
+
+        // Sync code 0x3FFE + reserved 0 + blocking strategy 0 (fixed)
+        out.push_u8(0xFF)
+        out.push_u8(0xF8)
+        // block size code 0b0111 (16-bit block_size-1 follows) | sample rate code 0b0000 (from STREAMINFO)
+        out.push_u8(0x70)
+        // channel assignment (channels-1) << 4 | sample size 0b110 (24-bit) << 1 | reserved 0
+        out.push_u8((((ch - 1) << 4) | (0x06 << 1)).to_u8())
+        flac_write_utf8_num(mut out, frame_idx)
+        out.push_u16_be((count - 1).to_u16())
+
+        let crc8 = flac_crc8(out.view_of()[frame_start..out.len()])
+        out.push_u8(crc8)
+
+        for c in 0..ch {
+            // Subframe header: 0 (pad) | 000001 (verbatim) | 0 (no wasted bits) = 0x02
+            out.push_u8(0x02)
+            for i in 0..count {
+                let s = std.f32.clamp(audio.samples[(pos + i) * ch + c], -1.0, 1.0)
+                let q = std.f32.round(s * 8388607.0).to_i32()
+                let clamped = std.num.clamp(q, -8388608, 8388607)
+                let bits = clamped.to_u32()
+                out.push_u8(((bits >> 16) & 0xFF).to_u8())
+                out.push_u8(((bits >> 8) & 0xFF).to_u8())
+                out.push_u8((bits & 0xFF).to_u8())
+            }
+        }
+
+        let crc16 = flac_crc16(out.view_of()[frame_start..out.len()])
+        out.push_u16_be(crc16)
+
+        pos += count
+        frame_idx += 1
+    }
+
+    out.into_vec()
+}
+
+priv fn flac_decode_block_size(code: u8, bytes: [u8], mut pos: u64) -> Option<u64> {
+    match code {
+        1 => .Some(192),
+        2 => .Some(576),
+        3 => .Some(1152),
+        4 => .Some(2304),
+        5 => .Some(4608),
+        6 => {
+            if pos >= bytes.len() { return .None }
+            let v = bytes[pos].to_u64() + 1
+            pos += 1
+            .Some(v)
+        }
+        7 => {
+            if pos + 2 > bytes.len() { return .None }
+            let v = ((bytes[pos].to_u64() << 8) | bytes[pos + 1].to_u64()) + 1
+            pos += 2
+            .Some(v)
+        }
+        8 => .Some(256),
+        9 => .Some(512),
+        10 => .Some(1024),
+        11 => .Some(2048),
+        12 => .Some(4096),
+        13 => .Some(8192),
+        14 => .Some(16384),
+        15 => .Some(32768),
+        _ => .None,
+    }
+}
+
+priv fn flac_sign_extend_i32(val: u32, bits: u32) -> i32 {
+    let shift = (32 - bits).to_i32()
+    ((val << (32 - bits)).to_i32()) >> shift
+}
+
+pub fn decode_flac(bytes: [u8]) -> AudioBuffer fails { Error } {
+    if bytes.len() < 42 {
+        fail make_error(.Truncated, "FLAC shorter than magic + STREAMINFO")
+    }
+    if bytes[0] != 0x66 || bytes[1] != 0x4C || bytes[2] != 0x61 || bytes[3] != 0x43 {
+        fail make_error(.BadHeader, "missing fLaC signature")
+    }
+
+    let pos: u64 = 4
+    let sample_rate: u32 = 0
+    let channels: u16 = 0
+    let bps: u32 = 0
+    let saw_streaminfo = false
+
+    loop {
+        if pos + 4 > bytes.len() {
+            fail make_error(.Truncated, "truncated FLAC metadata header")
+        }
+        let header = bytes[pos]
+        let is_last = (header & 0x80) != 0
+        let block_type = header & 0x7F
+        let block_len = (bytes[pos + 1].to_u64() << 16)
+            | (bytes[pos + 2].to_u64() << 8)
+            | bytes[pos + 3].to_u64()
+        pos += 4
+        if pos + block_len > bytes.len() {
+            fail make_error(.Truncated, "truncated FLAC metadata block")
+        }
+        if block_type == 0 {
+            if block_len != 34 {
+                fail make_error(.BadHeader, "STREAMINFO must be 34 bytes")
+            }
+            let p = pos + 10
+            let packed: u64 = 0
+            for k in 0..8u64 {
+                packed = (packed << 8) | bytes[p + k].to_u64()
+            }
+            sample_rate = ((packed >> 44) & 0xFFFFF).to_u32()
+            channels = (((packed >> 41) & 0x07) + 1).to_u16()
+            bps = (((packed >> 36) & 0x1F) + 1).to_u32()
+            if sample_rate == 0 || channels == 0 || (bps != 8 && bps != 16 && bps != 24) {
+                fail make_error(.UnsupportedFormat, "unsupported FLAC STREAMINFO parameters")
+            }
+            saw_streaminfo = true
+        }
+        pos += block_len
+        if is_last {
+            break
+        }
+    }
+
+    if !saw_streaminfo {
+        fail make_error(.BadHeader, "missing FLAC STREAMINFO block")
+    }
+
+    let ch = channels.to_u64()
+    let sample_bytes = (bps / 8).to_u64()
+    let max_val = ((1i64 << (bps.to_i64() - 1)) - 1).to_f32()
+    let samples: Vec<f32> = []
+
+    while pos < bytes.len() {
+        let frame_start = pos
+        if pos + 5 > bytes.len() {
+            fail make_error(.Truncated, "truncated FLAC frame header")
+        }
+        let sync = (bytes[pos].to_u16() << 8) | bytes[pos + 1].to_u16()
+        if (sync & 0xFFFC) != 0xFFF8 {
+            fail make_error(.BadHeader, "invalid FLAC frame sync code")
+        }
+        let b2 = bytes[pos + 2]
+        let b3 = bytes[pos + 3]
+        let blk_code = (b2 >> 4) & 0x0F
+        let sr_code = b2 & 0x0F
+        let ch_assign = (b3 >> 4) & 0x0F
+        let bps_code = (b3 >> 1) & 0x07
+        let frame_bps: u32 = match bps_code {
+            0 => bps,
+            1 => 8,
+            2 => 12,
+            4 => 16,
+            5 => 20,
+            6 => 24,
+            _ => fail make_error(.UnsupportedFormat, "unsupported FLAC frame bit depth"),
+        }
+        let _ = ch_assign
+        pos += 4
+
+        let .Some(_) = flac_read_utf8_num(bytes, mut pos) else {
+            fail make_error(.Truncated, "truncated FLAC frame number")
+        }
+        let .Some(block_size) = flac_decode_block_size(blk_code, bytes, mut pos) else {
+            fail make_error(.BadHeader, "invalid FLAC block size code")
+        }
+        if sr_code == 12 {
+            pos += 1
+        } else if sr_code == 13 || sr_code == 14 {
+            pos += 2
+        }
+        if pos >= bytes.len() {
+            fail make_error(.Truncated, "missing FLAC frame CRC-8")
+        }
+        let expected_crc8 = flac_crc8(bytes[frame_start..pos])
+        let actual_crc8 = bytes[pos]
+        pos += 1
+        if actual_crc8 != expected_crc8 {
+            fail make_error(.BadHeader, "FLAC frame header CRC-8 mismatch")
+        }
+
+        let frame_samples: Vec<f32> = Vec.filled(block_size * ch, 0.0)
+        let fbytes = (frame_bps / 8).to_u64()
+        let _ = sample_bytes
+        for c in 0..ch {
+            if pos >= bytes.len() {
+                fail make_error(.Truncated, "truncated FLAC subframe header")
+            }
+            let sub_hdr = bytes[pos]
+            pos += 1
+            if (sub_hdr & 0x80) != 0 || (sub_hdr & 0x01) != 0 {
+                fail make_error(.UnsupportedFormat, "unsupported FLAC subframe padding or wasted bits")
+            }
+            let sub_type = (sub_hdr >> 1) & 0x3F
+            if sub_type == 0 {
+                // Constant subframe
+                if pos + fbytes > bytes.len() {
+                    fail make_error(.Truncated, "truncated FLAC constant subframe")
+                }
+                let raw: u32 = 0
+                for k in 0..fbytes {
+                    raw = (raw << 8) | bytes[pos + k].to_u32()
+                }
+                pos += fbytes
+                let val = flac_sign_extend_i32(raw, frame_bps).to_f32() / max_val
+                for i in 0..block_size {
+                    frame_samples[i * ch + c] = val
+                }
+            } else if sub_type == 1 {
+                // Verbatim subframe
+                if pos + block_size * fbytes > bytes.len() {
+                    fail make_error(.Truncated, "truncated FLAC verbatim subframe")
+                }
+                for i in 0..block_size {
+                    let raw: u32 = 0
+                    for k in 0..fbytes {
+                        raw = (raw << 8) | bytes[pos + k].to_u32()
+                    }
+                    pos += fbytes
+                    let val = flac_sign_extend_i32(raw, frame_bps).to_f32() / max_val
+                    frame_samples[i * ch + c] = val
+                }
+            } else {
+                fail make_error(.UnsupportedFormat, "only constant and verbatim FLAC subframes supported")
+            }
+        }
+
+        if pos + 2 > bytes.len() {
+            fail make_error(.Truncated, "missing FLAC frame CRC-16")
+        }
+        let expected_crc16 = flac_crc16(bytes[frame_start..pos])
+        let actual_crc16 = (bytes[pos].to_u16() << 8) | bytes[pos + 1].to_u16()
+        pos += 2
+        if actual_crc16 != expected_crc16 {
+            fail make_error(.BadHeader, "FLAC frame footer CRC-16 mismatch")
+        }
+
+        for s in frame_samples {
+            samples.push(s)
+        }
+    }
+
+    AudioBuffer { sample_rate: sample_rate, channels: channels, samples: samples }
+}

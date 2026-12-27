@@ -1,0 +1,164 @@
+namespace zmedia
+
+priv fn exr_push_attr(mut out: std.bytes.Writer, name: [u8], atype: [u8], value: [u8]) {
+    out.push_bytes(name)
+    out.push_u8(0)
+    out.push_bytes(atype)
+    out.push_u8(0)
+    out.push_u32_le(value.len().to_u32())
+    out.push_bytes(value)
+}
+
+priv fn exr_encode_channel_entry(mut buf: std.bytes.Writer, name: u8) {
+    buf.push_u8(name)
+    buf.push_u8(0)
+    buf.push_u32_le(1) // HALF = 1
+    buf.push_u8(0)     // pLinear
+    buf.push_u8(0)
+    buf.push_u8(0)
+    buf.push_u8(0)
+    buf.push_u32_le(1) // xSampling
+    buf.push_u32_le(1) // ySampling
+}
+
+@overflow(wrap)
+priv fn exr_predictor_reorder(raw: [u8]) -> Vec<u8> {
+    let n = raw.len()
+    let half = (n + 1) / 2
+    let tmp: Vec<u8> = Vec.filled(n, 0)
+    // OpenEXR ZIP reorder: even bytes first, odd bytes second
+    let i: u64 = 0
+    let t1: u64 = 0
+    let t2 = half
+    while i < n {
+        tmp[t1] = raw[i]
+        t1 += 1
+        if i + 1 < n {
+            tmp[t2] = raw[i + 1]
+            t2 += 1
+        }
+        i += 2
+    }
+    // OpenEXR ZIP predictor: delta encode with +128 bias
+    let out: Vec<u8> = Vec.filled(n, 0)
+    if n > 0 {
+        out[0] = tmp[0]
+        for k in 1..n {
+            let d = tmp[k].to_i32() - tmp[k - 1].to_i32() + 128
+            out[k] = d.to_u8()
+        }
+    }
+    out
+}
+
+priv fn exr_pack_scanlines_half(img: ImageRgbaF32, y_start: u64, y_end: u64) -> Vec<u8> {
+    let w = img.width.to_u64()
+    // 4 channels (A, B, G, R sorted alphabetically), 2 bytes each (HALF)
+    let buf = std.bytes.Writer.with_capacity((y_end - y_start) * w * 8)
+    // Channel index mapping in RGBA input: A=3, B=2, G=1, R=0
+    let ch_order: [u64; 4] = [3, 2, 1, 0]
+    for y in y_start..y_end {
+        for ci in 0..4u64 {
+            let src_ch = ch_order[ci]
+            for x in 0..w {
+                let fval = img.pixels[(y * w + x) * 4 + src_ch]
+                let hbits = std.f16.to_bits(std.f32.to_f16(fval))
+                buf.push_u16_le(hbits)
+            }
+        }
+    }
+    buf.into_vec()
+}
+
+pub fn encode_exr(img: ImageRgbaF32, compression: ExrCompression) -> Vec<u8> fails { Error } {
+    validate_rgba_f32(img)?
+    let w = img.width.to_u64()
+    let h = img.height.to_u64()
+    let out = std.bytes.Writer.with_capacity(256 + w * h * 8)
+
+    // OpenEXR magic number and version (2, single-part scanline)
+    out.push_u8(0x76)
+    out.push_u8(0x2F)
+    out.push_u8(0x31)
+    out.push_u8(0x01)
+    out.push_u32_le(2)
+
+    // channels attribute (A, B, G, R sorted alphabetically)
+    let ch_val = std.bytes.Writer.with_capacity(80)
+    exr_encode_channel_entry(mut ch_val, 0x41) // 'A'
+    exr_encode_channel_entry(mut ch_val, 0x42) // 'B'
+    exr_encode_channel_entry(mut ch_val, 0x47) // 'G'
+    exr_encode_channel_entry(mut ch_val, 0x52) // 'R'
+    ch_val.push_u8(0)
+    exr_push_attr(mut out, b"channels", b"chlist", ch_val.view_of())
+
+    // compression attribute: 0 = NO_COMPRESSION, 3 = ZIP_COMPRESSION (16 scanlines)
+    let comp_byte: [u8; 1] = match compression {
+        .None => [0],
+        .Zip => [3],
+    }
+    exr_push_attr(mut out, b"compression", b"compression", comp_byte)
+
+    // dataWindow and displayWindow (box2i: xMin, yMin, xMax, yMax)
+    let box_val = std.bytes.Writer.with_capacity(16)
+    box_val.push_u32_le(0)
+    box_val.push_u32_le(0)
+    box_val.push_u32_le((img.width - 1))
+    box_val.push_u32_le((img.height - 1))
+    exr_push_attr(mut out, b"dataWindow", b"box2i", box_val.view_of())
+    exr_push_attr(mut out, b"displayWindow", b"box2i", box_val.view_of())
+
+    // lineOrder: 0 = INCREASING_Y
+    let lo_byte: [u8; 1] = [0]
+    exr_push_attr(mut out, b"lineOrder", b"lineOrder", lo_byte)
+
+    // pixelAspectRatio: 1.0f
+    let par_val = std.bytes.Writer.with_capacity(4)
+    par_val.push_u32_le(std.f32.to_bits(1.0))
+    exr_push_attr(mut out, b"pixelAspectRatio", b"float", par_val.view_of())
+
+    // screenWindowCenter: (0.0f, 0.0f)
+    let swc_val = std.bytes.Writer.with_capacity(8)
+    swc_val.push_u32_le(0)
+    swc_val.push_u32_le(0)
+    exr_push_attr(mut out, b"screenWindowCenter", b"v2f", swc_val.view_of())
+
+    // screenWindowWidth: 1.0f
+    let sww_val = std.bytes.Writer.with_capacity(4)
+    sww_val.push_u32_le(std.f32.to_bits(1.0))
+    exr_push_attr(mut out, b"screenWindowWidth", b"float", sww_val.view_of())
+
+    // End of header
+    out.push_u8(0)
+
+    let lines_per_block: u64 = match compression {
+        .None => 1,
+        .Zip => 16,
+    }
+    let num_blocks = (h + lines_per_block - 1) / lines_per_block
+    let table_pos = out.len()
+    for _ in 0..num_blocks {
+        out.push_u64_le(0)
+    }
+
+    for bi in 0..num_blocks {
+        let block_offset = out.len()
+        out.put_u64_le(table_pos + bi * 8, block_offset)
+        let y_start = bi * lines_per_block
+        let y_end = std.num.min(y_start + lines_per_block, h)
+        let raw = exr_pack_scanlines_half(img, y_start, y_end)
+        let payload = match compression {
+            .None => raw,
+            .Zip => {
+                let reordered = exr_predictor_reorder(raw)
+                let z = std.compress.deflate.deflate_zlib(reordered)
+                if z.len() < raw.len() { z } else { raw }
+            }
+        }
+        out.push_u32_le(y_start.to_u32())
+        out.push_u32_le(payload.len().to_u32())
+        out.push_bytes(payload)
+    }
+
+    out.into_vec()
+}

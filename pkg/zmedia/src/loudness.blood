@@ -1,0 +1,240 @@
+namespace zmedia
+
+// ITU-R BS.1770-4 K-weighting filter, gated integrated LUFS, 4x oversampled true peak,
+// clipping count, and pop/click discontinuity detector.
+
+priv struct Biquad {
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
+    x1: f64,
+    x2: f64,
+    y1: f64,
+    y2: f64,
+}
+
+priv fn biquad_step(mut bq: Biquad, x: f64) -> f64 {
+    let y = bq.b0 * x + bq.b1 * bq.x1 + bq.b2 * bq.x2 - bq.a1 * bq.y1 - bq.a2 * bq.y2
+    bq.x2 = bq.x1
+    bq.x1 = x
+    bq.y2 = bq.y1
+    bq.y1 = y
+    y
+}
+
+// Stage 1: K-weighting pre-filter (high-shelf, exact BS.1770-4 coefficients at 48 kHz)
+priv fn kweight_stage1(sample_rate: u32) -> Biquad {
+    if sample_rate == 48000 {
+        return Biquad {
+            b0: 1.53512485958697,
+            b1: -2.69169618940638,
+            b2: 1.19839281085285,
+            a1: -1.69065929318241,
+            a2: 0.73248077421585,
+            x1: 0.0,
+            x2: 0.0,
+            y1: 0.0,
+            y2: 0.0,
+        }
+    }
+    let fs = sample_rate.to_f64()
+    let db: f64 = 3.999843853973347
+    let f0: f64 = 1681.974450955533
+    let q: f64 = 0.7071752369554196
+    let k = std.f64.tan(std.f64.PI * f0 / fs)
+    let vh = std.f64.pow(10.0, db / 20.0)
+    let vb = std.f64.pow(vh, 0.4996667741545416)
+    let a0 = 1.0 + k / q + k * k
+    Biquad {
+        b0: (vh + vb * k / q + k * k) / a0,
+        b1: 2.0 * (k * k - vh) / a0,
+        b2: (vh - vb * k / q + k * k) / a0,
+        a1: 2.0 * (k * k - 1.0) / a0,
+        a2: (1.0 - k / q + k * k) / a0,
+        x1: 0.0,
+        x2: 0.0,
+        y1: 0.0,
+        y2: 0.0,
+    }
+}
+
+// Stage 2: RLB weighting high-pass filter (exact BS.1770-4 coefficients at 48 kHz)
+priv fn kweight_stage2(sample_rate: u32) -> Biquad {
+    if sample_rate == 48000 {
+        return Biquad {
+            b0: 1.0,
+            b1: -2.0,
+            b2: 1.0,
+            a1: -1.99004745483398,
+            a2: 0.99007225036621,
+            x1: 0.0,
+            x2: 0.0,
+            y1: 0.0,
+            y2: 0.0,
+        }
+    }
+    let fs = sample_rate.to_f64()
+    let f0: f64 = 38.13547087602444
+    let q: f64 = 0.5003270373238773
+    let k = std.f64.tan(std.f64.PI * f0 / fs)
+    let a0 = 1.0 + k / q + k * k
+    Biquad {
+        b0: 1.0 / a0,
+        b1: -2.0 / a0,
+        b2: 1.0 / a0,
+        a1: 2.0 * (k * k - 1.0) / a0,
+        a2: (1.0 - k / q + k * k) / a0,
+        x1: 0.0,
+        x2: 0.0,
+        y1: 0.0,
+        y2: 0.0,
+    }
+}
+
+priv fn cubic_interp(y0: f64, y1: f64, y2: f64, y3: f64, t: f64) -> f64 {
+    let a0 = y3 - y2 - y0 + y1
+    let a1 = y0 - y1 - a0
+    let a2 = y2 - y0
+    let a3 = y1
+    ((a0 * t + a1) * t + a2) * t + a3
+}
+
+pub fn measure_loudness(audio: AudioBuffer) -> LoudnessReport fails { Error } {
+    validate_audio(audio)?
+    let ch = audio.channels.to_u64()
+    let frames = audio.samples.len() / ch
+    if frames == 0 {
+        return LoudnessReport {
+            integrated_lufs: -70.0,
+            true_peak_dbtp: -120.0,
+            clipped_samples: 0,
+            pop_events: 0,
+        }
+    }
+
+    let s1: Vec<Biquad> = Vec.with_capacity(ch)
+    let s2: Vec<Biquad> = Vec.with_capacity(ch)
+    for _ in 0..ch {
+        s1.push(kweight_stage1(audio.sample_rate))
+        s2.push(kweight_stage2(audio.sample_rate))
+    }
+
+    let filtered_energy: Vec<f64> = Vec.filled(frames, 0.0)
+    let clipped: u64 = 0
+    let pops: u64 = 0
+    let peak: f64 = 0.0
+
+    for c in 0..ch {
+        let last_raw: f64 = 0.0
+        let pop_cooldown: u64 = 0
+        for i in 0..frames {
+            let raw = audio.samples[i * ch + c].to_f64()
+            let abs_raw = std.f64.abs(raw)
+            if abs_raw > 1.0 {
+                clipped += 1
+            }
+            if abs_raw > peak {
+                peak = abs_raw
+            }
+            if i > 0 {
+                let delta = std.f64.abs(raw - last_raw)
+                if pop_cooldown > 0 {
+                    pop_cooldown -= 1
+                } else if delta > 0.65 {
+                    pops += 1
+                    pop_cooldown = std.num.max(audio.sample_rate.to_u64() / 200, 1)
+                }
+            }
+            last_raw = raw
+
+            // 4x oversampled cubic interpolation for true-peak estimate
+            if i >= 1 && i + 2 < frames {
+                let y0 = audio.samples[(i - 1) * ch + c].to_f64()
+                let y1 = raw
+                let y2 = audio.samples[(i + 1) * ch + c].to_f64()
+                let y3 = audio.samples[(i + 2) * ch + c].to_f64()
+                for sub in 1..4u64 {
+                    let t = sub.to_f64() * 0.25
+                    let v = std.f64.abs(cubic_interp(y0, y1, y2, y3, t))
+                    if v > peak {
+                        peak = v
+                    }
+                }
+            }
+
+            let y = biquad_step(mut s1[c], raw)
+            let z = biquad_step(mut s2[c], y)
+            filtered_energy[i] += z * z
+        }
+    }
+
+    let true_peak_dbtp = 20.0 * std.f64.log10(std.f64.max(peak, 1e-12))
+
+    // 400 ms gating blocks, 100 ms hop (75% overlap)
+    let block_len = std.num.max((audio.sample_rate.to_u64() * 4) / 10, 1)
+    let hop_len = std.num.max(audio.sample_rate.to_u64() / 10, 1)
+
+    let block_means: Vec<f64> = []
+    if frames < block_len {
+        let sum: f64 = 0.0
+        for e in filtered_energy {
+            sum += e
+        }
+        block_means.push(sum / frames.to_f64())
+    } else {
+        let pos: u64 = 0
+        while pos + block_len <= frames {
+            let sum: f64 = 0.0
+            for i in pos..(pos + block_len) {
+                sum += filtered_energy[i]
+            }
+            block_means.push(sum / block_len.to_f64())
+            pos += hop_len
+        }
+    }
+
+    // Absolute gate: -70.0 LUFS
+    let abs_thresh = std.f64.pow(10.0, (-70.0 + 0.691) / 10.0)
+    let ungated_sum: f64 = 0.0
+    let ungated_cnt: u64 = 0
+    for m in block_means {
+        if m > abs_thresh {
+            ungated_sum += m
+            ungated_cnt += 1
+        }
+    }
+    if ungated_cnt == 0 {
+        return LoudnessReport {
+            integrated_lufs: -70.0,
+            true_peak_dbtp: true_peak_dbtp,
+            clipped_samples: clipped,
+            pop_events: pops,
+        }
+    }
+
+    // Relative gate: ungated loudness - 10.0 LU
+    let ungated_lufs = -0.691 + 10.0 * std.f64.log10(ungated_sum / ungated_cnt.to_f64())
+    let rel_thresh = std.f64.pow(10.0, (ungated_lufs - 10.0 + 0.691) / 10.0)
+    let gated_sum: f64 = 0.0
+    let gated_cnt: u64 = 0
+    for m in block_means {
+        if m > abs_thresh && m > rel_thresh {
+            gated_sum += m
+            gated_cnt += 1
+        }
+    }
+    let integrated_lufs = if gated_cnt > 0 {
+        -0.691 + 10.0 * std.f64.log10(gated_sum / gated_cnt.to_f64())
+    } else {
+        ungated_lufs
+    }
+
+    LoudnessReport {
+        integrated_lufs: integrated_lufs,
+        true_peak_dbtp: true_peak_dbtp,
+        clipped_samples: clipped,
+        pop_events: pops,
+    }
+}

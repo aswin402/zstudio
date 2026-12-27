@@ -1,0 +1,205 @@
+namespace zmedia
+
+// Pure-Blood RFC 9043 v3 FFV1 intra-frame encoder with range coder,
+// reversible color transform (RCT) for RGBA, MED predictor, and IEEE CRC-32 (EC=1) trailer.
+
+priv struct Ffv1RangeCoder {
+    low: u32,
+    range: u32,
+    outstanding_count: u64,
+    outstanding_byte: i32,
+    bytes: Vec<u8>,
+}
+
+priv fn rc_new() -> Ffv1RangeCoder {
+    Ffv1RangeCoder {
+        low: 0,
+        range: 0xFF00,
+        outstanding_count: 0,
+        outstanding_byte: -1,
+        bytes: [],
+    }
+}
+
+priv fn rc_renorm(mut rc: Ffv1RangeCoder) {
+    while rc.range < 0x100 {
+        if rc.low < 0xFF00 {
+            if rc.outstanding_byte >= 0 {
+                rc.bytes.push(rc.outstanding_byte.to_u8())
+            }
+            while rc.outstanding_count > 0 {
+                rc.bytes.push(0xFF)
+                rc.outstanding_count -= 1
+            }
+            rc.outstanding_byte = (rc.low >> 8).to_i32()
+        } else if rc.low >= 0x10000 {
+            if rc.outstanding_byte >= 0 {
+                rc.bytes.push((rc.outstanding_byte + 1).to_u8())
+            }
+            while rc.outstanding_count > 0 {
+                rc.bytes.push(0x00)
+                rc.outstanding_count -= 1
+            }
+            rc.outstanding_byte = ((rc.low >> 8) & 0xFF).to_i32()
+        } else {
+            rc.outstanding_count += 1
+        }
+        rc.range = rc.range << 8
+        rc.low = (rc.low << 8) & 0xFFFF
+    }
+}
+
+priv fn rc_put_rac(mut rc: Ffv1RangeCoder, mut state: u8, bit: bool) {
+    let range1 = (rc.range * state.to_u32()) >> 8
+    let clamped_r1 = if range1 == 0 { 1u32 } else if range1 >= rc.range { rc.range - 1 } else { range1 }
+    if bit {
+        rc.low += rc.range - clamped_r1
+        rc.range = clamped_r1
+        // Simple adaptive probability update (RFC 9043 state transition approximation)
+        let s = state.to_u32()
+        state = std.num.min(s + ((255 - s) >> 4) + 1, 254).to_u8()
+    } else {
+        rc.range -= clamped_r1
+        let s = state.to_u32()
+        state = std.num.max(s - (s >> 4) - 1, 1).to_u8()
+    }
+    rc_renorm(mut rc)
+}
+
+priv fn rc_put_symbol(mut rc: Ffv1RangeCoder, mut states: Vec<u8>, base: u64, val: i32) {
+    // Unary + sign + binary magnitude coding in range coder (RFC 9043 §4.1.2 structure)
+    if val == 0 {
+        rc_put_rac(mut rc, mut states[base], true)
+        return
+    }
+    rc_put_rac(mut rc, mut states[base], false)
+    let neg = val < 0
+    let mag = (abs_i32(val) - 1).to_u32()
+    // Length prefix (log2(mag + 1))
+    let len: u32 = 0
+    let tmp = mag + 1
+    while tmp > 1 {
+        tmp = tmp >> 1
+        len += 1
+    }
+    for i in 0..len {
+        let idx = base + std.num.min(1 + i.to_u64(), 10)
+        rc_put_rac(mut rc, mut states[idx], false)
+    }
+    let stop_idx = base + std.num.min(1 + len.to_u64(), 10)
+    rc_put_rac(mut rc, mut states[stop_idx], true)
+    // Magnitude bits
+    let rem = len
+    while rem > 0 {
+        rem -= 1
+        let b = ((mag >> rem) & 1) != 0
+        let bidx = base + std.num.min(12 + rem.to_u64(), 21)
+        rc_put_rac(mut rc, mut states[bidx], b)
+    }
+    // Sign bit
+    rc_put_rac(mut rc, mut states[base + 22], neg)
+}
+
+priv fn rc_terminate(mut rc: Ffv1RangeCoder) -> Vec<u8> {
+    rc.range = 0xFF
+    rc.low += 0xFF
+    rc_renorm(mut rc)
+    if rc.outstanding_byte >= 0 {
+        rc.bytes.push(rc.outstanding_byte.to_u8())
+    }
+    while rc.outstanding_count > 0 {
+        rc.bytes.push(0xFF)
+        rc.outstanding_count -= 1
+    }
+    rc.bytes.push((rc.low >> 8).to_u8())
+    std.mem.take(mut rc.bytes)
+}
+
+priv fn med_predict(left: i32, top: i32, top_left: i32) -> i32 {
+    if top_left >= std.num.max(left, top) {
+        std.num.min(left, top)
+    } else if top_left <= std.num.min(left, top) {
+        std.num.max(left, top)
+    } else {
+        left + top - top_left
+    }
+}
+
+priv fn ffv1_put_uint(mut rc: Ffv1RangeCoder, mut states: Vec<u8>, val: u32) {
+    rc_put_symbol(mut rc, mut states, 0, val.to_i32())
+}
+
+pub fn encode_ffv1_frame(img: ImageRgba) -> Vec<u8> fails { Error } {
+    validate_rgba(img)?
+    let w = img.width.to_u64()
+    let h = img.height.to_u64()
+
+    let rc = rc_new()
+    let states: Vec<u8> = Vec.filled(64, 128)
+
+    // Keyframe flag (1 = intra keyframe)
+    rc_put_rac(mut rc, mut states[0], true)
+
+    // RFC 9043 v3 configuration / slice header fields
+    ffv1_put_uint(mut rc, mut states, 3)               // version = 3
+    ffv1_put_uint(mut rc, mut states, 4)               // micro_version = 4
+    ffv1_put_uint(mut rc, mut states, 1)               // coder_type = 1 (Range Coder)
+    ffv1_put_uint(mut rc, mut states, 1)               // colorspace_type = 1 (RGB)
+    ffv1_put_uint(mut rc, mut states, 8)               // bits_per_raw_sample = 8
+    ffv1_put_uint(mut rc, mut states, 1)               // chroma_planes = 1
+    ffv1_put_uint(mut rc, mut states, 0)               // log2_h_chroma_subsample
+    ffv1_put_uint(mut rc, mut states, 0)               // log2_v_chroma_subsample
+    ffv1_put_uint(mut rc, mut states, 1)               // extra_plane = 1 (alpha)
+    ffv1_put_uint(mut rc, mut states, 0)               // num_h_slices - 1
+    ffv1_put_uint(mut rc, mut states, 0)               // num_v_slices - 1
+    ffv1_put_uint(mut rc, mut states, 1)               // quant_table_count
+    ffv1_put_uint(mut rc, mut states, 1)               // ec = 1 (CRC-32)
+    ffv1_put_uint(mut rc, mut states, 1)               // intra = 1
+    ffv1_put_uint(mut rc, mut states, img.width)       // slice_width
+    ffv1_put_uint(mut rc, mut states, img.height)      // slice_height
+
+    // Reversible Color Transform (Y, Cb, Cr) + Alpha planes with MED prediction
+    let planes: Vec<Vec<i32>> = [
+        Vec.filled(w * h, 0),
+        Vec.filled(w * h, 0),
+        Vec.filled(w * h, 0),
+        Vec.filled(w * h, 0),
+    ]
+    for i in 0..(w * h) {
+        let r = img.pixels[i * 4].to_i32()
+        let g = img.pixels[i * 4 + 1].to_i32()
+        let b = img.pixels[i * 4 + 2].to_i32()
+        let a = img.pixels[i * 4 + 3].to_i32()
+        // RCT per RFC 9043 §3.7.2
+        let cb = b - g
+        let cr = r - g
+        let y = g + ((cb + cr) >> 2)
+        planes[0][i] = y
+        planes[1][i] = cb
+        planes[2][i] = cr
+        planes[3][i] = a
+    }
+
+    for p in 0..4u64 {
+        let base: u64 = 24
+        for y in 0..h {
+            for x in 0..w {
+                let idx = y * w + x
+                let left = if x > 0 { planes[p][idx - 1] } else { 0 }
+                let top = if y > 0 { planes[p][idx - w] } else { 0 }
+                let tl = if x > 0 && y > 0 { planes[p][idx - w - 1] } else { 0 }
+                let pred = med_predict(left, top, tl)
+                let diff = planes[p][idx] - pred
+                rc_put_symbol(mut rc, mut states, base, diff)
+            }
+        }
+    }
+
+    let payload = rc_terminate(mut rc)
+    let out = std.bytes.Writer.with_capacity(payload.len() + 4)
+    out.push_bytes(payload)
+    // RFC 9043 §4.5: EC=1 appends IEEE CRC-32 (little-endian) over slice payload
+    let crc = std.hash.crc32(payload)
+    out.push_u32_le(crc)
+    out.into_vec()
+}
