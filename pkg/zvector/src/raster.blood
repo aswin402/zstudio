@@ -1,0 +1,1020 @@
+namespace zvector
+
+// Pure-Blood CPU analytical signed-area scanline AA 2D rasterizer and compositor.
+
+@derive(Copy)
+priv struct EdgeSeg {
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+}
+
+priv struct FloatBuf {
+    width: u32,
+    height: u32,
+    data: Vec<f32>, // straight RGBA in 0..1, length = w * h * 4
+}
+
+priv fn FloatBuf.filled(width: u32, height: u32, c: Color) -> FloatBuf {
+    let n = width.to_u64() * height.to_u64()
+    let data: Vec<f32> = Vec.with_capacity(n * 4)
+    let r = clamp_f32(c.r, 0.0, 1.0)
+    let g = clamp_f32(c.g, 0.0, 1.0)
+    let b = clamp_f32(c.b, 0.0, 1.0)
+    let a = clamp_f32(c.a, 0.0, 1.0)
+    for _ in 0..n {
+        data.push(r)
+        data.push(g)
+        data.push(b)
+        data.push(a)
+    }
+    FloatBuf { width, height, data }
+}
+
+priv fn FloatBuf.transparent(width: u32, height: u32) -> FloatBuf {
+    FloatBuf.filled(width, height, Color.transparent())
+}
+
+priv fn FloatBuf.to_rgba8(buf: FloatBuf) -> zmedia.ImageRgba {
+    let n = buf.width.to_u64() * buf.height.to_u64() * 4
+    let pixels: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n {
+        pixels.push(f32_to_u8(buf.data[i]))
+    }
+    zmedia.ImageRgba { width: buf.width, height: buf.height, pixels }
+}
+
+// --- Path flattening into directed EdgeSegs ---
+
+priv fn push_edge(mut edges: Vec<EdgeSeg>, x0: f32, y0: f32, x1: f32, y1: f32) {
+    let dx = x1 - x0
+    let dy = y1 - y0
+    if dx * dx + dy * dy > 1e-10 {
+        edges.push(EdgeSeg { x0, y0, x1, y1 })
+    }
+}
+
+priv fn flatten_cubic_edges(c: CubicSeg, tol: f32, depth: u32, mut edges: Vec<EdgeSeg>) {
+    if depth >= 10 {
+        push_edge(mut edges, c.p0x, c.p0y, c.p3x, c.p3y)
+        return
+    }
+    let ux = 3.0 * c.p1x - 2.0 * c.p0x - c.p3x
+    let uy = 3.0 * c.p1y - 2.0 * c.p0y - c.p3y
+    let vx = 3.0 * c.p2x - 2.0 * c.p3x - c.p0x
+    let vy = 3.0 * c.p2y - 2.0 * c.p3y - c.p0y
+    let max_d2 = max_f32(ux * ux + uy * uy, vx * vx + vy * vy)
+    if max_d2 <= 16.0 * tol * tol {
+        push_edge(mut edges, c.p0x, c.p0y, c.p3x, c.p3y)
+        return
+    }
+    let m01x = (c.p0x + c.p1x) * 0.5
+    let m01y = (c.p0y + c.p1y) * 0.5
+    let m12x = (c.p1x + c.p2x) * 0.5
+    let m12y = (c.p1y + c.p2y) * 0.5
+    let m23x = (c.p2x + c.p3x) * 0.5
+    let m23y = (c.p2y + c.p3y) * 0.5
+    let m012x = (m01x + m12x) * 0.5
+    let m012y = (m01y + m12y) * 0.5
+    let m123x = (m12x + m23x) * 0.5
+    let m123y = (m12y + m23y) * 0.5
+    let midx = (m012x + m123x) * 0.5
+    let midy = (m012y + m123y) * 0.5
+    flatten_cubic_edges(
+        CubicSeg { p0x: c.p0x, p0y: c.p0y, p1x: m01x, p1y: m01y, p2x: m012x, p2y: m012y, p3x: midx, p3y: midy },
+        tol,
+        depth + 1,
+        mut edges,
+    )
+    flatten_cubic_edges(
+        CubicSeg { p0x: midx, p0y: midy, p1x: m123x, p1y: m123y, p2x: m23x, p2y: m23y, p3x: c.p3x, p3y: c.p3y },
+        tol,
+        depth + 1,
+        mut edges,
+    )
+}
+
+priv fn flatten_path_to_edges(path: VectorPath, xf: Transform2D) -> Vec<EdgeSeg> {
+    let edges: Vec<EdgeSeg> = []
+    let cx: f32 = 0.0
+    let cy: f32 = 0.0
+    let sx: f32 = 0.0
+    let sy: f32 = 0.0
+    let has_open = false
+    let tol: f32 = 0.15
+
+    for cmd in path.commands {
+        match cmd {
+            .MoveTo(x, y) => {
+                if has_open {
+                    push_edge(mut edges, cx, cy, sx, sy)
+                }
+                let (nx, ny) = xf.apply(x, y)
+                cx = nx
+                cy = ny
+                sx = nx
+                sy = ny
+                has_open = true
+            }
+            .LineTo(x, y) => {
+                let (nx, ny) = xf.apply(x, y)
+                push_edge(mut edges, cx, cy, nx, ny)
+                cx = nx
+                cy = ny
+            }
+            .QuadTo(qx, qy, x, y) => {
+                let (nqx, nqy) = xf.apply(qx, qy)
+                let (nx, ny) = xf.apply(x, y)
+                let c = flatten_quad_to_cubic(cx, cy, nqx, nqy, nx, ny)
+                flatten_cubic_edges(c, tol, 0, mut edges)
+                cx = nx
+                cy = ny
+            }
+            .CubicTo(x1, y1, x2, y2, x, y) => {
+                let (nx1, ny1) = xf.apply(x1, y1)
+                let (nx2, ny2) = xf.apply(x2, y2)
+                let (nx, ny) = xf.apply(x, y)
+                let c = CubicSeg { p0x: cx, p0y: cy, p1x: nx1, p1y: ny1, p2x: nx2, p2y: ny2, p3x: nx, p3y: ny }
+                flatten_cubic_edges(c, tol, 0, mut edges)
+                cx = nx
+                cy = ny
+            }
+            .Close => {
+                if has_open {
+                    push_edge(mut edges, cx, cy, sx, sy)
+                    cx = sx
+                    cy = sy
+                    has_open = false
+                }
+            }
+        }
+    }
+    if has_open {
+        push_edge(mut edges, cx, cy, sx, sy)
+    }
+    edges
+}
+
+// --- Stroke geometry expansion to filled polygon edges ---
+
+priv fn add_quad_edges(mut edges: Vec<EdgeSeg>, ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32, dx: f32, dy: f32) {
+    push_edge(mut edges, ax, ay, bx, by)
+    push_edge(mut edges, bx, by, cx, cy)
+    push_edge(mut edges, cx, cy, dx, dy)
+    push_edge(mut edges, dx, dy, ax, ay)
+}
+
+priv fn add_disk_edges(mut edges: Vec<EdgeSeg>, cx: f32, cy: f32, r: f32) {
+    let segs: u32 = 16
+    let px = cx + r
+    let py = cy
+    for i in 1u32..=segs {
+        let ang = std.f32.TAU * (i.to_f32() / segs.to_f32())
+        let nx = cx + std.f32.cos(ang) * r
+        let ny = cy + std.f32.sin(ang) * r
+        push_edge(mut edges, px, py, nx, ny)
+        px = nx
+        py = ny
+    }
+}
+
+priv fn expand_stroke_edges(path: VectorPath, xf: Transform2D, st: StrokeStyle) -> Vec<EdgeSeg> {
+    let edges: Vec<EdgeSeg> = []
+    let half_w = st.width * 0.5
+    if half_w <= 1e-5 {
+        return edges
+    }
+    let scale_approx = std.f32.sqrt(abs_f32(xf.a * xf.d - xf.b * xf.c))
+    let hw = max_f32(0.05, half_w * scale_approx)
+
+    // Flatten into subpaths (polylines) in world space.
+    let subpaths: Vec<(Vec<(f32, f32)>, bool)> = []
+    let cur: Vec<(f32, f32)> = []
+    let cx: f32 = 0.0
+    let cy: f32 = 0.0
+    let sx: f32 = 0.0
+    let sy: f32 = 0.0
+    let has_open = false
+
+    for cmd in path.commands {
+        match cmd {
+            .MoveTo(x, y) => {
+                if has_open && cur.len() > 1 {
+                    subpaths.push((cur, false))
+                    cur = []
+                } else {
+                    cur = []
+                }
+                let (nx, ny) = xf.apply(x, y)
+                cur.push((nx, ny))
+                cx = nx
+                cy = ny
+                sx = nx
+                sy = ny
+                has_open = true
+            }
+            .LineTo(x, y) => {
+                let (nx, ny) = xf.apply(x, y)
+                cur.push((nx, ny))
+                cx = nx
+                cy = ny
+            }
+            .QuadTo(qx, qy, x, y) => {
+                let (nqx, nqy) = xf.apply(qx, qy)
+                let (nx, ny) = xf.apply(x, y)
+                let tmp: Vec<EdgeSeg> = []
+                flatten_cubic_edges(flatten_quad_to_cubic(cx, cy, nqx, nqy, nx, ny), 0.2, 0, mut tmp)
+                for e in tmp {
+                    cur.push((e.x1, e.y1))
+                }
+                cx = nx
+                cy = ny
+            }
+            .CubicTo(x1, y1, x2, y2, x, y) => {
+                let (nx1, ny1) = xf.apply(x1, y1)
+                let (nx2, ny2) = xf.apply(x2, y2)
+                let (nx, ny) = xf.apply(x, y)
+                let tmp: Vec<EdgeSeg> = []
+                flatten_cubic_edges(
+                    CubicSeg { p0x: cx, p0y: cy, p1x: nx1, p1y: ny1, p2x: nx2, p2y: ny2, p3x: nx, p3y: ny },
+                    0.2,
+                    0,
+                    mut tmp,
+                )
+                for e in tmp {
+                    cur.push((e.x1, e.y1))
+                }
+                cx = nx
+                cy = ny
+            }
+            .Close => {
+                if has_open && cur.len() > 1 {
+                    let dx = sx - cx
+                    let dy = sy - cy
+                    if dx * dx + dy * dy > 1e-6 {
+                        cur.push((sx, sy))
+                    }
+                    subpaths.push((cur, true))
+                    cur = []
+                    has_open = false
+                }
+            }
+        }
+    }
+    if has_open && cur.len() > 1 {
+        subpaths.push((cur, false))
+    }
+
+    for (pts, closed) in subpaths {
+        let n = pts.len()
+        for i in 0..(n - 1) {
+            let (x0, y0) = pts[i]
+            let (x1, y1) = pts[i + 1]
+            let dx = x1 - x0
+            let dy = y1 - y0
+            let len = std.f32.sqrt(dx * dx + dy * dy)
+            if len < 1e-5 {
+                continue
+            }
+            let tx = dx / len
+            let ty = dy / len
+            let nx = -ty * hw
+            let ny = tx * hw
+
+            let ex0 = x0
+            let ey0 = y0
+            let ex1 = x1
+            let ey1 = y1
+            if !closed && st.cap is .Square {
+                if i == 0 {
+                    ex0 = x0 - tx * hw
+                    ey0 = y0 - ty * hw
+                }
+                if i + 2 == n {
+                    ex1 = x1 + tx * hw
+                    ey1 = y1 + ty * hw
+                }
+            }
+            add_quad_edges(
+                mut edges,
+                ex0 + nx, ey0 + ny,
+                ex1 + nx, ey1 + ny,
+                ex1 - nx, ey1 - ny,
+                ex0 - nx, ey0 - ny,
+            )
+            // Round caps/joins fill joints seamlessly with NonZero rule.
+            if st.join is .Round || st.cap is .Round {
+                if i == 0 && !closed && st.cap is .Round {
+                    add_disk_edges(mut edges, x0, y0, hw)
+                }
+                if i + 2 == n && !closed && st.cap is .Round {
+                    add_disk_edges(mut edges, x1, y1, hw)
+                }
+                if st.join is .Round && i + 2 < n {
+                    add_disk_edges(mut edges, x1, y1, hw)
+                }
+            }
+        }
+        if closed && st.join is .Round && n > 1 {
+            let (x0, y0) = pts[0]
+            add_disk_edges(mut edges, x0, y0, hw)
+        }
+    }
+    edges
+}
+
+// --- Exact analytical signed-area scanline coverage rasterizer ---
+
+// Add exact horizontal-clipped contribution of a monotone-in-x subsegment inside pixel row [y, y+1].
+priv fn accumulate_clipped_segment(
+    mut area: Vec<f32>,
+    mut winding: Vec<f32>,
+    w_i: i32,
+    xl_in: f32,
+    xr_in: f32,
+    dy: f32,
+    dir: f32,
+) {
+    let w_f = w_i.to_f32()
+    if dy <= 1e-9 {
+        return
+    }
+    let dx = xr_in - xl_in
+    if dx <= 1e-6 {
+        // Vertical segment at x = xl_in.
+        if xl_in <= 0.0 {
+            winding[0] += dir * dy
+        } else if xl_in < w_f {
+            let ix = std.f32.floor(xl_in).to_i32()
+            let frac = xl_in - ix.to_f32()
+            area[ix.to_u64()] += dir * dy * (1.0 - frac)
+            winding[ix.to_u64() + 1] += dir * dy
+        }
+        return
+    }
+    // Segment runs left-to-right from xl_in to xr_in across total height dy.
+    let seg_left = xl_in
+    let seg_right = xr_in
+    if seg_left < 0.0 {
+        let clip_r = min_f32(seg_right, 0.0)
+        let dy_left = dy * ((clip_r - seg_left) / dx)
+        winding[0] += dir * dy_left
+    }
+    let start_x = max_f32(0.0, seg_left)
+    let end_x = min_f32(w_f, seg_right)
+    if end_x <= start_x {
+        return
+    }
+    let ix_start = std.f32.floor(start_x).to_i32()
+    let ix_end = std.f32.floor(end_x - 1e-6).to_i32()
+    for ix in ix_start..=ix_end {
+        if ix < 0 || ix >= w_i {
+            continue
+        }
+        let px0 = ix.to_f32()
+        let px1 = px0 + 1.0
+        let cx0 = max_f32(start_x, px0)
+        let cx1 = min_f32(end_x, px1)
+        if cx1 <= cx0 {
+            continue
+        }
+        let dy_piece = dy * ((cx1 - cx0) / dx)
+        let x_mid = (cx0 + cx1) * 0.5 - px0
+        area[ix.to_u64()] += dir * dy_piece * (1.0 - x_mid)
+        winding[ix.to_u64() + 1] += dir * dy_piece
+    }
+}
+
+priv fn rasterize_coverage(edges: [EdgeSeg], width: u32, height: u32, rule: FillRule) -> Vec<f32> {
+    let total_px = width.to_u64() * height.to_u64()
+    let cov: Vec<f32> = Vec.filled(total_px, 0.0)
+    if edges.len() == 0 {
+        return cov
+    }
+    let w_i = width.to_i32()
+    let h_i = height.to_i32()
+    let h_f = height.to_f32()
+
+    // Compute active Y range.
+    let min_y_f = h_f
+    let max_y_f: f32 = 0.0
+    for e in edges {
+        min_y_f = min_f32(min_y_f, min_f32(e.y0, e.y1))
+        max_y_f = max_f32(max_y_f, max_f32(e.y0, e.y1))
+    }
+    let y_start = max_f32(0.0, std.f32.floor(min_y_f)).to_i32()
+    let y_end = min_f32(h_f - 1.0, std.f32.ceil(max_y_f)).to_i32()
+    if y_start > y_end {
+        return cov
+    }
+
+    let area: Vec<f32> = Vec.filled(width.to_u64() + 1, 0.0)
+    let winding: Vec<f32> = Vec.filled(width.to_u64() + 1, 0.0)
+
+    // Pre-orient edges downward for scanline processing.
+    let active: Vec<(f32, f32, f32, f32, f32)> = Vec.with_capacity(edges.len())
+    for e in edges {
+        if abs_f32(e.y1 - e.y0) <= 1e-7 {
+            continue
+        }
+        if e.y1 > e.y0 {
+            if e.y1 > 0.0 && e.y0 < h_f {
+                active.push((e.x0, e.y0, e.x1, e.y1, 1.0))
+            }
+        } else {
+            if e.y0 > 0.0 && e.y1 < h_f {
+                active.push((e.x1, e.y1, e.x0, e.y0, -1.0))
+            }
+        }
+    }
+
+    let is_even_odd = rule is .EvenOdd
+    for y in y_start..=y_end {
+        if y < 0 || y >= h_i {
+            continue
+        }
+        let yf0 = y.to_f32()
+        let yf1 = yf0 + 1.0
+        for i in 0..=width.to_u64() {
+            area[i] = 0.0
+            winding[i] = 0.0
+        }
+        for seg in active {
+            let (sx0, sy0, sx1, sy1, dir) = seg
+            if sy1 <= yf0 || sy0 >= yf1 {
+                continue
+            }
+            let yt = max_f32(sy0, yf0)
+            let yb = min_f32(sy1, yf1)
+            let dy = yb - yt
+            if dy <= 1e-8 {
+                continue
+            }
+            let inv_span = 1.0 / (sy1 - sy0)
+            let xt = sx0 + (sx1 - sx0) * ((yt - sy0) * inv_span)
+            let xb = sx0 + (sx1 - sx0) * ((yb - sy0) * inv_span)
+            let xl = min_f32(xt, xb)
+            let xr = max_f32(xt, xb)
+            accumulate_clipped_segment(mut area, mut winding, w_i, xl, xr, dy, dir)
+        }
+        let acc: f32 = 0.0
+        let row_off = y.to_u64() * width.to_u64()
+        for x in 0..width.to_u64() {
+            acc = acc + winding[x]
+            let s = abs_f32(acc + area[x])
+            let val = if is_even_odd {
+                let m = s - std.f32.floor(s * 0.5) * 2.0
+                if m > 1.0 { 2.0 - m } else { m }
+            } else {
+                clamp_f32(s, 0.0, 1.0)
+            }
+            cov[row_off + x] = val
+        }
+    }
+    cov
+}
+
+// --- Gradient sampling ---
+
+priv fn sample_stops(stops: [(f32, Color)], t_in: f32) -> Color {
+    let n = stops.len()
+    if n == 0 {
+        return Color.transparent()
+    }
+    if n == 1 {
+        return stops[0].1
+    }
+    let t = clamp_f32(t_in, 0.0, 1.0)
+    if t <= stops[0].0 {
+        return stops[0].1
+    }
+    for i in 1..n {
+        let (p0, c0) = stops[i - 1]
+        let (p1, c1) = stops[i]
+        if t <= p1 {
+            let span = p1 - p0
+            let u = if span < 1e-6 { 1.0 } else { (t - p0) / span }
+            return Color.lerp(c0, c1, u)
+        }
+    }
+    stops[n - 1].1
+}
+
+priv fn sample_paint(paint: Paint, inv_xf: Option<Transform2D>, px: f32, py: f32) -> Color {
+    match paint {
+        .Solid(c) => c,
+        .LinearGradient { x0, y0, x1, y1, stops } => {
+            let (lx, ly) = match inv_xf {
+                .Some(inv) => inv.apply(px, py),
+                .None => (px, py),
+            }
+            let dx = x1 - x0
+            let dy = y1 - y0
+            let len2 = dx * dx + dy * dy
+            let t = if len2 < 1e-8 { 0.0 } else { ((lx - x0) * dx + (ly - y0) * dy) / len2 }
+            sample_stops(stops, t)
+        }
+        .RadialGradient { cx, cy, r, stops } => {
+            let (lx, ly) = match inv_xf {
+                .Some(inv) => inv.apply(px, py),
+                .None => (px, py),
+            }
+            let dx = lx - cx
+            let dy = ly - cy
+            let d = std.f32.sqrt(dx * dx + dy * dy)
+            let t = if r < 1e-6 { 1.0 } else { d / r }
+            sample_stops(stops, t)
+        }
+        .ConicGradient { cx, cy, start_angle, stops } => {
+            let (lx, ly) = match inv_xf {
+                .Some(inv) => inv.apply(px, py),
+                .None => (px, py),
+            }
+            let ang = std.f32.atan2(ly - cy, lx - cx) - start_angle
+            let wrapped = ang - std.f32.floor(ang / std.f32.TAU) * std.f32.TAU
+            sample_stops(stops, wrapped / std.f32.TAU)
+        }
+    }
+}
+
+// --- Blend modes & Porter-Duff compositing ---
+
+priv fn soft_light_channel(d: f32, s: f32) -> f32 {
+    if s <= 0.5 {
+        d - (1.0 - 2.0 * s) * d * (1.0 - d)
+    } else {
+        let g = if d <= 0.25 {
+            ((16.0 * d - 12.0) * d + 4.0) * d
+        } else {
+            std.f32.sqrt(d)
+        }
+        d + (2.0 * s - 1.0) * (g - d)
+    }
+}
+
+priv fn blend_channel(mode: BlendMode, d: f32, s: f32) -> f32 {
+    match mode {
+        .Normal => s,
+        .Multiply => d * s,
+        .Screen => d + s - d * s,
+        .Overlay => if d <= 0.5 { 2.0 * d * s } else { 1.0 - 2.0 * (1.0 - d) * (1.0 - s) },
+        .SoftLight => soft_light_channel(d, s),
+        .HardLight => if s <= 0.5 { 2.0 * d * s } else { 1.0 - 2.0 * (1.0 - d) * (1.0 - s) },
+        .Add => clamp_f32(d + s, 0.0, 1.0),
+        .Difference => abs_f32(d - s),
+        .Exclusion => d + s - 2.0 * d * s,
+        .AlphaMatte => d,
+        .LumaMatte => d,
+    }
+}
+
+priv fn composite_pixel(
+    mut dst: FloatBuf,
+    idx: u64,
+    sr: f32,
+    sg: f32,
+    sb: f32,
+    sa_in: f32,
+    mode: BlendMode,
+) {
+    let sa = clamp_f32(sa_in, 0.0, 1.0)
+    if sa <= 0.0 {
+        if mode is .AlphaMatte || mode is .LumaMatte {
+            dst.data[idx + 3] = 0.0
+        }
+        return
+    }
+    let dr = dst.data[idx]
+    let dg = dst.data[idx + 1]
+    let db = dst.data[idx + 2]
+    let da = dst.data[idx + 3]
+
+    if mode is .AlphaMatte {
+        dst.data[idx + 3] = da * sa
+        return
+    }
+    if mode is .LumaMatte {
+        let luma = clamp_f32(0.2126 * sr + 0.7152 * sg + 0.0722 * sb, 0.0, 1.0)
+        dst.data[idx + 3] = da * luma * sa
+        return
+    }
+
+    let out_a = sa + da * (1.0 - sa)
+    if out_a <= 1e-6 {
+        dst.data[idx] = 0.0
+        dst.data[idx + 1] = 0.0
+        dst.data[idx + 2] = 0.0
+        dst.data[idx + 3] = 0.0
+        return
+    }
+    let br = blend_channel(mode, dr, sr)
+    let bg = blend_channel(mode, dg, sg)
+    let bb = blend_channel(mode, db, sb)
+    // W3C Compositing formula (straight alpha).
+    let rr = (sa * (1.0 - da) * sr + sa * da * br + (1.0 - sa) * da * dr) / out_a
+    let gg = (sa * (1.0 - da) * sg + sa * da * bg + (1.0 - sa) * da * dg) / out_a
+    let bb_out = (sa * (1.0 - da) * sb + sa * da * bb + (1.0 - sa) * da * db) / out_a
+    dst.data[idx] = clamp_f32(rr, 0.0, 1.0)
+    dst.data[idx + 1] = clamp_f32(gg, 0.0, 1.0)
+    dst.data[idx + 2] = clamp_f32(bb_out, 0.0, 1.0)
+    dst.data[idx + 3] = clamp_f32(out_a, 0.0, 1.0)
+}
+
+priv fn composite_buf(mut dst: FloatBuf, src: FloatBuf, opacity: f32, mode: BlendMode) {
+    let n = dst.width.to_u64() * dst.height.to_u64()
+    for i in 0..n {
+        let idx = i * 4
+        let sa = src.data[idx + 3] * opacity
+        composite_pixel(mut dst, idx, src.data[idx], src.data[idx + 1], src.data[idx + 2], sa, mode)
+    }
+}
+
+priv fn fill_coverage_into(
+    mut target: FloatBuf,
+    cov: [f32],
+    paint: Paint,
+    xf: Transform2D,
+    opacity: f32,
+    mode: BlendMode,
+) {
+    let w = target.width.to_u64()
+    let h = target.height.to_u64()
+    let inv = xf.invert()
+    let is_matte = mode is .AlphaMatte || mode is .LumaMatte
+    for y in 0..h {
+        let fy = y.to_f32() + 0.5
+        let row = y * w
+        for x in 0..w {
+            let c = cov[row + x]
+            if c <= 0.0 {
+                if is_matte {
+                    target.data[(row + x) * 4 + 3] = 0.0
+                }
+                continue
+            }
+            let fx = x.to_f32() + 0.5
+            let col = sample_paint(paint, inv, fx, fy)
+            composite_pixel(mut target, (row + x) * 4, col.r, col.g, col.b, col.a * c * opacity, mode)
+        }
+    }
+}
+
+// --- Post-processing effects (separable box/gaussian blur, drop shadow, color matrix) ---
+
+priv fn blur_pass_h(src: FloatBuf, radius: i32, weights: [f32]) -> FloatBuf {
+    let w = src.width.to_i32()
+    let h = src.height.to_i32()
+    let out = FloatBuf.transparent(src.width, src.height)
+    let wu = src.width.to_u64()
+    for y in 0..h {
+        for x in 0..w {
+            let ar: f32 = 0.0
+            let ag: f32 = 0.0
+            let ab: f32 = 0.0
+            let aa: f32 = 0.0
+            for k in -radius..=radius {
+                let sx = if x + k < 0 { 0 } else if x + k >= w { w - 1 } else { x + k }
+                let idx = (y.to_u64() * wu + sx.to_u64()) * 4
+                let wt = weights[(k + radius).to_u64()]
+                let pa = src.data[idx + 3]
+                ar += src.data[idx] * pa * wt
+                ag += src.data[idx + 1] * pa * wt
+                ab += src.data[idx + 2] * pa * wt
+                aa += pa * wt
+            }
+            let oidx = (y.to_u64() * wu + x.to_u64()) * 4
+            if aa > 1e-6 {
+                out.data[oidx] = ar / aa
+                out.data[oidx + 1] = ag / aa
+                out.data[oidx + 2] = ab / aa
+                out.data[oidx + 3] = aa
+            }
+        }
+    }
+    out
+}
+
+priv fn blur_pass_v(src: FloatBuf, radius: i32, weights: [f32]) -> FloatBuf {
+    let w = src.width.to_i32()
+    let h = src.height.to_i32()
+    let out = FloatBuf.transparent(src.width, src.height)
+    let wu = src.width.to_u64()
+    for y in 0..h {
+        for x in 0..w {
+            let ar: f32 = 0.0
+            let ag: f32 = 0.0
+            let ab: f32 = 0.0
+            let aa: f32 = 0.0
+            for k in -radius..=radius {
+                let sy = if y + k < 0 { 0 } else if y + k >= h { h - 1 } else { y + k }
+                let idx = (sy.to_u64() * wu + x.to_u64()) * 4
+                let wt = weights[(k + radius).to_u64()]
+                let pa = src.data[idx + 3]
+                ar += src.data[idx] * pa * wt
+                ag += src.data[idx + 1] * pa * wt
+                ab += src.data[idx + 2] * pa * wt
+                aa += pa * wt
+            }
+            let oidx = (y.to_u64() * wu + x.to_u64()) * 4
+            if aa > 1e-6 {
+                out.data[oidx] = ar / aa
+                out.data[oidx + 1] = ag / aa
+                out.data[oidx + 2] = ab / aa
+                out.data[oidx + 3] = aa
+            }
+        }
+    }
+    out
+}
+
+priv fn apply_box_blur(move src: FloatBuf, radius_f: f32) -> FloatBuf {
+    let r = clamp_f32(radius_f, 0.0, 32.0).to_i32()
+    if r <= 0 {
+        return src
+    }
+    let len = (r * 2 + 1).to_u64()
+    let wt = 1.0 / len.to_f32()
+    let weights: Vec<f32> = Vec.filled(len, wt)
+    let tmp = blur_pass_h(src, r, weights)
+    blur_pass_v(tmp, r, weights)
+}
+
+priv fn apply_gaussian_blur(move src: FloatBuf, sigma_in: f32) -> FloatBuf {
+    let sigma = clamp_f32(sigma_in, 0.0, 20.0)
+    if sigma < 0.1 {
+        return src
+    }
+    let r = max_f32(1.0, std.f32.ceil(sigma * 3.0)).to_i32()
+    let weights: Vec<f32> = Vec.with_capacity((r * 2 + 1).to_u64())
+    let sum: f32 = 0.0
+    let inv2s2 = 1.0 / (2.0 * sigma * sigma)
+    for k in -r..=r {
+        let kf = k.to_f32()
+        let v = std.f32.exp(-(kf * kf) * inv2s2)
+        weights.push(v)
+        sum += v
+    }
+    for i in 0..weights.len() {
+        weights[i] = weights[i] / sum
+    }
+    let tmp = blur_pass_h(src, r, weights)
+    blur_pass_v(tmp, r, weights)
+}
+
+priv fn apply_effects(move buf: FloatBuf, effects: [LayerEffect]) -> FloatBuf {
+    let cur = buf
+    for eff in effects {
+        match eff {
+            .BoxBlur { radius } => cur = apply_box_blur(move cur, radius),
+            .GaussianBlur { sigma } => cur = apply_gaussian_blur(move cur, sigma),
+            .DropShadow(sh) => {
+                let w = cur.width.to_i32()
+                let h = cur.height.to_i32()
+                let wu = cur.width.to_u64()
+                let shadow = FloatBuf.transparent(cur.width, cur.height)
+                let ox = sh.offset_x.to_i32()
+                let oy = sh.offset_y.to_i32()
+                for y in 0..h {
+                    let sy = y - oy
+                    if sy < 0 || sy >= h {
+                        continue
+                    }
+                    for x in 0..w {
+                        let sx = x - ox
+                        if sx < 0 || sx >= w {
+                            continue
+                        }
+                        let sidx = (sy.to_u64() * wu + sx.to_u64()) * 4
+                        let oidx = (y.to_u64() * wu + x.to_u64()) * 4
+                        shadow.data[oidx] = sh.color.r
+                        shadow.data[oidx + 1] = sh.color.g
+                        shadow.data[oidx + 2] = sh.color.b
+                        shadow.data[oidx + 3] = cur.data[sidx + 3] * sh.color.a
+                    }
+                }
+                let blurred = apply_gaussian_blur(move shadow, sh.blur_radius * 0.5)
+                composite_buf(mut blurred, cur, 1.0, .Normal)
+                cur = blurred
+            }
+            .ColorMatrix { matrix } => {
+                if matrix.len() >= 20 {
+                    let n = cur.width.to_u64() * cur.height.to_u64()
+                    for i in 0..n {
+                        let idx = i * 4
+                        let r = cur.data[idx]
+                        let g = cur.data[idx + 1]
+                        let b = cur.data[idx + 2]
+                        let a = cur.data[idx + 3]
+                        cur.data[idx] = clamp_f32(matrix[0] * r + matrix[1] * g + matrix[2] * b + matrix[3] * a + matrix[4], 0.0, 1.0)
+                        cur.data[idx + 1] = clamp_f32(matrix[5] * r + matrix[6] * g + matrix[7] * b + matrix[8] * a + matrix[9], 0.0, 1.0)
+                        cur.data[idx + 2] = clamp_f32(matrix[10] * r + matrix[11] * g + matrix[12] * b + matrix[13] * a + matrix[14], 0.0, 1.0)
+                        cur.data[idx + 3] = clamp_f32(matrix[15] * r + matrix[16] * g + matrix[17] * b + matrix[18] * a + matrix[19], 0.0, 1.0)
+                    }
+                }
+            }
+        }
+    }
+    cur
+}
+
+// --- Text and raster plate rendering ---
+
+priv fn render_text_into(
+    mut target: FloatBuf,
+    text: str,
+    font_size: f32,
+    color: Color,
+    x: f32,
+    y: f32,
+    align: zfont.TextAlign,
+    xf: Transform2D,
+    opacity: f32,
+    mode: BlendMode,
+) {
+    let font = zfont.Font.builtin_sans()
+    let opts = zfont.TextOptions { size_px: font_size, align }
+    let layout = font.layout_text(text, opts)
+    let edges: Vec<EdgeSeg> = []
+    for g in layout.glyphs {
+        let outline = font.outline(g.glyph_id, font_size) catch { zfont.Error { .. } => continue }
+        let gx = x + g.x
+        let gy = y + g.y
+        // Flip font Y-up outline into canvas Y-down space.
+        let glyph_xf = xf.mul(Transform2D { a: 1.0, b: 0.0, c: 0.0, d: -1.0, tx: gx, ty: gy })
+        let sub_edges = flatten_path_to_edges(VectorPath { commands: outline.commands }, glyph_xf)
+        for e in sub_edges {
+            edges.push(e)
+        }
+    }
+    let cov = rasterize_coverage(edges, target.width, target.height, .NonZero)
+    fill_coverage_into(mut target, cov, .Solid(color), xf, opacity, mode)
+}
+
+priv fn blit_raster_into(
+    mut target: FloatBuf,
+    img: zmedia.ImageRgba,
+    rx: f32,
+    ry: f32,
+    rw: f32,
+    rh: f32,
+    xf: Transform2D,
+    opacity: f32,
+    mode: BlendMode,
+) {
+    if img.width == 0 || img.height == 0 || rw <= 0.0 || rh <= 0.0 {
+        return
+    }
+    let .Some(inv) = xf.invert() else { return }
+    let w = target.width.to_u64()
+    let h = target.height.to_u64()
+    let iw = img.width.to_u64()
+    for y in 0..h {
+        let fy = y.to_f32() + 0.5
+        for x in 0..w {
+            let fx = x.to_f32() + 0.5
+            let (lx, ly) = inv.apply(fx, fy)
+            if lx < rx || lx >= rx + rw || ly < ry || ly >= ry + rh {
+                continue
+            }
+            let u = ((lx - rx) / rw) * (img.width.to_f32() - 1.0)
+            let v = ((ly - ry) / rh) * (img.height.to_f32() - 1.0)
+            let ix = clamp_f32(std.f32.round(u), 0.0, (img.width - 1).to_f32()).to_u64()
+            let iy = clamp_f32(std.f32.round(v), 0.0, (img.height - 1).to_f32()).to_u64()
+            let p_idx = (iy * iw + ix) * 4
+            if p_idx + 3 >= img.pixels.len() {
+                continue
+            }
+            let sr = img.pixels[p_idx].to_f32() / 255.0
+            let sg = img.pixels[p_idx + 1].to_f32() / 255.0
+            let sb = img.pixels[p_idx + 2].to_f32() / 255.0
+            let sa = (img.pixels[p_idx + 3].to_f32() / 255.0) * opacity
+            composite_pixel(mut target, (y * w + x) * 4, sr, sg, sb, sa, mode)
+        }
+    }
+}
+
+priv fn render_node(
+    canvas: Canvas2D,
+    node_id: u32,
+    parent_xf: Transform2D,
+    mut target: FloatBuf,
+    depth: u32,
+) {
+    if depth > 64 || node_id.to_u64() >= canvas.nodes.len() {
+        return
+    }
+    let node = canvas.nodes[node_id.to_u64()]
+    if !node.visible || node.opacity <= 0.0 {
+        return
+    }
+    let xf = parent_xf.mul(node.transform)
+    let has_effects = node.effects.len() > 0
+
+    match node.kind {
+        .Shape { path, fill, fill_rule, stroke } => {
+            if !has_effects && node.opacity >= 0.9999 {
+                match fill {
+                    .Some(p) => {
+                        let edges = flatten_path_to_edges(path, xf)
+                        let cov = rasterize_coverage(edges, target.width, target.height, fill_rule)
+                        fill_coverage_into(mut target, cov, p, xf, 1.0, node.blend)
+                    }
+                    .None => (),
+                }
+                match stroke {
+                    .Some(st) => {
+                        let edges = expand_stroke_edges(path, xf, st)
+                        let cov = rasterize_coverage(edges, target.width, target.height, .NonZero)
+                        fill_coverage_into(mut target, cov, st.paint, xf, 1.0, node.blend)
+                    }
+                    .None => (),
+                }
+            } else {
+                let layer = FloatBuf.transparent(target.width, target.height)
+                match fill {
+                    .Some(p) => {
+                        let edges = flatten_path_to_edges(path, xf)
+                        let cov = rasterize_coverage(edges, target.width, target.height, fill_rule)
+                        fill_coverage_into(mut layer, cov, p, xf, 1.0, .Normal)
+                    }
+                    .None => (),
+                }
+                match stroke {
+                    .Some(st) => {
+                        let edges = expand_stroke_edges(path, xf, st)
+                        let cov = rasterize_coverage(edges, target.width, target.height, .NonZero)
+                        fill_coverage_into(mut layer, cov, st.paint, xf, 1.0, .Normal)
+                    }
+                    .None => (),
+                }
+                let processed = if has_effects { apply_effects(move layer, node.effects) } else { layer }
+                composite_buf(mut target, processed, node.opacity, node.blend)
+            }
+        }
+        .Group { children } => {
+            if !has_effects && node.opacity >= 0.9999 && (node.blend is .Normal) {
+                for cid in children {
+                    render_node(canvas, cid, xf, mut target, depth + 1)
+                }
+            } else {
+                let layer = FloatBuf.transparent(target.width, target.height)
+                for cid in children {
+                    render_node(canvas, cid, xf, mut layer, depth + 1)
+                }
+                let processed = if has_effects { apply_effects(move layer, node.effects) } else { layer }
+                composite_buf(mut target, processed, node.opacity, node.blend)
+            }
+        }
+        .ClipMask { mask_path, children } => {
+            let layer = FloatBuf.transparent(target.width, target.height)
+            for cid in children {
+                render_node(canvas, cid, xf, mut layer, depth + 1)
+            }
+            let mask_edges = flatten_path_to_edges(mask_path, xf)
+            let mask_cov = rasterize_coverage(mask_edges, target.width, target.height, .NonZero)
+            let n = target.width.to_u64() * target.height.to_u64()
+            for i in 0..n {
+                layer.data[i * 4 + 3] = layer.data[i * 4 + 3] * mask_cov[i]
+            }
+            let processed = if has_effects { apply_effects(move layer, node.effects) } else { layer }
+            composite_buf(mut target, processed, node.opacity, node.blend)
+        }
+        .Text { text, font_size, color, x, y, align } => {
+            if !has_effects {
+                render_text_into(mut target, text, font_size, color, x, y, align, xf, node.opacity, node.blend)
+            } else {
+                let layer = FloatBuf.transparent(target.width, target.height)
+                render_text_into(mut layer, text, font_size, color, x, y, align, xf, 1.0, .Normal)
+                let processed = apply_effects(move layer, node.effects)
+                composite_buf(mut target, processed, node.opacity, node.blend)
+            }
+        }
+        .RasterPlate { image, x, y, width, height } => {
+            if !has_effects {
+                blit_raster_into(mut target, image, x, y, width, height, xf, node.opacity, node.blend)
+            } else {
+                let layer = FloatBuf.transparent(target.width, target.height)
+                blit_raster_into(mut layer, image, x, y, width, height, xf, 1.0, .Normal)
+                let processed = apply_effects(move layer, node.effects)
+                composite_buf(mut target, processed, node.opacity, node.blend)
+            }
+        }
+    }
+}
+
+/// Rasterize a `Canvas2D` scene graph into a straight-alpha RGBA8 image.
+pub fn render_rgba(canvas: Canvas2D) -> zmedia.ImageRgba fails { Error } {
+    if canvas.width == 0 || canvas.height == 0 {
+        fail make_error(.InvalidCanvas, "canvas width and height must be > 0")
+    }
+    if canvas.width.to_u64() * canvas.height.to_u64() > 67108864 {
+        fail make_error(.InvalidCanvas, "canvas dimensions exceed 64M pixel limit")
+    }
+    let buf = FloatBuf.filled(canvas.width, canvas.height, canvas.background)
+    let id_xf = Transform2D.identity()
+    for root_id in canvas.roots {
+        render_node(canvas, root_id, id_xf, mut buf, 0)
+    }
+    buf.to_rgba8()
+}
