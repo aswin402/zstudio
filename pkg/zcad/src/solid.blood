@@ -1,0 +1,378 @@
+namespace zcad
+
+/// Analytic B-Rep surface provenance preserved for un-booleaned CAD primitives.
+@derive(Copy)
+pub enum AnalyticSource {
+    Faceted,
+    Box { sx: f64, sy: f64, sz: f64, xform: Mat4 },
+    Cylinder { radius: f64, height: f64, xform: Mat4 },
+    Cone { r_bottom: f64, r_top: f64, height: f64, xform: Mat4 },
+    Sphere { radius: f64, xform: Mat4 },
+    Torus { major_r: f64, minor_r: f64, xform: Mat4 },
+    Extrude,
+    Revolve,
+}
+
+/// Owned provenance data for un-booleaned `extrude2d` solids used by analytic STEP export.
+pub struct ExtrudeSpec {
+    pub outer: Vec<(f64, f64)>,
+    pub holes: Vec<Vec<(f64, f64)>>,
+    pub height: f64,
+    pub xform: Mat4,
+}
+
+/// Owned provenance data for un-booleaned `revolve` solids used by analytic STEP export.
+pub struct RevolveSpec {
+    pub profile: Vec<(f64, f64)>,
+    pub xform: Mat4,
+}
+
+/// Struct-of-arrays indexed watertight polyhedral solid with per-face material ID
+/// and optional analytic B-Rep provenance for STEP export.
+pub struct PolySolid {
+    pub vx: Vec<f64>,
+    pub vy: Vec<f64>,
+    pub vz: Vec<f64>,
+    pub fa: Vec<u32>,
+    pub fb: Vec<u32>,
+    pub fc: Vec<u32>,
+    pub fmat: Vec<u32>,
+    pub analytic: AnalyticSource,
+    pub extrude_spec: Option<ExtrudeSpec>,
+    pub revolve_spec: Option<RevolveSpec>,
+}
+
+/// Create an empty faceted `PolySolid`.
+pub fn PolySolid.new() -> PolySolid {
+    PolySolid {
+        vx: [],
+        vy: [],
+        vz: [],
+        fa: [],
+        fb: [],
+        fc: [],
+        fmat: [],
+        analytic: .Faceted,
+        extrude_spec: .None,
+        revolve_spec: .None,
+    }
+}
+
+/// Number of vertices in `s`.
+pub fn PolySolid.vertex_count(s: PolySolid) -> u64 {
+    s.vx.len()
+}
+
+/// Number of triangular faces in `s`.
+pub fn PolySolid.face_count(s: PolySolid) -> u64 {
+    s.fa.len()
+}
+
+/// Append a vertex and return its `u32` index.
+priv fn solid_push_v(mut s: PolySolid, p: Vec3) -> u32 {
+    let idx = s.vx.len().to_u32()
+    s.vx.push(p.x)
+    s.vy.push(p.y)
+    s.vz.push(p.z)
+    idx
+}
+
+/// Append a triangle face with material index `mat`.
+priv fn solid_push_f(mut s: PolySolid, a: u32, b: u32, c: u32, mat: u32) {
+    if a == b || b == c || c == a {
+        return ()
+    }
+    s.fa.push(a)
+    s.fb.push(b)
+    s.fc.push(c)
+    s.fmat.push(mat)
+}
+
+/// Read vertex `idx` as a `Vec3`.
+priv fn solid_v(s: PolySolid, idx: u32) -> Vec3 {
+    let i = idx.to_u64()
+    Vec3 { x: s.vx[i], y: s.vy[i], z: s.vz[i] }
+}
+
+/// Read triangle vertex indices for face `fi`.
+priv fn solid_f(s: PolySolid, fi: u64) -> (u32, u32, u32) {
+    (s.fa[fi], s.fb[fi], s.fc[fi])
+}
+
+/// Compute unnormalized face normal `(b - a) x (c - a)` for face `fi`.
+priv fn solid_face_cross(s: PolySolid, fi: u64) -> Vec3 {
+    let a = solid_v(s, s.fa[fi])
+    let b = solid_v(s, s.fb[fi])
+    let c = solid_v(s, s.fc[fi])
+    v3_cross(v3_sub(b, a), v3_sub(c, a))
+}
+
+/// Compute unit face normal for face `fi`.
+priv fn solid_face_normal(s: PolySolid, fi: u64) -> Vec3 {
+    v3_norm(solid_face_cross(s, fi))
+}
+
+/// Compute face area for face `fi`.
+priv fn solid_face_area(s: PolySolid, fi: u64) -> f64 {
+    0.5 * v3_len(solid_face_cross(s, fi))
+}
+
+/// Compute face centroid for face `fi`.
+priv fn solid_face_centroid(s: PolySolid, fi: u64) -> Vec3 {
+    let a = solid_v(s, s.fa[fi])
+    let b = solid_v(s, s.fb[fi])
+    let c = solid_v(s, s.fc[fi])
+    v3_scale(v3_add(v3_add(a, b), c), 1.0 / 3.0)
+}
+
+/// Compute the axis-aligned bounding box of `s`.
+pub fn PolySolid.bbox(s: PolySolid) -> BBox3 {
+    let bb = BBox3.empty()
+    for i in 0..s.vx.len() {
+        bb = bb.include(Vec3 { x: s.vx[i], y: s.vy[i], z: s.vz[i] })
+    }
+    bb
+}
+
+/// Compute signed volume via the divergence theorem.
+priv fn solid_signed_volume(s: PolySolid) -> f64 {
+    let vol6: f64 = 0.0
+    for fi in 0..s.fa.len() {
+        let a = solid_v(s, s.fa[fi])
+        let b = solid_v(s, s.fb[fi])
+        let c = solid_v(s, s.fc[fi])
+        vol6 += v3_dot(a, v3_cross(b, c))
+    }
+    vol6 / 6.0
+}
+
+/// Concatenate solid `b` into `a` without welding (for disjoint multi-body solids).
+priv fn solid_append(mut a: PolySolid, b: PolySolid) {
+    let base = a.vx.len().to_u32()
+    for i in 0..b.vx.len() {
+        a.vx.push(b.vx[i])
+        a.vy.push(b.vy[i])
+        a.vz.push(b.vz[i])
+    }
+    for fi in 0..b.fa.len() {
+        a.fa.push(b.fa[fi] + base)
+        a.fb.push(b.fb[fi] + base)
+        a.fc.push(b.fc[fi] + base)
+        a.fmat.push(b.fmat[fi])
+    }
+    a.analytic = .Faceted
+    a.extrude_spec = .None
+    a.revolve_spec = .None
+}
+
+/// Clear all analytic provenance tags on `s`.
+priv fn solid_clear_analytic(mut s: PolySolid) {
+    s.analytic = .Faceted
+    s.extrude_spec = .None
+    s.revolve_spec = .None
+}
+
+/// Apply rigid/affine transform `xf` to `AnalyticSource`.
+priv fn xform_analytic(src: AnalyticSource, xf: Mat4, preserve: bool) -> AnalyticSource {
+    if !preserve {
+        return .Faceted
+    }
+    match src {
+        .Faceted => .Faceted,
+        .Box { sx, sy, sz, xform } => .Box { sx, sy, sz, xform: Mat4.mul(xf, xform) },
+        .Cylinder { radius, height, xform } => .Cylinder { radius, height, xform: Mat4.mul(xf, xform) },
+        .Cone { r_bottom, r_top, height, xform } => .Cone { r_bottom, r_top, height, xform: Mat4.mul(xf, xform) },
+        .Sphere { radius, xform } => .Sphere { radius, xform: Mat4.mul(xf, xform) },
+        .Torus { major_r, minor_r, xform } => .Torus { major_r, minor_r, xform: Mat4.mul(xf, xform) },
+        .Extrude => .Extrude,
+        .Revolve => .Revolve,
+    }
+}
+
+/// Disjoint-set union-find root helper.
+priv fn uf_find(mut parent: Vec<u32>, x: u32) -> u32 {
+    let r = x
+    while parent[r.to_u64()] != r {
+        r = parent[r.to_u64()]
+    }
+    let cur = x
+    while parent[cur.to_u64()] != r {
+        let nxt = parent[cur.to_u64()]
+        parent[cur.to_u64()] = r
+        cur = nxt
+    }
+    r
+}
+
+/// Pack quantized integer grid cell coordinates into a `u64` hash bucket key.
+priv fn cell_key(ix: i64, iy: i64, iz: i64) -> u64 {
+    let hx = ix.to_u64() & 0x1FFFFF
+    let hy = iy.to_u64() & 0x1FFFFF
+    let hz = iz.to_u64() & 0x1FFFFF
+    (hx << 42) | (hy << 21) | hz
+}
+
+/// Weld vertices closer than `tol`, compact vertex table, drop degenerate triangles,
+/// and return the cleaned `PolySolid`.
+priv fn solid_weld(s: PolySolid, tol: f64) -> PolySolid {
+    let nv = s.vx.len()
+    if nv == 0 {
+        return PolySolid.new()
+    }
+    let cell_size = std.f64.max(tol, 1e-12)
+    let inv_cell = 1.0 / cell_size
+    let tol_sq = tol * tol
+
+    let parent: Vec<u32> = Vec.with_capacity(nv)
+    for i in 0..nv {
+        parent.push(i.to_u32())
+    }
+
+    let buckets: Map<u64, Vec<u32>> = Map.new()
+    for i in 0..nv {
+        let p = Vec3 { x: s.vx[i], y: s.vy[i], z: s.vz[i] }
+        let ix = std.f64.floor(p.x * inv_cell).to_i64()
+        let iy = std.f64.floor(p.y * inv_cell).to_i64()
+        let iz = std.f64.floor(p.z * inv_cell).to_i64()
+        for dx in -1i64..=1i64 {
+            for dy in -1i64..=1i64 {
+                for dz in -1i64..=1i64 {
+                    let k = cell_key(ix + dx, iy + dy, iz + dz)
+                    if buckets.get_view(k) is .Some(list) {
+                        for j in 0..list.len() {
+                            let other = list[j]
+                            let q = solid_v(s, other)
+                            if v3_dist_sq(p, q) <= tol_sq {
+                                let ra = uf_find(mut parent, i.to_u32())
+                                let rb = uf_find(mut parent, other)
+                                if ra != rb {
+                                    if ra < rb {
+                                        parent[rb.to_u64()] = ra
+                                    } else {
+                                        parent[ra.to_u64()] = rb
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let self_k = cell_key(ix, iy, iz)
+        let list = if buckets.lookup(self_k) is .Some(existing) {
+            existing
+        } else {
+            []
+        }
+        list.push(i.to_u32())
+        buckets.insert(self_k, list)
+    }
+
+    // Build initial mapping from root -> new index only for vertices used by surviving triangles.
+    let remap_root: Map<u32, u32> = Map.new()
+    let out = PolySolid.new()
+    let used: Vec<(u32, u32, u32, u32)> = []
+    for fi in 0..s.fa.len() {
+        let ra = uf_find(mut parent, s.fa[fi])
+        let rb = uf_find(mut parent, s.fb[fi])
+        let rc = uf_find(mut parent, s.fc[fi])
+        if ra == rb || rb == rc || rc == ra {
+            continue
+        }
+        used.push((ra, rb, rc, s.fmat[fi]))
+    }
+
+    for i in 0..used.len() {
+        let (ra, rb, rc, mat) = used[i]
+        let na = if remap_root.lookup(ra) is .Some(v) {
+            v
+        } else {
+            let id = solid_push_v(mut out, solid_v(s, ra))
+            remap_root.insert(ra, id)
+            id
+        }
+        let nb = if remap_root.lookup(rb) is .Some(v) {
+            v
+        } else {
+            let id = solid_push_v(mut out, solid_v(s, rb))
+            remap_root.insert(rb, id)
+            id
+        }
+        let nc = if remap_root.lookup(rc) is .Some(v) {
+            v
+        } else {
+            let id = solid_push_v(mut out, solid_v(s, rc))
+            remap_root.insert(rc, id)
+            id
+        }
+        solid_push_f(mut out, na, nb, nc, mat)
+    }
+    out
+}
+
+/// Remove unreferenced vertices while preserving triangle indices order.
+priv fn solid_compact(s: PolySolid) -> PolySolid {
+    let out = PolySolid.new()
+    out.analytic = s.analytic
+    out.extrude_spec = s.extrude_spec.clone()
+    out.revolve_spec = s.revolve_spec.clone()
+    let remap: Map<u32, u32> = Map.new()
+    for fi in 0..s.fa.len() {
+        let a = s.fa[fi]
+        let b = s.fb[fi]
+        let c = s.fc[fi]
+        if a == b || b == c || c == a {
+            continue
+        }
+        let na = if remap.lookup(a) is .Some(v) {
+            v
+        } else {
+            let id = solid_push_v(mut out, solid_v(s, a))
+            remap.insert(a, id)
+            id
+        }
+        let nb = if remap.lookup(b) is .Some(v) {
+            v
+        } else {
+            let id = solid_push_v(mut out, solid_v(s, b))
+            remap.insert(b, id)
+            id
+        }
+        let nc = if remap.lookup(c) is .Some(v) {
+            v
+        } else {
+            let id = solid_push_v(mut out, solid_v(s, c))
+            remap.insert(c, id)
+            id
+        }
+        solid_push_f(mut out, na, nb, nc, s.fmat[fi])
+    }
+    out
+}
+
+/// Flip triangle winding of all faces in place.
+priv fn solid_flip_winding(mut s: PolySolid) {
+    for fi in 0..s.fa.len() {
+        let tmp = s.fb[fi]
+        s.fb[fi] = s.fc[fi]
+        s.fc[fi] = tmp
+    }
+}
+
+/// Ensure signed volume is positive (outward normals) by flipping winding if negative.
+priv fn solid_orient_outward(mut s: PolySolid) {
+    if solid_signed_volume(s) < 0.0 {
+        solid_flip_winding(mut s)
+    }
+}
+
+/// Canonical rotation key of a triangle `(a, b, c)` for duplicate/opposite face cancellation.
+priv fn canonical_tri_key(a: u32, b: u32, c: u32) -> (u32, u32, u32) {
+    if a <= b && a <= c {
+        (a, b, c)
+    } else if b <= a && b <= c {
+        (b, c, a)
+    } else {
+        (c, a, b)
+    }
+}

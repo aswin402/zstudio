@@ -1,0 +1,246 @@
+namespace zcad
+
+// Orthographic hidden-line SVG blueprint generator with automatic dimension callouts.
+
+priv fn fmt_num_2(v: f64) -> str {
+    let clean = if std.f64.abs(v) < 1e-6 { 0.0 } else { v }
+    let neg = clean < 0.0
+    let av = std.f64.abs(clean)
+    let scaled = std.f64.round(av * 100.0).to_u64()
+    let whole = scaled / 100
+    let frac = scaled % 100
+    let sign = if neg { "-" } else { "" }
+    if frac < 10 {
+        "${sign}${whole}.0${frac}"
+    } else {
+        "${sign}${whole}.${frac}"
+    }
+}
+
+priv fn svg_escape(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+}
+
+// Project a 3D point into view-local `(u, v, depth)` coordinates along orthographic basis `(right, up, forward)`.
+priv fn project_ortho(p: Vec3, center: Vec3, right: Vec3, up: Vec3, to_cam: Vec3) -> (f64, f64, f64) {
+    let d = v3_sub(p, center)
+    (v3_dot(d, right), v3_dot(d, up), v3_dot(d, to_cam))
+}
+
+// True if midpoint `m` is occluded by any solid triangle strictly closer to the camera.
+priv fn is_point_occluded(m: Vec3, scene: Scene3D, to_cam: Vec3, tol: f64) -> bool {
+    let right = v3_ortho(to_cam)
+    let up = v3_norm(v3_cross(to_cam, right))
+    let mx = v3_dot(m, right)
+    let my = v3_dot(m, up)
+    let mz = v3_dot(m, to_cam)
+    for pi in 0..scene.parts.len() {
+        let s = scene.parts[pi].1
+        for fi in 0..s.fa.len() {
+            let a = solid_v(s, s.fa[fi])
+            let b = solid_v(s, s.fb[fi])
+            let c = solid_v(s, s.fc[fi])
+            let az = v3_dot(a, to_cam)
+            let bz = v3_dot(b, to_cam)
+            let cz = v3_dot(c, to_cam)
+            let max_z = std.f64.max(az, std.f64.max(bz, cz))
+            if max_z <= mz + tol {
+                continue
+            }
+            let ax = v3_dot(a, right)
+            let ay = v3_dot(a, up)
+            let bx = v3_dot(b, right)
+            let by = v3_dot(b, up)
+            let cx = v3_dot(c, right)
+            let cy = v3_dot(c, up)
+            let area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+            if std.f64.abs(area) <= 1e-12 {
+                continue
+            }
+            let w0 = ((bx - mx) * (cy - my) - (by - my) * (cx - mx)) / area
+            let w1 = ((cx - mx) * (ay - my) - (cy - my) * (ax - mx)) / area
+            let w2 = 1.0 - w0 - w1
+            if w0 > 1e-4 && w1 > 1e-4 && w2 > 1e-4 {
+                let hit_z = w0 * az + w1 * bz + w2 * cz
+                if hit_z > mz + tol {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn emit_ortho_view(
+    mut out: std.bytes.Bytes,
+    scene: Scene3D,
+    bb: BBox3,
+    label: str,
+    right: Vec3,
+    up: Vec3,
+    to_cam: Vec3,
+    vx: f64,
+    vy: f64,
+    vw: f64,
+    vh: f64,
+    dim_w: f64,
+    dim_h: f64,
+) {
+    let center = bb.center()
+    // Compute projected 2D extents of bounding box corners.
+    let min_u = std.f64.INFINITY
+    let max_u = std.f64.NEG_INFINITY
+    let min_v = std.f64.INFINITY
+    let max_v = std.f64.NEG_INFINITY
+    for ix in 0..2u32 {
+        for iy in 0..2u32 {
+            for iz in 0..2u32 {
+                let cx = if ix == 0 { bb.min.x } else { bb.max.x }
+                let cy = if iy == 0 { bb.min.y } else { bb.max.y }
+                let cz = if iz == 0 { bb.min.z } else { bb.max.z }
+                let (u, v, _d) = project_ortho(Vec3 { x: cx, y: cy, z: cz }, center, right, up, to_cam)
+                min_u = std.f64.min(min_u, u)
+                max_u = std.f64.max(max_u, u)
+                min_v = std.f64.min(min_v, v)
+                max_v = std.f64.max(max_v, v)
+            }
+        }
+    }
+    let span_u = std.f64.max(1e-3, max_u - min_u)
+    let span_v = std.f64.max(1e-3, max_v - min_v)
+    let pad = 34.0
+    let scale = std.f64.min((vw - pad * 2.0) / span_u, (vh - pad * 2.0) / span_v)
+    let ox = vx + vw * 0.5
+    let oy = vy + vh * 0.5
+    let cu = 0.5 * (min_u + max_u)
+    let cv = 0.5 * (min_v + max_v)
+    let occ_tol = std.f64.max(1e-3, bb.diagonal() * 0.005)
+
+    // Viewport frame and label.
+    out.push_str("<rect x=\"${fmt_num_2(vx)}\" y=\"${fmt_num_2(vy)}\" width=\"${fmt_num_2(vw)}\" height=\"${fmt_num_2(vh)}\" fill=\"#f8fafc\" stroke=\"#94a3b8\" stroke-width=\"1\"/>\n")
+    out.push_str("<text x=\"${fmt_num_2(vx + 10.0)}\" y=\"${fmt_num_2(vy + 18.0)}\" font-family=\"monospace\" font-size=\"12\" font-weight=\"bold\" fill=\"#0f172a\">${label}</text>\n")
+
+    // Feature & silhouette edges.
+    for pi in 0..scene.parts.len() {
+        let s = scene.parts[pi].1
+        let nf = s.fa.len()
+        if nf == 0 {
+            continue
+        }
+        let normals: Vec<Vec3> = Vec.with_capacity(nf)
+        for fi in 0..nf {
+            normals.push(solid_face_normal(s, fi))
+        }
+        let emap = build_edge_faces(s)
+        let keys = emap.keys_view()
+        for ki in 0..keys.len() {
+            let ek = keys[ki]
+            let draw = false
+            if emap.get_view(ek) is .Some(fs) {
+                if fs.len() == 1 {
+                    draw = true
+                } else if fs.len() >= 2 {
+                    let n0 = normals[fs[0]]
+                    let n1 = normals[fs[1]]
+                    let sharp = edge_dihedral_deg(n0, n1) >= 22.0
+                    let f0 = v3_dot(n0, to_cam) > 0.0
+                    let f1 = v3_dot(n1, to_cam) > 0.0
+                    draw = sharp || (f0 != f1)
+                }
+            }
+            if !draw {
+                continue
+            }
+            let pa = solid_v(s, edge_key_a(ek))
+            let pb = solid_v(s, edge_key_b(ek))
+            let (ua, va, _da) = project_ortho(pa, center, right, up, to_cam)
+            let (ub, vb, _db) = project_ortho(pb, center, right, up, to_cam)
+            let x1 = ox + (ua - cu) * scale
+            let y1 = oy - (va - cv) * scale
+            let x2 = ox + (ub - cu) * scale
+            let y2 = oy - (vb - cv) * scale
+            let mid = v3_scale(v3_add(pa, pb), 0.5)
+            let hidden = is_point_occluded(mid, scene, to_cam, occ_tol)
+            if hidden {
+                out.push_str("<line x1=\"${fmt_num_2(x1)}\" y1=\"${fmt_num_2(y1)}\" x2=\"${fmt_num_2(x2)}\" y2=\"${fmt_num_2(y2)}\" stroke=\"#94a3b8\" stroke-width=\"0.7\" stroke-dasharray=\"3,3\"/>\n")
+            } else {
+                out.push_str("<line x1=\"${fmt_num_2(x1)}\" y1=\"${fmt_num_2(y1)}\" x2=\"${fmt_num_2(x2)}\" y2=\"${fmt_num_2(y2)}\" stroke=\"#0f172a\" stroke-width=\"1.2\"/>\n")
+            }
+        }
+    }
+
+    // Horizontal & vertical dimension callouts.
+    if dim_w > 0.0 {
+        let lx1 = ox - span_u * 0.5 * scale
+        let lx2 = ox + span_u * 0.5 * scale
+        let dy = oy + span_v * 0.5 * scale + 16.0
+        out.push_str("<line x1=\"${fmt_num_2(lx1)}\" y1=\"${fmt_num_2(dy)}\" x2=\"${fmt_num_2(lx2)}\" y2=\"${fmt_num_2(dy)}\" stroke=\"#2563eb\" stroke-width=\"0.9\"/>\n")
+        out.push_str("<text x=\"${fmt_num_2(ox)}\" y=\"${fmt_num_2(dy + 11.0)}\" text-anchor=\"middle\" font-family=\"monospace\" font-size=\"10\" fill=\"#1d4ed8\">${fmt_num_2(dim_w)} ${svg_escape(scene.units)}</text>\n")
+    }
+    if dim_h > 0.0 {
+        let dx = ox + span_u * 0.5 * scale + 16.0
+        let ly1 = oy - span_v * 0.5 * scale
+        let ly2 = oy + span_v * 0.5 * scale
+        out.push_str("<line x1=\"${fmt_num_2(dx)}\" y1=\"${fmt_num_2(ly1)}\" x2=\"${fmt_num_2(dx)}\" y2=\"${fmt_num_2(ly2)}\" stroke=\"#2563eb\" stroke-width=\"0.9\"/>\n")
+        out.push_str("<text x=\"${fmt_num_2(dx + 4.0)}\" y=\"${fmt_num_2(oy + 3.0)}\" font-family=\"monospace\" font-size=\"10\" fill=\"#1d4ed8\">${fmt_num_2(dim_h)}</text>\n")
+    }
+}
+
+/// Render a 4-view orthographic engineering blueprint SVG with hidden lines and dimension callouts.
+pub fn render_blueprint_svg(scene: Scene3D, width: f64, height: f64) -> str {
+    let w = std.f64.max(320.0, width)
+    let h = std.f64.max(240.0, height)
+    let bb = scene_bbox(scene)
+    let sz = bb.size()
+    let margin = 16.0
+    let title_h = 44.0
+    let cell_w = (w - margin * 3.0) * 0.5
+    let cell_h = (h - margin * 3.0 - title_h) * 0.5
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"${fmt_num_2(w)}\" height=\"${fmt_num_2(h)}\" viewBox=\"0 0 ${fmt_num_2(w)} ${fmt_num_2(h)}\">\n")
+    out.push_str("<rect x=\"0\" y=\"0\" width=\"${fmt_num_2(w)}\" height=\"${fmt_num_2(h)}\" fill=\"#ffffff\"/>\n")
+
+    let x0 = margin
+    let x1 = margin * 2.0 + cell_w
+    let y0 = margin
+    let y1 = margin * 2.0 + cell_h
+
+    emit_ortho_view(
+        mut out, scene, bb, "TOP",
+        Vec3 { x: 1.0, y: 0.0, z: 0.0 },
+        Vec3 { x: 0.0, y: 1.0, z: 0.0 },
+        Vec3 { x: 0.0, y: 0.0, z: 1.0 },
+        x0, y0, cell_w, cell_h, sz.x, sz.y,
+    )
+    let iso_cam = v3_norm(Vec3 { x: 1.0, y: -1.0, z: 0.85 })
+    let iso_r = v3_norm(v3_cross(Vec3 { x: 0.0, y: 0.0, z: 1.0 }, iso_cam))
+    let iso_u = v3_norm(v3_cross(iso_cam, iso_r))
+    emit_ortho_view(
+        mut out, scene, bb, "ISO",
+        iso_r, iso_u, iso_cam,
+        x1, y0, cell_w, cell_h, 0.0, 0.0,
+    )
+    emit_ortho_view(
+        mut out, scene, bb, "FRONT",
+        Vec3 { x: 1.0, y: 0.0, z: 0.0 },
+        Vec3 { x: 0.0, y: 0.0, z: 1.0 },
+        Vec3 { x: 0.0, y: -1.0, z: 0.0 },
+        x0, y1, cell_w, cell_h, sz.x, sz.z,
+    )
+    emit_ortho_view(
+        mut out, scene, bb, "RIGHT",
+        Vec3 { x: 0.0, y: 1.0, z: 0.0 },
+        Vec3 { x: 0.0, y: 0.0, z: 1.0 },
+        Vec3 { x: 1.0, y: 0.0, z: 0.0 },
+        x1, y1, cell_w, cell_h, sz.y, sz.z,
+    )
+
+    let ty = h - title_h
+    out.push_str("<rect x=\"${fmt_num_2(margin)}\" y=\"${fmt_num_2(ty)}\" width=\"${fmt_num_2(w - margin * 2.0)}\" height=\"${fmt_num_2(title_h - 8.0)}\" fill=\"#e2e8f0\" stroke=\"#64748b\" stroke-width=\"1\"/>\n")
+    let unit_s = svg_escape(scene.units)
+    out.push_str("<text x=\"${fmt_num_2(margin + 12.0)}\" y=\"${fmt_num_2(ty + 22.0)}\" font-family=\"monospace\" font-size=\"12\" fill=\"#0f172a\">ZCAD BLUEPRINT | PARTS: ${scene.parts.len()} | BBOX: ${fmt_num_2(sz.x)} x ${fmt_num_2(sz.y)} x ${fmt_num_2(sz.z)} ${unit_s}</text>\n")
+    out.push_str("</svg>\n")
+
+    out.to_str() catch { Malformed => "<svg xmlns=\"http://www.w3.org/2000/svg\"><!-- UTF-8 encoding error --></svg>" }
+}
