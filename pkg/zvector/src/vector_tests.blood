@@ -356,3 +356,148 @@ test "lottie roundtrip and warn-and-skip" {
     } }
     assert(got_invalid)
 }
+
+test "regression hostile inputs and combined fill stroke blend" {
+    // 1. Zero-dimension canvas rejected by Canvas2D.new and render_rgba.
+    let got_new_zero = false
+    let _c0 = Canvas2D.new(0, 0, Color.transparent()) catch { e => {
+        if e.kind == .InvalidCanvas {
+            got_new_zero = true
+        }
+        Canvas2D.new(1, 1, Color.transparent())?
+    } }
+    assert(got_new_zero)
+
+    let bad_canvas = Canvas2D {
+        width: 0,
+        height: 16,
+        background: Color.transparent(),
+        nodes: [],
+        roots: [],
+    }
+    let got_render_zero = false
+    let _img0 = render_rgba(bad_canvas) catch { e => {
+        if e.kind == .InvalidCanvas {
+            got_render_zero = true
+        }
+        zmedia.ImageRgba { width: 1, height: 1, pixels: [0, 0, 0, 0] }
+    } }
+    assert(got_render_zero)
+
+    // 2. Malformed SVG path strings (including stray token after Z) fail InvalidPath without looping.
+    let bad_paths: Vec<str> = ["M 0 0 Z 1", "bad", "M 10"]
+    for bp in bad_paths {
+        let got_invalid = false
+        let _p = VectorPath.from_svg_d(bp) catch { e => {
+            if e.kind == .InvalidPath {
+                got_invalid = true
+            }
+            VectorPath.new()
+        } }
+        assert(got_invalid)
+    }
+
+    // 3. Hostile Lottie dimensions fail cleanly.
+    let huge_lottie = """
+{ "v": "5.7.4", "fr": 30, "ip": 0, "op": 30, "w": 1e20, "h": 100, "layers": [] }
+"""
+    let got_huge = false
+    let _lh = import_lottie(huge_lottie) catch { e => {
+        if e.kind == .InvalidCanvas || e.kind == .InvalidLottie {
+            got_huge = true
+        }
+        LottieImport {
+            canvas: Canvas2D.new(1, 1, Color.transparent())?,
+            fps: 0.0,
+            duration_frames: 0.0,
+            warnings: [],
+        }
+    } }
+    assert(got_huge)
+
+    let neg_lottie = """
+{ "v": "5.7.4", "fr": 30, "ip": 0, "op": 30, "w": -5, "h": 100, "layers": [] }
+"""
+    let got_neg = false
+    let _ln = import_lottie(neg_lottie) catch { e => {
+        if e.kind == .InvalidLottie || e.kind == .InvalidCanvas {
+            got_neg = true
+        }
+        LottieImport {
+            canvas: Canvas2D.new(1, 1, Color.transparent())?,
+            fps: 0.0,
+            duration_frames: 0.0,
+            warnings: [],
+        }
+    } }
+    assert(got_neg)
+
+    // 4. Non-finite path coordinates and extreme DropShadow offsets render safely without trapping.
+    let nf_canvas = Canvas2D.new(16, 16, Color.transparent())?
+    let nan_v = std.f32.NAN
+    let inf_v = std.f32.INFINITY
+    let nf_path = VectorPath {
+        commands: [
+            .MoveTo(nan_v, 0.0),
+            .LineTo(inf_v, 10.0),
+            .LineTo(8.0, 8.0),
+            .Close,
+        ],
+    }
+    let nf_id = nf_canvas.add_shape(nf_path, .Some(.Solid(Color.rgb(1.0, 0.0, 0.0))), .None)
+    nf_canvas.add_effect(nf_id, .DropShadow(ShadowStyle {
+        color: Color.rgba(0.0, 0.0, 0.0, 0.5),
+        offset_x: 1e12,
+        offset_y: -1e12,
+        blur_radius: 2.0,
+    }))?
+    let nf_img = render_rgba(nf_canvas)?
+    assert(nf_img.width == 16 && nf_img.height == 16)
+
+    // 5. Fill + stroke under non-Normal blend composites once as a single layer.
+    // Multiply: base (0.5, 0.5, 0.5), top shape has white fill + 0.5 gray stroke overlapping boundary.
+    // Inside filled+stroked overlap, single combined layer has top=gray (stroke over fill inside layer),
+    // so result MUST be 0.5 * 0.5 = 0.25 (~64), NOT double-multiplied (0.5 * 1.0 * 0.5).
+    let mc = Canvas2D.new(32, 32, Color.transparent())?
+    let _mb = mc.add_shape(VectorPath.rect(0.0, 0.0, 32.0, 32.0), .Some(.Solid(Color.rgb(0.5, 0.5, 0.5))), .None)
+    let _mt = mc.add_shape_styled(
+        "fill_stroke_mul",
+        VectorPath.rect(8.0, 8.0, 16.0, 16.0),
+        .Some(.Solid(Color.rgb(0.5, 0.5, 0.5))),
+        .NonZero,
+        .Some(StrokeStyle { paint: .Solid(Color.rgb(0.5, 0.5, 0.5)), width: 6.0 }),
+        Transform2D.identity(),
+        1.0,
+        .Multiply,
+    )
+    let mi = render_rgba(mc)?
+    // Right on the stroke border (x=8, y=16), both fill and stroke cover the pixel.
+    // If fill and stroke were blended separately, Multiply would apply 0.5 * 0.5 * 0.5 = 0.125 (~32).
+    // Combined into one layer first: fill+stroke -> 0.5, then Multiply once -> 0.25 (~64).
+    let (br, bg, bb, ba) = px_rgba(mi, 8, 16)
+    assert(ba == 255)
+    assert(abs_diff_u8(br, 64) <= 2 && abs_diff_u8(bg, 64) <= 2 && abs_diff_u8(bb, 64) <= 2)
+
+    // AlphaMatte with fill + stroke: stroke covers outside edge, fill covers inside;
+    // combined matte keeps both inside and stroke border pixels visible (not zeroed by separate stroke pass).
+    let ac = Canvas2D.new(32, 32, Color.transparent())?
+    let _ab = ac.add_shape(VectorPath.rect(0.0, 0.0, 32.0, 32.0), .Some(.Solid(Color.rgb(1.0, 0.0, 0.0))), .None)
+    let _at = ac.add_shape_styled(
+        "fill_stroke_matte",
+        VectorPath.rect(10.0, 10.0, 12.0, 12.0),
+        .Some(.Solid(Color.rgba(1.0, 1.0, 1.0, 1.0))),
+        .NonZero,
+        .Some(StrokeStyle { paint: .Solid(Color.rgba(1.0, 1.0, 1.0, 1.0)), width: 4.0 }),
+        Transform2D.identity(),
+        1.0,
+        .AlphaMatte,
+    )
+    let ai = render_rgba(ac)?
+    // Center (16, 16) is inside fill only (stroke is at border x=10/22).
+    // If fill and stroke ran as separate AlphaMatte passes, the stroke pass would ZERO the center alpha!
+    let (cr, _, _, ca) = px_rgba(ai, 16, 16)
+    assert(cr == 255 && ca == 255)
+    // Corner (2, 2) outside both fill and stroke must be transparent.
+    let (_, _, _, oa) = px_rgba(ai, 2, 2)
+    assert(oa == 0)
+}
