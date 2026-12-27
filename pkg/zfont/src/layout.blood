@@ -1,0 +1,339 @@
+namespace zfont
+
+// UTF-8 safe text layout, line wrapping, alignment, and kinetic split_text.
+
+priv fn is_space_cp(cp: u32) -> bool {
+    cp == 32 || cp == 9 || cp == 11 || cp == 12 || cp == 0x00A0
+}
+
+priv fn compute_glyph_advance_only(font: Font, gid: u16, size_px: f32) -> f32 {
+    match try font.outline(gid, size_px) {
+        .Ok(g) => g.advance,
+        .Err(_) => size_px * 0.5,
+    }
+}
+
+@derive(Copy)
+priv struct RawChar {
+    cp: u32,
+    gid: u16,
+    advance: f32,
+    is_space: bool,
+    is_newline: bool,
+}
+
+priv struct LayoutLine {
+    glyphs: Vec<PositionedGlyph>,
+    width: f32,
+}
+
+priv fn decode_utf8_chars(font: Font, text: str, options: TextOptions) -> Vec<RawChar> {
+    let out: Vec<RawChar> = []
+    let at: u64 = 0
+    let len = text.len()
+    let prev_gid: Option<u16> = .None
+    let upm = font.metrics().units_per_em
+    let scale = if upm == 0 { 0.0 } else { options.size_px / upm.to_f32() }
+
+    while at < len {
+        let dec = std.text.decode_char(text, at)
+        let cp: u32 = dec.c
+        at += dec.len
+        if cp == 13 {
+            // Treat CRLF as single newline.
+            if at < len && text.byte(at) == 10 {
+                at += 1
+            }
+            out.push(RawChar { cp: 10, gid: 0, advance: 0.0, is_space: false, is_newline: true })
+            prev_gid = .None
+        } else if cp == 10 {
+            out.push(RawChar { cp: 10, gid: 0, advance: 0.0, is_space: false, is_newline: true })
+            prev_gid = .None
+        } else {
+            let gid = font.glyph_id(cp)
+            let kern: f32 = match prev_gid {
+                .Some(pg) => font.kerning(pg, gid).to_f32() * scale,
+                .None => 0.0,
+            }
+            let base_adv = compute_glyph_advance_only(font, gid, options.size_px)
+            let adv = base_adv + kern + options.letter_spacing
+            let is_sp = is_space_cp(cp)
+            out.push(RawChar { cp, gid, advance: adv, is_space: is_sp, is_newline: false })
+            prev_gid = .Some(gid)
+        }
+    }
+    out
+}
+
+priv fn make_layout_internal(font: Font, text: str, options: TextOptions) -> (TextLayout, Vec<f32>) {
+    let m = font.metrics()
+    let upm = m.units_per_em
+    let scale = if upm == 0 { 0.0 } else { options.size_px / upm.to_f32() }
+    let asc_px = m.ascender.to_f32() * scale
+    let line_h = options.size_px * options.line_height
+
+    let chars = decode_utf8_chars(font, text, options)
+    let lines: Vec<LayoutLine> = []
+    let cur_glyphs: Vec<PositionedGlyph> = []
+    let cur_x: f32 = 0.0
+    let overflow_x = false
+    let word_idx: u32 = 0
+    let char_idx: u32 = 0
+    let line_idx: u32 = 0
+
+    let i: u64 = 0
+    while i < chars.len() {
+        let ch = chars[i]
+        if ch.is_newline {
+            lines.push(LayoutLine { glyphs: cur_glyphs, width: cur_x })
+            cur_glyphs = []
+            cur_x = 0.0
+            line_idx += 1
+            i += 1
+            continue
+        }
+
+        if ch.is_space {
+            match options.max_width {
+                .Some(mw) => {
+                    if !cur_glyphs.is_empty() && cur_x + ch.advance > mw {
+                        lines.push(LayoutLine { glyphs: cur_glyphs, width: cur_x })
+                        cur_glyphs = []
+                        cur_x = 0.0
+                        line_idx += 1
+                        i += 1
+                        continue
+                    }
+                }
+                .None => (),
+            }
+            let wi = word_idx
+            cur_glyphs.push(PositionedGlyph {
+                codepoint: ch.cp,
+                glyph_id: ch.gid,
+                x: cur_x,
+                y: line_h * line_idx.to_f32() + asc_px,
+                advance: ch.advance,
+                line_index: line_idx,
+                word_index: wi,
+                char_index: char_idx,
+            })
+            cur_x += ch.advance
+            char_idx += 1
+            i += 1
+            continue
+        }
+
+        // Measure contiguous non-whitespace word starting at i.
+        let w_end = i
+        let word_w: f32 = 0.0
+        while w_end < chars.len() && !chars[w_end].is_space && !chars[w_end].is_newline {
+            word_w += chars[w_end].advance
+            w_end += 1
+        }
+
+        match options.max_width {
+            .Some(mw) => {
+                if !cur_glyphs.is_empty() && cur_x + word_w > mw {
+                    lines.push(LayoutLine { glyphs: cur_glyphs, width: cur_x })
+                    cur_glyphs = []
+                    cur_x = 0.0
+                    line_idx += 1
+                }
+                if word_w > mw {
+                    overflow_x = true
+                }
+            }
+            .None => (),
+        }
+
+        let wi = word_idx
+        word_idx += 1
+        for k in i..w_end {
+            let wc = chars[k]
+            cur_glyphs.push(PositionedGlyph {
+                codepoint: wc.cp,
+                glyph_id: wc.gid,
+                x: cur_x,
+                y: line_h * line_idx.to_f32() + asc_px,
+                advance: wc.advance,
+                line_index: line_idx,
+                word_index: wi,
+                char_index: char_idx,
+            })
+            cur_x += wc.advance
+            char_idx += 1
+        }
+        i = w_end
+    }
+
+    if !cur_glyphs.is_empty() || lines.is_empty() {
+        lines.push(LayoutLine { glyphs: cur_glyphs, width: cur_x })
+    }
+
+    let max_line_w: f32 = 0.0
+    for ln in lines {
+        if ln.width > max_line_w {
+            max_line_w = ln.width
+        }
+    }
+
+    let align_ref_w = match options.max_width {
+        .Some(mw) => if mw > max_line_w { mw } else { max_line_w },
+        .None => max_line_w,
+    }
+
+    let all_glyphs: Vec<PositionedGlyph> = []
+    let line_widths: Vec<f32> = []
+    for li in 0u64..lines.len() {
+        let ln = lines[li]
+        let dx: f32 = match options.align {
+            .Left => 0.0,
+            .Center => (align_ref_w - ln.width) * 0.5,
+            .Right => align_ref_w - ln.width,
+        }
+        line_widths.push(ln.width)
+        for g in ln.glyphs {
+            all_glyphs.push(PositionedGlyph {
+                codepoint: g.codepoint,
+                glyph_id: g.glyph_id,
+                x: g.x + dx,
+                y: g.y,
+                advance: g.advance,
+                line_index: li.to_u32(),
+                word_index: g.word_index,
+                char_index: g.char_index,
+            })
+        }
+    }
+
+    let line_count = lines.len().to_u32()
+    let total_h = line_h * line_count.to_f32()
+    (
+        TextLayout {
+            width: max_line_w,
+            height: total_h,
+            line_count,
+            overflow_x,
+            glyphs: all_glyphs,
+        },
+        line_widths,
+    )
+}
+
+priv fn compute_text_layout(font: Font, text: str, options: TextOptions) -> TextLayout {
+    let pair = make_layout_internal(font, text, options)
+    pair.0
+}
+
+priv fn make_span_key(prefix: str, index: u32) -> str {
+    let s: str = ""
+    s.push(prefix)
+    std.text.push_u64(mut s, index.to_u64())
+    s
+}
+
+priv fn build_span_text(glyphs: [PositionedGlyph]) -> str {
+    let s: str = ""
+    for g in glyphs {
+        let ch = std.text.from_scalar(g.codepoint)
+        s.push(ch)
+    }
+    s
+}
+
+priv fn span_from_glyphs(
+    prefix: str,
+    index: u32,
+    move glyphs: Vec<PositionedGlyph>,
+    line_y: f32,
+    line_h: f32,
+) -> TextSpan {
+    let x: f32 = if glyphs.is_empty() { 0.0 } else { glyphs[0].x }
+    let width: f32 = 0.0
+    if !glyphs.is_empty() {
+        let last = glyphs[glyphs.len() - 1]
+        width = (last.x + last.advance) - x
+    }
+    let text = build_span_text(glyphs.view_of())
+    TextSpan {
+        key: make_span_key(prefix, index),
+        text,
+        x,
+        y: line_y,
+        width,
+        height: line_h,
+        index,
+        glyphs,
+    }
+}
+
+priv fn compute_split_text(
+    font: Font,
+    text: str,
+    mode: SplitMode,
+    options: TextOptions,
+) -> Vec<TextSpan> {
+    let pair = make_layout_internal(font, text, options)
+    let layout = pair.0
+    let line_h = options.size_px * options.line_height
+    let spans: Vec<TextSpan> = []
+
+    match mode {
+        .Lines => {
+            for li in 0u32..layout.line_count {
+                let lg: Vec<PositionedGlyph> = []
+                for g in layout.glyphs {
+                    if g.line_index == li {
+                        lg.push(g)
+                    }
+                }
+                let ly = line_h * li.to_f32()
+                spans.push(span_from_glyphs("line_", li, move lg, ly, line_h))
+            }
+        }
+        .Words => {
+            let cur: Vec<PositionedGlyph> = []
+            let active_word: Option<u32> = .None
+            let active_line: u32 = 0
+            let out_idx: u32 = 0
+
+            for g in layout.glyphs {
+                if is_space_cp(g.codepoint) {
+                    if !cur.is_empty() {
+                        spans.push(span_from_glyphs("word_", out_idx, move cur, line_h * active_line.to_f32(), line_h))
+                        out_idx += 1
+                        cur = []
+                        active_word = .None
+                    }
+                    continue
+                }
+                match active_word {
+                    .Some(wi) => {
+                        if wi != g.word_index || active_line != g.line_index {
+                            spans.push(span_from_glyphs("word_", out_idx, move cur, line_h * active_line.to_f32(), line_h))
+                            out_idx += 1
+                            cur = []
+                        }
+                    }
+                    .None => (),
+                }
+                active_word = .Some(g.word_index)
+                active_line = g.line_index
+                cur.push(g)
+            }
+            if !cur.is_empty() {
+                spans.push(span_from_glyphs("word_", out_idx, move cur, line_h * active_line.to_f32(), line_h))
+            }
+        }
+        .Chars => {
+            for i in 0u64..layout.glyphs.len() {
+                let g = layout.glyphs[i]
+                let cg: Vec<PositionedGlyph> = [g]
+                let ly = line_h * g.line_index.to_f32()
+                spans.push(span_from_glyphs("char_", i.to_u32(), move cg, ly, line_h))
+            }
+        }
+    }
+    spans
+}
