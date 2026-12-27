@@ -1,0 +1,591 @@
+namespace zmedia
+
+priv fn make_gradient_rgba(width: u32, height: u32) -> ImageRgba {
+    let pixels: Vec<u8> = Vec.with_capacity((width.to_u64() * height.to_u64() * 4))
+    for y in 0..height {
+        for x in 0..width {
+            let r = ((x * 255) / std.num.max(width - 1, 1)).to_u8()
+            let g = ((y * 255) / std.num.max(height - 1, 1)).to_u8()
+            let b = (((x + y) * 127) / std.num.max(width + height - 2, 1)).to_u8()
+            let a = (255 - ((x * 128) / std.num.max(width - 1, 1))).to_u8()
+            pixels.push(r)
+            pixels.push(g)
+            pixels.push(b)
+            pixels.push(a)
+        }
+    }
+    ImageRgba { width: width, height: height, pixels: pixels }
+}
+
+priv fn make_solid_rgba(width: u32, height: u32, r: u8, g: u8, b: u8, a: u8) -> ImageRgba {
+    let pixels: Vec<u8> = Vec.with_capacity((width.to_u64() * height.to_u64() * 4))
+    let total = width.to_u64() * height.to_u64()
+    for _ in 0..total {
+        pixels.push(r)
+        pixels.push(g)
+        pixels.push(b)
+        pixels.push(a)
+    }
+    ImageRgba { width: width, height: height, pixels: pixels }
+}
+
+priv fn has_bytes(haystack: [u8], needle: [u8]) -> bool {
+    if needle.len() == 0 {
+        return true
+    }
+    if haystack.len() < needle.len() {
+        return false
+    }
+    let limit = haystack.len() - needle.len() + 1
+    for i in 0..limit {
+        let matched = true
+        for j in 0..needle.len() {
+            if haystack[i + j] != needle[j] {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            return true
+        }
+    }
+    false
+}
+
+priv fn read_u32_be_at(bytes: [u8], pos: u64) -> u32 {
+    (bytes[pos].to_u32() << 24)
+        | (bytes[pos + 1].to_u32() << 16)
+        | (bytes[pos + 2].to_u32() << 8)
+        | bytes[pos + 3].to_u32()
+}
+
+priv fn read_u64_be_at(bytes: [u8], pos: u64) -> u64 {
+    (read_u32_be_at(bytes, pos).to_u64() << 32) | read_u32_be_at(bytes, pos + 4).to_u64()
+}
+
+priv fn walk_mp4_boxes(bytes: [u8], start: u64, end: u64, mut seen_types: Vec<u32>) -> u64 {
+    let pos: u64 = start
+    let total: u64 = 0
+    while pos + 8 <= end {
+        let raw_size = read_u32_be_at(bytes, pos).to_u64()
+        let box_type = read_u32_be_at(bytes, pos + 4)
+        let box_size: u64 = raw_size
+        let header_size: u64 = 8
+        if raw_size == 1 {
+            if pos + 16 > end {
+                return 0
+            }
+            box_size = read_u64_be_at(bytes, pos + 8)
+            header_size = 16
+        } else if raw_size == 0 {
+            box_size = end - pos
+        }
+        if box_size < header_size || pos + box_size > end {
+            return 0
+        }
+        seen_types.push(box_type)
+        // Recurse into container boxes
+        if box_type == 0x6D6F6F76 // moov
+            || box_type == 0x7472616B // trak
+            || box_type == 0x6D646961 // mdia
+            || box_type == 0x6D696E66 // minf
+            || box_type == 0x64696E66 // dinf
+            || box_type == 0x7374626C { // stbl
+            let inner = walk_mp4_boxes(bytes, pos + header_size, pos + box_size, mut seen_types)
+            if inner != box_size - header_size {
+                return 0
+            }
+        }
+        total += box_size
+        pos += box_size
+    }
+    if pos != end {
+        return 0
+    }
+    total
+}
+
+priv fn fourcc(a: u8, b: u8, c: u8, d: u8) -> u32 {
+    (a.to_u32() << 24) | (b.to_u32() << 16) | (c.to_u32() << 8) | d.to_u32()
+}
+
+priv fn make_sine_stereo(sample_rate: u32, frames: u64, freq: f64, amp: f64) -> AudioBuffer {
+    let samples: Vec<f32> = Vec.with_capacity(frames * 2)
+    let sr = sample_rate.to_f64()
+    for i in 0..frames {
+        let t = i.to_f64() / sr
+        let v = (std.f64.sin(std.f64.TAU * freq * t) * amp).to_f32()
+        samples.push(v)
+        samples.push(v)
+    }
+    AudioBuffer { sample_rate: sample_rate, channels: 2, samples: samples }
+}
+
+priv fn make_click_track_120bpm(sample_rate: u32, duration_sec: f64) -> AudioBuffer {
+    let frames = (sample_rate.to_f64() * duration_sec).to_u64()
+    let samples: Vec<f32> = Vec.filled(frames, 0.0)
+    let period = sample_rate.to_u64() / 2
+    let pos = period
+    while pos + 256 < frames {
+        for k in 0..256u64 {
+            let env = 1.0 - (k.to_f64() / 256.0)
+            let sig = std.f64.sin(std.f64.TAU * 1000.0 * k.to_f64() / sample_rate.to_f64())
+            samples[pos + k] = (env * sig * 0.95).to_f32()
+        }
+        pos += period
+    }
+    AudioBuffer { sample_rate: sample_rate, channels: 1, samples: samples }
+}
+
+test "png encode and decode roundtrip" {
+    let img = make_gradient_rgba(16, 16)
+    let encoded = encode_png(img)?
+    assert encoded.len() > 8
+    assert encoded[0] == 0x89
+    assert encoded[1] == 0x50
+    assert encoded[2] == 0x4E
+    assert encoded[3] == 0x47
+    assert encoded[4] == 0x0D
+    assert encoded[5] == 0x0A
+    assert encoded[6] == 0x1A
+    assert encoded[7] == 0x0A
+
+    // Verify CRC32 of every PNG chunk
+    let pos: u64 = 8
+    let saw_iend = false
+    while pos + 12 <= encoded.len() {
+        let length = read_u32_be_at(encoded, pos).to_u64()
+        let crc_start = pos + 4
+        let crc_end = pos + 8 + length
+        assert crc_end + 4 <= encoded.len()
+        let expected_crc = std.hash.crc32(encoded[crc_start..crc_end])
+        let actual_crc = read_u32_be_at(encoded, crc_end)
+        assert actual_crc == expected_crc
+        let ctype = read_u32_be_at(encoded, crc_start)
+        if ctype == fourcc(0x49, 0x45, 0x4E, 0x44) {
+            saw_iend = true
+        }
+        pos = crc_end + 4
+    }
+    assert saw_iend
+    assert pos == encoded.len()
+
+    let decoded = decode_png(encoded)?
+    assert decoded.width == img.width
+    assert decoded.height == img.height
+    assert decoded.pixels.len() == img.pixels.len()
+    for i in 0..img.pixels.len() {
+        assert decoded.pixels[i] == img.pixels[i]
+    }
+}
+
+test "apng and gif89a animation headers" {
+    let frames: Vec<ImageRgba> = [
+        make_solid_rgba(16, 16, 255, 0, 0, 255),
+        make_solid_rgba(16, 16, 0, 255, 0, 255),
+        make_gradient_rgba(16, 16),
+    ]
+    let apng = encode_apng(frames, 1, 10, 0)?
+    assert apng[0] == 0x89 && apng[1] == 0x50 && apng[2] == 0x4E && apng[3] == 0x47
+    assert has_bytes(apng, b"acTL")
+    assert has_bytes(apng, b"fcTL")
+    assert has_bytes(apng, b"fdAT")
+    assert has_bytes(apng, b"IDAT")
+    assert has_bytes(apng, b"IEND")
+
+    // Verify all APNG chunk CRCs
+    let pos: u64 = 8
+    while pos + 12 <= apng.len() {
+        let length = read_u32_be_at(apng, pos).to_u64()
+        let crc_start = pos + 4
+        let crc_end = pos + 8 + length
+        assert crc_end + 4 <= apng.len()
+        assert read_u32_be_at(apng, crc_end) == std.hash.crc32(apng[crc_start..crc_end])
+        pos = crc_end + 4
+    }
+    assert pos == apng.len()
+
+    let gif = encode_gif(frames, 10, 0)?
+    assert gif.len() > 20
+    assert has_bytes(gif[0..6], b"GIF89a")
+    assert has_bytes(gif, b"NETSCAPE2.0")
+    assert gif[gif.len() - 1] == 0x3B
+    // Contains image separator 0x2C and Graphic Control Extension 0x21 0xF9
+    assert has_bytes(gif, [0x21, 0xF9])
+    assert has_bytes(gif, [0x2C])
+}
+
+test "exr uncompressed and zip" {
+    let pixels: Vec<f32> = Vec.with_capacity(8 * 8 * 4)
+    for y in 0..8u32 {
+        for x in 0..8u32 {
+            let r = (x.to_f32() / 7.0) * 4.5
+            let g = (y.to_f32() / 7.0) * 2.0
+            let b = 0.25
+            let a = 1.0
+            pixels.push(r)
+            pixels.push(g)
+            pixels.push(b)
+            pixels.push(a)
+        }
+    }
+    let img = ImageRgbaF32 { width: 8, height: 8, pixels: pixels }
+
+    let exr_none = encode_exr(img, .None)?
+    assert exr_none.len() > 64
+    assert exr_none[0] == 0x76
+    assert exr_none[1] == 0x2F
+    assert exr_none[2] == 0x31
+    assert exr_none[3] == 0x01
+    assert has_bytes(exr_none, b"channels")
+    assert has_bytes(exr_none, b"dataWindow")
+
+    let exr_zip = encode_exr(img, .Zip)?
+    assert exr_zip.len() > 64
+    assert exr_zip[0] == 0x76
+    assert exr_zip[1] == 0x2F
+    assert exr_zip[2] == 0x31
+    assert exr_zip[3] == 0x01
+    assert has_bytes(exr_zip, b"compression")
+}
+
+test "wav roundtrip" {
+    let audio = make_sine_stereo(48000, 1024, 440.0, 0.5)
+
+    let w16 = encode_wav(audio, .Pcm16)?
+    assert has_bytes(w16[0..4], b"RIFF")
+    assert has_bytes(w16[8..12], b"WAVE")
+    let d16 = decode_wav(w16)?
+    assert d16.sample_rate == 48000
+    assert d16.channels == 2
+    assert d16.samples.len() == audio.samples.len()
+    for i in 0..audio.samples.len() {
+        assert std.f32.abs(d16.samples[i] - audio.samples[i]) < 0.001
+    }
+
+    let w24 = encode_wav(audio, .Pcm24)?
+    let d24 = decode_wav(w24)?
+    assert d24.sample_rate == 48000
+    assert d24.channels == 2
+    assert d24.samples.len() == audio.samples.len()
+    for i in 0..audio.samples.len() {
+        assert std.f32.abs(d24.samples[i] - audio.samples[i]) < 0.0001
+    }
+
+    let wf32 = encode_wav(audio, .Float32)?
+    let df32 = decode_wav(wf32)?
+    assert df32.sample_rate == 48000
+    assert df32.channels == 2
+    assert df32.samples.len() == audio.samples.len()
+    for i in 0..audio.samples.len() {
+        assert std.f32.abs(df32.samples[i] - audio.samples[i]) < 0.000001
+    }
+}
+
+test "flac lossless roundtrip" {
+    let audio = make_sine_stereo(48000, 2048, 440.0, 0.6)
+    let encoded = encode_flac(audio)?
+    assert encoded.len() > 42
+    assert encoded[0] == 0x66 // f
+    assert encoded[1] == 0x4C // L
+    assert encoded[2] == 0x61 // a
+    assert encoded[3] == 0x43 // C
+    // STREAMINFO block (last-metadata-block flag 0x80 | type 0, length 34)
+    assert encoded[4] == 0x80
+    assert encoded[5] == 0x00
+    assert encoded[6] == 0x00
+    assert encoded[7] == 0x22
+
+    let decoded = decode_flac(encoded)?
+    assert decoded.sample_rate == audio.sample_rate
+    assert decoded.channels == audio.channels
+    assert decoded.samples.len() == audio.samples.len()
+    for i in 0..audio.samples.len() {
+        assert std.f32.abs(decoded.samples[i] - audio.samples[i]) < 0.0001
+    }
+}
+
+test "ffv1 intra frame encoding" {
+    let img = make_gradient_rgba(16, 16)
+    let packet = encode_ffv1_frame(img)?
+    assert packet.len() > 24
+
+    // Parse separate configuration record: [len: u32_be][payload][crc32: u32_le]
+    let cfg_len = read_u32_be_at(packet, 0).to_u64()
+    assert cfg_len > 4
+    assert 4 + cfg_len + 8 < packet.len()
+    let cfg_start: u64 = 4
+    let cfg_payload_end = cfg_start + cfg_len - 4
+    let cfg_crc_expected = std.hash.crc32(packet[cfg_start..cfg_payload_end])
+    let cfg_crc_stored = packet[cfg_payload_end].to_u32()
+        | (packet[cfg_payload_end + 1].to_u32() << 8)
+        | (packet[cfg_payload_end + 2].to_u32() << 16)
+        | (packet[cfg_payload_end + 3].to_u32() << 24)
+    assert cfg_crc_stored == cfg_crc_expected
+
+    // Parse slice payload + RFC 9043 v3 slice footer:
+    //   [slice_payload][slice_size: u24_be][error_status: u8][slice_crc32: u32_le]
+    let slice_start = cfg_start + cfg_len
+    let footer_start = packet.len() - 8
+    assert footer_start > slice_start
+    let slice_size = (packet[footer_start].to_u64() << 16)
+        | (packet[footer_start + 1].to_u64() << 8)
+        | packet[footer_start + 2].to_u64()
+    let expected_slice_size = footer_start - slice_start
+    assert slice_size == expected_slice_size
+    let error_status = packet[footer_start + 3]
+    assert error_status == 0
+
+    let slice_crc_expected = std.hash.crc32(packet[slice_start..(footer_start + 4)])
+    let slice_crc_stored = packet[footer_start + 4].to_u32()
+        | (packet[footer_start + 5].to_u32() << 8)
+        | (packet[footer_start + 6].to_u32() << 16)
+        | (packet[footer_start + 7].to_u32() << 24)
+    assert slice_crc_stored == slice_crc_expected
+}
+
+test "jpeg and mp4 mjpeg container" {
+    let f0 = make_solid_rgba(32, 32, 220, 40, 40, 255)
+    let f1 = make_solid_rgba(32, 32, 40, 200, 80, 255)
+    let f2 = make_gradient_rgba(32, 32)
+    let jpg = encode_jpeg(f2, 88)?
+    assert jpg.len() > 100
+    assert jpg[0] == 0xFF && jpg[1] == 0xD8
+    assert jpg[jpg.len() - 2] == 0xFF && jpg[jpg.len() - 1] == 0xD9
+
+    let frames: Vec<ImageRgba> = [f0, f1, f2]
+    let audio = make_sine_stereo(48000, 4800, 440.0, 0.3)
+    let mp4 = encode_mp4_mjpeg(frames, .Some(audio), Mp4Options { fps_num: 30, fps_den: 1, jpeg_quality: 88 })?
+    assert mp4.len() > 200
+
+    let seen: Vec<u32> = []
+    let walked = walk_mp4_boxes(mp4, 0, mp4.len(), mut seen)
+    assert walked == mp4.len()
+
+    assert seen.contains(fourcc('f', 't', 'y', 'p'))
+    assert seen.contains(fourcc('m', 'o', 'o', 'v'))
+    assert seen.contains(fourcc('m', 'v', 'h', 'd'))
+    assert seen.contains(fourcc('t', 'r', 'a', 'k'))
+    assert seen.contains(fourcc('s', 't', 'b', 'l'))
+    assert seen.contains(fourcc('s', 't', 's', 'd'))
+    assert seen.contains(fourcc('s', 't', 't', 's'))
+    assert seen.contains(fourcc('s', 't', 's', 'z'))
+    assert seen.contains(fourcc('s', 't', 'c', 'o'))
+    assert seen.contains(fourcc('m', 'd', 'a', 't'))
+    assert has_bytes(mp4, b"jpeg")
+    assert has_bytes(mp4, b"sowt")
+
+    // Also test video-only MP4 (audio = .None)
+    let mp4_no_audio = encode_mp4_mjpeg(frames, .None, Mp4Options { fps_num: 30, fps_den: 1, jpeg_quality: 80 })?
+    let seen2: Vec<u32> = []
+    assert walk_mp4_boxes(mp4_no_audio, 0, mp4_no_audio.len(), mut seen2) == mp4_no_audio.len()
+    assert has_bytes(mp4_no_audio, b"jpeg")
+}
+
+test "audio mixer deterministic" {
+    let t1 = AudioTrack {
+        start_sample: 0,
+        gain: 0.5,
+        pan: -1.0,
+        fade_in_samples: 0,
+        fade_out_samples: 0,
+        buffer: make_sine_stereo(48000, 100, 440.0, 1.0),
+    }
+    let t2 = AudioTrack {
+        start_sample: 50,
+        gain: 0.5,
+        pan: 1.0,
+        fade_in_samples: 10,
+        fade_out_samples: 10,
+        buffer: AudioBuffer { sample_rate: 48000, channels: 1, samples: Vec.filled(50, 0.8) },
+    }
+    let tracks: Vec<AudioTrack> = [t1, t2]
+    let mixed = mix_tracks(tracks, 48000, 120)?
+    assert mixed.sample_rate == 48000
+    assert mixed.channels == 2
+    assert mixed.samples.len() == 240
+    // At sample 75, right channel should have contribution from panned t2
+    let right_75 = mixed.samples[75 * 2 + 1]
+    assert right_75 > 0.2
+}
+
+test "beat detection and BS.1770-4 loudness" {
+    let click = make_click_track_120bpm(48000, 4.0)
+    let beats = detect_beats(click)?
+    assert beats.bpm >= 116.0 && beats.bpm <= 124.0
+    assert beats.onset_seconds.len() >= 3
+
+    let near_05 = false
+    let near_10 = false
+    let near_15 = false
+    for onset in beats.onset_seconds {
+        if std.f64.abs(onset - 0.5) < 0.08 {
+            near_05 = true
+        }
+        if std.f64.abs(onset - 1.0) < 0.08 {
+            near_10 = true
+        }
+        if std.f64.abs(onset - 1.5) < 0.08 {
+            near_15 = true
+        }
+    }
+    assert near_05
+    assert near_10
+    assert near_15
+
+    // -14 LUFS calibrated 1 kHz stereo sine:
+    // For stereo identical channels, BS.1770-4 sums L^2 + R^2 = 2 * (A^2 / 2) = A^2
+    // and K-weighting at 1 kHz has ~0 dB gain (actually ~+0.02 dB).
+    // LUFS = -0.691 + 10*log10(A^2) = -14 => A = 10^((-14 + 0.691) / 20) ~= 0.216
+    let amp_14 = std.f64.pow(10.0, (-14.0 + 0.691) / 20.0)
+    let tone = make_sine_stereo(48000, 48000 * 2, 1000.0, amp_14)
+    let loud = measure_loudness(tone)?
+    assert loud.integrated_lufs >= -15.5 && loud.integrated_lufs <= -12.5
+    assert loud.clipped_samples == 0
+
+    // Clipping detection when amplitude exceeds 1.0
+    let clipped = make_sine_stereo(48000, 48000, 1000.0, 1.25)
+    let loud_clip = measure_loudness(clipped)?
+    assert loud_clip.clipped_samples > 0
+    assert loud_clip.true_peak_dbtp > 1.0
+}
+
+test "hostile and degenerate media inputs" {
+    let empty_img = ImageRgba { width: 0, height: 0, pixels: [] }
+    let r_png_zero = try encode_png(empty_img)
+    assert r_png_zero.is_err()
+
+    let bad_len = ImageRgba { width: 4, height: 4, pixels: Vec.filled(10, 0) }
+    let r_png_mismatch = try encode_png(bad_len)
+    assert r_png_mismatch.is_err()
+
+    let empty_frames: Vec<ImageRgba> = []
+    let r_apng_empty = try encode_apng(empty_frames, 1, 10, 0)
+    assert r_apng_empty.is_err()
+    let r_gif_empty = try encode_gif(empty_frames, 10, 0)
+    assert r_gif_empty.is_err()
+    let r_mp4_empty = try encode_mp4_mjpeg(empty_frames, .None, Mp4Options { fps_num: 30, fps_den: 1, jpeg_quality: 85 })
+    assert r_mp4_empty.is_err()
+
+    let valid_frame: Vec<ImageRgba> = [make_solid_rgba(8, 8, 10, 20, 30, 255)]
+    let r_mp4_bad_fps = try encode_mp4_mjpeg(valid_frame, .None, Mp4Options { fps_num: 30, fps_den: 0, jpeg_quality: 85 })
+    assert r_mp4_bad_fps.is_err()
+
+    let trunc_png: Vec<u8> = [0x89, 0x50, 0x4E, 0x47, 0x0D]
+    let r_dec_png = try decode_png(trunc_png)
+    assert r_dec_png.is_err()
+
+    let trunc_wav: Vec<u8> = [0x52, 0x49, 0x46, 0x46, 0x00, 0x00]
+    let r_dec_wav = try decode_wav(trunc_wav)
+    assert r_dec_wav.is_err()
+
+    let trunc_flac: Vec<u8> = [0x66, 0x4C, 0x61, 0x43, 0x80]
+    let r_dec_flac = try decode_flac(trunc_flac)
+    assert r_dec_flac.is_err()
+
+    let empty_f32 = ImageRgbaF32 { width: 0, height: 0, pixels: [] }
+    let r_exr_zero = try encode_exr(empty_f32, .None)
+    assert r_exr_zero.is_err()
+
+    let r_ffv1_zero = try encode_ffv1_frame(empty_img)
+    assert r_ffv1_zero.is_err()
+
+    // Overflowing dimensions must return .InvalidDimensions instead of trapping
+    let huge_rgba = ImageRgba { width: 0x80000000, height: 0x80000000, pixels: [] }
+    let r_huge_png = try encode_png(huge_rgba)
+    assert r_huge_png is .Err(e) && e.kind == .InvalidDimensions
+
+    let huge_f32 = ImageRgbaF32 { width: 0x80000000, height: 0x80000000, pixels: [] }
+    let r_huge_exr = try encode_exr(huge_f32, .None)
+    assert r_huge_exr is .Err(e) && e.kind == .InvalidDimensions
+
+    // Crafted PNG with valid CRC-32 IHDR claiming 0xFFFFFFFF x 0xFFFFFFFF RGBA
+    let hostile_png = std.bytes.Writer.new()
+    hostile_png.push_bytes(b"\x89PNG\r\n\x1a\n")
+    let hostile_ihdr = std.bytes.Writer.new()
+    hostile_ihdr.push_u32_be(0xFFFFFFFF)
+    hostile_ihdr.push_u32_be(0xFFFFFFFF)
+    hostile_ihdr.push_u8(8) // bit depth
+    hostile_ihdr.push_u8(6) // RGBA
+    hostile_ihdr.push_u8(0)
+    hostile_ihdr.push_u8(0)
+    hostile_ihdr.push_u8(0)
+    write_png_chunk(mut hostile_png, b"IHDR", hostile_ihdr.view_of())
+    write_png_chunk(mut hostile_png, b"IEND", b"")
+    let r_hostile_png = try decode_png(hostile_png.view_of())
+    assert r_hostile_png is .Err(e) && e.kind == .InvalidDimensions
+}
+
+priv fn build_custom_flac_stream(
+    streaminfo_bps: u32,
+    channels: u16,
+    ch_assign: u8,
+    frame_bps_code: u8,
+    sample_bytes: [u8],
+) -> Vec<u8> {
+    let out = std.bytes.Writer.new()
+    out.push_bytes(b"fLaC")
+    out.push_u8(0x80)
+    out.push_u8(0x00)
+    out.push_u8(0x00)
+    out.push_u8(34)
+    out.push_u16_be(16)
+    out.push_u16_be(16)
+    out.push_u8(0)
+    out.push_u8(0)
+    out.push_u8(0)
+    out.push_u8(0)
+    out.push_u8(0)
+    out.push_u8(0)
+    let sr: u64 = 48000
+    let packed: u64 = (sr << 44)
+        | (((channels.to_u64() - 1) & 0x07) << 41)
+        | (((streaminfo_bps.to_u64() - 1) & 0x1F) << 36)
+        | 1
+    out.push_u64_be(packed)
+    for _ in 0..16 {
+        out.push_u8(0)
+    }
+
+    let frame_start = out.len()
+    out.push_u8(0xFF)
+    out.push_u8(0xF8)
+    out.push_u8(0x70) // 16-bit block_size-1, sample rate from STREAMINFO
+    out.push_u8((ch_assign << 4) | (frame_bps_code << 1))
+    out.push_u8(0)    // frame number 0
+    out.push_u16_be(0) // block_size - 1 = 0 (1 sample)
+    let crc8 = flac_crc8(out.view_of()[frame_start..out.len()])
+    out.push_u8(crc8)
+
+    for _ in 0..channels {
+        out.push_u8(0x02) // verbatim subframe
+        out.push_bytes(sample_bytes)
+    }
+    let crc16 = flac_crc16(out.view_of()[frame_start..out.len()])
+    out.push_u16_be(crc16)
+    out.into_vec()
+}
+
+test "flac frame bps override and unsupported modes" {
+    // STREAMINFO declares 24-bit, frame declares 16-bit (bps_code = 4) with sample = 16384 (~0.5)
+    let s16_bytes: [u8; 2] = [0x40, 0x00]
+    let flac_mismatch = build_custom_flac_stream(24, 1, 0, 4, s16_bytes)
+    let decoded = decode_flac(flac_mismatch)?
+    assert decoded.samples.len() == 1
+    assert std.f32.abs(decoded.samples[0] - (16384.0 / 32767.0)) < 0.001
+
+    // Non-byte-aligned 12-bit frame (bps_code = 2) rejected with .UnsupportedFormat
+    let flac_12 = build_custom_flac_stream(16, 1, 0, 2, s16_bytes)
+    let r_12 = try decode_flac(flac_12)
+    assert r_12 is .Err(e) && e.kind == .UnsupportedFormat
+
+    // Stereo left-side decorrelation (ch_assign = 8) rejected with .UnsupportedFormat
+    let flac_ls = build_custom_flac_stream(16, 2, 8, 4, s16_bytes)
+    let r_ls = try decode_flac(flac_ls)
+    assert r_ls is .Err(e) && e.kind == .UnsupportedFormat
+
+    // Mismatched independent channel assignment (ch_assign = 0 on 2-channel stream) rejected
+    let flac_bad_ch = build_custom_flac_stream(16, 2, 0, 4, s16_bytes)
+    let r_bad_ch = try decode_flac(flac_bad_ch)
+    assert r_bad_ch is .Err(e) && e.kind == .BadHeader
+}

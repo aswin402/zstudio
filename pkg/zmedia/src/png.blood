@@ -1,0 +1,273 @@
+namespace zmedia
+
+priv fn paeth_predictor(a: i32, b: i32, c: i32) -> u8 {
+    let p = a + b - c
+    let pa = abs_i32(p - a)
+    let pb = abs_i32(p - b)
+    let pc = abs_i32(p - c)
+    if pa <= pb && pa <= pc {
+        a.to_u8()
+    } else if pb <= pc {
+        b.to_u8()
+    } else {
+        c.to_u8()
+    }
+}
+
+@overflow(wrap)
+priv fn wrap_sub_u8(a: u8, b: u8) -> u8 {
+    a - b
+}
+
+@overflow(wrap)
+priv fn wrap_add_u8(a: u8, b: u8) -> u8 {
+    a + b
+}
+
+priv fn filter_rgba_rows(img: ImageRgba) -> Vec<u8> {
+    let stride = img.width.to_u64() * 4
+    let h = img.height.to_u64()
+    let raw: Vec<u8> = Vec.with_capacity(h * (stride + 1))
+
+    // Try None (0), Sub (1), Up (2), Average (3), Paeth (4) per row and pick minimum SAD
+    let row_buf: Vec<u8> = Vec.filled(stride, 0)
+    let best_buf: Vec<u8> = Vec.filled(stride, 0)
+
+    for y in 0..h {
+        let row_off = y * stride
+        let best_filter: u8 = 0
+        let best_score: u64 = std.u64.MAX
+
+        for f in 0..5u8 {
+            let score: u64 = 0
+            for x in 0..stride {
+                let cur = img.pixels[row_off + x]
+                let left: u8 = if x >= 4 { img.pixels[row_off + x - 4] } else { 0 }
+                let up: u8 = if y > 0 { img.pixels[row_off - stride + x] } else { 0 }
+                let ul: u8 = if y > 0 && x >= 4 { img.pixels[row_off - stride + x - 4] } else { 0 }
+                let val: u8 = match f {
+                    0 => cur,
+                    1 => wrap_sub_u8(cur, left),
+                    2 => wrap_sub_u8(cur, up),
+                    3 => wrap_sub_u8(cur, ((left.to_u32() + up.to_u32()) / 2).to_u8()),
+                    _ => wrap_sub_u8(cur, paeth_predictor(left.to_i32(), up.to_i32(), ul.to_i32())),
+                }
+                row_buf[x] = val
+                let signed = val.to_i8().to_i32()
+                score += abs_i32(signed).to_u64()
+            }
+            if score < best_score {
+                best_score = score
+                best_filter = f
+                for x in 0..stride {
+                    best_buf[x] = row_buf[x]
+                }
+            }
+        }
+        raw.push(best_filter)
+        for x in 0..stride {
+            raw.push(best_buf[x])
+        }
+    }
+    raw
+}
+
+pub fn encode_png(img: ImageRgba) -> Vec<u8> fails { Error } {
+    validate_rgba(img)?
+    let out = std.bytes.Writer.with_capacity(64 + img.pixels.len())
+    out.push_bytes(b"\x89PNG\r\n\x1a\n")
+
+    let ihdr = std.bytes.Writer.with_capacity(13)
+    ihdr.push_u32_be(img.width)
+    ihdr.push_u32_be(img.height)
+    ihdr.push_u8(8) // bit depth
+    ihdr.push_u8(6) // RGBA
+    ihdr.push_u8(0) // compression
+    ihdr.push_u8(0) // filter
+    ihdr.push_u8(0) // interlace
+    write_png_chunk(mut out, b"IHDR", ihdr.view_of())
+
+    let filtered = filter_rgba_rows(img)
+    let compressed = std.compress.deflate.deflate_zlib(filtered)
+    write_png_chunk(mut out, b"IDAT", compressed)
+    write_png_chunk(mut out, b"IEND", b"")
+    out.into_vec()
+}
+
+pub fn decode_png(bytes: [u8]) -> ImageRgba fails { Error } {
+    if bytes.len() < 8 {
+        fail make_error(.Truncated, "PNG shorter than 8-byte signature")
+    }
+    let sig: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+    for i in 0..8u64 {
+        if bytes[i] != sig[i] {
+            fail make_error(.BadHeader, "invalid PNG signature")
+        }
+    }
+
+    let r = std.bytes.Reader.new(bytes)
+    let _ = r.skip(8)
+
+    let width: u32 = 0
+    let height: u32 = 0
+    let bit_depth: u8 = 0
+    let color_type: u8 = 0
+    let interlace: u8 = 0
+    let saw_ihdr = false
+    let saw_iend = false
+    let idat: Vec<u8> = []
+
+    while r.remaining() > 0 {
+        if r.remaining() < 12 {
+            fail make_error(.Truncated, "truncated PNG chunk header")
+        }
+        let len_opt = r.u32_be()
+        let .Some(chunk_len) = len_opt else { fail make_error(.Truncated, "truncated chunk length") }
+        let type_start = r.pos()
+        let ctype_opt = r.take(4)
+        let .Some(ctype) = ctype_opt else { fail make_error(.Truncated, "truncated chunk type") }
+        let data_opt = r.take(chunk_len.to_u64())
+        let .Some(data) = data_opt else { fail make_error(.Truncated, "truncated chunk data") }
+        let crc_end = r.pos()
+        let crc_opt = r.u32_be()
+        let .Some(stored_crc) = crc_opt else { fail make_error(.Truncated, "truncated chunk CRC") }
+
+        let computed_crc = std.hash.crc32(bytes[type_start..crc_end])
+        if computed_crc != stored_crc {
+            fail make_error(.BadHeader, "PNG chunk CRC mismatch")
+        }
+
+        if ctype[0] == 0x49 && ctype[1] == 0x48 && ctype[2] == 0x44 && ctype[3] == 0x52 {
+            // IHDR
+            if chunk_len != 13 {
+                fail make_error(.BadHeader, "IHDR chunk must be 13 bytes")
+            }
+            let hr = std.bytes.Reader.new(data)
+            let .Some(w) = hr.u32_be() else { fail make_error(.BadHeader, "bad IHDR width") }
+            let .Some(h) = hr.u32_be() else { fail make_error(.BadHeader, "bad IHDR height") }
+            let .Some(bd) = hr.u8() else { fail make_error(.BadHeader, "bad IHDR bit depth") }
+            let .Some(ct) = hr.u8() else { fail make_error(.BadHeader, "bad IHDR color type") }
+            let .Some(comp) = hr.u8() else { fail make_error(.BadHeader, "bad IHDR compression") }
+            let .Some(filt) = hr.u8() else { fail make_error(.BadHeader, "bad IHDR filter") }
+            let .Some(intl) = hr.u8() else { fail make_error(.BadHeader, "bad IHDR interlace") }
+            if w == 0 || h == 0 {
+                fail make_error(.InvalidDimensions, "PNG dimensions must be > 0")
+            }
+            if w.to_u64() * h.to_u64() > std.u64.MAX / 4 {
+                fail make_error(.InvalidDimensions, "PNG dimensions overflow pixel buffer size")
+            }
+            if comp != 0 || filt != 0 {
+                fail make_error(.UnsupportedFormat, "unsupported PNG compression/filter method")
+            }
+            if intl != 0 {
+                fail make_error(.UnsupportedFormat, "interlaced PNG not supported")
+            }
+            if bd != 8 {
+                fail make_error(.UnsupportedFormat, "only 8-bit PNG supported")
+            }
+            width = w
+            height = h
+            bit_depth = bd
+            color_type = ct
+            interlace = intl
+            saw_ihdr = true
+        } else if ctype[0] == 0x49 && ctype[1] == 0x44 && ctype[2] == 0x41 && ctype[3] == 0x54 {
+            // IDAT
+            for b in data {
+                idat.push(b)
+            }
+        } else if ctype[0] == 0x49 && ctype[1] == 0x45 && ctype[2] == 0x4E && ctype[3] == 0x44 {
+            // IEND
+            saw_iend = true
+            break
+        }
+    }
+
+    if !saw_ihdr || !saw_iend {
+        fail make_error(.Truncated, "missing IHDR or IEND chunk")
+    }
+    let _ = bit_depth
+    let _ = interlace
+
+    let bpp: u64 = match color_type {
+        0 => 1, // grayscale
+        2 => 3, // RGB
+        4 => 2, // grayscale + alpha
+        6 => 4, // RGBA
+        _ => fail make_error(.UnsupportedFormat, "unsupported PNG color type"),
+    }
+
+    let raw = std.compress.deflate.inflate_zlib(idat, std.compress.deflate.Options.default()) catch {
+        _ => fail make_error(.BadHeader, "failed to inflate PNG IDAT stream"),
+    }
+
+    let w64 = width.to_u64()
+    let h64 = height.to_u64()
+    if w64 * h64 > std.u64.MAX / 4 {
+        fail make_error(.InvalidDimensions, "PNG dimensions overflow pixel buffer size")
+    }
+    let stride = w64 * bpp
+    if stride >= std.u64.MAX || h64 > std.u64.MAX / (stride + 1) {
+        fail make_error(.InvalidDimensions, "PNG dimensions overflow scanline buffer size")
+    }
+    let expected_raw = h64 * (stride + 1)
+    if raw.len() != expected_raw {
+        fail make_error(.BufferMismatch, "inflated PNG scanline buffer size mismatch")
+    }
+
+    let decoded_raw: Vec<u8> = Vec.filled(h64 * stride, 0)
+    for y in 0..h64 {
+        let in_row = y * (stride + 1)
+        let ftype = raw[in_row]
+        let out_row = y * stride
+        for x in 0..stride {
+            let cur = raw[in_row + 1 + x]
+            let left: u8 = if x >= bpp { decoded_raw[out_row + x - bpp] } else { 0 }
+            let up: u8 = if y > 0 { decoded_raw[out_row - stride + x] } else { 0 }
+            let ul: u8 = if y > 0 && x >= bpp { decoded_raw[out_row - stride + x - bpp] } else { 0 }
+            let recon: u8 = match ftype {
+                0 => cur,
+                1 => wrap_add_u8(cur, left),
+                2 => wrap_add_u8(cur, up),
+                3 => wrap_add_u8(cur, ((left.to_u32() + up.to_u32()) / 2).to_u8()),
+                4 => wrap_add_u8(cur, paeth_predictor(left.to_i32(), up.to_i32(), ul.to_i32())),
+                _ => fail make_error(.BadHeader, "invalid PNG scanline filter type"),
+            }
+            decoded_raw[out_row + x] = recon
+        }
+    }
+
+    let rgba: Vec<u8> = Vec.with_capacity(w64 * h64 * 4)
+    if bpp == 4 {
+        for b in decoded_raw {
+            rgba.push(b)
+        }
+    } else if bpp == 3 {
+        let total = w64 * h64
+        for i in 0..total {
+            rgba.push(decoded_raw[i * 3])
+            rgba.push(decoded_raw[i * 3 + 1])
+            rgba.push(decoded_raw[i * 3 + 2])
+            rgba.push(255)
+        }
+    } else if bpp == 2 {
+        let total = w64 * h64
+        for i in 0..total {
+            let g = decoded_raw[i * 2]
+            let a = decoded_raw[i * 2 + 1]
+            rgba.push(g)
+            rgba.push(g)
+            rgba.push(g)
+            rgba.push(a)
+        }
+    } else {
+        for g in decoded_raw {
+            rgba.push(g)
+            rgba.push(g)
+            rgba.push(g)
+            rgba.push(255)
+        }
+    }
+
+    ImageRgba { width: width, height: height, pixels: rgba }
+}

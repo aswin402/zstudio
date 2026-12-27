@@ -1,0 +1,162 @@
+namespace zmedia
+
+pub fn encode_wav(audio: AudioBuffer, format: WavFormat) -> Vec<u8> fails { Error } {
+    validate_audio(audio)?
+    let (audio_format, bits_per_sample): (u16, u16) = match format {
+        .Pcm16 => (1, 16),
+        .Pcm24 => (1, 24),
+        .Float32 => (3, 32),
+    }
+    let bytes_per_sample = (bits_per_sample / 8).to_u64()
+    let block_align = audio.channels * (bits_per_sample / 8)
+    let byte_rate = audio.sample_rate * block_align.to_u32()
+    let data_size = audio.samples.len() * bytes_per_sample
+
+    let out = std.bytes.Writer.with_capacity(44 + data_size)
+    out.push_bytes(b"RIFF")
+    out.push_u32_le((36 + data_size).to_u32())
+    out.push_bytes(b"WAVE")
+
+    // fmt chunk
+    out.push_bytes(b"fmt ")
+    out.push_u32_le(16)
+    out.push_u16_le(audio_format)
+    out.push_u16_le(audio.channels)
+    out.push_u32_le(audio.sample_rate)
+    out.push_u32_le(byte_rate)
+    out.push_u16_le(block_align)
+    out.push_u16_le(bits_per_sample)
+
+    // data chunk
+    out.push_bytes(b"data")
+    out.push_u32_le(data_size.to_u32())
+
+    match format {
+        .Pcm16 => {
+            for s in audio.samples {
+                let c = std.f32.clamp(s, -1.0, 1.0)
+                let q = std.f32.round(c * 32767.0).to_i32()
+                let clamped = std.num.clamp(q, -32768, 32767).to_i16()
+                out.push_u16_le(clamped.to_u16())
+            }
+        }
+        .Pcm24 => {
+            for s in audio.samples {
+                let c = std.f32.clamp(s, -1.0, 1.0)
+                let q = std.f32.round(c * 8388607.0).to_i32()
+                let clamped = std.num.clamp(q, -8388608, 8388607)
+                let bits = clamped.to_u32()
+                out.push_u8((bits & 0xFF).to_u8())
+                out.push_u8(((bits >> 8) & 0xFF).to_u8())
+                out.push_u8(((bits >> 16) & 0xFF).to_u8())
+            }
+        }
+        .Float32 => {
+            for s in audio.samples {
+                out.push_u32_le(std.f32.to_bits(s))
+            }
+        }
+    }
+
+    out.into_vec()
+}
+
+pub fn decode_wav(bytes: [u8]) -> AudioBuffer fails { Error } {
+    if bytes.len() < 12 {
+        fail make_error(.Truncated, "WAV shorter than 12-byte RIFF header")
+    }
+    if bytes[0] != 0x52 || bytes[1] != 0x49 || bytes[2] != 0x46 || bytes[3] != 0x46 {
+        fail make_error(.BadHeader, "missing RIFF signature")
+    }
+    if bytes[8] != 0x57 || bytes[9] != 0x41 || bytes[10] != 0x56 || bytes[11] != 0x45 {
+        fail make_error(.BadHeader, "missing WAVE format tag")
+    }
+
+    let r = std.bytes.Reader.new(bytes)
+    let _ = r.skip(12)
+
+    let saw_fmt = false
+    let saw_data = false
+    let audio_format: u16 = 0
+    let channels: u16 = 0
+    let sample_rate: u32 = 0
+    let bits_per_sample: u16 = 0
+    let samples: Vec<f32> = []
+
+    while r.remaining() >= 8 {
+        let .Some(cid) = r.take(4) else { fail make_error(.Truncated, "truncated WAV chunk id") }
+        let .Some(clen32) = r.u32_le() else { fail make_error(.Truncated, "truncated WAV chunk size") }
+        let clen = clen32.to_u64()
+        let .Some(cdata) = r.take(clen) else { fail make_error(.Truncated, "truncated WAV chunk payload") }
+        // Pad byte for odd chunk sizes
+        if (clen & 1) == 1 && r.remaining() > 0 {
+            let _ = r.skip(1)
+        }
+
+        if cid[0] == 0x66 && cid[1] == 0x6D && cid[2] == 0x74 && cid[3] == 0x20 {
+            // "fmt "
+            if clen < 16 {
+                fail make_error(.BadHeader, "WAV fmt chunk too short")
+            }
+            let fr = std.bytes.Reader.new(cdata)
+            let .Some(af) = fr.u16_le() else { fail make_error(.BadHeader, "bad fmt audio format") }
+            let .Some(ch) = fr.u16_le() else { fail make_error(.BadHeader, "bad fmt channels") }
+            let .Some(sr) = fr.u32_le() else { fail make_error(.BadHeader, "bad fmt sample rate") }
+            let _ = fr.u32_le() // byte rate
+            let _ = fr.u16_le() // block align
+            let .Some(bps) = fr.u16_le() else { fail make_error(.BadHeader, "bad fmt bits per sample") }
+            if ch == 0 || sr == 0 {
+                fail make_error(.BadHeader, "WAV channels and sample rate must be > 0")
+            }
+            audio_format = af
+            channels = ch
+            sample_rate = sr
+            bits_per_sample = bps
+            saw_fmt = true
+        } else if cid[0] == 0x64 && cid[1] == 0x61 && cid[2] == 0x74 && cid[3] == 0x61 {
+            // "data"
+            if !saw_fmt {
+                fail make_error(.BadHeader, "WAV data chunk before fmt chunk")
+            }
+            let dr = std.bytes.Reader.new(cdata)
+            if audio_format == 1 && bits_per_sample == 16 {
+                let count = clen / 2
+                samples = Vec.with_capacity(count)
+                for _ in 0..count {
+                    let .Some(v) = dr.i16_le() else { fail make_error(.Truncated, "truncated PCM16 data") }
+                    samples.push(v.to_f32() / 32767.0)
+                }
+            } else if audio_format == 1 && bits_per_sample == 24 {
+                let count = clen / 3
+                samples = Vec.with_capacity(count)
+                for _ in 0..count {
+                    let .Some(b0) = dr.u8() else { fail make_error(.Truncated, "truncated PCM24 data") }
+                    let .Some(b1) = dr.u8() else { fail make_error(.Truncated, "truncated PCM24 data") }
+                    let .Some(b2) = dr.u8() else { fail make_error(.Truncated, "truncated PCM24 data") }
+                    let u = b0.to_u32() | (b1.to_u32() << 8) | (b2.to_u32() << 16)
+                    let signed: i32 = if (u & 0x00800000) != 0 {
+                        (u | 0xFF000000).to_i32()
+                    } else {
+                        u.to_i32()
+                    }
+                    samples.push(signed.to_f32() / 8388607.0)
+                }
+            } else if audio_format == 3 && bits_per_sample == 32 {
+                let count = clen / 4
+                samples = Vec.with_capacity(count)
+                for _ in 0..count {
+                    let .Some(bits) = dr.u32_le() else { fail make_error(.Truncated, "truncated Float32 data") }
+                    samples.push(std.f32.from_bits(bits))
+                }
+            } else {
+                fail make_error(.UnsupportedFormat, "unsupported WAV format or bit depth")
+            }
+            saw_data = true
+        }
+    }
+
+    if !saw_fmt || !saw_data {
+        fail make_error(.Truncated, "WAV missing fmt or data chunk")
+    }
+    AudioBuffer { sample_rate: sample_rate, channels: channels, samples: samples }
+}

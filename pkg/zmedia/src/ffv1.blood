@@ -1,0 +1,309 @@
+namespace zmedia
+
+// Pure-Blood RFC 9043 v3 FFV1 intra-frame encoder with:
+// - Standard RFC 9043 §4.1.1 default_state_transition table
+// - Separate Configuration Record (with quant table + trailing CRC-32)
+// - Distinct range-coder state contexts (no collision between keyframe flag, header, and pixels)
+// - Reversible color transform (RCT) for RGBA planes + MED prediction
+// - RFC 9043 v3 slice footer: slice_size (3B BE) + error_status (1B) + IEEE CRC-32 (4B LE)
+
+// Exact RFC 9043 §4.1.1 Table 1 default_state_transition (256 entries)
+priv const DEFAULT_STATE_TRANSITION: [u8; 256] = [
+      0,   0,   0,   0,   0,   0,   0,   0,  20,  21,  22,  23,  24,  25,  26,  27,
+     28,  29,  30,  31,  32,  33,  34,  35,  36,  37,  37,  38,  39,  40,  41,  42,
+     43,  44,  45,  46,  47,  48,  49,  50,  51,  52,  53,  54,  55,  56,  56,  57,
+     58,  59,  60,  61,  62,  63,  64,  65,  66,  67,  68,  69,  70,  71,  72,  73,
+     74,  75,  75,  76,  77,  78,  79,  80,  81,  82,  83,  84,  85,  86,  87,  88,
+     89,  90,  91,  92,  93,  94,  94,  95,  96,  97,  98,  99, 100, 101, 102, 103,
+    104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 114, 115, 116, 117, 118,
+    119, 120, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 133,
+    134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149,
+    150, 151, 152, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164,
+    165, 166, 167, 168, 169, 170, 171, 171, 172, 173, 174, 175, 176, 177, 178, 179,
+    180, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 190, 191, 192, 193, 194,
+    195, 196, 197, 198, 199, 200, 201, 202, 203, 204, 205, 206, 207, 208, 208, 209,
+    210, 211, 212, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223, 224, 225,
+    226, 227, 228, 229, 229, 230, 231, 232, 233, 234, 235, 236, 237, 238, 239, 240,
+    241, 242, 243, 244, 245, 246, 247, 248, 249, 249, 250, 251, 252, 253, 254, 255,
+]
+
+// Default RFC 9043 v3 quant table set (5 context tables, delta-encoded len/scale entries)
+priv const DEFAULT_QUANT_TABLE: [i32; 9] = [0, 1, 2, 3, 5, 8, 12, 16, 24]
+
+// Non-overlapping context base offsets in range coder state vector
+priv const STATE_KEYFRAME: u64 = 0
+priv const STATE_CONFIG_UINT: u64 = 1
+priv const STATE_QUANT_TABLE: u64 = 33
+priv const STATE_SLICE_HDR: u64 = 65
+priv const STATE_PLANE_BASE: u64 = 97
+priv const STATE_PLANE_STRIDE: u64 = 32
+priv const STATE_COUNT: u64 = 225 // 97 + 4 * 32
+
+priv struct Ffv1RangeCoder {
+    low: u32,
+    range: u32,
+    outstanding_count: u64,
+    outstanding_byte: i32,
+    bytes: Vec<u8>,
+}
+
+priv fn rc_new() -> Ffv1RangeCoder {
+    Ffv1RangeCoder {
+        low: 0,
+        range: 0xFF00,
+        outstanding_count: 0,
+        outstanding_byte: -1,
+        bytes: [],
+    }
+}
+
+priv fn rc_one_state(s: u8) -> u8 {
+    let next = DEFAULT_STATE_TRANSITION[s.to_u64()]
+    if next == 0 { 1u8 } else { next }
+}
+
+priv fn rc_zero_state(s: u8) -> u8 {
+    let idx = 256 - s.to_u64()
+    if idx >= 256 {
+        return 1u8
+    }
+    let inv = DEFAULT_STATE_TRANSITION[idx].to_i32()
+    std.num.clamp(256 - inv, 1, 255).to_u8()
+}
+
+priv fn rc_renorm(mut rc: Ffv1RangeCoder) {
+    while rc.range < 0x100 {
+        if rc.low < 0xFF00 {
+            if rc.outstanding_byte >= 0 {
+                rc.bytes.push(rc.outstanding_byte.to_u8())
+            }
+            while rc.outstanding_count > 0 {
+                rc.bytes.push(0xFF)
+                rc.outstanding_count -= 1
+            }
+            rc.outstanding_byte = (rc.low >> 8).to_i32()
+        } else if rc.low >= 0x10000 {
+            if rc.outstanding_byte >= 0 {
+                rc.bytes.push((rc.outstanding_byte + 1).to_u8())
+            }
+            while rc.outstanding_count > 0 {
+                rc.bytes.push(0x00)
+                rc.outstanding_count -= 1
+            }
+            rc.outstanding_byte = ((rc.low >> 8) & 0xFF).to_i32()
+        } else {
+            rc.outstanding_count += 1
+        }
+        rc.range = rc.range << 8
+        rc.low = (rc.low << 8) & 0xFFFF
+    }
+}
+
+priv fn rc_put_rac(mut rc: Ffv1RangeCoder, mut state: u8, bit: bool) {
+    let range1 = (rc.range * state.to_u32()) >> 8
+    let clamped_r1 = if range1 == 0 {
+        1u32
+    } else if range1 >= rc.range {
+        rc.range - 1
+    } else {
+        range1
+    }
+    if bit {
+        rc.low += rc.range - clamped_r1
+        rc.range = clamped_r1
+        state = rc_one_state(state)
+    } else {
+        rc.range -= clamped_r1
+        state = rc_zero_state(state)
+    }
+    rc_renorm(mut rc)
+}
+
+priv fn rc_put_symbol(mut rc: Ffv1RangeCoder, mut states: Vec<u8>, base: u64, val: i32) {
+    // Unary + sign + binary magnitude coding using dedicated context slice [base..base+32]
+    if val == 0 {
+        rc_put_rac(mut rc, mut states[base], true)
+        return
+    }
+    rc_put_rac(mut rc, mut states[base], false)
+    let neg = val < 0
+    let mag = (abs_i32(val) - 1).to_u32()
+    let len: u32 = 0
+    let tmp = mag + 1
+    while tmp > 1 {
+        tmp = tmp >> 1
+        len += 1
+    }
+    for i in 0..len {
+        let idx = base + std.num.min(1 + i.to_u64(), 10)
+        rc_put_rac(mut rc, mut states[idx], false)
+    }
+    let stop_idx = base + std.num.min(1 + len.to_u64(), 10)
+    rc_put_rac(mut rc, mut states[stop_idx], true)
+    let rem = len
+    while rem > 0 {
+        rem -= 1
+        let b = ((mag >> rem) & 1) != 0
+        let bidx = base + std.num.min(12 + rem.to_u64(), 21)
+        rc_put_rac(mut rc, mut states[bidx], b)
+    }
+    rc_put_rac(mut rc, mut states[base + 22], neg)
+}
+
+priv fn rc_terminate(mut rc: Ffv1RangeCoder) -> Vec<u8> {
+    rc.range = 0xFF
+    rc.low += 0xFF
+    rc_renorm(mut rc)
+    if rc.outstanding_byte >= 0 {
+        rc.bytes.push(rc.outstanding_byte.to_u8())
+    }
+    while rc.outstanding_count > 0 {
+        rc.bytes.push(0xFF)
+        rc.outstanding_count -= 1
+    }
+    rc.bytes.push((rc.low >> 8).to_u8())
+    std.mem.take(mut rc.bytes)
+}
+
+priv fn med_predict(left: i32, top: i32, top_left: i32) -> i32 {
+    if top_left >= std.num.max(left, top) {
+        std.num.min(left, top)
+    } else if top_left <= std.num.min(left, top) {
+        std.num.max(left, top)
+    } else {
+        left + top - top_left
+    }
+}
+
+priv fn ffv1_put_uint(mut rc: Ffv1RangeCoder, mut states: Vec<u8>, base: u64, val: u32) {
+    rc_put_symbol(mut rc, mut states, base, val.to_i32())
+}
+
+// Build RFC 9043 §4.1 Configuration Record with trailing 4-byte IEEE CRC-32 parity.
+priv fn ffv1_encode_config_record() -> Vec<u8> {
+    let rc = rc_new()
+    let states: Vec<u8> = Vec.filled(STATE_COUNT, 128)
+
+    ffv1_put_uint(mut rc, mut states, STATE_CONFIG_UINT, 3) // version = 3
+    ffv1_put_uint(mut rc, mut states, STATE_CONFIG_UINT, 4) // micro_version = 4
+    ffv1_put_uint(mut rc, mut states, STATE_CONFIG_UINT, 1) // coder_type = 1 (Range Coder)
+    ffv1_put_uint(mut rc, mut states, STATE_CONFIG_UINT, 1) // colorspace_type = 1 (RGB)
+    ffv1_put_uint(mut rc, mut states, STATE_CONFIG_UINT, 8) // bits_per_raw_sample = 8
+    ffv1_put_uint(mut rc, mut states, STATE_CONFIG_UINT, 1) // chroma_planes = 1
+    ffv1_put_uint(mut rc, mut states, STATE_CONFIG_UINT, 0) // log2_h_chroma_subsample = 0
+    ffv1_put_uint(mut rc, mut states, STATE_CONFIG_UINT, 0) // log2_v_chroma_subsample = 0
+    ffv1_put_uint(mut rc, mut states, STATE_CONFIG_UINT, 1) // extra_plane = 1 (alpha)
+    ffv1_put_uint(mut rc, mut states, STATE_CONFIG_UINT, 0) // num_h_slices - 1 = 0
+    ffv1_put_uint(mut rc, mut states, STATE_CONFIG_UINT, 0) // num_v_slices - 1 = 0
+    ffv1_put_uint(mut rc, mut states, STATE_CONFIG_UINT, 1) // quant_table_count = 1
+
+    // Write quant table set (delta-coded entry lengths)
+    for k in 0..DEFAULT_QUANT_TABLE.len() {
+        let delta = if k == 0 {
+            DEFAULT_QUANT_TABLE[0]
+        } else {
+            DEFAULT_QUANT_TABLE[k] - DEFAULT_QUANT_TABLE[k - 1]
+        }
+        rc_put_symbol(mut rc, mut states, STATE_QUANT_TABLE, delta)
+    }
+
+    ffv1_put_uint(mut rc, mut states, STATE_CONFIG_UINT, 0) // states_coded = 0 (default)
+    ffv1_put_uint(mut rc, mut states, STATE_CONFIG_UINT, 1) // ec = 1 (CRC-32)
+    ffv1_put_uint(mut rc, mut states, STATE_CONFIG_UINT, 1) // intra = 1
+
+    let payload = rc_terminate(mut rc)
+    let out = std.bytes.Writer.with_capacity(payload.len() + 4)
+    out.push_bytes(payload)
+    let crc = std.hash.crc32(payload)
+    out.push_u32_le(crc)
+    out.into_vec()
+}
+
+// Encodes a self-contained RFC 9043 v3 FFV1 intra keyframe packet:
+//   [config_record_len: u32_be]
+//   [config_record_payload] [config_crc32: u32_le]
+//   [slice_payload (keyframe=1 + slice header + RCT/MED pixels)]
+//   [slice_size: u24_be] [error_status: u8 = 0] [slice_crc32: u32_le]
+pub fn encode_ffv1_frame(img: ImageRgba) -> Vec<u8> fails { Error } {
+    validate_rgba(img)?
+    let w = img.width.to_u64()
+    let h = img.height.to_u64()
+
+    let config_record = ffv1_encode_config_record()
+
+    let rc = rc_new()
+    let states: Vec<u8> = Vec.filled(STATE_COUNT, 128)
+
+    // Keyframe flag uses dedicated STATE_KEYFRAME context (no collision with header ints)
+    rc_put_rac(mut rc, mut states[STATE_KEYFRAME], true)
+
+    // Slice header (dedicated STATE_SLICE_HDR context)
+    ffv1_put_uint(mut rc, mut states, STATE_SLICE_HDR, 0)               // slice_x
+    ffv1_put_uint(mut rc, mut states, STATE_SLICE_HDR, 0)               // slice_y
+    ffv1_put_uint(mut rc, mut states, STATE_SLICE_HDR, img.width - 1)   // slice_width_minus1
+    ffv1_put_uint(mut rc, mut states, STATE_SLICE_HDR, img.height - 1)  // slice_height_minus1
+    ffv1_put_uint(mut rc, mut states, STATE_SLICE_HDR, 0)               // quant_table_set_index
+    ffv1_put_uint(mut rc, mut states, STATE_SLICE_HDR, 0)               // picture_structure
+    ffv1_put_uint(mut rc, mut states, STATE_SLICE_HDR, 1)               // sar_num
+    ffv1_put_uint(mut rc, mut states, STATE_SLICE_HDR, 1)               // sar_den
+    ffv1_put_uint(mut rc, mut states, STATE_SLICE_HDR, 4)               // primary_color_count (Y,Cb,Cr,A)
+    ffv1_put_uint(mut rc, mut states, STATE_SLICE_HDR, 1)               // slice_reset_contexts
+    ffv1_put_uint(mut rc, mut states, STATE_SLICE_HDR, 0)               // slice_coding_mode (range coder)
+
+    // Reversible Color Transform (Y, Cb, Cr) + Alpha planes with MED prediction
+    let planes: Vec<Vec<i32>> = [
+        Vec.filled(w * h, 0),
+        Vec.filled(w * h, 0),
+        Vec.filled(w * h, 0),
+        Vec.filled(w * h, 0),
+    ]
+    for i in 0..(w * h) {
+        let r = img.pixels[i * 4].to_i32()
+        let g = img.pixels[i * 4 + 1].to_i32()
+        let b = img.pixels[i * 4 + 2].to_i32()
+        let a = img.pixels[i * 4 + 3].to_i32()
+        let cb = b - g
+        let cr = r - g
+        let y = g + ((cb + cr) >> 2)
+        planes[0][i] = y
+        planes[1][i] = cb
+        planes[2][i] = cr
+        planes[3][i] = a
+    }
+
+    for p in 0..4u64 {
+        let base = STATE_PLANE_BASE + p * STATE_PLANE_STRIDE
+        for y in 0..h {
+            for x in 0..w {
+                let idx = y * w + x
+                let left = if x > 0 { planes[p][idx - 1] } else { 0 }
+                let top = if y > 0 { planes[p][idx - w] } else { 0 }
+                let tl = if x > 0 && y > 0 { planes[p][idx - w - 1] } else { 0 }
+                let pred = med_predict(left, top, tl)
+                let diff = planes[p][idx] - pred
+                rc_put_symbol(mut rc, mut states, base, diff)
+            }
+        }
+    }
+
+    let slice_payload = rc_terminate(mut rc)
+    if slice_payload.len() > 0xFFFFFF {
+        fail make_error(.InvalidDimensions, "FFV1 slice payload exceeds 24-bit slice_size limit")
+    }
+
+    let out = std.bytes.Writer.with_capacity(4 + config_record.len() + slice_payload.len() + 8)
+    out.push_u32_be(config_record.len().to_u32())
+    out.push_bytes(config_record)
+
+    let slice_start = out.len()
+    out.push_bytes(slice_payload)
+    // RFC 9043 v3 slice footer: slice_size (3 bytes BE) + error_status (1 byte) + CRC-32 (4 bytes LE)
+    let sz = slice_payload.len().to_u32()
+    out.push_u8(((sz >> 16) & 0xFF).to_u8())
+    out.push_u8(((sz >> 8) & 0xFF).to_u8())
+    out.push_u8((sz & 0xFF).to_u8())
+    out.push_u8(0) // error_status = 0 (no error)
+    let slice_crc = std.hash.crc32(out.view_of()[slice_start..out.len()])
+    out.push_u32_le(slice_crc)
+    out.into_vec()
+}

@@ -1,0 +1,394 @@
+namespace zmedia
+
+@derive(Copy)
+priv struct RgbColor {
+    r: u8,
+    g: u8,
+    b: u8,
+}
+
+@derive(Copy)
+priv struct ColorBox {
+    start: u64,
+    end: u64,
+}
+
+priv fn color_range(colors: [RgbColor], start: u64, end: u64) -> (u8, u8) {
+    let min_r: u8 = 255
+    let max_r: u8 = 0
+    let min_g: u8 = 255
+    let max_g: u8 = 0
+    let min_b: u8 = 255
+    let max_b: u8 = 0
+    for i in start..end {
+        let c = colors[i]
+        if c.r < min_r { min_r = c.r }
+        if c.r > max_r { max_r = c.r }
+        if c.g < min_g { min_g = c.g }
+        if c.g > max_g { max_g = c.g }
+        if c.b < min_b { min_b = c.b }
+        if c.b > max_b { max_b = c.b }
+    }
+    let rr = max_r - min_r
+    let rg = max_g - min_g
+    let rb = max_b - min_b
+    if rr >= rg && rr >= rb {
+        (0, rr)
+    } else if rg >= rb {
+        (1, rg)
+    } else {
+        (2, rb)
+    }
+}
+
+priv fn channel_val(c: RgbColor, ch: u8) -> u8 {
+    match ch {
+        0 => c.r,
+        1 => c.g,
+        _ => c.b,
+    }
+}
+
+priv fn sort_colors_by_channel(mut colors: Vec<RgbColor>, start: u64, end: u64, ch: u8) {
+    // Simple insertion/selection sort for small slice segments (or shell sort for speed)
+    let n = end - start
+    if n <= 1 {
+        return
+    }
+    let gap = n / 2
+    while gap > 0 {
+        for i in gap..n {
+            let tmp = colors[start + i]
+            let key = channel_val(tmp, ch)
+            let j = i
+            while j >= gap && channel_val(colors[start + j - gap], ch) > key {
+                colors[start + j] = colors[start + j - gap]
+                j -= gap
+            }
+            colors[start + j] = tmp
+        }
+        gap /= 2
+    }
+}
+
+priv fn median_cut_palette(img: ImageRgba) -> Vec<RgbColor> {
+    let total = img.width.to_u64() * img.height.to_u64()
+    // Subsample if huge to keep quantization fast and deterministic
+    let step: u64 = if total > 16384 { total / 16384 } else { 1 }
+    let samples: Vec<RgbColor> = []
+    let i: u64 = 0
+    while i < total {
+        let off = i * 4
+        samples.push(RgbColor {
+            r: img.pixels[off],
+            g: img.pixels[off + 1],
+            b: img.pixels[off + 2],
+        })
+        i += step
+    }
+
+    let boxes: Vec<ColorBox> = [ColorBox { start: 0, end: samples.len() }]
+    while boxes.len() < 256 {
+        let best_idx: u64 = 0
+        let best_range: u8 = 0
+        let best_ch: u8 = 0
+        let found = false
+        for bi in 0..boxes.len() {
+            let b = boxes[bi]
+            if b.end - b.start <= 1 {
+                continue
+            }
+            let (ch, rng) = color_range(samples, b.start, b.end)
+            if !found || rng > best_range {
+                found = true
+                best_idx = bi
+                best_range = rng
+                best_ch = ch
+            }
+        }
+        if !found || best_range == 0 {
+            break
+        }
+        let target = boxes[best_idx]
+        sort_colors_by_channel(mut samples, target.start, target.end, best_ch)
+        let mid = target.start + (target.end - target.start) / 2
+        boxes[best_idx] = ColorBox { start: target.start, end: mid }
+        boxes.push(ColorBox { start: mid, end: target.end })
+    }
+
+    let palette: Vec<RgbColor> = Vec.with_capacity(256)
+    for b in boxes {
+        let sr: u64 = 0
+        let sg: u64 = 0
+        let sb: u64 = 0
+        let cnt = b.end - b.start
+        if cnt == 0 {
+            palette.push(RgbColor { r: 0, g: 0, b: 0 })
+            continue
+        }
+        for idx in b.start..b.end {
+            sr += samples[idx].r.to_u64()
+            sg += samples[idx].g.to_u64()
+            sb += samples[idx].b.to_u64()
+        }
+        palette.push(RgbColor {
+            r: (sr / cnt).to_u8(),
+            g: (sg / cnt).to_u8(),
+            b: (sb / cnt).to_u8(),
+        })
+    }
+    if palette.len() < 256 {
+        palette.reserve(256 - palette.len())
+        while palette.len() < 256 {
+            palette.push(RgbColor { r: 0, g: 0, b: 0 })
+        }
+    }
+    palette
+}
+
+priv fn nearest_color(palette: [RgbColor], r: i32, g: i32, b: i32) -> u8 {
+    let best_idx: u64 = 0
+    let best_dist: i32 = std.i32.MAX
+    for i in 0..palette.len() {
+        let c = palette[i]
+        let dr = r - c.r.to_i32()
+        let dg = g - c.g.to_i32()
+        let db = b - c.b.to_i32()
+        let d = dr * dr + dg * dg + db * db
+        if d < best_dist {
+            best_dist = d
+            best_idx = i
+            if d == 0 {
+                break
+            }
+        }
+    }
+    best_idx.to_u8()
+}
+
+priv fn quantize_floyd_steinberg(img: ImageRgba, palette: [RgbColor]) -> Vec<u8> {
+    let w = img.width.to_u64()
+    let h = img.height.to_u64()
+    let err_r: Vec<f32> = Vec.with_capacity(w * h)
+    let err_g: Vec<f32> = Vec.with_capacity(w * h)
+    let err_b: Vec<f32> = Vec.with_capacity(w * h)
+    for i in 0..(w * h) {
+        err_r.push(img.pixels[i * 4].to_f32())
+        err_g.push(img.pixels[i * 4 + 1].to_f32())
+        err_b.push(img.pixels[i * 4 + 2].to_f32())
+    }
+
+    let indices: Vec<u8> = Vec.with_capacity(w * h)
+    for y in 0..h {
+        for x in 0..w {
+            let p = y * w + x
+            let cr = std.f32.clamp(err_r[p], 0.0, 255.0)
+            let cg = std.f32.clamp(err_g[p], 0.0, 255.0)
+            let cb = std.f32.clamp(err_b[p], 0.0, 255.0)
+            let idx = nearest_color(palette, cr.to_i32(), cg.to_i32(), cb.to_i32())
+            indices.push(idx)
+            let chosen = palette[idx.to_u64()]
+            let dr = cr - chosen.r.to_f32()
+            let dg = cg - chosen.g.to_f32()
+            let db = cb - chosen.b.to_f32()
+            if x + 1 < w {
+                let np = p + 1
+                err_r[np] += dr * (7.0 / 16.0)
+                err_g[np] += dg * (7.0 / 16.0)
+                err_b[np] += db * (7.0 / 16.0)
+            }
+            if y + 1 < h {
+                if x > 0 {
+                    let np = p + w - 1
+                    err_r[np] += dr * (3.0 / 16.0)
+                    err_g[np] += dg * (3.0 / 16.0)
+                    err_b[np] += db * (3.0 / 16.0)
+                }
+                let np = p + w
+                err_r[np] += dr * (5.0 / 16.0)
+                err_g[np] += dg * (5.0 / 16.0)
+                err_b[np] += db * (5.0 / 16.0)
+                if x + 1 < w {
+                    let np2 = p + w + 1
+                    err_r[np2] += dr * (1.0 / 16.0)
+                    err_g[np2] += dg * (1.0 / 16.0)
+                    err_b[np2] += db * (1.0 / 16.0)
+                }
+            }
+        }
+    }
+    indices
+}
+
+priv struct LzwBitWriter {
+    bytes: Vec<u8>,
+    bit_buf: u32,
+    bit_count: u32,
+}
+
+priv fn lzw_write_bits(mut bw: LzwBitWriter, code: u32, width: u32) {
+    bw.bit_buf = bw.bit_buf | (code << bw.bit_count)
+    bw.bit_count += width
+    while bw.bit_count >= 8 {
+        bw.bytes.push((bw.bit_buf & 0xFF).to_u8())
+        bw.bit_buf = bw.bit_buf >> 8
+        bw.bit_count -= 8
+    }
+}
+
+priv fn lzw_flush(mut bw: LzwBitWriter) {
+    if bw.bit_count > 0 {
+        bw.bytes.push((bw.bit_buf & 0xFF).to_u8())
+        bw.bit_buf = 0
+        bw.bit_count = 0
+    }
+}
+
+priv fn lzw_encode_gif(indices: [u8]) -> Vec<u8> {
+    let min_code_size: u32 = 8
+    let clear_code: u32 = 1 << min_code_size // 256
+    let eoi_code: u32 = clear_code + 1       // 257
+
+    let bw = LzwBitWriter { bytes: [], bit_buf: 0, bit_count: 0 }
+    let code_size: u32 = min_code_size + 1 // 9
+    let next_code: u32 = eoi_code + 1      // 258
+    let max_code: u32 = 1 << code_size     // 512
+
+    // Flat dictionary: key = (prefix_code << 8) | suffix_byte
+    let dict: Map<u32, u32> = Map.new()
+
+    lzw_write_bits(mut bw, clear_code, code_size)
+    if indices.len() == 0 {
+        lzw_write_bits(mut bw, eoi_code, code_size)
+        lzw_flush(mut bw)
+        return bw.bytes
+    }
+
+    let prefix: u32 = indices[0].to_u32()
+    for i in 1..indices.len() {
+        let k = indices[i].to_u32()
+        let key = (prefix << 8) | k
+        let found = dict.lookup(key)
+        if found is .Some(code) {
+            prefix = code
+        } else {
+            lzw_write_bits(mut bw, prefix, code_size)
+            if next_code < 4096 {
+                dict.insert(key, next_code)
+                next_code += 1
+                if next_code > max_code && code_size < 12 {
+                    code_size += 1
+                    max_code = 1 << code_size
+                }
+            } else {
+                lzw_write_bits(mut bw, clear_code, code_size)
+                dict = Map.new()
+                code_size = min_code_size + 1
+                next_code = eoi_code + 1
+                max_code = 1 << code_size
+            }
+            prefix = k
+        }
+    }
+    lzw_write_bits(mut bw, prefix, code_size)
+    lzw_write_bits(mut bw, eoi_code, code_size)
+    lzw_flush(mut bw)
+    bw.bytes
+}
+
+priv fn write_sub_blocks(mut out: std.bytes.Writer, data: [u8]) {
+    let pos: u64 = 0
+    while pos < data.len() {
+        let chunk = std.num.min(data.len() - pos, 255)
+        out.push_u8(chunk.to_u8())
+        out.push_bytes(data[pos..(pos + chunk)])
+        pos += chunk
+    }
+    out.push_u8(0) // block terminator
+}
+
+pub fn encode_gif(frames: [ImageRgba], delay_cs: u16, loops: u16) -> Vec<u8> fails { Error } {
+    if frames.len() == 0 {
+        fail make_error(.EmptySequence, "GIF requires at least one frame")
+    }
+    let width = frames[0].width
+    let height = frames[0].height
+    if width > 65535 || height > 65535 {
+        fail make_error(.InvalidDimensions, "GIF dimensions must fit in u16")
+    }
+    for f in frames {
+        validate_rgba(f)?
+        if f.width != width || f.height != height {
+            fail make_error(.InvalidDimensions, "all GIF frames must share dimensions")
+        }
+    }
+
+    let global_palette = median_cut_palette(frames[0])
+    let out = std.bytes.Writer.with_capacity(1024 + frames.len() * width.to_u64() * height.to_u64())
+
+    // Header
+    out.push_bytes(b"GIF89a")
+    // Logical Screen Descriptor
+    out.push_u16_le(width.to_u16())
+    out.push_u16_le(height.to_u16())
+    out.push_u8(0xF7) // global color table flag=1, color res=7, sort=0, size=7 (256 colors)
+    out.push_u8(0)    // background color index
+    out.push_u8(0)    // pixel aspect ratio
+
+    // Global Color Table (256 * 3 bytes)
+    for c in global_palette {
+        out.push_u8(c.r)
+        out.push_u8(c.g)
+        out.push_u8(c.b)
+    }
+
+    // NETSCAPE2.0 Application Extension for looping
+    out.push_u8(0x21)
+    out.push_u8(0xFF)
+    out.push_u8(11)
+    out.push_bytes(b"NETSCAPE2.0")
+    out.push_u8(3)
+    out.push_u8(1)
+    out.push_u16_le(loops)
+    out.push_u8(0)
+
+    for fi in 0..frames.len() {
+        // Graphic Control Extension
+        out.push_u8(0x21)
+        out.push_u8(0xF9)
+        out.push_u8(4)
+        out.push_u8(0x04) // disposal: restore none
+        out.push_u16_le(delay_cs)
+        out.push_u8(0)    // transparent color index
+        out.push_u8(0)    // terminator
+
+        // Image Descriptor
+        out.push_u8(0x2C)
+        out.push_u16_le(0)
+        out.push_u16_le(0)
+        out.push_u16_le(width.to_u16())
+        out.push_u16_le(height.to_u16())
+        let indices: Vec<u8> = if fi == 0 {
+            out.push_u8(0) // use global color table
+            quantize_floyd_steinberg(frames[fi], global_palette)
+        } else {
+            let local_palette = median_cut_palette(frames[fi])
+            out.push_u8(0x87) // local color table flag=1, size=7 (256 colors)
+            for c in local_palette {
+                out.push_u8(c.r)
+                out.push_u8(c.g)
+                out.push_u8(c.b)
+            }
+            quantize_floyd_steinberg(frames[fi], local_palette)
+        }
+
+        // LZW compressed pixel indices
+        out.push_u8(8) // LZW minimum code size
+        let compressed = lzw_encode_gif(indices)
+        write_sub_blocks(mut out, compressed)
+    }
+
+    // Trailer
+    out.push_u8(0x3B)
+    out.into_vec()
+}

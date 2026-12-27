@@ -1,0 +1,206 @@
+namespace zmedia
+
+// Radix-2 Cooley-Tukey FFT + spectral-flux onset detection + autocorrelation BPM estimation
+
+priv fn fft_radix2(mut re: Vec<f64>, mut im: Vec<f64>) {
+    let n = re.len()
+    if n <= 1 {
+        return
+    }
+    // Bit-reversal permutation
+    let j: u64 = 0
+    for i in 1..n {
+        let bit = n >> 1
+        while (j & bit) != 0 {
+            j = j ^ bit
+            bit = bit >> 1
+        }
+        j = j ^ bit
+        if i < j {
+            let tr = re[i]
+            re[i] = re[j]
+            re[j] = tr
+            let ti = im[i]
+            im[i] = im[j]
+            im[j] = ti
+        }
+    }
+
+    // Iterative butterfly stages
+    let len: u64 = 2
+    while len <= n {
+        let ang = -std.f64.TAU / len.to_f64()
+        let wlen_re = std.f64.cos(ang)
+        let wlen_im = std.f64.sin(ang)
+        let half = len / 2
+        let i: u64 = 0
+        while i < n {
+            let wr: f64 = 1.0
+            let wi: f64 = 0.0
+            for k in 0..half {
+                let u_re = re[i + k]
+                let u_im = im[i + k]
+                let v_re = re[i + k + half] * wr - im[i + k + half] * wi
+                let v_im = re[i + k + half] * wi + im[i + k + half] * wr
+                re[i + k] = u_re + v_re
+                im[i + k] = u_im + v_im
+                re[i + k + half] = u_re - v_re
+                im[i + k + half] = u_im - v_im
+                let next_wr = wr * wlen_re - wi * wlen_im
+                wi = wr * wlen_im + wi * wlen_re
+                wr = next_wr
+            }
+            i += len
+        }
+        len = len << 1
+    }
+}
+
+priv fn mono_downmix(audio: AudioBuffer) -> Vec<f64> {
+    let ch = audio.channels.to_u64()
+    let frames = audio.samples.len() / ch
+    let mono: Vec<f64> = Vec.with_capacity(frames)
+    let inv = 1.0 / ch.to_f64()
+    for i in 0..frames {
+        let sum: f64 = 0.0
+        for c in 0..ch {
+            sum += audio.samples[i * ch + c].to_f64()
+        }
+        mono.push(sum * inv)
+    }
+    mono
+}
+
+pub fn detect_beats(audio: AudioBuffer) -> BeatAnalysis fails { Error } {
+    validate_audio(audio)?
+    let mono = mono_downmix(audio)
+    let fft_size: u64 = 1024
+    let hop_size: u64 = 256
+    if mono.len() < fft_size {
+        return BeatAnalysis { bpm: 0.0, onset_seconds: [], beat_seconds: [] }
+    }
+
+    // Precompute Hann window
+    let win: Vec<f64> = Vec.with_capacity(fft_size)
+    for i in 0..fft_size {
+        win.push(0.5 * (1.0 - std.f64.cos(std.f64.TAU * i.to_f64() / (fft_size - 1).to_f64())))
+    }
+
+    let bins = fft_size / 2 + 1
+    let prev_mag: Vec<f64> = Vec.filled(bins, 0.0)
+    let re: Vec<f64> = Vec.filled(fft_size, 0.0)
+    let im: Vec<f64> = Vec.filled(fft_size, 0.0)
+
+    let num_frames = (mono.len() - fft_size) / hop_size + 1
+    let flux: Vec<f64> = Vec.with_capacity(num_frames)
+    let max_flux: f64 = 0.0
+
+    for fi in 0..num_frames {
+        let start = fi * hop_size
+        for k in 0..fft_size {
+            re[k] = mono[start + k] * win[k]
+            im[k] = 0.0
+        }
+        fft_radix2(mut re, mut im)
+
+        let f_sum: f64 = 0.0
+        for b in 0..bins {
+            let mag = std.f64.sqrt(re[b] * re[b] + im[b] * im[b])
+            let diff = mag - prev_mag[b]
+            if diff > 0.0 {
+                f_sum += diff
+            }
+            prev_mag[b] = mag
+        }
+        if fi == 0 {
+            flux.push(0.0)
+        } else {
+            flux.push(f_sum)
+            if f_sum > max_flux {
+                max_flux = f_sum
+            }
+        }
+    }
+
+    if max_flux <= 1e-9 {
+        return BeatAnalysis { bpm: 0.0, onset_seconds: [], beat_seconds: [] }
+    }
+
+    // Normalize spectral flux envelope
+    for i in 0..flux.len() {
+        flux[i] = flux[i] / max_flux
+    }
+
+    // Adaptive local peak picking with refractory window (~0.12s)
+    let sr = audio.sample_rate.to_f64()
+    let hop_sec = hop_size.to_f64() / sr
+    let min_gap = std.num.max((0.12 / hop_sec).to_u64(), 1)
+    let win_radius: u64 = 8
+    let onsets: Vec<f64> = []
+    let last_peak: u64 = 0
+    let have_peak = false
+
+    for i in 1..(flux.len() - 1) {
+        let cur = flux[i]
+        if cur < 0.25 || cur < flux[i - 1] || cur < flux[i + 1] {
+            continue
+        }
+        let lo = if i > win_radius { i - win_radius } else { 0 }
+        let hi = std.num.min(i + win_radius + 1, flux.len())
+        let mean: f64 = 0.0
+        for k in lo..hi {
+            mean += flux[k]
+        }
+        mean = mean / (hi - lo).to_f64()
+        if cur > mean + 0.15 {
+            if !have_peak || (i - last_peak) >= min_gap {
+                // Center of STFT window minus half window for sharper impulse alignment
+                let t = (i.to_f64() * hop_size.to_f64() + (fft_size / 2).to_f64()) / sr
+                onsets.push(t)
+                last_peak = i
+                have_peak = true
+            }
+        }
+    }
+
+    // Autocorrelation BPM estimation in range [60, 200] BPM
+    let min_lag = std.num.max(std.f64.round((60.0 / 200.0) / hop_sec).to_u64(), 1)
+    let max_lag = std.f64.round((60.0 / 60.0) / hop_sec).to_u64()
+    let clamped_max = std.num.min(max_lag, flux.len() / 2)
+
+    let best_lag = min_lag
+    let best_corr: f64 = -1.0
+    if clamped_max > min_lag {
+        for lag in min_lag..=clamped_max {
+            let corr: f64 = 0.0
+            let cnt = flux.len() - lag
+            for i in 0..cnt {
+                corr += flux[i] * flux[i + lag]
+            }
+            if corr > best_corr {
+                best_corr = corr
+                best_lag = lag
+            }
+        }
+    }
+
+    let bpm = if best_corr > 0.0 {
+        60.0 / (best_lag.to_f64() * hop_sec)
+    } else {
+        0.0
+    }
+
+    // Generate regular beat grid anchored to first detected onset
+    let beats: Vec<f64> = []
+    if bpm > 0.0 && onsets.len() > 0 {
+        let period_sec = 60.0 / bpm
+        let duration_sec = mono.len().to_f64() / sr
+        let t = onsets[0]
+        while t < duration_sec {
+            beats.push(t)
+            t += period_sec
+        }
+    }
+
+    BeatAnalysis { bpm: bpm, onset_seconds: onsets, beat_seconds: beats }
+}
