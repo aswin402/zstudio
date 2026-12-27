@@ -1,0 +1,1472 @@
+namespace zcad
+
+// Parametric watertight 3D primitives and 2D-to-3D solid constructors.
+
+priv fn poly2d_signed_area(pts: [(f64, f64)]) -> f64 {
+    let n = pts.len()
+    if n < 3 {
+        return 0.0
+    }
+    let area2: f64 = 0.0
+    for i in 0..n {
+        let j = (i + 1) % n
+        area2 += pts[i].0 * pts[j].1 - pts[j].0 * pts[i].1
+    }
+    area2 * 0.5
+}
+
+priv fn reverse_pts2d(pts: [(f64, f64)]) -> Vec<(f64, f64)> {
+    let n = pts.len()
+    let out: Vec<(f64, f64)> = Vec.with_capacity(n)
+    for i in 0..n {
+        out.push(pts[n - 1 - i])
+    }
+    out
+}
+
+priv fn clean_loop2d(raw: [(f64, f64)], eps: f64) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = []
+    let eps_sq = eps * eps
+    for i in 0..raw.len() {
+        let p = raw[i]
+        if out.len() > 0 {
+            let prev = out[out.len() - 1]
+            let dx = p.0 - prev.0
+            let dy = p.1 - prev.1
+            if dx * dx + dy * dy <= eps_sq {
+                continue
+            }
+        }
+        out.push(p)
+    }
+    while out.len() > 1 {
+        let first = out[0]
+        let last = out[out.len() - 1]
+        let dx = first.0 - last.0
+        let dy = first.1 - last.1
+        if dx * dx + dy * dy <= eps_sq {
+            let _: (f64, f64) = out.pop() catch { NotFound => (0.0, 0.0) }
+        } else {
+            break
+        }
+    }
+    out
+}
+
+priv fn point_in_poly2d(px: f64, py: f64, poly: [(f64, f64)]) -> bool {
+    let inside = false
+    let n = poly.len()
+    for i in 0..n {
+        let j = (i + 1) % n
+        let xi = poly[i].0
+        let yi = poly[i].1
+        let xj = poly[j].0
+        let yj = poly[j].1
+        let cond = (yi > py) != (yj > py)
+        if cond {
+            let x_int = (xj - xi) * (py - yi) / (yj - yi) + xi
+            if px < x_int {
+                inside = !inside
+            }
+        }
+    }
+    inside
+}
+
+priv fn same_pt2d(a: (f64, f64), b: (f64, f64)) -> bool {
+    let dx = a.0 - b.0
+    let dy = a.1 - b.1
+    dx * dx + dy * dy <= 1e-20
+}
+
+// Bridge a single CW hole loop into a CCW outer loop (Eberly's algorithm).
+priv fn bridge_hole(
+    outer: [(f64, f64)],
+    outer_ids: [u32],
+    hole: [(f64, f64)],
+    hole_ids: [u32],
+) -> (Vec<(f64, f64)>, Vec<u32>) {
+    // Find rightmost vertex M of the hole.
+    let m_idx: u64 = 0
+    for i in 1..hole.len() {
+        if hole[i].0 > hole[m_idx].0 || (hole[i].0 == hole[m_idx].0 && hole[i].1 > hole[m_idx].1) {
+            m_idx = i
+        }
+    }
+    let m = hole[m_idx]
+
+    // Cast +X ray from M to find closest intersection with an outer edge.
+    let best_x = std.f64.INFINITY
+    let best_edge: u64 = 0
+    let has_edge = false
+    let n = outer.len()
+    for i in 0..n {
+        let j = (i + 1) % n
+        let a = outer[i]
+        let b = outer[j]
+        let min_y = std.f64.min(a.1, b.1)
+        let max_y = std.f64.max(a.1, b.1)
+        if m.1 < min_y - 1e-12 || m.1 > max_y + 1e-12 {
+            continue
+        }
+        let dy = b.1 - a.1
+        if std.f64.abs(dy) <= 1e-15 {
+            if a.0 >= m.0 && a.0 < best_x {
+                best_x = a.0
+                best_edge = i
+                has_edge = true
+            }
+            if b.0 >= m.0 && b.0 < best_x {
+                best_x = b.0
+                best_edge = j
+                has_edge = true
+            }
+            continue
+        }
+        let t = (m.1 - a.1) / dy
+        if t < -1e-12 || t > 1.0 + 1e-12 {
+            continue
+        }
+        let ix = a.0 + t * (b.0 - a.0)
+        if ix >= m.0 - 1e-12 && ix < best_x {
+            best_x = ix
+            best_edge = i
+            has_edge = true
+        }
+    }
+
+    let p_idx: u64 = 0
+    if has_edge {
+        let a_idx = best_edge
+        let b_idx = (best_edge + 1) % n
+        let cand_idx = if outer[a_idx].0 >= outer[b_idx].0 { a_idx } else { b_idx }
+        let p = outer[cand_idx]
+        let inter = (best_x, m.1)
+
+        // Check if any reflex outer vertex lies strictly inside triangle (M, inter, p).
+        let min_angle_cos = -2.0
+        let found_reflex = false
+        let best_reflex = cand_idx
+        for i in 0..n {
+            if i == cand_idx {
+                continue
+            }
+            let v = outer[i]
+            if v.0 < m.0 - 1e-12 {
+                continue
+            }
+            let prev = outer[(i + n - 1) % n]
+            let next = outer[(i + 1) % n]
+            // Reflex in CCW polygon has orient2d(prev, v, next) < 0.
+            if orient2d(prev.0, prev.1, v.0, v.1, next.0, next.1) >= 0.0 {
+                continue
+            }
+            if point_in_tri_2d(v.0, v.1, m.0, m.1, inter.0, inter.1, p.0, p.1) {
+                let dx = v.0 - m.0
+                let dy = v.1 - m.1
+                let dl = std.f64.sqrt(dx * dx + dy * dy)
+                if dl > 1e-15 {
+                    let c = dx / dl
+                    if !found_reflex || c > min_angle_cos {
+                        min_angle_cos = c
+                        best_reflex = i
+                        found_reflex = true
+                    }
+                }
+            }
+        }
+        p_idx = if found_reflex { best_reflex } else { cand_idx }
+    } else {
+        // Fallback: closest outer vertex to M.
+        let best_d = std.f64.INFINITY
+        for i in 0..n {
+            let dx = outer[i].0 - m.0
+            let dy = outer[i].1 - m.1
+            let d = dx * dx + dy * dy
+            if d < best_d {
+                best_d = d
+                p_idx = i
+            }
+        }
+    }
+
+    let out_pts: Vec<(f64, f64)> = Vec.with_capacity(outer.len() + hole.len() + 2)
+    let out_ids: Vec<u32> = Vec.with_capacity(outer.len() + hole.len() + 2)
+    for i in 0..=p_idx {
+        out_pts.push(outer[i])
+        out_ids.push(outer_ids[i])
+    }
+    for k in 0..=hole.len() {
+        let hi = (m_idx + k) % hole.len()
+        out_pts.push(hole[hi])
+        out_ids.push(hole_ids[hi])
+    }
+    for i in p_idx..outer.len() {
+        out_pts.push(outer[i])
+        out_ids.push(outer_ids[i])
+    }
+    (out_pts, out_ids)
+}
+
+// Triangulate a simple (possibly hole-bridged) CCW 2D polygon via ear clipping.
+priv fn earcut_2d(pts: [(f64, f64)], ids: [u32]) -> Vec<(u32, u32, u32)> {
+    let tris: Vec<(u32, u32, u32)> = []
+    let active_p: Vec<(f64, f64)> = []
+    let active_id: Vec<u32> = []
+    for i in 0..pts.len() {
+        active_p.push(pts[i])
+        active_id.push(ids[i])
+    }
+
+    let guard: u64 = active_p.len() * active_p.len() + 64
+    let step: u64 = 0
+    while active_p.len() > 3 && step < guard {
+        step += 1
+        let n = active_p.len()
+        let clipped = for i in 0..n {
+            let prev = (i + n - 1) % n
+            let next = (i + 1) % n
+            let a = active_p[prev]
+            let b = active_p[i]
+            let c = active_p[next]
+            let o = orient2d(a.0, a.1, b.0, b.1, c.0, c.1)
+            if o <= 1e-18 {
+                continue
+            }
+            let has_inside = for j in 0..n {
+                if j == prev || j == i || j == next {
+                    continue
+                }
+                let p = active_p[j]
+                if same_pt2d(p, a) || same_pt2d(p, b) || same_pt2d(p, c) {
+                    continue
+                }
+                if point_in_tri_2d(p.0, p.1, a.0, a.1, b.0, b.1, c.0, c.1) {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !has_inside {
+                tris.push((active_id[prev], active_id[i], active_id[next]))
+                let next_p: Vec<(f64, f64)> = Vec.with_capacity(n - 1)
+                let next_id: Vec<u32> = Vec.with_capacity(n - 1)
+                for k in 0..n {
+                    if k != i {
+                        next_p.push(active_p[k])
+                        next_id.push(active_id[k])
+                    }
+                }
+                active_p = next_p
+                active_id = next_id
+                break true
+            }
+        } else {
+            false
+        }
+        if !clipped {
+            // Relaxed pass: clip any strictly non-negative ear to guarantee termination on slivers.
+            for i in 0..n {
+                let prev = (i + n - 1) % n
+                let next = (i + 1) % n
+                let a = active_p[prev]
+                let b = active_p[i]
+                let c = active_p[next]
+                if orient2d(a.0, a.1, b.0, b.1, c.0, c.1) >= 0.0 {
+                    tris.push((active_id[prev], active_id[i], active_id[next]))
+                    let next_p: Vec<(f64, f64)> = Vec.with_capacity(n - 1)
+                    let next_id: Vec<u32> = Vec.with_capacity(n - 1)
+                    for k in 0..n {
+                        if k != i {
+                            next_p.push(active_p[k])
+                            next_id.push(active_id[k])
+                        }
+                    }
+                    active_p = next_p
+                    active_id = next_id
+                    clipped = true
+                    break
+                }
+            }
+            if !clipped {
+                break
+            }
+        }
+    }
+    if active_p.len() == 3 {
+        tris.push((active_id[0], active_id[1], active_id[2]))
+    }
+    tris
+}
+
+/// Axis-aligned box centered at the origin with dimensions `(sx, sy, sz)`.
+pub fn box_solid(sx: f64, sy: f64, sz: f64) -> PolySolid fails { Error } {
+    if sx <= 0.0 || sy <= 0.0 || sz <= 0.0 || !std.f64.is_finite(sx) || !std.f64.is_finite(sy) || !std.f64.is_finite(sz) {
+        fail make_error(.InvalidParameter, "box dimensions must be finite and > 0")
+    }
+    let hx = sx * 0.5
+    let hy = sy * 0.5
+    let hz = sz * 0.5
+    let s = PolySolid.new()
+    let v0 = solid_push_v(mut s, Vec3 { x: -hx, y: -hy, z: -hz })
+    let v1 = solid_push_v(mut s, Vec3 { x: hx, y: -hy, z: -hz })
+    let v2 = solid_push_v(mut s, Vec3 { x: hx, y: hy, z: -hz })
+    let v3 = solid_push_v(mut s, Vec3 { x: -hx, y: hy, z: -hz })
+    let v4 = solid_push_v(mut s, Vec3 { x: -hx, y: -hy, z: hz })
+    let v5 = solid_push_v(mut s, Vec3 { x: hx, y: -hy, z: hz })
+    let v6 = solid_push_v(mut s, Vec3 { x: hx, y: hy, z: hz })
+    let v7 = solid_push_v(mut s, Vec3 { x: -hx, y: hy, z: hz })
+
+    // Bottom (-Z)
+    solid_push_f(mut s, v0, v2, v1, 0)
+    solid_push_f(mut s, v0, v3, v2, 0)
+    // Top (+Z)
+    solid_push_f(mut s, v4, v5, v6, 0)
+    solid_push_f(mut s, v4, v6, v7, 0)
+    // Front (-Y)
+    solid_push_f(mut s, v0, v1, v5, 0)
+    solid_push_f(mut s, v0, v5, v4, 0)
+    // Back (+Y)
+    solid_push_f(mut s, v2, v3, v7, 0)
+    solid_push_f(mut s, v2, v7, v6, 0)
+    // Left (-X)
+    solid_push_f(mut s, v3, v0, v4, 0)
+    solid_push_f(mut s, v3, v4, v7, 0)
+    // Right (+X)
+    solid_push_f(mut s, v1, v2, v6, 0)
+    solid_push_f(mut s, v1, v6, v5, 0)
+
+    s.analytic = .Box { sx, sy, sz, xform: Mat4.identity() }
+    s
+}
+
+/// Right circular cylinder centered at the origin along Z.
+pub fn cyl(radius: f64, height: f64, segs: u32 = 32) -> PolySolid fails { Error } {
+    if radius <= 0.0 || height <= 0.0 || !std.f64.is_finite(radius) || !std.f64.is_finite(height) {
+        fail make_error(.InvalidParameter, "cylinder radius and height must be > 0")
+    }
+    let n = if segs < 3 { 3u32 } else { segs }
+    let hz = height * 0.5
+    let s = PolySolid.new()
+    let bot_c = solid_push_v(mut s, Vec3 { x: 0.0, y: 0.0, z: -hz })
+    let top_c = solid_push_v(mut s, Vec3 { x: 0.0, y: 0.0, z: hz })
+    let bot_ring: Vec<u32> = Vec.with_capacity(n.to_u64())
+    let top_ring: Vec<u32> = Vec.with_capacity(n.to_u64())
+    for i in 0..n {
+        let ang = std.f64.TAU * i.to_f64() / n.to_f64()
+        let x = radius * std.f64.cos(ang)
+        let y = radius * std.f64.sin(ang)
+        bot_ring.push(solid_push_v(mut s, Vec3 { x, y, z: -hz }))
+        top_ring.push(solid_push_v(mut s, Vec3 { x, y, z: hz }))
+    }
+    for i in 0..n {
+        let ni = ((i + 1) % n).to_u64()
+        let ii = i.to_u64()
+        let b0 = bot_ring[ii]
+        let b1 = bot_ring[ni]
+        let t0 = top_ring[ii]
+        let t1 = top_ring[ni]
+        // Bottom cap (-Z)
+        solid_push_f(mut s, bot_c, b1, b0, 0)
+        // Top cap (+Z)
+        solid_push_f(mut s, top_c, t0, t1, 0)
+        // Side wall
+        solid_push_f(mut s, b0, b1, t1, 0)
+        solid_push_f(mut s, b0, t1, t0, 0)
+    }
+    s.analytic = .Cylinder { radius, height, xform: Mat4.identity() }
+    s
+}
+
+/// Cone or conical frustum centered at the origin along Z.
+pub fn cone(r_bottom: f64, r_top: f64, height: f64, segs: u32 = 32) -> PolySolid fails { Error } {
+    if r_bottom < 0.0 || r_top < 0.0 || (r_bottom == 0.0 && r_top == 0.0) || height <= 0.0 {
+        fail make_error(.InvalidParameter, "invalid cone radii or height")
+    }
+    let n = if segs < 3 { 3u32 } else { segs }
+    let hz = height * 0.5
+    let s = PolySolid.new()
+    if r_top <= 1e-12 {
+        let bot_c = solid_push_v(mut s, Vec3 { x: 0.0, y: 0.0, z: -hz })
+        let apex = solid_push_v(mut s, Vec3 { x: 0.0, y: 0.0, z: hz })
+        let bot_ring: Vec<u32> = Vec.with_capacity(n.to_u64())
+        for i in 0..n {
+            let ang = std.f64.TAU * i.to_f64() / n.to_f64()
+            bot_ring.push(solid_push_v(mut s, Vec3 { x: r_bottom * std.f64.cos(ang), y: r_bottom * std.f64.sin(ang), z: -hz }))
+        }
+        for i in 0..n {
+            let ni = ((i + 1) % n).to_u64()
+            let b0 = bot_ring[i.to_u64()]
+            let b1 = bot_ring[ni]
+            solid_push_f(mut s, bot_c, b1, b0, 0)
+            solid_push_f(mut s, b0, b1, apex, 0)
+        }
+    } else if r_bottom <= 1e-12 {
+        let apex = solid_push_v(mut s, Vec3 { x: 0.0, y: 0.0, z: -hz })
+        let top_c = solid_push_v(mut s, Vec3 { x: 0.0, y: 0.0, z: hz })
+        let top_ring: Vec<u32> = Vec.with_capacity(n.to_u64())
+        for i in 0..n {
+            let ang = std.f64.TAU * i.to_f64() / n.to_f64()
+            top_ring.push(solid_push_v(mut s, Vec3 { x: r_top * std.f64.cos(ang), y: r_top * std.f64.sin(ang), z: hz }))
+        }
+        for i in 0..n {
+            let ni = ((i + 1) % n).to_u64()
+            let t0 = top_ring[i.to_u64()]
+            let t1 = top_ring[ni]
+            solid_push_f(mut s, top_c, t0, t1, 0)
+            solid_push_f(mut s, apex, t1, t0, 0)
+        }
+    } else {
+        let bot_c = solid_push_v(mut s, Vec3 { x: 0.0, y: 0.0, z: -hz })
+        let top_c = solid_push_v(mut s, Vec3 { x: 0.0, y: 0.0, z: hz })
+        let bot_ring: Vec<u32> = Vec.with_capacity(n.to_u64())
+        let top_ring: Vec<u32> = Vec.with_capacity(n.to_u64())
+        for i in 0..n {
+            let ang = std.f64.TAU * i.to_f64() / n.to_f64()
+            let ca = std.f64.cos(ang)
+            let sa = std.f64.sin(ang)
+            bot_ring.push(solid_push_v(mut s, Vec3 { x: r_bottom * ca, y: r_bottom * sa, z: -hz }))
+            top_ring.push(solid_push_v(mut s, Vec3 { x: r_top * ca, y: r_top * sa, z: hz }))
+        }
+        for i in 0..n {
+            let ni = ((i + 1) % n).to_u64()
+            let ii = i.to_u64()
+            let b0 = bot_ring[ii]
+            let b1 = bot_ring[ni]
+            let t0 = top_ring[ii]
+            let t1 = top_ring[ni]
+            solid_push_f(mut s, bot_c, b1, b0, 0)
+            solid_push_f(mut s, top_c, t0, t1, 0)
+            solid_push_f(mut s, b0, b1, t1, 0)
+            solid_push_f(mut s, b0, t1, t0, 0)
+        }
+    }
+    s.analytic = .Cone { r_bottom, r_top, height, xform: Mat4.identity() }
+    s
+}
+
+/// UV sphere centered at the origin with welded pole fans (strictly watertight).
+pub fn sphere(radius: f64, segs: u32 = 24, rings: u32 = 16) -> PolySolid fails { Error } {
+    if radius <= 0.0 || !std.f64.is_finite(radius) {
+        fail make_error(.InvalidParameter, "sphere radius must be > 0")
+    }
+    let ns = if segs < 3 { 3u32 } else { segs }
+    let nr = if rings < 2 { 2u32 } else { rings }
+    let s = PolySolid.new()
+    let south = solid_push_v(mut s, Vec3 { x: 0.0, y: 0.0, z: -radius })
+    let north = solid_push_v(mut s, Vec3 { x: 0.0, y: 0.0, z: radius })
+    let ring_ids: Vec<Vec<u32>> = Vec.with_capacity((nr - 1).to_u64())
+    for r in 1..nr {
+        let phi = -std.f64.HALF_PI + std.f64.PI * r.to_f64() / nr.to_f64()
+        let cp = std.f64.cos(phi)
+        let sp = std.f64.sin(phi)
+        let row: Vec<u32> = Vec.with_capacity(ns.to_u64())
+        for i in 0..ns {
+            let theta = std.f64.TAU * i.to_f64() / ns.to_f64()
+            row.push(solid_push_v(mut s, Vec3 {
+                x: radius * cp * std.f64.cos(theta),
+                y: radius * cp * std.f64.sin(theta),
+                z: radius * sp,
+            }))
+        }
+        ring_ids.push(row)
+    }
+    let num_rows = ring_ids.len()
+    // South pole fan
+    for i in 0..ns {
+        let ni = ((i + 1) % ns).to_u64()
+        let ii = i.to_u64()
+        solid_push_f(mut s, south, ring_ids[0][ni], ring_ids[0][ii], 0)
+    }
+    // Middle bands
+    for r in 0..(num_rows - 1) {
+        for i in 0..ns {
+            let ni = ((i + 1) % ns).to_u64()
+            let ii = i.to_u64()
+            let a = ring_ids[r][ii]
+            let b = ring_ids[r][ni]
+            let c = ring_ids[r + 1][ni]
+            let d = ring_ids[r + 1][ii]
+            solid_push_f(mut s, a, b, c, 0)
+            solid_push_f(mut s, a, c, d, 0)
+        }
+    }
+    // North pole fan
+    let last = num_rows - 1
+    for i in 0..ns {
+        let ni = ((i + 1) % ns).to_u64()
+        let ii = i.to_u64()
+        solid_push_f(mut s, north, ring_ids[last][ii], ring_ids[last][ni], 0)
+    }
+    s.analytic = .Sphere { radius, xform: Mat4.identity() }
+    s
+}
+
+/// Geodesic icosphere created by recursive midpoint subdivision of an icosahedron.
+pub fn icosphere(radius: f64, subdivisions: u32 = 2) -> PolySolid fails { Error } {
+    if radius <= 0.0 || !std.f64.is_finite(radius) {
+        fail make_error(.InvalidParameter, "icosphere radius must be > 0")
+    }
+    let s = PolySolid.new()
+    let phi = (1.0 + std.f64.sqrt(5.0)) * 0.5
+    let raw: Vec<Vec3> = [
+        Vec3 { x: -1.0, y: phi, z: 0.0 },
+        Vec3 { x: 1.0, y: phi, z: 0.0 },
+        Vec3 { x: -1.0, y: -phi, z: 0.0 },
+        Vec3 { x: 1.0, y: -phi, z: 0.0 },
+        Vec3 { x: 0.0, y: -1.0, z: phi },
+        Vec3 { x: 0.0, y: 1.0, z: phi },
+        Vec3 { x: 0.0, y: -1.0, z: -phi },
+        Vec3 { x: 0.0, y: 1.0, z: -phi },
+        Vec3 { x: phi, y: 0.0, z: -1.0 },
+        Vec3 { x: phi, y: 0.0, z: 1.0 },
+        Vec3 { x: -phi, y: 0.0, z: -1.0 },
+        Vec3 { x: -phi, y: 0.0, z: 1.0 },
+    ]
+    for i in 0..raw.len() {
+        let p = v3_scale(v3_norm(raw[i]), radius)
+        let _ = solid_push_v(mut s, p)
+    }
+    let init_f: Vec<(u32, u32, u32)> = [
+        (0, 11, 5), (0, 5, 1), (0, 1, 7), (0, 7, 10), (0, 10, 11),
+        (1, 5, 9), (5, 11, 4), (11, 10, 2), (10, 7, 6), (7, 1, 8),
+        (3, 9, 4), (3, 4, 2), (3, 2, 6), (3, 6, 8), (3, 8, 9),
+        (4, 9, 5), (2, 4, 11), (6, 2, 10), (8, 6, 7), (9, 8, 1),
+    ]
+    for i in 0..init_f.len() {
+        solid_push_f(mut s, init_f[i].0, init_f[i].1, init_f[i].2, 0)
+    }
+
+    let levels = if subdivisions > 5 { 5u32 } else { subdivisions }
+    for _lvl in 0..levels {
+        let mid_cache: Map<u64, u32> = Map.new()
+        let next_fa: Vec<u32> = Vec.with_capacity(s.fa.len() * 4)
+        let next_fb: Vec<u32> = Vec.with_capacity(s.fa.len() * 4)
+        let next_fc: Vec<u32> = Vec.with_capacity(s.fa.len() * 4)
+        let next_fm: Vec<u32> = Vec.with_capacity(s.fa.len() * 4)
+        for fi in 0..s.fa.len() {
+            let a = s.fa[fi]
+            let b = s.fb[fi]
+            let c = s.fc[fi]
+            let kab = edge_key_undir(a, b)
+            let mab = if mid_cache.lookup(kab) is .Some(id) {
+                id
+            } else {
+                let p = v3_scale(v3_norm(v3_add(solid_v(s, a), solid_v(s, b))), radius)
+                let id = solid_push_v(mut s, p)
+                mid_cache.insert(kab, id)
+                id
+            }
+            let kbc = edge_key_undir(b, c)
+            let mbc = if mid_cache.lookup(kbc) is .Some(id) {
+                id
+            } else {
+                let p = v3_scale(v3_norm(v3_add(solid_v(s, b), solid_v(s, c))), radius)
+                let id = solid_push_v(mut s, p)
+                mid_cache.insert(kbc, id)
+                id
+            }
+            let kca = edge_key_undir(c, a)
+            let mca = if mid_cache.lookup(kca) is .Some(id) {
+                id
+            } else {
+                let p = v3_scale(v3_norm(v3_add(solid_v(s, c), solid_v(s, a))), radius)
+                let id = solid_push_v(mut s, p)
+                mid_cache.insert(kca, id)
+                id
+            }
+            next_fa.push(a)
+            next_fb.push(mab)
+            next_fc.push(mca)
+            next_fm.push(0)
+            next_fa.push(b)
+            next_fb.push(mbc)
+            next_fc.push(mab)
+            next_fm.push(0)
+            next_fa.push(c)
+            next_fb.push(mca)
+            next_fc.push(mbc)
+            next_fm.push(0)
+            next_fa.push(mab)
+            next_fb.push(mbc)
+            next_fc.push(mca)
+            next_fm.push(0)
+        }
+        s.fa = next_fa
+        s.fb = next_fb
+        s.fc = next_fc
+        s.fmat = next_fm
+    }
+    solid_orient_outward(mut s)
+    s.analytic = .Sphere { radius, xform: Mat4.identity() }
+    s
+}
+
+/// Torus centered at the origin in the XY plane (genus 1).
+pub fn torus(major_r: f64, minor_r: f64, major_segs: u32 = 32, minor_segs: u32 = 16) -> PolySolid fails { Error } {
+    if major_r <= 0.0 || minor_r <= 0.0 || minor_r >= major_r {
+        fail make_error(.InvalidParameter, "torus requires 0 < minor_r < major_r")
+    }
+    let nu = if major_segs < 3 { 3u32 } else { major_segs }
+    let nv = if minor_segs < 3 { 3u32 } else { minor_segs }
+    let s = PolySolid.new()
+    for i in 0..nu {
+        let u = std.f64.TAU * i.to_f64() / nu.to_f64()
+        let cu = std.f64.cos(u)
+        let su = std.f64.sin(u)
+        for j in 0..nv {
+            let v = std.f64.TAU * j.to_f64() / nv.to_f64()
+            let r = major_r + minor_r * std.f64.cos(v)
+            let _ = solid_push_v(mut s, Vec3 { x: r * cu, y: r * su, z: minor_r * std.f64.sin(v) })
+        }
+    }
+    for i in 0..nu {
+        let ni = (i + 1) % nu
+        for j in 0..nv {
+            let nj = (j + 1) % nv
+            let a = i * nv + j
+            let b = ni * nv + j
+            let c = ni * nv + nj
+            let d = i * nv + nj
+            solid_push_f(mut s, a, b, c, 0)
+            solid_push_f(mut s, a, c, d, 0)
+        }
+    }
+    solid_orient_outward(mut s)
+    s.analytic = .Torus { major_r, minor_r, xform: Mat4.identity() }
+    s
+}
+
+/// Hollow cylindrical pipe centered at the origin along Z (genus 1).
+pub fn pipe(outer_r: f64, inner_r: f64, height: f64, segs: u32 = 32) -> PolySolid fails { Error } {
+    if outer_r <= 0.0 || inner_r <= 0.0 || inner_r >= outer_r || height <= 0.0 {
+        fail make_error(.InvalidParameter, "pipe requires 0 < inner_r < outer_r and height > 0")
+    }
+    let n = if segs < 3 { 3u32 } else { segs }
+    let hz = height * 0.5
+    let s = PolySolid.new()
+    let ob: Vec<u32> = Vec.with_capacity(n.to_u64())
+    let ot: Vec<u32> = Vec.with_capacity(n.to_u64())
+    let ib: Vec<u32> = Vec.with_capacity(n.to_u64())
+    let it: Vec<u32> = Vec.with_capacity(n.to_u64())
+    for i in 0..n {
+        let ang = std.f64.TAU * i.to_f64() / n.to_f64()
+        let ca = std.f64.cos(ang)
+        let sa = std.f64.sin(ang)
+        ob.push(solid_push_v(mut s, Vec3 { x: outer_r * ca, y: outer_r * sa, z: -hz }))
+        ot.push(solid_push_v(mut s, Vec3 { x: outer_r * ca, y: outer_r * sa, z: hz }))
+        ib.push(solid_push_v(mut s, Vec3 { x: inner_r * ca, y: inner_r * sa, z: -hz }))
+        it.push(solid_push_v(mut s, Vec3 { x: inner_r * ca, y: inner_r * sa, z: hz }))
+    }
+    for i in 0..n {
+        let ii = i.to_u64()
+        let ni = ((i + 1) % n).to_u64()
+        // Outer wall
+        solid_push_f(mut s, ob[ii], ob[ni], ot[ni], 0)
+        solid_push_f(mut s, ob[ii], ot[ni], ot[ii], 0)
+        // Inner wall (inward facing)
+        solid_push_f(mut s, ib[ii], it[ni], ib[ni], 0)
+        solid_push_f(mut s, ib[ii], it[ii], it[ni], 0)
+        // Top annulus (+Z)
+        solid_push_f(mut s, ot[ii], ot[ni], it[ni], 0)
+        solid_push_f(mut s, ot[ii], it[ni], it[ii], 0)
+        // Bottom annulus (-Z)
+        solid_push_f(mut s, ob[ii], ib[ni], ob[ni], 0)
+        solid_push_f(mut s, ob[ii], ib[ii], ib[ni], 0)
+    }
+    solid_orient_outward(mut s)
+    s
+}
+
+/// Extrude a 2D outer contour with optional inner hole contours along Z (`[-height/2, +height/2]`).
+pub fn extrude2d(
+    outer: [(f64, f64)],
+    holes: [Vec<(f64, f64)>],
+    height: f64,
+) -> PolySolid fails { Error } {
+    if height <= 0.0 || !std.f64.is_finite(height) {
+        fail make_error(.InvalidParameter, "extrude height must be > 0")
+    }
+    let clean_outer = clean_loop2d(outer, 1e-10)
+    if clean_outer.len() < 3 {
+        fail make_error(.DegenerateGeometry, "outer contour needs >= 3 unique points")
+    }
+    if poly2d_signed_area(clean_outer.view_of()) < 0.0 {
+        clean_outer = reverse_pts2d(clean_outer.view_of())
+    }
+    if std.f64.abs(poly2d_signed_area(clean_outer.view_of())) <= 1e-14 {
+        fail make_error(.DegenerateGeometry, "outer contour has zero area")
+    }
+
+    let clean_holes: Vec<Vec<(f64, f64)>> = []
+    for hi in 0..holes.len() {
+        let ch = clean_loop2d(holes[hi].view_of(), 1e-10)
+        if ch.len() >= 3 && std.f64.abs(poly2d_signed_area(ch.view_of())) > 1e-14 {
+            if poly2d_signed_area(ch.view_of()) > 0.0 {
+                ch = reverse_pts2d(ch.view_of())
+            }
+            clean_holes.push(ch)
+        }
+    }
+
+    let hz = height * 0.5
+    let s = PolySolid.new()
+
+    // Allocate bottom and top vertices for outer contour.
+    let ob_ids: Vec<u32> = Vec.with_capacity(clean_outer.len())
+    let ot_ids: Vec<u32> = Vec.with_capacity(clean_outer.len())
+    for i in 0..clean_outer.len() {
+        let p = clean_outer[i]
+        ob_ids.push(solid_push_v(mut s, Vec3 { x: p.0, y: p.1, z: -hz }))
+        ot_ids.push(solid_push_v(mut s, Vec3 { x: p.0, y: p.1, z: hz }))
+    }
+    // Outer side walls (CCW -> outward normals).
+    let on = clean_outer.len()
+    for i in 0..on {
+        let j = (i + 1) % on
+        solid_push_f(mut s, ob_ids[i], ob_ids[j], ot_ids[j], 0)
+        solid_push_f(mut s, ob_ids[i], ot_ids[j], ot_ids[i], 0)
+    }
+
+    // Allocate vertices and side walls for each hole.
+    let hole_bot_ids: Vec<Vec<u32>> = []
+    let hole_top_ids: Vec<Vec<u32>> = []
+    for hi in 0..clean_holes.len() {
+        let h = clean_holes[hi].view_of()
+        let hb: Vec<u32> = Vec.with_capacity(h.len())
+        let ht: Vec<u32> = Vec.with_capacity(h.len())
+        for i in 0..h.len() {
+            hb.push(solid_push_v(mut s, Vec3 { x: h[i].0, y: h[i].1, z: -hz }))
+            ht.push(solid_push_v(mut s, Vec3 { x: h[i].0, y: h[i].1, z: hz }))
+        }
+        let hn = h.len()
+        for i in 0..hn {
+            let j = (i + 1) % hn
+            solid_push_f(mut s, hb[i], hb[j], ht[j], 0)
+            solid_push_f(mut s, hb[i], ht[j], ht[i], 0)
+        }
+        hole_bot_ids.push(hb)
+        hole_top_ids.push(ht)
+    }
+
+    // Sort hole indices by max X descending for clean non-crossing bridging.
+    let hole_order: Vec<u64> = Vec.with_capacity(clean_holes.len())
+    let hole_max_x: Vec<f64> = Vec.with_capacity(clean_holes.len())
+    for hi in 0..clean_holes.len() {
+        let mx = std.f64.NEG_INFINITY
+        for i in 0..clean_holes[hi].len() {
+            mx = std.f64.max(mx, clean_holes[hi][i].0)
+        }
+        hole_order.push(hi)
+        hole_max_x.push(mx)
+    }
+    for i in 0..hole_order.len() {
+        for j in (i + 1)..hole_order.len() {
+            if hole_max_x[hole_order[j]] > hole_max_x[hole_order[i]] {
+                let tmp = hole_order[i]
+                hole_order[i] = hole_order[j]
+                hole_order[j] = tmp
+            }
+        }
+    }
+
+    let merged_pts: Vec<(f64, f64)> = clean_outer
+    let merged_top_ids: Vec<u32> = ot_ids
+    let merged_bot_ids: Vec<u32> = ob_ids
+    for k in 0..hole_order.len() {
+        let hi = hole_order[k]
+        let (np, nt) = bridge_hole(
+            merged_pts.view_of(),
+            merged_top_ids.view_of(),
+            clean_holes[hi].view_of(),
+            hole_top_ids[hi].view_of(),
+        )
+        let (_, nb) = bridge_hole(
+            merged_pts.view_of(),
+            merged_bot_ids.view_of(),
+            clean_holes[hi].view_of(),
+            hole_bot_ids[hi].view_of(),
+        )
+        merged_pts = np
+        merged_top_ids = nt
+        merged_bot_ids = nb
+    }
+
+    let cap_top = earcut_2d(merged_pts.view_of(), merged_top_ids.view_of())
+    let cap_bot = earcut_2d(merged_pts.view_of(), merged_bot_ids.view_of())
+    for i in 0..cap_top.len() {
+        solid_push_f(mut s, cap_top[i].0, cap_top[i].1, cap_top[i].2, 0)
+    }
+    for i in 0..cap_bot.len() {
+        solid_push_f(mut s, cap_bot[i].0, cap_bot[i].2, cap_bot[i].1, 0)
+    }
+    solid_orient_outward(mut s)
+    s
+}
+
+/// Parametric involute spur gear centered at the origin along Z.
+pub fn gear(
+    teeth: u32,
+    module_m: f64,
+    thickness: f64,
+    pressure_angle_deg: f64 = 20.0,
+    bore_r: f64 = 0.0,
+) -> PolySolid fails { Error } {
+    if teeth < 4 || module_m <= 0.0 || thickness <= 0.0 {
+        fail make_error(.InvalidParameter, "gear requires teeth >= 4, module > 0, thickness > 0")
+    }
+    let z = teeth.to_f64()
+    let r_pitch = 0.5 * module_m * z
+    let r_outer = r_pitch + module_m
+    let r_root = std.f64.max(r_pitch - 1.25 * module_m, 0.2 * module_m)
+    if bore_r < 0.0 || bore_r >= r_root * 0.9 {
+        fail make_error(.InvalidParameter, "gear bore_r must be < 0.9 * root radius")
+    }
+    let alpha = deg_to_rad(std.f64.clamp(pressure_angle_deg, 10.0, 35.0))
+    let r_base = r_pitch * std.f64.cos(alpha)
+    let inv_alpha = std.f64.tan(alpha) - alpha
+    let half_tooth_angle = std.f64.PI / (2.0 * z) + inv_alpha
+
+    let outer: Vec<(f64, f64)> = []
+    let pitch_step = std.f64.TAU / z
+    let flank_steps: u32 = 3
+    let r_inv_start = std.f64.max(r_root, r_base)
+
+    for t in 0..teeth {
+        let base_ang = t.to_f64() * pitch_step
+        // Root valley start
+        let a_root0 = base_ang - pitch_step * 0.34
+        outer.push((r_root * std.f64.cos(a_root0), r_root * std.f64.sin(a_root0)))
+
+        // Rising involute flank
+        for k in 0..=flank_steps {
+            let frac = k.to_f64() / flank_steps.to_f64()
+            let r = r_inv_start + (r_outer - r_inv_start) * frac
+            let phi = if r > r_base {
+                let cos_p = std.f64.clamp(r_base / r, -1.0, 1.0)
+                let ang_p = std.f64.acos(cos_p)
+                std.f64.tan(ang_p) - ang_p
+            } else {
+                0.0
+            }
+            let ang = base_ang - half_tooth_angle + phi
+            outer.push((r * std.f64.cos(ang), r * std.f64.sin(ang)))
+        }
+
+        // Falling involute flank
+        for k in 0..=flank_steps {
+            let frac = 1.0 - k.to_f64() / flank_steps.to_f64()
+            let r = r_inv_start + (r_outer - r_inv_start) * frac
+            let phi = if r > r_base {
+                let cos_p = std.f64.clamp(r_base / r, -1.0, 1.0)
+                let ang_p = std.f64.acos(cos_p)
+                std.f64.tan(ang_p) - ang_p
+            } else {
+                0.0
+            }
+            let ang = base_ang + half_tooth_angle - phi
+            outer.push((r * std.f64.cos(ang), r * std.f64.sin(ang)))
+        }
+
+        let a_root1 = base_ang + pitch_step * 0.34
+        outer.push((r_root * std.f64.cos(a_root1), r_root * std.f64.sin(a_root1)))
+    }
+
+    let holes: Vec<Vec<(f64, f64)>> = []
+    if bore_r > 1e-9 {
+        let bore_segs = if teeth * 2 < 24 { 24u32 } else { teeth * 2 }
+        let hole: Vec<(f64, f64)> = Vec.with_capacity(bore_segs.to_u64())
+        for i in 0..bore_segs {
+            let ang = -std.f64.TAU * i.to_f64() / bore_segs.to_f64()
+            hole.push((bore_r * std.f64.cos(ang), bore_r * std.f64.sin(ang)))
+        }
+        holes.push(hole)
+    }
+
+    extrude2d(outer.view_of(), holes.view_of(), thickness)?
+}
+
+/// Watertight helical threaded rod centered at the origin along Z.
+pub fn thread(major_r: f64, pitch: f64, turns: f64, segs: u32 = 24) -> PolySolid fails { Error } {
+    if major_r <= 0.0 || pitch <= 0.0 || turns <= 0.0 {
+        fail make_error(.InvalidParameter, "thread requires major_r, pitch, and turns > 0")
+    }
+    let ns = if segs < 8 { 8u32 } else { segs }
+    let depth = std.f64.min(pitch * 0.35, major_r * 0.3)
+    let r_minor = major_r - depth
+    let height = pitch * turns
+    let hz = height * 0.5
+    let rings_per_turn = if ns < 12 { 12u32 } else { ns }
+    let total_rings = std.f64.ceil(turns * rings_per_turn.to_f64()).to_u32()
+    if total_rings < 4 {
+        total_rings = 4
+    }
+
+    let s = PolySolid.new()
+    let bot_c = solid_push_v(mut s, Vec3 { x: 0.0, y: 0.0, z: -hz })
+    let top_c = solid_push_v(mut s, Vec3 { x: 0.0, y: 0.0, z: hz })
+    let rings: Vec<Vec<u32>> = Vec.with_capacity((total_rings + 1).to_u64())
+    for k in 0..=total_rings {
+        let vfrac = k.to_f64() / total_rings.to_f64()
+        let z = -hz + height * vfrac
+        // Taper thread relief smoothly at the first/last 5% so end caps stay circular and watertight.
+        let fade_lo = std.f64.clamp(vfrac * 12.0, 0.0, 1.0)
+        let fade_hi = std.f64.clamp((1.0 - vfrac) * 12.0, 0.0, 1.0)
+        let fade = std.f64.min(fade_lo, fade_hi)
+        let row: Vec<u32> = Vec.with_capacity(ns.to_u64())
+        for i in 0..ns {
+            let ufrac = i.to_f64() / ns.to_f64()
+            let theta = std.f64.TAU * ufrac
+            let phase = std.f64.rem_euclid(vfrac * turns - ufrac, 1.0)
+            let tri_wave = 1.0 - std.f64.abs(2.0 * phase - 1.0)
+            let r = r_minor + depth * tri_wave * fade
+            row.push(solid_push_v(mut s, Vec3 {
+                x: r * std.f64.cos(theta),
+                y: r * std.f64.sin(theta),
+                z,
+            }))
+        }
+        rings.push(row)
+    }
+
+    for i in 0..ns {
+        let ii = i.to_u64()
+        let ni = ((i + 1) % ns).to_u64()
+        solid_push_f(mut s, bot_c, rings[0][ni], rings[0][ii], 0)
+        solid_push_f(mut s, top_c, rings[total_rings.to_u64()][ii], rings[total_rings.to_u64()][ni], 0)
+    }
+    for k in 0..total_rings.to_u64() {
+        for i in 0..ns {
+            let ii = i.to_u64()
+            let ni = ((i + 1) % ns).to_u64()
+            let a = rings[k][ii]
+            let b = rings[k][ni]
+            let c = rings[k + 1][ni]
+            let d = rings[k + 1][ii]
+            solid_push_f(mut s, a, b, c, 0)
+            solid_push_f(mut s, a, c, d, 0)
+        }
+    }
+    solid_orient_outward(mut s)
+    s
+}
+
+/// Revolve a closed 2D `(radius, z)` profile around the Z axis.
+pub fn revolve(profile: [(f64, f64)], segs: u32 = 32) -> PolySolid fails { Error } {
+    let clean = clean_loop2d(profile, 1e-10)
+    if clean.len() < 3 {
+        fail make_error(.DegenerateGeometry, "revolve profile needs >= 3 points")
+    }
+    for i in 0..clean.len() {
+        if clean[i].0 < -1e-9 {
+            fail make_error(.InvalidParameter, "revolve profile radius must be >= 0")
+        }
+    }
+    let ns = if segs < 3 { 3u32 } else { segs }
+    let s = PolySolid.new()
+    let m = clean.len()
+    let is_axis: Vec<bool> = Vec.with_capacity(m)
+    let pole_id: Vec<u32> = Vec.with_capacity(m)
+    let ring_ids: Vec<Vec<u32>> = Vec.with_capacity(m)
+
+    for j in 0..m {
+        let r = clean[j].0
+        let z = clean[j].1
+        if r <= 1e-10 {
+            is_axis.push(true)
+            let pid = solid_push_v(mut s, Vec3 { x: 0.0, y: 0.0, z })
+            pole_id.push(pid)
+            ring_ids.push([])
+        } else {
+            is_axis.push(false)
+            pole_id.push(0)
+            let row: Vec<u32> = Vec.with_capacity(ns.to_u64())
+            for i in 0..ns {
+                let ang = std.f64.TAU * i.to_f64() / ns.to_f64()
+                row.push(solid_push_v(mut s, Vec3 { x: r * std.f64.cos(ang), y: r * std.f64.sin(ang), z }))
+            }
+            ring_ids.push(row)
+        }
+    }
+
+    for j in 0..m {
+        let nj = (j + 1) % m
+        if is_axis[j] && is_axis[nj] {
+            continue
+        } else if is_axis[j] {
+            let p = pole_id[j]
+            for i in 0..ns {
+                let ii = i.to_u64()
+                let ni = ((i + 1) % ns).to_u64()
+                solid_push_f(mut s, p, ring_ids[nj][ni], ring_ids[nj][ii], 0)
+            }
+        } else if is_axis[nj] {
+            let p = pole_id[nj]
+            for i in 0..ns {
+                let ii = i.to_u64()
+                let ni = ((i + 1) % ns).to_u64()
+                solid_push_f(mut s, ring_ids[j][ii], ring_ids[j][ni], p, 0)
+            }
+        } else {
+            for i in 0..ns {
+                let ii = i.to_u64()
+                let ni = ((i + 1) % ns).to_u64()
+                let a = ring_ids[j][ii]
+                let b = ring_ids[j][ni]
+                let c = ring_ids[nj][ni]
+                let d = ring_ids[nj][ii]
+                solid_push_f(mut s, a, b, c, 0)
+                solid_push_f(mut s, a, c, d, 0)
+            }
+        }
+    }
+    solid_orient_outward(mut s)
+    s
+}
+
+/// Cap a single ordered 3D ring using its average centroid fan.
+priv fn cap_ring_3d(mut s: PolySolid, ring: [u32], flip: bool) {
+    let n = ring.len()
+    if n < 3 {
+        return ()
+    }
+    let ctr = Vec3.zero()
+    for i in 0..n {
+        ctr = v3_add(ctr, solid_v(s, ring[i]))
+    }
+    ctr = v3_scale(ctr, 1.0 / n.to_f64())
+    let cid = solid_push_v(mut s, ctr)
+    for i in 0..n {
+        let j = (i + 1) % n
+        if flip {
+            solid_push_f(mut s, cid, ring[j], ring[i], 0)
+        } else {
+            solid_push_f(mut s, cid, ring[i], ring[j], 0)
+        }
+    }
+}
+
+/// Loft a sequence of matching-vertex-count 3D cross-section rings into a watertight solid.
+pub fn loft(sections: [Vec<Vec3>], closed: bool = true) -> PolySolid fails { Error } {
+    if sections.len() < 2 {
+        fail make_error(.InvalidParameter, "loft requires at least 2 sections")
+    }
+    let m = sections[0].len()
+    if m < 3 {
+        fail make_error(.InvalidParameter, "loft section requires >= 3 vertices")
+    }
+    for k in 1..sections.len() {
+        if sections[k].len() != m {
+            fail make_error(.InvalidParameter, "all loft sections must have identical vertex count")
+        }
+    }
+
+    let s = PolySolid.new()
+    let rings: Vec<Vec<u32>> = Vec.with_capacity(sections.len())
+    for k in 0..sections.len() {
+        let row: Vec<u32> = Vec.with_capacity(m)
+        for i in 0..m {
+            row.push(solid_push_v(mut s, sections[k][i]))
+        }
+        rings.push(row)
+    }
+
+    let nr = sections.len()
+    for k in 0..(nr - 1) {
+        for i in 0..m {
+            let j = (i + 1) % m
+            solid_push_f(mut s, rings[k][i], rings[k][j], rings[k + 1][j], 0)
+            solid_push_f(mut s, rings[k][i], rings[k + 1][j], rings[k + 1][i], 0)
+        }
+    }
+    if closed {
+        cap_ring_3d(mut s, rings[0].view_of(), true)
+        cap_ring_3d(mut s, rings[nr - 1].view_of(), false)
+    }
+    solid_orient_outward(mut s)
+    s
+}
+
+/// Sweep a circular cross-section along a 3D polyline using a parallel-transport Bishop frame.
+pub fn tube(path: [Vec3], radius: f64, segs: u32 = 16, closed: bool = false) -> PolySolid fails { Error } {
+    let min_pts = if closed { 3u64 } else { 2u64 }
+    if path.len() < min_pts || radius <= 0.0 {
+        fail make_error(.InvalidParameter, "tube requires sufficient path points and radius > 0")
+    }
+    let ns = if segs < 3 { 3u32 } else { segs }
+    let n = path.len()
+    let tangents: Vec<Vec3> = Vec.with_capacity(n)
+    for i in 0..n {
+        let prev = if i == 0 {
+            if closed { path[n - 1] } else { path[0] }
+        } else {
+            path[i - 1]
+        }
+        let next = if i + 1 == n {
+            if closed { path[0] } else { path[n - 1] }
+        } else {
+            path[i + 1]
+        }
+        let t = v3_norm(v3_sub(next, prev))
+        if v3_len_sq(t) < 1e-12 {
+            t = Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+        }
+        tangents.push(t)
+    }
+
+    let u = v3_ortho(tangents[0])
+    let s = PolySolid.new()
+    let rings: Vec<Vec<u32>> = Vec.with_capacity(n)
+    for i in 0..n {
+        let t = tangents[i]
+        if i > 0 {
+            let pt = tangents[i - 1]
+            let axis = v3_cross(pt, t)
+            let axis_len = v3_len(axis)
+            if axis_len > 1e-10 {
+                let d = std.f64.clamp(v3_dot(pt, t), -1.0, 1.0)
+                let ang = std.f64.acos(d)
+                let rot = Mat4.rotation_axis(axis, ang)
+                u = v3_norm(rot.mul_dir(u))
+            }
+        }
+        let v = v3_norm(v3_cross(t, u))
+        let row: Vec<u32> = Vec.with_capacity(ns.to_u64())
+        for j in 0..ns {
+            let ang = std.f64.TAU * j.to_f64() / ns.to_f64()
+            let radial = v3_add(v3_scale(u, std.f64.cos(ang)), v3_scale(v, std.f64.sin(ang)))
+            row.push(solid_push_v(mut s, v3_add(path[i], v3_scale(radial, radius))))
+        }
+        rings.push(row)
+    }
+
+    let seg_count = if closed { n } else { n - 1 }
+    for i in 0..seg_count {
+        let ni = (i + 1) % n
+        for j in 0..ns {
+            let jj = j.to_u64()
+            let nj = ((j + 1) % ns).to_u64()
+            solid_push_f(mut s, rings[i][jj], rings[i][nj], rings[ni][nj], 0)
+            solid_push_f(mut s, rings[i][jj], rings[ni][nj], rings[ni][jj], 0)
+        }
+    }
+    if !closed {
+        cap_ring_3d(mut s, rings[0].view_of(), true)
+        cap_ring_3d(mut s, rings[n - 1].view_of(), false)
+    }
+    solid_orient_outward(mut s)
+    s
+}
+
+/// Circular arc elbow tube sweeping `angle_deg` degrees around Z at radius `major_r`.
+pub fn arc_tube(
+    major_r: f64,
+    tube_r: f64,
+    angle_deg: f64,
+    arc_segs: u32 = 24,
+    tube_segs: u32 = 16,
+) -> PolySolid fails { Error } {
+    if major_r <= 0.0 || tube_r <= 0.0 || tube_r >= major_r || angle_deg <= 0.0 {
+        fail make_error(.InvalidParameter, "arc_tube requires 0 < tube_r < major_r and angle_deg > 0")
+    }
+    if angle_deg >= 360.0 {
+        return torus(major_r, tube_r, arc_segs, tube_segs)?
+    }
+    let na = if arc_segs < 2 { 2u32 } else { arc_segs }
+    let rad = deg_to_rad(angle_deg)
+    let path: Vec<Vec3> = Vec.with_capacity((na + 1).to_u64())
+    for i in 0..=na {
+        let ang = rad * i.to_f64() / na.to_f64()
+        path.push(Vec3 { x: major_r * std.f64.cos(ang), y: major_r * std.f64.sin(ang), z: 0.0 })
+    }
+    tube(path.view_of(), tube_r, tube_segs, false)?
+}
+
+/// Thin watertight rectangular slab subdivided into `segs_x x segs_y` grid cells.
+pub fn sheet(
+    width: f64,
+    depth: f64,
+    thickness: f64,
+    segs_x: u32 = 1,
+    segs_y: u32 = 1,
+) -> PolySolid fails { Error } {
+    if width <= 0.0 || depth <= 0.0 || thickness <= 0.0 {
+        fail make_error(.InvalidParameter, "sheet dimensions must be > 0")
+    }
+    let nx = if segs_x < 1 { 1u32 } else { segs_x }
+    let ny = if segs_y < 1 { 1u32 } else { segs_y }
+    let hw = width * 0.5
+    let hd = depth * 0.5
+    let ht = thickness * 0.5
+    let s = PolySolid.new()
+    let stride = (nx + 1).to_u64()
+    let bot: Vec<u32> = Vec.with_capacity(((nx + 1) * (ny + 1)).to_u64())
+    let top: Vec<u32> = Vec.with_capacity(((nx + 1) * (ny + 1)).to_u64())
+    for j in 0..=ny {
+        let y = -hd + depth * j.to_f64() / ny.to_f64()
+        for i in 0..=nx {
+            let x = -hw + width * i.to_f64() / nx.to_f64()
+            bot.push(solid_push_v(mut s, Vec3 { x, y, z: -ht }))
+            top.push(solid_push_v(mut s, Vec3 { x, y, z: ht }))
+        }
+    }
+    for j in 0..ny.to_u64() {
+        for i in 0..nx.to_u64() {
+            let a = j * stride + i
+            let b = a + 1
+            let c = a + stride + 1
+            let d = a + stride
+            // Top (+Z)
+            solid_push_f(mut s, top[a], top[b], top[c], 0)
+            solid_push_f(mut s, top[a], top[c], top[d], 0)
+            // Bottom (-Z)
+            solid_push_f(mut s, bot[a], bot[c], bot[b], 0)
+            solid_push_f(mut s, bot[a], bot[d], bot[c], 0)
+        }
+    }
+    // Front edge (j = 0)
+    for i in 0..nx.to_u64() {
+        solid_push_f(mut s, bot[i], bot[i + 1], top[i + 1], 0)
+        solid_push_f(mut s, bot[i], top[i + 1], top[i], 0)
+    }
+    // Back edge (j = ny)
+    let row_y = ny.to_u64() * stride
+    for i in 0..nx.to_u64() {
+        let a = row_y + i
+        solid_push_f(mut s, bot[a + 1], bot[a], top[a], 0)
+        solid_push_f(mut s, bot[a + 1], top[a], top[a + 1], 0)
+    }
+    // Left edge (i = 0)
+    for j in 0..ny.to_u64() {
+        let a = j * stride
+        let b = (j + 1) * stride
+        solid_push_f(mut s, bot[b], bot[a], top[a], 0)
+        solid_push_f(mut s, bot[b], top[a], top[b], 0)
+    }
+    // Right edge (i = nx)
+    for j in 0..ny.to_u64() {
+        let a = j * stride + nx.to_u64()
+        let b = (j + 1) * stride + nx.to_u64()
+        solid_push_f(mut s, bot[a], bot[b], top[b], 0)
+        solid_push_f(mut s, bot[a], top[b], top[a], 0)
+    }
+    solid_orient_outward(mut s)
+    s
+}
+
+// Flatten a `zfont.GlyphOutline` into closed 2D contours.
+priv fn outline_to_loops(outline: zfont.GlyphOutline, curve_segs: u32) -> Vec<Vec<(f64, f64)>> {
+    let segs = if curve_segs < 2 { 2u32 } else { curve_segs }
+    let loops: Vec<Vec<(f64, f64)>> = []
+    let cur: Vec<(f64, f64)> = []
+    let cx = 0.0
+    let cy = 0.0
+    for cmd in outline.commands {
+        match cmd {
+            .MoveTo(x, y) => {
+                if cur.len() >= 3 {
+                    loops.push(cur)
+                }
+                cur = [(x.to_f64(), y.to_f64())]
+                cx = x.to_f64()
+                cy = y.to_f64()
+            }
+            .LineTo(x, y) => {
+                cur.push((x.to_f64(), y.to_f64()))
+                cx = x.to_f64()
+                cy = y.to_f64()
+            }
+            .QuadTo(qx, qy, ex, ey) => {
+                let p0x = cx
+                let p0y = cy
+                let p1x = qx.to_f64()
+                let p1y = qy.to_f64()
+                let p2x = ex.to_f64()
+                let p2y = ey.to_f64()
+                for k in 1..=segs {
+                    let t = k.to_f64() / segs.to_f64()
+                    let mt = 1.0 - t
+                    let px = mt * mt * p0x + 2.0 * mt * t * p1x + t * t * p2x
+                    let py = mt * mt * p0y + 2.0 * mt * t * p1y + t * t * p2y
+                    cur.push((px, py))
+                }
+                cx = p2x
+                cy = p2y
+            }
+            .CubicTo(c1x, c1y, c2x, c2y, ex, ey) => {
+                let p0x = cx
+                let p0y = cy
+                let p1x = c1x.to_f64()
+                let p1y = c1y.to_f64()
+                let p2x = c2x.to_f64()
+                let p2y = c2y.to_f64()
+                let p3x = ex.to_f64()
+                let p3y = ey.to_f64()
+                for k in 1..=segs {
+                    let t = k.to_f64() / segs.to_f64()
+                    let mt = 1.0 - t
+                    let b0 = mt * mt * mt
+                    let b1 = 3.0 * mt * mt * t
+                    let b2 = 3.0 * mt * t * t
+                    let b3 = t * t * t
+                    cur.push((b0 * p0x + b1 * p1x + b2 * p2x + b3 * p3x, b0 * p0y + b1 * p1y + b2 * p2y + b3 * p3y))
+                }
+                cx = p3x
+                cy = p3y
+            }
+            .Close => {
+                if cur.len() >= 3 {
+                    loops.push(cur)
+                }
+                cur = []
+            }
+        }
+    }
+    if cur.len() >= 3 {
+        loops.push(cur)
+    }
+    loops
+}
+
+priv fn loop_strictly_inside(inner: [(f64, f64)], outer: [(f64, f64)]) -> bool {
+    let bb_min_x = std.f64.INFINITY
+    let bb_max_x = std.f64.NEG_INFINITY
+    let bb_min_y = std.f64.INFINITY
+    let bb_max_y = std.f64.NEG_INFINITY
+    for i in 0..outer.len() {
+        bb_min_x = std.f64.min(bb_min_x, outer[i].0)
+        bb_max_x = std.f64.max(bb_max_x, outer[i].0)
+        bb_min_y = std.f64.min(bb_min_y, outer[i].1)
+        bb_max_y = std.f64.max(bb_max_y, outer[i].1)
+    }
+    let eps = 1e-6 * std.f64.max(1.0, std.f64.max(bb_max_x - bb_min_x, bb_max_y - bb_min_y))
+    for i in 0..inner.len() {
+        let p = inner[i]
+        if p.0 <= bb_min_x + eps || p.0 >= bb_max_x - eps || p.1 <= bb_min_y + eps || p.1 >= bb_max_y - eps {
+            return false
+        }
+        // Reject points lying directly on any edge of outer.
+        for k in 0..outer.len() {
+            let kn = (k + 1) % outer.len()
+            let a = outer[k]
+            let b = outer[kn]
+            let dx = b.0 - a.0
+            let dy = b.1 - a.1
+            let l2 = dx * dx + dy * dy
+            if l2 > 1e-18 {
+                let t = std.f64.clamp(((p.0 - a.0) * dx + (p.1 - a.1) * dy) / l2, 0.0, 1.0)
+                let qx = a.0 + t * dx - p.0
+                let qy = a.1 + t * dy - p.1
+                if qx * qx + qy * qy <= eps * eps {
+                    return false
+                }
+            }
+        }
+        if !point_in_poly2d(p.0, p.1, outer) {
+            return false
+        }
+    }
+    true
+}
+
+/// Extrude a string of text using `zfont` glyph outlines into a watertight `PolySolid`.
+pub fn text3d(
+    font: zfont.Font,
+    text: str,
+    size: f64,
+    depth: f64,
+    curve_segs: u32 = 6,
+) -> PolySolid fails { Error } {
+    if size <= 0.0 || depth <= 0.0 {
+        fail make_error(.InvalidParameter, "text3d size and depth must be > 0")
+    }
+    let opts = zfont.TextOptions { size_px: size.to_f32() }
+    let layout = font.layout_text(text, opts)
+    let combined = PolySolid.new()
+    let min_area = 1e-6 * size * size
+
+    for gi in 0..layout.glyphs.len() {
+        let g = layout.glyphs[gi]
+        if g.glyph_id == 0 {
+            continue
+        }
+        let outline = font.outline(g.glyph_id, size.to_f32()) catch {
+            zfont.Error { kind: _, offset: _ } => continue
+        }
+        let raw_loops = outline_to_loops(outline, curve_segs)
+        let loops: Vec<Vec<(f64, f64)>> = []
+        let areas: Vec<f64> = []
+        for li in 0..raw_loops.len() {
+            let cl = clean_loop2d(raw_loops[li].view_of(), 1e-5 * size)
+            if cl.len() < 3 {
+                continue
+            }
+            let a = std.f64.abs(poly2d_signed_area(cl.view_of()))
+            if a <= min_area {
+                continue
+            }
+            loops.push(cl)
+            areas.push(a)
+        }
+        if loops.len() == 0 {
+            continue
+        }
+
+        // Classify contour nesting depth via point-in-polygon.
+        let nl = loops.len()
+        let depth_arr: Vec<u64> = Vec.with_capacity(nl)
+        let parent_arr: Vec<Option<u64>> = Vec.with_capacity(nl)
+        for i in 0..nl {
+            let nest: u64 = 0
+            let best_parent: Option<u64> = .None
+            let best_area = std.f64.INFINITY
+            for j in 0..nl {
+                if i == j {
+                    continue
+                }
+                if areas[j] > areas[i] && loop_strictly_inside(loops[i].view_of(), loops[j].view_of()) {
+                    nest += 1
+                    if areas[j] < best_area {
+                        best_area = areas[j]
+                        best_parent = .Some(j)
+                    }
+                }
+            }
+            depth_arr.push(nest)
+            parent_arr.push(best_parent)
+        }
+
+        let ox = g.x.to_f64()
+        let oy = -g.y.to_f64()
+        for i in 0..nl {
+            if depth_arr[i] % 2 != 0 {
+                continue
+            }
+            let shifted_outer: Vec<(f64, f64)> = Vec.with_capacity(loops[i].len())
+            for k in 0..loops[i].len() {
+                shifted_outer.push((loops[i][k].0 + ox, loops[i][k].1 + oy))
+            }
+            let direct_holes: Vec<Vec<(f64, f64)>> = []
+            for j in 0..nl {
+                if depth_arr[j] == depth_arr[i] + 1 {
+                    if parent_arr[j] is .Some(p) && p == i {
+                        let sh: Vec<(f64, f64)> = Vec.with_capacity(loops[j].len())
+                        for k in 0..loops[j].len() {
+                            sh.push((loops[j][k].0 + ox, loops[j][k].1 + oy))
+                        }
+                        direct_holes.push(sh)
+                    }
+                }
+            }
+            let gsolid = extrude2d(shifted_outer.view_of(), direct_holes.view_of(), depth) catch {
+                Error { kind: _, detail: _ } => continue
+            }
+            solid_append(mut combined, gsolid)
+        }
+    }
+
+    if combined.face_count() == 0 {
+        fail make_error(.DegenerateGeometry, "text3d produced no drawable geometry")
+    }
+    combined
+}

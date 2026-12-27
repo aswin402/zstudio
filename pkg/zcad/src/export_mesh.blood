@@ -1,0 +1,382 @@
+namespace zcad
+
+// Binary STL, Wavefront OBJ, glTF 2.0 GLB, and pure-Blood ZIP 3MF exporters.
+
+priv fn push_f32_le(mut b: std.bytes.Bytes, v: f32) {
+    b.push_u32_le(v.to_bits())
+}
+
+/// Export a single `PolySolid` to binary STL (`84 + 50 * tri_count` bytes).
+pub fn export_stl_binary(s: PolySolid) -> Vec<u8> fails { Error } {
+    let nf = s.fa.len()
+    if nf == 0 {
+        fail make_error(.InvalidMesh, "cannot export empty solid to STL")
+    }
+    let out = std.bytes.Bytes.with_capacity(84 + 50 * nf)
+    let hdr = "zcad binary STL export"
+    for i in 0..80u64 {
+        if i < hdr.len() {
+            out.push_byte(hdr.byte(i))
+        } else {
+            out.push_byte(0)
+        }
+    }
+    out.push_u32_le(nf.to_u32())
+    for fi in 0..nf {
+        let a = solid_v(s, s.fa[fi])
+        let b = solid_v(s, s.fb[fi])
+        let c = solid_v(s, s.fc[fi])
+        let n = v3_norm(v3_cross(v3_sub(b, a), v3_sub(c, a)))
+        push_f32_le(mut out, n.x.to_f32())
+        push_f32_le(mut out, n.y.to_f32())
+        push_f32_le(mut out, n.z.to_f32())
+        push_f32_le(mut out, a.x.to_f32())
+        push_f32_le(mut out, a.y.to_f32())
+        push_f32_le(mut out, a.z.to_f32())
+        push_f32_le(mut out, b.x.to_f32())
+        push_f32_le(mut out, b.y.to_f32())
+        push_f32_le(mut out, b.z.to_f32())
+        push_f32_le(mut out, c.x.to_f32())
+        push_f32_le(mut out, c.y.to_f32())
+        push_f32_le(mut out, c.z.to_f32())
+        out.push_u16_le(0)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Export a `Scene3D` to Wavefront OBJ text.
+pub fn export_obj(scene: Scene3D) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("# zcad Wavefront OBJ (units: ${scene.units})\n")
+    let v_offset: u64 = 1
+    let n_offset: u64 = 1
+    for pi in 0..scene.parts.len() {
+        let name = scene.parts[pi].0.clone()
+        let s = scene.parts[pi].1
+        out.push_str("o ${name}\n")
+        for vi in 0..s.vx.len() {
+            out.push_str("v ${s.vx[vi]} ${s.vy[vi]} ${s.vz[vi]}\n")
+        }
+        for fi in 0..s.fa.len() {
+            let n = solid_face_normal(s, fi)
+            out.push_str("vn ${n.x} ${n.y} ${n.z}\n")
+        }
+        let last_mat: u32 = std.u32.MAX
+        for fi in 0..s.fa.len() {
+            let mi = s.fmat[fi]
+            if mi != last_mat && mi.to_u64() < scene.materials.len() {
+                out.push_str("usemtl ${scene.materials[mi.to_u64()].name}\n")
+                last_mat = mi
+            }
+            let a = s.fa[fi].to_u64() + v_offset
+            let b = s.fb[fi].to_u64() + v_offset
+            let c = s.fc[fi].to_u64() + v_offset
+            let ni = fi + n_offset
+            out.push_str("f ${a}//${ni} ${b}//${ni} ${c}//${ni}\n")
+        }
+        v_offset += s.vx.len()
+        n_offset += s.fa.len()
+    }
+    out.to_str() catch { Malformed => "# zcad OBJ UTF-8 encoding error\n" }
+}
+
+priv fn push_json_escaped(mut b: std.bytes.Bytes, s: str) {
+    b.push_byte(0x22)
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if ch == 0x22 {
+            b.push_str("\\\"")
+        } else if ch == 0x5C {
+            b.push_str("\\\\")
+        } else if ch < 0x20 {
+            b.push_byte(0x20)
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    b.push_byte(0x22)
+}
+
+/// Export a `Scene3D` to glTF 2.0 Binary (GLB).
+pub fn export_glb(scene: Scene3D) -> Vec<u8> fails { Error } {
+    if scene.parts.len() == 0 {
+        fail make_error(.InvalidMesh, "cannot export empty scene to GLB")
+    }
+    let bin = std.bytes.Bytes.new()
+    let bv_json = std.bytes.Bytes.new()
+    let acc_json = std.bytes.Bytes.new()
+    let mesh_json = std.bytes.Bytes.new()
+    let node_json = std.bytes.Bytes.new()
+    let bv_count: u64 = 0
+    let acc_count: u64 = 0
+    let mesh_count: u64 = 0
+
+    for pi in 0..scene.parts.len() {
+        let name = scene.parts[pi].0.clone()
+        let s = scene.parts[pi].1
+        if s.fa.len() == 0 {
+            continue
+        }
+        let nf = s.fa.len()
+        let nv = nf * 3
+        let min_x = std.f64.INFINITY
+        let min_y = std.f64.INFINITY
+        let min_z = std.f64.INFINITY
+        let max_x = std.f64.NEG_INFINITY
+        let max_y = std.f64.NEG_INFINITY
+        let max_z = std.f64.NEG_INFINITY
+
+        // Expand flat-shaded vertices so face normals stay razor-sharp in glTF viewers.
+        let pos_off = bin.len()
+        for fi in 0..nf {
+            let tri: [Vec3; 3] = [solid_v(s, s.fa[fi]), solid_v(s, s.fb[fi]), solid_v(s, s.fc[fi])]
+            for k in 0..3u64 {
+                let p = tri[k]
+                min_x = std.f64.min(min_x, p.x)
+                min_y = std.f64.min(min_y, p.y)
+                min_z = std.f64.min(min_z, p.z)
+                max_x = std.f64.max(max_x, p.x)
+                max_y = std.f64.max(max_y, p.y)
+                max_z = std.f64.max(max_z, p.z)
+                push_f32_le(mut bin, p.x.to_f32())
+                push_f32_le(mut bin, p.y.to_f32())
+                push_f32_le(mut bin, p.z.to_f32())
+            }
+        }
+        let pos_len = bin.len() - pos_off
+
+        let nrm_off = bin.len()
+        for fi in 0..nf {
+            let n = solid_face_normal(s, fi)
+            for _k in 0..3u64 {
+                push_f32_le(mut bin, n.x.to_f32())
+                push_f32_le(mut bin, n.y.to_f32())
+                push_f32_le(mut bin, n.z.to_f32())
+            }
+        }
+        let nrm_len = bin.len() - nrm_off
+
+        let idx_off = bin.len()
+        for i in 0..nv {
+            bin.push_u32_le(i.to_u32())
+        }
+        let idx_len = bin.len() - idx_off
+
+        if bv_count > 0 { bv_json.push_byte(0x2C) }
+        bv_json.push_str("{\"buffer\":0,\"byteOffset\":${pos_off},\"byteLength\":${pos_len},\"target\":34962}")
+        let bv_pos = bv_count
+        bv_count += 1
+        bv_json.push_str(",{\"buffer\":0,\"byteOffset\":${nrm_off},\"byteLength\":${nrm_len},\"target\":34962}")
+        let bv_nrm = bv_count
+        bv_count += 1
+        bv_json.push_str(",{\"buffer\":0,\"byteOffset\":${idx_off},\"byteLength\":${idx_len},\"target\":34963}")
+        let bv_idx = bv_count
+        bv_count += 1
+
+        if acc_count > 0 { acc_json.push_byte(0x2C) }
+        acc_json.push_str("{\"bufferView\":${bv_pos},\"componentType\":5126,\"count\":${nv},\"type\":\"VEC3\",\"min\":[${min_x},${min_y},${min_z}],\"max\":[${max_x},${max_y},${max_z}]}")
+        let acc_pos = acc_count
+        acc_count += 1
+        acc_json.push_str(",{\"bufferView\":${bv_nrm},\"componentType\":5126,\"count\":${nv},\"type\":\"VEC3\"}")
+        let acc_nrm = acc_count
+        acc_count += 1
+        acc_json.push_str(",{\"bufferView\":${bv_idx},\"componentType\":5125,\"count\":${nv},\"type\":\"SCALAR\"}")
+        let acc_idx = acc_count
+        acc_count += 1
+
+        let mat_part = if scene.materials.len() > 0 {
+            let mi = if s.fmat[0].to_u64() < scene.materials.len() { s.fmat[0].to_u64() } else { 0 }
+            ",\"material\":${mi}"
+        } else {
+            ""
+        }
+        if mesh_count > 0 {
+            mesh_json.push_byte(0x2C)
+            node_json.push_byte(0x2C)
+        }
+        mesh_json.push_str("{\"name\":")
+        push_json_escaped(mut mesh_json, name)
+        mesh_json.push_str(",\"primitives\":[{\"attributes\":{\"POSITION\":${acc_pos},\"NORMAL\":${acc_nrm}},\"indices\":${acc_idx}${mat_part}}]}")
+        node_json.push_str("{\"name\":")
+        push_json_escaped(mut node_json, name)
+        node_json.push_str(",\"mesh\":${mesh_count}}")
+        mesh_count += 1
+    }
+
+    if mesh_count == 0 {
+        fail make_error(.InvalidMesh, "no geometry to export in GLB")
+    }
+
+    while bin.len() % 4 != 0 {
+        bin.push_byte(0)
+    }
+
+    let json = std.bytes.Bytes.new()
+    json.push_str("{\"asset\":{\"version\":\"2.0\",\"generator\":\"zcad\"},\"scene\":0,\"scenes\":[{\"nodes\":[")
+    for i in 0..mesh_count {
+        if i > 0 { json.push_byte(0x2C) }
+        json.push_u64(i)
+    }
+    json.push_str("]}],\"nodes\":[")
+    json.push_bytes(node_json.view_of())
+    json.push_str("],\"meshes\":[")
+    json.push_bytes(mesh_json.view_of())
+    json.push_str("]")
+    if scene.materials.len() > 0 {
+        json.push_str(",\"materials\":[")
+        for i in 0..scene.materials.len() {
+            let m = scene.materials[i]
+            if i > 0 { json.push_byte(0x2C) }
+            json.push_str("{\"name\":")
+            push_json_escaped(mut json, m.name)
+            json.push_str(",\"pbrMetallicRoughness\":{\"baseColorFactor\":[${m.color[0]},${m.color[1]},${m.color[2]},${m.color[3]}],\"metallicFactor\":${m.metallic},\"roughnessFactor\":${m.roughness}}")
+            if m.double_sided {
+                json.push_str(",\"doubleSided\":true")
+            }
+            json.push_str("}")
+        }
+        json.push_str("]")
+    }
+    json.push_str(",\"bufferViews\":[")
+    json.push_bytes(bv_json.view_of())
+    json.push_str("],\"accessors\":[")
+    json.push_bytes(acc_json.view_of())
+    json.push_str("],\"buffers\":[{\"byteLength\":${bin.len()}}]}")
+
+    while json.len() % 4 != 0 {
+        json.push_byte(0x20)
+    }
+
+    let total_len = 12 + 8 + json.len() + 8 + bin.len()
+    let out = std.bytes.Bytes.with_capacity(total_len)
+    out.push_u32_le(0x46546C67)
+    out.push_u32_le(2)
+    out.push_u32_le(total_len.to_u32())
+    out.push_u32_le(json.len().to_u32())
+    out.push_u32_le(0x4E4F534A)
+    out.push_bytes(json.view_of())
+    out.push_u32_le(bin.len().to_u32())
+    out.push_u32_le(0x004E4942)
+    out.push_bytes(bin.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// Append a stored (uncompressed method 0) ZIP entry with exact IEEE CRC-32.
+priv struct ZipEntryRec {
+    name: str,
+    crc: u32,
+    size: u32,
+    local_offset: u32,
+}
+
+priv fn zip_add_stored(mut out: std.bytes.Bytes, name: str, data: [u8]) -> ZipEntryRec {
+    let local_offset = out.len().to_u32()
+    let crc = std.hash.crc32(data)
+    let size = data.len().to_u32()
+    out.push_u32_le(0x04034B50)
+    out.push_u16_le(20)
+    out.push_u16_le(0)
+    out.push_u16_le(0)
+    out.push_u16_le(0)
+    out.push_u16_le(0)
+    out.push_u32_le(crc)
+    out.push_u32_le(size)
+    out.push_u32_le(size)
+    out.push_u16_le(name.len().to_u16())
+    out.push_u16_le(0)
+    out.push_str(name)
+    out.push_bytes(data)
+    ZipEntryRec { name: name.clone(), crc, size, local_offset }
+}
+
+priv fn zip_finish(mut out: std.bytes.Bytes, entries: [ZipEntryRec]) {
+    let cd_offset = out.len().to_u32()
+    for i in 0..entries.len() {
+        let e = entries[i]
+        out.push_u32_le(0x02014B50)
+        out.push_u16_le(20)
+        out.push_u16_le(20)
+        out.push_u16_le(0)
+        out.push_u16_le(0)
+        out.push_u16_le(0)
+        out.push_u16_le(0)
+        out.push_u32_le(e.crc)
+        out.push_u32_le(e.size)
+        out.push_u32_le(e.size)
+        out.push_u16_le(e.name.len().to_u16())
+        out.push_u16_le(0)
+        out.push_u16_le(0)
+        out.push_u16_le(0)
+        out.push_u16_le(0)
+        out.push_u32_le(0)
+        out.push_u32_le(e.local_offset)
+        out.push_str(e.name)
+    }
+    let cd_size = out.len().to_u32() - cd_offset
+    out.push_u32_le(0x06054B50)
+    out.push_u16_le(0)
+    out.push_u16_le(0)
+    out.push_u16_le(entries.len().to_u16())
+    out.push_u16_le(entries.len().to_u16())
+    out.push_u32_le(cd_size)
+    out.push_u32_le(cd_offset)
+    out.push_u16_le(0)
+}
+
+/// Export a `Scene3D` to a pure-Blood ZIP 3MF archive containing `3D/3dmodel.model`.
+pub fn export_3mf(scene: Scene3D) -> Vec<u8> fails { Error } {
+    if scene.parts.len() == 0 {
+        fail make_error(.InvalidMesh, "cannot export empty scene to 3MF")
+    }
+    let content_types = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\n  <Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\n  <Default Extension=\"model\" ContentType=\"application/vnd.ms-package.3dmanufacturing-3dmodel+xml\"/>\n</Types>\n"
+    let rels = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\n  <Relationship Target=\"/3D/3dmodel.model\" Id=\"rel0\" Type=\"http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel\"/>\n</Relationships>\n"
+
+    let model = std.bytes.Bytes.new()
+    let unit_str = if scene.units == "m" || scene.units == "meter" {
+        "meter"
+    } else if scene.units == "cm" || scene.units == "centimeter" {
+        "centimeter"
+    } else if scene.units == "in" || scene.units == "inch" {
+        "inch"
+    } else {
+        "millimeter"
+    }
+    model.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<model unit=\"${unit_str}\" xmlns=\"http://schemas.microsoft.com/3dmanufacturing/core/2015/02\">\n  <resources>\n")
+    let obj_ids: Vec<u64> = []
+    for pi in 0..scene.parts.len() {
+        let name = svg_escape(scene.parts[pi].0)
+        let s = scene.parts[pi].1
+        if s.fa.len() == 0 {
+            continue
+        }
+        let oid = pi + 1
+        obj_ids.push(oid)
+        model.push_str("    <object id=\"${oid}\" name=\"${name}\" type=\"model\">\n      <mesh>\n        <vertices>\n")
+        for vi in 0..s.vx.len() {
+            model.push_str("          <vertex x=\"${s.vx[vi]}\" y=\"${s.vy[vi]}\" z=\"${s.vz[vi]}\"/>\n")
+        }
+        model.push_str("        </vertices>\n        <triangles>\n")
+        for fi in 0..s.fa.len() {
+            model.push_str("          <triangle v1=\"${s.fa[fi]}\" v2=\"${s.fb[fi]}\" v3=\"${s.fc[fi]}\"/>\n")
+        }
+        model.push_str("        </triangles>\n      </mesh>\n    </object>\n")
+    }
+    if obj_ids.len() == 0 {
+        fail make_error(.InvalidMesh, "no geometry to export in 3MF")
+    }
+    model.push_str("  </resources>\n  <build>\n")
+    for i in 0..obj_ids.len() {
+        model.push_str("    <item objectid=\"${obj_ids[i]}\"/>\n")
+    }
+    model.push_str("  </build>\n</model>\n")
+
+    let zip = std.bytes.Bytes.new()
+    let entries: Vec<ZipEntryRec> = []
+    let ct_bytes = std.bytes.of_str(content_types)
+    let rl_bytes = std.bytes.of_str(rels)
+    entries.push(zip_add_stored(mut zip, "[Content_Types].xml", ct_bytes.view_of()))
+    entries.push(zip_add_stored(mut zip, "_rels/.rels", rl_bytes.view_of()))
+    entries.push(zip_add_stored(mut zip, "3D/3dmodel.model", model.view_of()))
+    zip_finish(mut zip, entries.view_of())
+    std.bytes.Bytes.into_vec(move zip)
+}

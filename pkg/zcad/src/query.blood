@@ -1,0 +1,600 @@
+namespace zcad
+
+// Manifold verification, exact BVH-accelerated clearance, planar Z-section, and contact graph.
+
+/// Verify closed 2-manifold invariants and compute mass properties of `s`.
+pub fn verify_manifold(s: PolySolid) -> SolidReport {
+    let nv = s.vx.len()
+    let nf = s.fa.len()
+    let bb = s.bbox()
+    if nf == 0 {
+        return SolidReport {
+            watertight: false,
+            non_manifold_edges: 0,
+            open_edges: 0,
+            vertex_count: nv,
+            face_count: 0,
+            genus: 0,
+            volume: 0.0,
+            bbox: bb,
+        }
+    }
+
+    let dir_counts: Map<u64, u32> = Map.new()
+    let undir_counts: Map<u64, u32> = Map.new()
+    let uf_parent: Vec<u32> = Vec.with_capacity(nv)
+    let used_v: Vec<bool> = Vec.filled(nv, false)
+    for i in 0..nv {
+        uf_parent.push(i.to_u32())
+    }
+
+    for fi in 0..nf {
+        let a = s.fa[fi]
+        let b = s.fb[fi]
+        let c = s.fc[fi]
+        used_v[a.to_u64()] = true
+        used_v[b.to_u64()] = true
+        used_v[c.to_u64()] = true
+
+        let edges_d: [u64; 3] = [edge_key_dir(a, b), edge_key_dir(b, c), edge_key_dir(c, a)]
+        let edges_u: [u64; 3] = [edge_key_undir(a, b), edge_key_undir(b, c), edge_key_undir(c, a)]
+        for k in 0..3u64 {
+            let dk = edges_d[k]
+            let prev_d = dir_counts.lookup(dk) ?? 0
+            dir_counts.insert(dk, prev_d + 1)
+
+            let uk = edges_u[k]
+            let prev_u = undir_counts.lookup(uk) ?? 0
+            undir_counts.insert(uk, prev_u + 1)
+        }
+
+        let ra = uf_find(mut uf_parent, a)
+        let rb = uf_find(mut uf_parent, b)
+        if ra != rb {
+            uf_parent[rb.to_u64()] = ra
+        }
+        let ra2 = uf_find(mut uf_parent, a)
+        let rc = uf_find(mut uf_parent, c)
+        if ra2 != rc {
+            uf_parent[rc.to_u64()] = ra2
+        }
+    }
+
+    let open_edges: u64 = 0
+    let non_manifold_edges: u64 = 0
+    let dkeys = dir_counts.keys_view()
+    for i in 0..dkeys.len() {
+        let dk = dkeys[i]
+        let cnt = dir_counts.lookup(dk) ?? 0
+        if cnt > 1 {
+            non_manifold_edges += 1
+        }
+        let rev = edge_key_dir(edge_key_b(dk), edge_key_a(dk))
+        if (dir_counts.lookup(rev) ?? 0) == 0 {
+            open_edges += 1
+        }
+    }
+    let ukeys = undir_counts.keys_view()
+    for i in 0..ukeys.len() {
+        let cnt = undir_counts.lookup(ukeys[i]) ?? 0
+        if cnt > 2 {
+            non_manifold_edges += 1
+        }
+    }
+
+    let used_v_count: u64 = 0
+    let comp_set: Set<u32> = Set.new()
+    for i in 0..nv {
+        if used_v[i] {
+            used_v_count += 1
+            let _ = comp_set.insert(uf_find(mut uf_parent, i.to_u32()))
+        }
+    }
+    let components = comp_set.len().to_i64()
+    let e_count = ukeys.len().to_i64()
+    let v_count = used_v_count.to_i64()
+    let f_count = nf.to_i64()
+    // Euler characteristic for closed orientable 2-manifold: V - E + F = 2 * (C - G).
+    let chi = v_count - e_count + f_count
+    let genus = components - chi / 2
+
+    let watertight = open_edges == 0 && non_manifold_edges == 0 && nf > 0
+    let vol = std.f64.abs(solid_signed_volume(s))
+
+    SolidReport {
+        watertight,
+        non_manifold_edges,
+        open_edges,
+        vertex_count: used_v_count,
+        face_count: nf,
+        genus,
+        volume: vol,
+        bbox: bb,
+    }
+}
+
+// Flat-array BVH node for fast triangle queries.
+@derive(Copy)
+priv struct BvhNode {
+    bbox: BBox3,
+    left: u32,
+    right: u32,
+    start: u32,
+    count: u32,
+}
+
+priv struct TriBvh {
+    nodes: Vec<BvhNode>,
+    order: Vec<u32>,
+}
+
+priv fn build_bvh_rec(
+    s: PolySolid,
+    tri_boxes: [BBox3],
+    tri_ctrs: [Vec3],
+    mut order: Vec<u32>,
+    mut nodes: Vec<BvhNode>,
+    start: u64,
+    end: u64,
+) -> u32 {
+    let bb = BBox3.empty()
+    let cbb = BBox3.empty()
+    for i in start..end {
+        let idx = order[i].to_u64()
+        bb = bb.union(tri_boxes[idx])
+        cbb = cbb.include(tri_ctrs[idx])
+    }
+    let count = end - start
+    let node_id = nodes.len().to_u32()
+    nodes.push(BvhNode {
+        bbox: bb,
+        left: 0,
+        right: 0,
+        start: start.to_u32(),
+        count: count.to_u32(),
+    })
+    if count <= 8 {
+        return node_id
+    }
+    let sz = cbb.size()
+    let axis = if sz.x >= sz.y && sz.x >= sz.z {
+        Axis.X
+    } else if sz.y >= sz.z {
+        Axis.Y
+    } else {
+        Axis.Z
+    }
+    let mid_val = v3_axis_get(cbb.center(), axis)
+    let lo = start
+    let hi = end
+    while lo < hi {
+        let c = v3_axis_get(tri_ctrs[order[lo].to_u64()], axis)
+        if c < mid_val {
+            lo += 1
+        } else {
+            hi -= 1
+            let tmp = order[lo]
+            order[lo] = order[hi]
+            order[hi] = tmp
+        }
+    }
+    if lo == start || lo == end {
+        lo = start + count / 2
+    }
+    let left_id = build_bvh_rec(s, tri_boxes, tri_ctrs, mut order, mut nodes, start, lo)
+    let right_id = build_bvh_rec(s, tri_boxes, tri_ctrs, mut order, mut nodes, lo, end)
+    nodes[node_id.to_u64()] = BvhNode {
+        bbox: bb,
+        left: left_id,
+        right: right_id,
+        start: 0,
+        count: 0,
+    }
+    node_id
+}
+
+priv fn build_tri_bvh(s: PolySolid) -> TriBvh {
+    let nf = s.fa.len()
+    let tri_boxes: Vec<BBox3> = Vec.with_capacity(nf)
+    let tri_ctrs: Vec<Vec3> = Vec.with_capacity(nf)
+    let order: Vec<u32> = Vec.with_capacity(nf)
+    for fi in 0..nf {
+        let a = solid_v(s, s.fa[fi])
+        let b = solid_v(s, s.fb[fi])
+        let c = solid_v(s, s.fc[fi])
+        tri_boxes.push(tri_bbox(a, b, c))
+        tri_ctrs.push(v3_scale(v3_add(v3_add(a, b), c), 1.0 / 3.0))
+        order.push(fi.to_u32())
+    }
+    let nodes: Vec<BvhNode> = []
+    if nf > 0 {
+        let _ = build_bvh_rec(s, tri_boxes.view_of(), tri_ctrs.view_of(), mut order, mut nodes, 0, nf)
+    }
+    TriBvh { nodes, order }
+}
+
+priv fn bvh_query_bbox(bvh: TriBvh, query: BBox3, pad: f64, mut out: Vec<u32>) {
+    if bvh.nodes.len() == 0 {
+        return ()
+    }
+    let stack: Vec<u32> = [0]
+    while stack.len() > 0 {
+        let nid = stack.pop() catch { NotFound => break }
+        let node = bvh.nodes[nid.to_u64()]
+        if !bbox_overlaps(node.bbox, query, pad) {
+            continue
+        }
+        if node.count > 0 {
+            let start = node.start.to_u64()
+            let end = start + node.count.to_u64()
+            for i in start..end {
+                out.push(bvh.order[i])
+            }
+        } else {
+            stack.push(node.left)
+            stack.push(node.right)
+        }
+    }
+}
+
+// Closest point on triangle `(a, b, c)` to point `p` (Ericson, Real-Time Collision Detection).
+priv fn closest_pt_tri(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
+    let ab = v3_sub(b, a)
+    let ac = v3_sub(c, a)
+    let ap = v3_sub(p, a)
+    let d1 = v3_dot(ab, ap)
+    let d2 = v3_dot(ac, ap)
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return a
+    }
+    let bp = v3_sub(p, b)
+    let d3 = v3_dot(ab, bp)
+    let d4 = v3_dot(ac, bp)
+    if d3 >= 0.0 && d4 <= d3 {
+        return b
+    }
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = d1 / (d1 - d3)
+        return v3_add(a, v3_scale(ab, v))
+    }
+    let cp = v3_sub(p, c)
+    let d5 = v3_dot(ab, cp)
+    let d6 = v3_dot(ac, cp)
+    if d6 >= 0.0 && d5 <= d6 {
+        return c
+    }
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = d2 / (d2 - d6)
+        return v3_add(a, v3_scale(ac, w))
+    }
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6))
+        return v3_add(b, v3_scale(v3_sub(c, b), w))
+    }
+    let denom = 1.0 / (va + vb + vc)
+    let v = vb * denom
+    let w = vc * denom
+    v3_add(a, v3_add(v3_scale(ab, v), v3_scale(ac, w)))
+}
+
+// Minimum squared distance between two 3D line segments `(p1, q1)` and `(p2, q2)`.
+priv fn seg_seg_dist_sq(p1: Vec3, q1: Vec3, p2: Vec3, q2: Vec3) -> f64 {
+    let d1 = v3_sub(q1, p1)
+    let d2 = v3_sub(q2, p2)
+    let r = v3_sub(p1, p2)
+    let a = v3_dot(d1, d1)
+    let e = v3_dot(d2, d2)
+    let f = v3_dot(d2, r)
+    let s: f64 = 0.0
+    let t: f64 = 0.0
+    if a <= 1e-18 && e <= 1e-18 {
+        return v3_dot(r, r)
+    }
+    if a <= 1e-18 {
+        s = 0.0
+        t = std.f64.clamp(f / e, 0.0, 1.0)
+    } else {
+        let c = v3_dot(d1, r)
+        if e <= 1e-18 {
+            t = 0.0
+            s = std.f64.clamp(-c / a, 0.0, 1.0)
+        } else {
+            let b = v3_dot(d1, d2)
+            let denom = a * e - b * b
+            s = if denom != 0.0 {
+                std.f64.clamp((b * f - c * e) / denom, 0.0, 1.0)
+            } else {
+                0.0
+            }
+            t = (b * s + f) / e
+            if t < 0.0 {
+                t = 0.0
+                s = std.f64.clamp(-c / a, 0.0, 1.0)
+            } else if t > 1.0 {
+                t = 1.0
+                s = std.f64.clamp((b - c) / a, 0.0, 1.0)
+            }
+        }
+    }
+    let c1 = v3_add(p1, v3_scale(d1, s))
+    let c2 = v3_add(p2, v3_scale(d2, t))
+    v3_dist_sq(c1, c2)
+}
+
+// Segment vs triangle intersection test (Moller-Trumbore).
+priv fn seg_hits_tri(p0: Vec3, p1: Vec3, a: Vec3, b: Vec3, c: Vec3) -> bool {
+    let dir = v3_sub(p1, p0)
+    let e1 = v3_sub(b, a)
+    let e2 = v3_sub(c, a)
+    let h = v3_cross(dir, e2)
+    let det = v3_dot(e1, h)
+    if std.f64.abs(det) <= 1e-15 {
+        return false
+    }
+    let inv = 1.0 / det
+    let s = v3_sub(p0, a)
+    let u = inv * v3_dot(s, h)
+    if u < -1e-9 || u > 1.0 + 1e-9 {
+        return false
+    }
+    let q = v3_cross(s, e1)
+    let v = inv * v3_dot(dir, q)
+    if v < -1e-9 || u + v > 1.0 + 1e-9 {
+        return false
+    }
+    let t = inv * v3_dot(e2, q)
+    t >= -1e-9 && t <= 1.0 + 1e-9
+}
+
+// Exact minimum squared distance between two triangles `(a0, a1, a2)` and `(b0, b1, b2)`.
+priv fn tri_tri_dist_sq(
+    a0: Vec3,
+    a1: Vec3,
+    a2: Vec3,
+    b0: Vec3,
+    b1: Vec3,
+    b2: Vec3,
+) -> f64 {
+    if seg_hits_tri(a0, a1, b0, b1, b2)
+        || seg_hits_tri(a1, a2, b0, b1, b2)
+        || seg_hits_tri(a2, a0, b0, b1, b2)
+        || seg_hits_tri(b0, b1, a0, a1, a2)
+        || seg_hits_tri(b1, b2, a0, a1, a2)
+        || seg_hits_tri(b2, b0, a0, a1, a2)
+    {
+        return 0.0
+    }
+    let best = std.f64.INFINITY
+    let va: [Vec3; 3] = [a0, a1, a2]
+    let vb: [Vec3; 3] = [b0, b1, b2]
+    for i in 0..3u64 {
+        let j = (i + 1) % 3
+        for k in 0..3u64 {
+            let l = (k + 1) % 3
+            best = std.f64.min(best, seg_seg_dist_sq(va[i], va[j], vb[k], vb[l]))
+        }
+        let qb = closest_pt_tri(va[i], b0, b1, b2)
+        best = std.f64.min(best, v3_dist_sq(va[i], qb))
+        let qa = closest_pt_tri(vb[i], a0, a1, a2)
+        best = std.f64.min(best, v3_dist_sq(vb[i], qa))
+    }
+    best
+}
+
+// Van Oosterom-Strackee generalized winding number for point `p` against closed mesh `s`.
+priv fn winding_number(p: Vec3, s: PolySolid) -> f64 {
+    let sum: f64 = 0.0
+    for fi in 0..s.fa.len() {
+        let ra = v3_sub(solid_v(s, s.fa[fi]), p)
+        let rb = v3_sub(solid_v(s, s.fb[fi]), p)
+        let rc = v3_sub(solid_v(s, s.fc[fi]), p)
+        let la = v3_len(ra)
+        let lb = v3_len(rb)
+        let lc = v3_len(rc)
+        let num = v3_dot(ra, v3_cross(rb, rc))
+        let den = la * lb * lc + v3_dot(ra, rb) * lc + v3_dot(rb, rc) * la + v3_dot(rc, ra) * lb
+        sum += 2.0 * std.f64.atan2(num, den)
+    }
+    sum / (4.0 * std.f64.PI)
+}
+
+/// Exact minimum Euclidean clearance between solids `a` and `b` (`0.0` if touching or overlapping).
+pub fn clearance(a: PolySolid, b: PolySolid) -> f64 {
+    if a.fa.len() == 0 || b.fa.len() == 0 {
+        return std.f64.INFINITY
+    }
+    let ba = a.bbox()
+    let bb = b.bbox()
+    let bvh_a = build_tri_bvh(a)
+    let bvh_b = build_tri_bvh(b)
+    let best_sq = std.f64.INFINITY
+
+    // Recursive BVH pair traversal using a flat stack.
+    let stack: Vec<(u32, u32)> = [(0, 0)]
+    while stack.len() > 0 {
+        let (ia, ib) = stack.pop() catch { NotFound => break }
+        let na = bvh_a.nodes[ia.to_u64()]
+        let nb = bvh_b.nodes[ib.to_u64()]
+        if bbox_dist_sq(na.bbox, nb.bbox) >= best_sq {
+            continue
+        }
+        if na.count > 0 && nb.count > 0 {
+            let sa = na.start.to_u64()
+            let ea = sa + na.count.to_u64()
+            let sb = nb.start.to_u64()
+            let eb = sb + nb.count.to_u64()
+            for i in sa..ea {
+                let fa = bvh_a.order[i].to_u64()
+                let a0 = solid_v(a, a.fa[fa])
+                let a1 = solid_v(a, a.fb[fa])
+                let a2 = solid_v(a, a.fc[fa])
+                for j in sb..eb {
+                    let fb = bvh_b.order[j].to_u64()
+                    let b0 = solid_v(b, b.fa[fb])
+                    let b1 = solid_v(b, b.fb[fb])
+                    let b2 = solid_v(b, b.fc[fb])
+                    let d2 = tri_tri_dist_sq(a0, a1, a2, b0, b1, b2)
+                    if d2 < best_sq {
+                        best_sq = d2
+                        if best_sq <= 1e-20 {
+                            return 0.0
+                        }
+                    }
+                }
+            }
+        } else if na.count == 0 && (nb.count > 0 || na.bbox.diagonal() >= nb.bbox.diagonal()) {
+            stack.push((na.left, ib))
+            stack.push((na.right, ib))
+        } else {
+            stack.push((ia, nb.left))
+            stack.push((ia, nb.right))
+        }
+    }
+
+    if best_sq > 1e-16 && bbox_overlaps(ba, bb, 0.0) {
+        // Check full containment (one solid entirely inside the other).
+        let pa = solid_v(a, a.fa[0])
+        if std.f64.abs(winding_number(pa, b)) > 0.5 {
+            return 0.0
+        }
+        let pb = solid_v(b, b.fa[0])
+        if std.f64.abs(winding_number(pb, a)) > 0.5 {
+            return 0.0
+        }
+    }
+    std.f64.sqrt(best_sq)
+}
+
+/// Compute closed 2D cross-section loops and net area of solid `s` cut by horizontal plane `Z = z`.
+pub fn section(s: PolySolid, z: f64) -> Section2D {
+    let segs: Vec<((f64, f64), (f64, f64))> = []
+    for fi in 0..s.fa.len() {
+        let p0 = solid_v(s, s.fa[fi])
+        let p1 = solid_v(s, s.fb[fi])
+        let p2 = solid_v(s, s.fc[fi])
+        let a0 = p0.z >= z
+        let a1 = p1.z >= z
+        let a2 = p2.z >= z
+        let count_above = (if a0 { 1u32 } else { 0 }) + (if a1 { 1 } else { 0 }) + (if a2 { 1 } else { 0 })
+        if count_above == 0 || count_above == 3 {
+            continue
+        }
+        // Standard marching-triangles: one crossing vertex or two crossing vertices.
+        let pts: Vec<(f64, f64)> = []
+        let va: [Vec3; 3] = [p0, p1, p2]
+        let ab: [bool; 3] = [a0, a1, a2]
+        for k in 0..3u64 {
+            let kn = (k + 1) % 3
+            if ab[k] != ab[kn] {
+                let pa = va[k]
+                let pb = va[kn]
+                let t = (z - pa.z) / (pb.z - pa.z)
+                pts.push((pa.x + t * (pb.x - pa.x), pa.y + t * (pb.y - pa.y)))
+            }
+        }
+        if pts.len() == 2 {
+            let dx = pts[1].0 - pts[0].0
+            let dy = pts[1].1 - pts[0].1
+            if dx * dx + dy * dy > 1e-18 {
+                segs.push((pts[0], pts[1]))
+            }
+        }
+    }
+
+    let used: Vec<bool> = Vec.filled(segs.len(), false)
+    let loops: Vec<Vec<(f64, f64)>> = []
+    let tol_sq = 1e-10
+    for start in 0..segs.len() {
+        if used[start] {
+            continue
+        }
+        used[start] = true
+        let lp: Vec<(f64, f64)> = [segs[start].0, segs[start].1]
+        let closed = false
+        while !closed {
+            let tip = lp[lp.len() - 1]
+            let first = lp[0]
+            let dfx = tip.0 - first.0
+            let dfy = tip.1 - first.1
+            if lp.len() >= 3 && dfx * dfx + dfy * dfy <= tol_sq {
+                let _: (f64, f64) = lp.pop() catch { NotFound => (0.0, 0.0) }
+                closed = true
+                break
+            }
+            let found = false
+            let next_pt: (f64, f64) = (0.0, 0.0)
+            let best_d = tol_sq
+            let best_i: u64 = 0
+            for j in 0..segs.len() {
+                if used[j] {
+                    continue
+                }
+                let s0 = segs[j].0
+                let s1 = segs[j].1
+                let d0 = (s0.0 - tip.0) * (s0.0 - tip.0) + (s0.1 - tip.1) * (s0.1 - tip.1)
+                let d1 = (s1.0 - tip.0) * (s1.0 - tip.0) + (s1.1 - tip.1) * (s1.1 - tip.1)
+                if d0 <= best_d {
+                    best_d = d0
+                    best_i = j
+                    next_pt = s1
+                    found = true
+                } else if d1 <= best_d {
+                    best_d = d1
+                    best_i = j
+                    next_pt = s0
+                    found = true
+                }
+            }
+            if !found {
+                break
+            }
+            used[best_i] = true
+            lp.push(next_pt)
+        }
+        if lp.len() >= 3 {
+            loops.push(lp)
+        }
+    }
+
+    // Net area: sum signed outer areas minus enclosed hole areas (using nesting parity).
+    let nl = loops.len()
+    let areas: Vec<f64> = Vec.with_capacity(nl)
+    for i in 0..nl {
+        areas.push(std.f64.abs(poly2d_signed_area(loops[i].view_of())))
+    }
+    let total_area: f64 = 0.0
+    for i in 0..nl {
+        let p = loops[i][0]
+        let nest: u64 = 0
+        for j in 0..nl {
+            if i != j && areas[j] > areas[i] && point_in_poly2d(p.0, p.1, loops[j].view_of()) {
+                nest += 1
+            }
+        }
+        if nest % 2 == 0 {
+            total_area += areas[i]
+        } else {
+            total_area -= areas[i]
+        }
+    }
+
+    Section2D { z, loops, area: std.f64.max(total_area, 0.0) }
+}
+
+/// Return pairwise touching or intersecting part pairs `(name_a, name_b, distance)` in `scene`.
+pub fn contact_graph(scene: Scene3D) -> Vec<(str, str, f64)> {
+    let out: Vec<(str, str, f64)> = []
+    let n = scene.parts.len()
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let d = clearance(scene.parts[i].1, scene.parts[j].1)
+            if d <= 1e-4 {
+                out.push((scene.parts[i].0.clone(), scene.parts[j].0.clone(), d))
+            }
+        }
+    }
+    out
+}

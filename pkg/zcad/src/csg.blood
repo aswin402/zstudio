@@ -1,0 +1,893 @@
+namespace zcad
+
+// Robust coplanar-aware CSG boolean engine using exact surface-intersection
+// constrained triangle subdivision, Van Oosterom-Strackee winding classification,
+// vertex welding, T-junction resolution, and mandatory post-boolean manifold verification.
+
+@derive(Copy, Eq)
+priv enum BoolOp {
+    Union,
+    Cut,
+    Intersect,
+}
+
+@derive(Copy, Eq)
+priv enum TriSide {
+    Outside,
+    Inside,
+    CoplanarSame,
+    CoplanarOpp,
+}
+
+priv struct PlaneFrame {
+    origin: Vec3,
+    u: Vec3,
+    v: Vec3,
+    n: Vec3,
+}
+
+priv fn make_plane_frame(a: Vec3, b: Vec3, c: Vec3) -> Option<PlaneFrame> {
+    let e1 = v3_sub(b, a)
+    let e2 = v3_sub(c, a)
+    let cr = v3_cross(e1, e2)
+    let cr_len = v3_len(cr)
+    if cr_len <= 1e-16 {
+        return .None
+    }
+    let n = v3_scale(cr, 1.0 / cr_len)
+    let u = v3_norm(e1)
+    if v3_len_sq(u) <= 1e-16 {
+        u = v3_ortho(n)
+    }
+    let v = v3_norm(v3_cross(n, u))
+    .Some(PlaneFrame { origin: a, u, v, n })
+}
+
+priv fn frame_to_2d(f: PlaneFrame, p: Vec3) -> Vec2 {
+    let d = v3_sub(p, f.origin)
+    Vec2 { x: v3_dot(d, f.u), y: v3_dot(d, f.v) }
+}
+
+priv fn frame_to_3d(f: PlaneFrame, p: Vec2) -> Vec3 {
+    v3_add(f.origin, v3_add(v3_scale(f.u, p.x), v3_scale(f.v, p.y)))
+}
+
+priv fn clip_seg_halfplane_2d(
+    p0: Vec2,
+    p1: Vec2,
+    ea: Vec2,
+    eb: Vec2,
+    tol: f64,
+) -> Option<(Vec2, Vec2)> {
+    // Keep region where orient2d(ea, eb, p) >= -tol.
+    let ex = eb.x - ea.x
+    let ey = eb.y - ea.y
+    let d0 = ex * (p0.y - ea.y) - ey * (p0.x - ea.x)
+    let d1 = ex * (p1.y - ea.y) - ey * (p1.x - ea.x)
+    if d0 < -tol && d1 < -tol {
+        return .None
+    }
+    if d0 >= -tol && d1 >= -tol {
+        return .Some((p0, p1))
+    }
+    let denom = d0 - d1
+    if std.f64.abs(denom) <= 1e-18 {
+        return .Some((p0, p1))
+    }
+    let t = std.f64.clamp(d0 / denom, 0.0, 1.0)
+    let mid = Vec2 { x: p0.x + t * (p1.x - p0.x), y: p0.y + t * (p1.y - p0.y) }
+    if d0 >= -tol {
+        .Some((p0, mid))
+    } else {
+        .Some((mid, p1))
+    }
+}
+
+priv fn clip_seg_to_tri_2d(
+    p0: Vec2,
+    p1: Vec2,
+    t0: Vec2,
+    t1: Vec2,
+    t2: Vec2,
+    tol: f64,
+) -> Option<(Vec2, Vec2)> {
+    // Ensure triangle (t0, t1, t2) is CCW in 2D.
+    let s = (t1.x - t0.x) * (t2.y - t0.y) - (t1.y - t0.y) * (t2.x - t0.x)
+    let a = t0
+    let b = if s >= 0.0 { t1 } else { t2 }
+    let c = if s >= 0.0 { t2 } else { t1 }
+    let cur = clip_seg_halfplane_2d(p0, p1, a, b, tol)
+    let .Some(s1) = cur else { return .None }
+    let cur2 = clip_seg_halfplane_2d(s1.0, s1.1, b, c, tol)
+    let .Some(s2) = cur2 else { return .None }
+    let cur3 = clip_seg_halfplane_2d(s2.0, s2.1, c, a, tol)
+    let .Some(s3) = cur3 else { return .None }
+    let dx = s3.1.x - s3.0.x
+    let dy = s3.1.y - s3.0.y
+    if dx * dx + dy * dy <= tol * tol {
+        .None
+    } else {
+        .Some(s3)
+    }
+}
+
+// Compute constraint segments lying on triangle `t` produced by triangle `q`.
+priv fn collect_tri_inter_segs(
+    f: PlaneFrame,
+    t0_2: Vec2,
+    t1_2: Vec2,
+    t2_2: Vec2,
+    q0: Vec3,
+    q1: Vec3,
+    q2: Vec3,
+    e01_interior: bool,
+    e12_interior: bool,
+    e20_interior: bool,
+    plane_eps: f64,
+    edge_eps: f64,
+    mut out: Vec<(Vec2, Vec2)>,
+) {
+    let d0 = v3_dot(v3_sub(q0, f.origin), f.n)
+    let d1 = v3_dot(v3_sub(q1, f.origin), f.n)
+    let d2 = v3_dot(v3_sub(q2, f.origin), f.n)
+
+    let on0 = std.f64.abs(d0) <= plane_eps
+    let on1 = std.f64.abs(d1) <= plane_eps
+    let on2 = std.f64.abs(d2) <= plane_eps
+
+    // Case 1: coplanar triangles -> clip only boundary (non-interior) edges of Q against T.
+    if on0 && on1 && on2 {
+        let p0 = frame_to_2d(f, q0)
+        let p1 = frame_to_2d(f, q1)
+        let p2 = frame_to_2d(f, q2)
+        if !e01_interior {
+            if clip_seg_to_tri_2d(p0, p1, t0_2, t1_2, t2_2, edge_eps) is .Some(s) {
+                out.push(s)
+            }
+        }
+        if !e12_interior {
+            if clip_seg_to_tri_2d(p1, p2, t0_2, t1_2, t2_2, edge_eps) is .Some(s) {
+                out.push(s)
+            }
+        }
+        if !e20_interior {
+            if clip_seg_to_tri_2d(p2, p0, t0_2, t1_2, t2_2, edge_eps) is .Some(s) {
+                out.push(s)
+            }
+        }
+        return ()
+    }
+
+    // All strictly on one side -> no intersection.
+    if (d0 > plane_eps && d1 > plane_eps && d2 > plane_eps)
+        || (d0 < -plane_eps && d1 < -plane_eps && d2 < -plane_eps)
+    {
+        return ()
+    }
+
+    // Case 2: non-coplanar plane intersection segment of Q with plane of T.
+    let pts: Vec<Vec2> = []
+    let qv: [Vec3; 3] = [q0, q1, q2]
+    let dv: [f64; 3] = [d0, d1, d2]
+    let ov: [bool; 3] = [on0, on1, on2]
+    for k in 0..3u64 {
+        if ov[k] {
+            pts.push(frame_to_2d(f, qv[k]))
+        }
+    }
+    for k in 0..3u64 {
+        let kn = (k + 1) % 3
+        if !ov[k] && !ov[kn] && (dv[k] > 0.0) != (dv[kn] > 0.0) {
+            let t = dv[k] / (dv[k] - dv[kn])
+            let p3 = v3_lerp(qv[k], qv[kn], t)
+            pts.push(frame_to_2d(f, p3))
+        }
+    }
+    if pts.len() < 2 {
+        return ()
+    }
+    // Find farthest pair among collected intersection points.
+    let pa = pts[0]
+    let pb = pts[1]
+    let best_d = -1.0
+    for i in 0..pts.len() {
+        for j in (i + 1)..pts.len() {
+            let dx = pts[j].x - pts[i].x
+            let dy = pts[j].y - pts[i].y
+            let d = dx * dx + dy * dy
+            if d > best_d {
+                best_d = d
+                pa = pts[i]
+                pb = pts[j]
+            }
+        }
+    }
+    if best_d <= edge_eps * edge_eps {
+        return ()
+    }
+    if clip_seg_to_tri_2d(pa, pb, t0_2, t1_2, t2_2, edge_eps) is .Some(s) {
+        out.push(s)
+    }
+}
+
+priv fn dist2_pt_v2(a: Vec2, b: Vec2) -> f64 {
+    let dx = a.x - b.x
+    let dy = a.y - b.y
+    dx * dx + dy * dy
+}
+
+priv fn find_or_push_v2(
+    p: Vec2,
+    mut pts: Vec<Vec2>,
+    tol: f64,
+) -> (u32, bool) {
+    let tol_sq = tol * tol
+    for i in 0..pts.len() {
+        if dist2_pt_v2(pts[i], p) <= tol_sq {
+            return (i.to_u32(), false)
+        }
+    }
+    let id = pts.len().to_u32()
+    pts.push(p)
+    (id, true)
+}
+
+priv fn tri_area2_2d(a: Vec2, b: Vec2, c: Vec2) -> f64 {
+    (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+}
+
+// Compute barycentric coords of `p` in CCW triangle `(a, b, c)`.
+priv fn bary_2d(p: Vec2, a: Vec2, b: Vec2, c: Vec2) -> (f64, f64, f64) {
+    let area = tri_area2_2d(a, b, c)
+    if std.f64.abs(area) <= 1e-24 {
+        return (-1.0, -1.0, -1.0)
+    }
+    let inv = 1.0 / area
+    let u = tri_area2_2d(p, b, c) * inv
+    let v = tri_area2_2d(p, c, a) * inv
+    let w = 1.0 - u - v
+    (u, v, w)
+}
+
+// Insert vertex `vid` (already added to `pts`) into triangulation `tris`.
+priv fn insert_vertex_2d(
+    vid: u32,
+    pts: [Vec2],
+    mut tris: Vec<(u32, u32, u32)>,
+    tol: f64,
+) {
+    let p = pts[vid.to_u64()]
+    let bary_eps = 1e-6
+    let on_edge_a: u32 = 0
+    let on_edge_b: u32 = 0
+    let split_edge = false
+    let split_tri_idx: u64 = 0
+    let found_inside = false
+
+    for ti in 0..tris.len() {
+        let (a, b, c) = tris[ti]
+        let pa = pts[a.to_u64()]
+        let pb = pts[b.to_u64()]
+        let pc = pts[c.to_u64()]
+        let (u, v, w) = bary_2d(p, pa, pb, pc)
+        if u < -bary_eps || v < -bary_eps || w < -bary_eps {
+            continue
+        }
+        // Check if on an edge (using perpendicular distance check against segment length).
+        let la = std.f64.sqrt(dist2_pt_v2(pb, pc))
+        let lb = std.f64.sqrt(dist2_pt_v2(pc, pa))
+        let lc = std.f64.sqrt(dist2_pt_v2(pa, pb))
+        let area = std.f64.abs(tri_area2_2d(pa, pb, pc))
+        let da = if la > 1e-15 { area * std.f64.abs(u) / la } else { 1.0 }
+        let db = if lb > 1e-15 { area * std.f64.abs(v) / lb } else { 1.0 }
+        let dc = if lc > 1e-15 { area * std.f64.abs(w) / lc } else { 1.0 }
+        if da <= tol {
+            on_edge_a = b
+            on_edge_b = c
+            split_edge = true
+            break
+        } else if db <= tol {
+            on_edge_a = c
+            on_edge_b = a
+            split_edge = true
+            break
+        } else if dc <= tol {
+            on_edge_a = a
+            on_edge_b = b
+            split_edge = true
+            break
+        } else {
+            split_tri_idx = ti
+            found_inside = true
+            break
+        }
+    }
+
+    if split_edge {
+        let next_tris: Vec<(u32, u32, u32)> = Vec.with_capacity(tris.len() + 2)
+        for ti in 0..tris.len() {
+            let (a, b, c) = tris[ti]
+            let hit_ab = (a == on_edge_a && b == on_edge_b) || (a == on_edge_b && b == on_edge_a)
+            let hit_bc = (b == on_edge_a && c == on_edge_b) || (b == on_edge_b && c == on_edge_a)
+            let hit_ca = (c == on_edge_a && a == on_edge_b) || (c == on_edge_b && a == on_edge_a)
+            if hit_ab {
+                next_tris.push((a, vid, c))
+                next_tris.push((vid, b, c))
+            } else if hit_bc {
+                next_tris.push((b, vid, a))
+                next_tris.push((vid, c, a))
+            } else if hit_ca {
+                next_tris.push((c, vid, b))
+                next_tris.push((vid, a, b))
+            } else {
+                next_tris.push((a, b, c))
+            }
+        }
+        tris = next_tris
+    } else if found_inside {
+        let (a, b, c) = tris[split_tri_idx]
+        tris[split_tri_idx] = (a, b, vid)
+        tris.push((b, c, vid))
+        tris.push((c, a, vid))
+    }
+}
+
+priv fn has_edge_2d(tris: [(u32, u32, u32)], u: u32, v: u32) -> bool {
+    for ti in 0..tris.len() {
+        let (a, b, c) = tris[ti]
+        if (a == u && b == v) || (b == u && a == v)
+            || (b == u && c == v) || (c == u && b == v)
+            || (c == u && a == v) || (a == u && c == v)
+        {
+            return true
+        }
+    }
+    false
+}
+
+priv fn proper_seg_intersect(
+    a: Vec2,
+    b: Vec2,
+    c: Vec2,
+    d: Vec2,
+    tol: f64,
+) -> Option<Vec2> {
+    let o1 = orient2d(a.x, a.y, b.x, b.y, c.x, c.y)
+    let o2 = orient2d(a.x, a.y, b.x, b.y, d.x, d.y)
+    if (o1 >= 0.0 && o2 >= 0.0) || (o1 <= 0.0 && o2 <= 0.0) {
+        return .None
+    }
+    let o3 = orient2d(c.x, c.y, d.x, d.y, a.x, a.y)
+    let o4 = orient2d(c.x, c.y, d.x, d.y, b.x, b.y)
+    if (o3 >= 0.0 && o4 >= 0.0) || (o3 <= 0.0 && o4 <= 0.0) {
+        return .None
+    }
+    let denom = (b.x - a.x) * (d.y - c.y) - (b.y - a.y) * (d.x - c.x)
+    if std.f64.abs(denom) <= 1e-20 {
+        return .None
+    }
+    let t = ((c.x - a.x) * (d.y - c.y) - (c.y - a.y) * (d.x - c.x)) / denom
+    if t <= 1e-7 || t >= 1.0 - 1e-7 {
+        return .None
+    }
+    let p = Vec2 { x: a.x + t * (b.x - a.x), y: a.y + t * (b.y - a.y) }
+    if dist2_pt_v2(p, a) <= tol * tol
+        || dist2_pt_v2(p, b) <= tol * tol
+        || dist2_pt_v2(p, c) <= tol * tol
+        || dist2_pt_v2(p, d) <= tol * tol
+    {
+        return .None
+    }
+    .Some(p)
+}
+
+// Split an existing edge `(ea, eb)` in `tris` by inserting vertex `vid`.
+priv fn split_edge_2d(ea: u32, eb: u32, vid: u32, mut tris: Vec<(u32, u32, u32)>) {
+    let next_tris: Vec<(u32, u32, u32)> = Vec.with_capacity(tris.len() + 2)
+    for ti in 0..tris.len() {
+        let (a, b, c) = tris[ti]
+        let hit_ab = (a == ea && b == eb) || (a == eb && b == ea)
+        let hit_bc = (b == ea && c == eb) || (b == eb && c == ea)
+        let hit_ca = (c == ea && a == eb) || (c == eb && a == ea)
+        if hit_ab {
+            next_tris.push((a, vid, c))
+            next_tris.push((vid, b, c))
+        } else if hit_bc {
+            next_tris.push((b, vid, a))
+            next_tris.push((vid, c, a))
+        } else if hit_ca {
+            next_tris.push((c, vid, b))
+            next_tris.push((vid, a, b))
+        } else {
+            next_tris.push((a, b, c))
+        }
+    }
+    tris = next_tris
+}
+
+// Subdivide a single 3D triangle along all constraint segments collected on its plane.
+priv fn subdivide_triangle(
+    f: PlaneFrame,
+    t0: Vec2,
+    t1: Vec2,
+    t2: Vec2,
+    segs: [(Vec2, Vec2)],
+    tol: f64,
+    mat: u32,
+    mut out_s: PolySolid,
+) {
+    let pts: Vec<Vec2> = [t0, t1, t2]
+    let tris: Vec<(u32, u32, u32)> = [(0, 1, 2)]
+
+    // Pass 1: insert all unique endpoints.
+    let seg_ids: Vec<(u32, u32)> = Vec.with_capacity(segs.len())
+    for si in 0..segs.len() {
+        let (u, u_new) = find_or_push_v2(segs[si].0, mut pts, tol)
+        if u_new {
+            insert_vertex_2d(u, pts.view_of(), mut tris, tol)
+        }
+        let (v, v_new) = find_or_push_v2(segs[si].1, mut pts, tol)
+        if v_new {
+            insert_vertex_2d(v, pts.view_of(), mut tris, tol)
+        }
+        if u != v {
+            seg_ids.push((u, v))
+        }
+    }
+
+    // Pass 2: split any existing edge properly crossed by a constraint segment.
+    let queue: Vec<(u32, u32)> = seg_ids
+    let guard: u64 = queue.len() * 16 + 256
+    let steps: u64 = 0
+    while queue.len() > 0 && steps < guard {
+        steps += 1
+        let (u, v) = queue.pop() catch { NotFound => break }
+        if u == v || has_edge_2d(tris.view_of(), u, v) {
+            continue
+        }
+        let pu = pts[u.to_u64()]
+        let pv = pts[v.to_u64()]
+        let found_cross = false
+        let cross_a: u32 = 0
+        let cross_b: u32 = 0
+        let cross_pt = Vec2 { x: 0.0, y: 0.0 }
+        for ti in 0..tris.len() {
+            let (a, b, c) = tris[ti]
+            let edges: [(u32, u32); 3] = [(a, b), (b, c), (c, a)]
+            for k in 0..3u64 {
+                let (ea, eb) = edges[k]
+                if ea == u || ea == v || eb == u || eb == v {
+                    continue
+                }
+                if proper_seg_intersect(pu, pv, pts[ea.to_u64()], pts[eb.to_u64()], tol) is .Some(ip) {
+                    cross_a = ea
+                    cross_b = eb
+                    cross_pt = ip
+                    found_cross = true
+                    break
+                }
+            }
+            if found_cross {
+                break
+            }
+        }
+        if found_cross {
+            let (mid, is_new) = find_or_push_v2(cross_pt, mut pts, tol)
+            if is_new {
+                split_edge_2d(cross_a, cross_b, mid, mut tris)
+                queue.push((u, mid))
+                queue.push((mid, v))
+            }
+        }
+    }
+
+    // Emit valid 3D sub-triangles preserving exact parent orientation.
+    let v_ids: Vec<u32> = Vec.with_capacity(pts.len())
+    for i in 0..pts.len() {
+        v_ids.push(solid_push_v(mut out_s, frame_to_3d(f, pts[i])))
+    }
+    let area_eps = tol * tol * 0.25
+    for ti in 0..tris.len() {
+        let (a, b, c) = tris[ti]
+        let ar = std.f64.abs(tri_area2_2d(pts[a.to_u64()], pts[b.to_u64()], pts[c.to_u64()]))
+        if ar > area_eps {
+            solid_push_f(mut out_s, v_ids[a.to_u64()], v_ids[b.to_u64()], v_ids[c.to_u64()], mat)
+        }
+    }
+}
+
+// Build set of edges in `s` shared by two coplanar faces (dot(n0, n1) > 0.9999).
+priv fn build_coplanar_interior_edges(s: PolySolid) -> Set<u64> {
+    let out: Set<u64> = Set.new()
+    let nf = s.fa.len()
+    let normals: Vec<Vec3> = Vec.with_capacity(nf)
+    for fi in 0..nf {
+        normals.push(solid_face_normal(s, fi))
+    }
+    let emap = build_edge_faces(s)
+    let keys = emap.keys_view()
+    for i in 0..keys.len() {
+        let ek = keys[i]
+        if emap.get_view(ek) is .Some(fs) && fs.len() == 2 {
+            if v3_dot(normals[fs[0]], normals[fs[1]]) > 0.9999 {
+                let _ = out.insert(ek)
+            }
+        }
+    }
+    out
+}
+
+// Split every triangle in `src` against intersecting/coplanar triangles in `other`.
+priv fn split_solid_against(
+    src: PolySolid,
+    other: PolySolid,
+    other_bvh: TriBvh,
+    plane_eps: f64,
+    edge_eps: f64,
+) -> PolySolid {
+    let out = PolySolid.new()
+    let interior_edges = build_coplanar_interior_edges(other)
+    let cands: Vec<u32> = []
+    let segs: Vec<(Vec2, Vec2)> = []
+
+    for fi in 0..src.fa.len() {
+        let p0 = solid_v(src, src.fa[fi])
+        let p1 = solid_v(src, src.fb[fi])
+        let p2 = solid_v(src, src.fc[fi])
+        let mat = src.fmat[fi]
+        let bb = tri_bbox(p0, p1, p2)
+        cands.clear()
+        bvh_query_bbox(other_bvh, bb, plane_eps * 2.0, mut cands)
+        if cands.len() == 0 {
+            let a = solid_push_v(mut out, p0)
+            let b = solid_push_v(mut out, p1)
+            let c = solid_push_v(mut out, p2)
+            solid_push_f(mut out, a, b, c, mat)
+            continue
+        }
+        let frame_opt = make_plane_frame(p0, p1, p2)
+        let .Some(f) = frame_opt else { continue }
+        let t0_2 = frame_to_2d(f, p0)
+        let t1_2 = frame_to_2d(f, p1)
+        let t2_2 = frame_to_2d(f, p2)
+        segs.clear()
+        for ci in 0..cands.len() {
+            let qfi = cands[ci].to_u64()
+            let qa = other.fa[qfi]
+            let qb = other.fb[qfi]
+            let qc = other.fc[qfi]
+            let q0 = solid_v(other, qa)
+            let q1 = solid_v(other, qb)
+            let q2 = solid_v(other, qc)
+            let e01 = interior_edges.contains(edge_key_undir(qa, qb))
+            let e12 = interior_edges.contains(edge_key_undir(qb, qc))
+            let e20 = interior_edges.contains(edge_key_undir(qc, qa))
+            collect_tri_inter_segs(f, t0_2, t1_2, t2_2, q0, q1, q2, e01, e12, e20, plane_eps, edge_eps, mut segs)
+        }
+        if segs.len() == 0 {
+            let a = solid_push_v(mut out, p0)
+            let b = solid_push_v(mut out, p1)
+            let c = solid_push_v(mut out, p2)
+            solid_push_f(mut out, a, b, c, mat)
+        } else {
+            subdivide_triangle(f, t0_2, t1_2, t2_2, segs.view_of(), edge_eps, mat, mut out)
+        }
+    }
+    out
+}
+
+// Classify a split sub-triangle against closed solid `other`.
+priv fn classify_sub_tri(
+    c: Vec3,
+    normal: Vec3,
+    other: PolySolid,
+    other_bvh: TriBvh,
+    plane_eps: f64,
+) -> TriSide {
+    let qbb = BBox3 { min: c, max: c }
+    let cands: Vec<u32> = []
+    bvh_query_bbox(other_bvh, qbb, plane_eps * 2.0, mut cands)
+    let tol_sq = plane_eps * plane_eps * 4.0
+    for ci in 0..cands.len() {
+        let fi = cands[ci].to_u64()
+        let on = solid_face_normal(other, fi)
+        let align = v3_dot(normal, on)
+        if std.f64.abs(align) < 0.95 {
+            continue
+        }
+        let a = solid_v(other, other.fa[fi])
+        let b = solid_v(other, other.fb[fi])
+        let d = solid_v(other, other.fc[fi])
+        let cp = closest_pt_tri(c, a, b, d)
+        if v3_dist_sq(c, cp) <= tol_sq {
+            return if align > 0.0 { .CoplanarSame } else { .CoplanarOpp }
+        }
+    }
+    let w = winding_number(c, other)
+    if std.f64.abs(w) > 0.5 {
+        .Inside
+    } else {
+        .Outside
+    }
+}
+
+// Resolve T-junction vertices along any remaining open edges.
+priv fn resolve_tjunctions(mut s: PolySolid, tol: f64) {
+    let tol_sq = tol * tol
+    for _pass in 0..32u32 {
+        let dir_counts: Map<u64, u32> = Map.new()
+        for fi in 0..s.fa.len() {
+            let a = s.fa[fi]
+            let b = s.fb[fi]
+            let c = s.fc[fi]
+            let es: [u64; 3] = [edge_key_dir(a, b), edge_key_dir(b, c), edge_key_dir(c, a)]
+            for k in 0..3u64 {
+                dir_counts.insert(es[k], (dir_counts.lookup(es[k]) ?? 0) + 1)
+            }
+        }
+        let split_map: Map<u64, u32> = Map.new()
+        let dkeys = dir_counts.keys_view()
+        let open_count: u64 = 0
+        for i in 0..dkeys.len() {
+            let dk = dkeys[i]
+            let u = edge_key_a(dk)
+            let w = edge_key_b(dk)
+            if (dir_counts.lookup(edge_key_dir(w, u)) ?? 0) > 0 {
+                continue
+            }
+            open_count += 1
+            let pu = solid_v(s, u)
+            let pw = solid_v(s, w)
+            let d = v3_sub(pw, pu)
+            let len_sq = v3_len_sq(d)
+            if len_sq <= tol_sq {
+                continue
+            }
+            let min_x = std.f64.min(pu.x, pw.x) - tol
+            let max_x = std.f64.max(pu.x, pw.x) + tol
+            let min_y = std.f64.min(pu.y, pw.y) - tol
+            let max_y = std.f64.max(pu.y, pw.y) + tol
+            let min_z = std.f64.min(pu.z, pw.z) - tol
+            let max_z = std.f64.max(pu.z, pw.z) + tol
+            let best_t = 2.0
+            let best_v: u32 = 0
+            let found = false
+            for vi in 0..s.vx.len() {
+                let v = vi.to_u32()
+                if v == u || v == w {
+                    continue
+                }
+                let pv = solid_v(s, v)
+                if pv.x < min_x || pv.x > max_x || pv.y < min_y || pv.y > max_y || pv.z < min_z || pv.z > max_z {
+                    continue
+                }
+                let t = v3_dot(v3_sub(pv, pu), d) / len_sq
+                if t <= 1e-6 || t >= 1.0 - 1e-6 {
+                    continue
+                }
+                let proj = v3_add(pu, v3_scale(d, t))
+                if v3_dist_sq(pv, proj) <= tol_sq && t < best_t {
+                    best_t = t
+                    best_v = v
+                    found = true
+                }
+            }
+            if found {
+                split_map.insert(dk, best_v)
+            }
+        }
+        if open_count == 0 || split_map.len() == 0 {
+            break
+        }
+        let nfa: Vec<u32> = Vec.with_capacity(s.fa.len() + split_map.len())
+        let nfb: Vec<u32> = Vec.with_capacity(s.fa.len() + split_map.len())
+        let nfc: Vec<u32> = Vec.with_capacity(s.fa.len() + split_map.len())
+        let nfm: Vec<u32> = Vec.with_capacity(s.fa.len() + split_map.len())
+        for fi in 0..s.fa.len() {
+            let a = s.fa[fi]
+            let b = s.fb[fi]
+            let c = s.fc[fi]
+            let m = s.fmat[fi]
+            if split_map.lookup(edge_key_dir(a, b)) is .Some(v) && v != c {
+                nfa.push(a)
+                nfb.push(v)
+                nfc.push(c)
+                nfm.push(m)
+                nfa.push(v)
+                nfb.push(b)
+                nfc.push(c)
+                nfm.push(m)
+            } else if split_map.lookup(edge_key_dir(b, c)) is .Some(v) && v != a {
+                nfa.push(b)
+                nfb.push(v)
+                nfc.push(a)
+                nfm.push(m)
+                nfa.push(v)
+                nfb.push(c)
+                nfc.push(a)
+                nfm.push(m)
+            } else if split_map.lookup(edge_key_dir(c, a)) is .Some(v) && v != b {
+                nfa.push(c)
+                nfb.push(v)
+                nfc.push(b)
+                nfm.push(m)
+                nfa.push(v)
+                nfb.push(a)
+                nfc.push(b)
+                nfm.push(m)
+            } else {
+                nfa.push(a)
+                nfb.push(b)
+                nfc.push(c)
+                nfm.push(m)
+            }
+        }
+        s.fa = nfa
+        s.fb = nfb
+        s.fc = nfc
+        s.fmat = nfm
+    }
+}
+
+// Cancel duplicate identical or opposite-facing triangles sharing the same 3 vertices.
+priv fn cancel_dup_faces(mut s: PolySolid) {
+    let seen: Map<(u32, u32, u32), i32> = Map.new()
+    let mat_of: Map<(u32, u32, u32), u32> = Map.new()
+    for fi in 0..s.fa.len() {
+        let a = s.fa[fi]
+        let b = s.fb[fi]
+        let c = s.fc[fi]
+        if a == b || b == c || c == a {
+            continue
+        }
+        let fwd = canonical_tri_key(a, b, c)
+        let rev = canonical_tri_key(a, c, b)
+        if seen.lookup(rev) is .Some(rcnt) && rcnt > 0 {
+            seen.insert(rev, rcnt - 1)
+        } else if seen.lookup(fwd) is .Some(fcnt) && fcnt > 0 {
+            // Exact duplicate face — drop duplicate copy.
+            let _ = fcnt
+        } else {
+            seen.insert(fwd, 1)
+            mat_of.insert(fwd, s.fmat[fi])
+        }
+    }
+    let nfa: Vec<u32> = []
+    let nfb: Vec<u32> = []
+    let nfc: Vec<u32> = []
+    let nfm: Vec<u32> = []
+    let keys = seen.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if (seen.lookup(k) ?? 0) > 0 {
+            nfa.push(k.0)
+            nfb.push(k.1)
+            nfc.push(k.2)
+            nfm.push(mat_of.lookup(k) ?? 0)
+        }
+    }
+    s.fa = nfa
+    s.fb = nfb
+    s.fc = nfc
+    s.fmat = nfm
+}
+
+priv fn csg_exec(a: PolySolid, b: PolySolid, op: BoolOp) -> PolySolid fails { Error } {
+    let ra = verify_manifold(a)
+    if !ra.watertight {
+        fail make_error(.NonManifold, "CSG operand A is not watertight")
+    }
+    let rb = verify_manifold(b)
+    if !rb.watertight {
+        fail make_error(.NonManifold, "CSG operand B is not watertight")
+    }
+
+    let combined_bb = ra.bbox.union(rb.bbox)
+    let scale = std.f64.max(1.0, combined_bb.diagonal())
+    let plane_eps = 1e-6 * scale
+    let edge_eps = 1e-6 * scale
+    let weld_eps = 1e-6 * scale
+
+    // Fast path for non-overlapping bounding boxes.
+    if !bbox_overlaps(ra.bbox, rb.bbox, plane_eps) {
+        return match op {
+            .Union => {
+                let u = a.clone()
+                solid_append(mut u, b)
+                u
+            }
+            .Cut => {
+                let c = a.clone()
+                c.analytic = .Faceted
+                c
+            }
+            .Intersect => fail make_error(.BooleanFailed, "CSG intersection is empty"),
+        }
+    }
+
+    let bvh_a = build_tri_bvh(a)
+    let bvh_b = build_tri_bvh(b)
+    let split_a = split_solid_against(a, b, bvh_b, plane_eps, edge_eps)
+    let split_b = split_solid_against(b, a, bvh_a, plane_eps, edge_eps)
+
+    let out = PolySolid.new()
+
+    for fi in 0..split_a.fa.len() {
+        let p0 = solid_v(split_a, split_a.fa[fi])
+        let p1 = solid_v(split_a, split_a.fb[fi])
+        let p2 = solid_v(split_a, split_a.fc[fi])
+        let c = v3_scale(v3_add(v3_add(p0, p1), p2), 1.0 / 3.0)
+        let n = v3_norm(v3_cross(v3_sub(p1, p0), v3_sub(p2, p0)))
+        if v3_len_sq(n) <= 1e-16 {
+            continue
+        }
+        let side = classify_sub_tri(c, n, b, bvh_b, plane_eps)
+        let keep = match op {
+            .Union => side is .Outside || side is .CoplanarSame,
+            .Cut => side is .Outside || side is .CoplanarOpp,
+            .Intersect => side is .Inside || side is .CoplanarSame,
+        }
+        if keep {
+            let va = solid_push_v(mut out, p0)
+            let vb = solid_push_v(mut out, p1)
+            let vc = solid_push_v(mut out, p2)
+            solid_push_f(mut out, va, vb, vc, split_a.fmat[fi])
+        }
+    }
+
+    for fi in 0..split_b.fa.len() {
+        let p0 = solid_v(split_b, split_b.fa[fi])
+        let p1 = solid_v(split_b, split_b.fb[fi])
+        let p2 = solid_v(split_b, split_b.fc[fi])
+        let c = v3_scale(v3_add(v3_add(p0, p1), p2), 1.0 / 3.0)
+        let n = v3_norm(v3_cross(v3_sub(p1, p0), v3_sub(p2, p0)))
+        if v3_len_sq(n) <= 1e-16 {
+            continue
+        }
+        let side = classify_sub_tri(c, n, a, bvh_a, plane_eps)
+        let (keep, flip) = match op {
+            .Union => (side is .Outside, false),
+            .Cut => (side is .Inside, true),
+            .Intersect => (side is .Inside, false),
+        }
+        if keep {
+            let va = solid_push_v(mut out, p0)
+            let vb = solid_push_v(mut out, p1)
+            let vc = solid_push_v(mut out, p2)
+            if flip {
+                solid_push_f(mut out, va, vc, vb, split_b.fmat[fi])
+            } else {
+                solid_push_f(mut out, va, vb, vc, split_b.fmat[fi])
+            }
+        }
+    }
+
+    let welded = solid_weld(out, weld_eps)
+    cancel_dup_faces(mut welded)
+    resolve_tjunctions(mut welded, weld_eps * 2.0)
+    let cleaned = solid_weld(welded, weld_eps * 0.5)
+    cancel_dup_faces(mut cleaned)
+    let final_s = solid_compact(cleaned)
+    solid_orient_outward(mut final_s)
+
+    let report = verify_manifold(final_s)
+    if !report.watertight || report.non_manifold_edges > 0 || report.open_edges > 0 {
+        fail make_error(.BooleanFailed, "CSG boolean result failed watertight manifold verification")
+    }
+    final_s
+}
+
+/// Watertight CSG boolean union `a ∪ b`.
+pub fn csg_union(a: PolySolid, b: PolySolid) -> PolySolid fails { Error } {
+    csg_exec(a, b, .Union)?
+}
+
+/// Watertight CSG boolean subtraction `a \ b`.
+pub fn csg_cut(a: PolySolid, b: PolySolid) -> PolySolid fails { Error } {
+    csg_exec(a, b, .Cut)?
+}
+
+/// Watertight CSG boolean intersection `a ∩ b`.
+pub fn csg_intersect(a: PolySolid, b: PolySolid) -> PolySolid fails { Error } {
+    csg_exec(a, b, .Intersect)?
+}
