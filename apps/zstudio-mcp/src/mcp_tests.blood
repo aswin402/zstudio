@@ -504,3 +504,169 @@ test "mcp export part precedence over default scene and svg fallback" {
         assert(resp_is_tool_error(m_svg))
     }
 }
+
+priv fn stl_tri_count(bytes: [u8]) -> u32 {
+    if bytes.len() < 84 {
+        return 0
+    }
+    bytes[80].to_u32()
+        | (bytes[81].to_u32() << 8)
+        | (bytes[82].to_u32() << 16)
+        | (bytes[83].to_u32() << 24)
+}
+
+test "mcp parity: multi-solid stl, audio error, precedence, file hydration, single undo, deferred tx journal" {
+    provide { std.sys.Host } {
+        let td_res = try std.r#test.TempDir.with_prefix("zstudio_mcp_parity_")
+        let .Ok(td) = td_res else { assert(false); return () }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path()
+        let stl_all = std.path.join(dir, "all.stl")
+        let svg_def = std.path.join(dir, "def.svg")
+        let svg_view = std.path.join(dir, "view.svg")
+        let svg_empty = std.path.join(dir, "empty.svg")
+        let bad_mp4 = std.path.join(dir, "bad.mp4")
+        let journal = std.path.join(std.path.join(dir, ".zstudio"), "tx.journal")
+        let bad_journal = std.path.join(std.path.join(dir, ".zstudio"), "other.journal")
+        let brand_path = std.path.join(dir, "BRAND.md")
+        let zs_path = std.path.join(dir, "hydrated.zs")
+        let ov_path = "$zs_path.overrides.json"
+
+        // (a) Multi-solid STL export with scene:true and omitted part exports ALL solids.
+        let srv = McpServer.new(.None)
+        let code = """
+        units("mm")
+        r = 2.0
+        a = box(10.0, 10.0, 4.0)
+        b = cyl(r, 6.0, 16) | move(16, 0, 0)
+        comp "main" 64x48 @10fps 1s {
+          bg("#0e131b")
+          text("HYBRID", name="lbl", size=14, x=4, y=10, color="#ffffff")
+        }
+        """
+        let .Some(ev) = handle_message(
+            mut srv,
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"eval\",\"arguments\":{\"code\":${json_esc(code)},\"overrides\":{\"param(r)\":5.0}}}}",
+        ) else { assert(false); return () }
+        assert(!resp_is_tool_error(ev))
+        // Verify param(r) override took effect during MCP eval compilation.
+        let cyl_bb = srv.session.doc_view().solids.parts[1].1.bbox()
+        assert(std.f64.abs((cyl_bb.max.x - cyl_bb.min.x) - 10.0) < 0.1)
+
+        let .Some(r_stl) = handle_message(
+            mut srv,
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"export\",\"arguments\":{\"path\":${json_esc(stl_all)},\"scene\":true}}}",
+        ) else { assert(false); return () }
+        assert(!resp_is_tool_error(r_stl))
+        let expected_tris = (srv.session.doc_view().solids.parts[0].1.fa.len() + srv.session.doc_view().solids.parts[1].1.fa.len()).to_u32()
+        assert(stl_tri_count(read_bytes_ok(stl_all).view_of()) == expected_tris)
+
+        // (c) Hybrid default precedence: omitted view/part -> 2D comp; explicit view -> 3D blueprint.
+        let .Some(r_def) = handle_message(
+            mut srv,
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"export\",\"arguments\":{\"path\":${json_esc(svg_def)}}}}",
+        ) else { assert(false); return () }
+        assert(!resp_is_tool_error(r_def))
+        let def_txt = read_text_ok(svg_def)
+        assert(def_txt.contains("<svg"))
+        assert(def_txt.contains("HYBRID"))
+
+        let .Some(r_view) = handle_message(
+            mut srv,
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"export\",\"arguments\":{\"path\":${json_esc(svg_view)},\"view\":\"iso\"}}}",
+        ) else { assert(false); return () }
+        assert(!resp_is_tool_error(r_view))
+        let view_txt = read_text_ok(svg_view)
+        assert(view_txt.contains("<svg"))
+        assert(!view_txt.contains("HYBRID"))
+
+        let empty_srv = McpServer.new(.None)
+        let .Some(r_empty) = handle_message(
+            mut empty_srv,
+            "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"export\",\"arguments\":{\"path\":${json_esc(svg_empty)}}}}",
+        ) else { assert(false); return () }
+        assert(resp_is_tool_error(r_empty))
+
+        // (b) Propagate .mp4 render_audio errors instead of silently dropping audio.
+        let audio_srv = McpServer.new(.None)
+        let bad_audio_comp = zstudio.ir.Composition {
+            name: "bad_audio",
+            width: 32,
+            height: 24,
+            fps: zmotion.FrameRate.new(10, 1) catch { zmotion.Error { .. } => { assert(false); return () } },
+            duration_ticks: zmotion.TICKS_PER_SEC / 5,
+            background: zvector.Color.rgb(0.0, 0.0, 0.0),
+            sequences: [],
+            layers: [],
+            audio_tracks: [
+                zmedia.AudioTrack {
+                    start_sample: 0,
+                    gain: 1.0,
+                    pan: 0.0,
+                    fade_in_samples: 0,
+                    fade_out_samples: 0,
+                    buffer: zmedia.AudioBuffer { sample_rate: 0, channels: 1, samples: [0.1, 0.2] },
+                },
+            ],
+        }
+        let _ = audio_srv.session.apply(.UpsertComp(bad_audio_comp), false) catch {
+            zstudio.ir.Error { .. } => { assert(false); return () }
+        }
+        let .Some(r_mp4) = handle_message(
+            mut audio_srv,
+            "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"export\",\"arguments\":{\"path\":${json_esc(bad_mp4)},\"comp\":\"bad_audio\",\"frames\":\"0..1\"}}}",
+        ) else { assert(false); return () }
+        assert(resp_is_tool_error(r_mp4))
+
+        // (d) MCP eval with `file` hydrates sibling BRAND.md + .overrides.json and pushes ONE undo entry.
+        let brand_md = "# BrandTest\n- name: BrandTest\n- bpm: 60\n"
+        let ov_json = "{\"version\":1,\"entries\":{\"param(w)\":{\"type\":\"number\",\"value\":12.0}}}\n"
+        let file_src = """
+w = 4.0
+plate = box(w, 6.0, 2.0)
+comp "timed" 64x48 @10fps 4s {
+  seq "beat_hit" beat(2) 1s {
+    rect(x=0, y=0, w=20, h=20, fill="#38bdf8")
+  }
+}
+"""
+        let _ = try std.sys.Fs.write_atomic(brand_path, std.bytes.of_str(brand_md).view_of())
+        let _ = try std.sys.Fs.write_atomic(ov_path, std.bytes.of_str(ov_json).view_of())
+        let _ = try std.sys.Fs.write_atomic(zs_path, std.bytes.of_str(file_src).view_of())
+
+        let hsrv = McpServer.new(.Some(journal.clone()))
+        let .Some(r_hyd) = handle_message(
+            mut hsrv,
+            "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"eval\",\"arguments\":{\"file\":${json_esc(zs_path)}}}}",
+        ) else { assert(false); return () }
+        assert(!resp_is_tool_error(r_hyd))
+        let hdoc = hsrv.session.doc_view()
+        let pbb = hdoc.solids.parts[0].1.bbox()
+        assert(std.f64.abs((pbb.max.x - pbb.min.x) - 12.0) < 0.1)
+        // At 60 BPM, beat(2) starts at 2.0s.
+        let kfs = hdoc.comps[0].layers[0].tracks[0].keyframes.view_of()
+        assert(kfs.len() == 3)
+        assert(kfs[1].tick.value == zmotion.Tick.from_seconds(2.0).value)
+
+        // Single undo must revert brand + override + solid + comp together.
+        let .Some(r_undo) = handle_message(
+            mut hsrv,
+            "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"tx\",\"arguments\":{\"action\":\"undo\"}}}",
+        ) else { assert(false); return () }
+        assert(!resp_is_tool_error(r_undo))
+        assert(hsrv.session.doc_view().solids.parts.len() == 0)
+        assert(hsrv.session.doc_view().comps.len() == 0)
+        assert(hsrv.session.doc_view().overrides.entries.len() == 0)
+
+        // (e) Failed handle_tx does NOT overwrite server.journal_path.
+        let .Some(r_bad_tx) = handle_message(
+            mut hsrv,
+            "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"tx\",\"arguments\":{\"action\":\"rollback\",\"tag\":\"missing\",\"journal\":${json_esc(bad_journal)}}}}",
+        ) else { assert(false); return () }
+        assert(resp_is_tool_error(r_bad_tx))
+        match hsrv.journal_path {
+            .Some(jp) => assert(jp == journal),
+            .None => assert(false),
+        }
+    }
+}

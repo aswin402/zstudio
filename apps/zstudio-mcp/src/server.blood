@@ -134,10 +134,6 @@ priv fn save_session_journal(session: zstudio.ir.TxSession, journal_path: Option
     write_file_atomic(path, data.view_of())?
 }
 
-priv fn save_journal(server: McpServer) needs { std.sys.Fs } fails { McpErr } {
-    save_session_journal(server.session, clone_opt_str(server.journal_path))?
-}
-
 priv fn push_unique_stale(mut server: McpServer, item: str) {
     for i in 0..server.stale_outputs.len() {
         if server.stale_outputs[i] == item {
@@ -537,9 +533,9 @@ priv fn parse_frame_range(raw: str) -> (u64, u64) fails { McpErr } {
 
 priv struct ExportOpts {
     comp: Option<str>,
-    at_sec: f64,
+    at_sec: Option<f64>,
     frames: Option<str>,
-    view: zcad.ViewPreset,
+    view: Option<zcad.ViewPreset>,
     width: u32,
     height: u32,
     scene: bool,
@@ -571,40 +567,101 @@ priv fn rgba_to_f32(img: zmedia.ImageRgba) -> zmedia.ImageRgbaF32 {
     }
 }
 
+// Unified hybrid 2D+3D default precedence:
+// 1. explicit part OR explicit view -> 3D
+// 2. else explicit comp OR explicit at -> 2D comp
+// 3. else doc.comps[0] if present -> 2D comp
+// 4. else doc.solids if present -> 3D
+// 5. else fail cleanly.
 priv fn render_single_rgba(doc: zstudio.ir.Document, opts: ExportOpts) -> zmedia.ImageRgba fails { McpErr } {
-    if opts.comp is .Some(cname) {
-        let .Some(ci) = find_comp_index(doc, cname) else {
-            fail mcp_err("unknown comp '$cname'")
+    if opts.part.is_some() || opts.view.is_some() {
+        let scene = select_scene_for_export(doc, clone_opt_str(opts.part), opts.scene)?
+        if scene.parts.is_empty() {
+            fail mcp_err("no 3D solids to render")
         }
-        let tick = zmotion.Tick.from_seconds(opts.at_sec)
-        let _ = ci
+        let vp = opts.view ?? .Iso
+        let mrt = zcad.render_studio(scene, opts.width, opts.height, vp) catch {
+            zcad.Error { detail, .. } => fail mcp_err(detail)
+        }
+        return mrt.rgba
+    }
+    if opts.comp.is_some() || opts.at_sec.is_some() {
+        let .Some(cname) = resolve_comp_name(doc, clone_opt_str(opts.comp)) else {
+            match opts.comp {
+                .Some(bad) => fail mcp_err("unknown comp '$bad'"),
+                .None => fail mcp_err("document has no compositions to render"),
+            }
+        }
+        let tick = zmotion.Tick.from_seconds(opts.at_sec ?? 0.0)
         let rr = zstudio.ir.render_frame(doc, cname, tick, false) catch {
+            zstudio.ir.Error { detail, .. } => fail mcp_err(detail)
+        }
+        return rr.rgba
+    }
+    if doc.comps.len() > 0 {
+        let cname = doc.comps[0].name
+        let rr = zstudio.ir.render_frame(doc, cname, zmotion.Tick { value: 0 }, false) catch {
             zstudio.ir.Error { detail, .. } => fail mcp_err(detail)
         }
         return rr.rgba
     }
     if doc.solids.parts.len() > 0 {
-        let scene = select_scene_for_export(doc, clone_opt_str(opts.part), opts.scene)?
-        let mrt = zcad.render_studio(scene, opts.width, opts.height, opts.view) catch {
+        let scene = select_scene_for_export(doc, .None, opts.scene)?
+        let mrt = zcad.render_studio(scene, opts.width, opts.height, .Iso) catch {
             zcad.Error { detail, .. } => fail mcp_err(detail)
         }
         return mrt.rgba
     }
-    if doc.comps.len() > 0 {
-        let cname = doc.comps[0].name
-        let tick = zmotion.Tick.from_seconds(opts.at_sec)
-        let rr = zstudio.ir.render_frame(doc, cname, tick, false) catch {
+    fail mcp_err("nothing to render (scene and comps are empty)")
+}
+
+priv fn render_svg_for_export(doc: zstudio.ir.Document, opts: ExportOpts) -> str fails { McpErr } {
+    if opts.part.is_some() || opts.view.is_some() {
+        let scene = select_scene_for_export(doc, clone_opt_str(opts.part), opts.scene)?
+        if scene.parts.is_empty() {
+            fail mcp_err("no 3D solids to export as SVG")
+        }
+        return zcad.render_blueprint_svg(scene, opts.width.to_f64(), opts.height.to_f64())
+    }
+    if opts.comp.is_some() || opts.at_sec.is_some() {
+        let .Some(cname) = resolve_comp_name(doc, clone_opt_str(opts.comp)) else {
+            match opts.comp {
+                .Some(bad) => fail mcp_err("unknown comp '$bad'"),
+                .None => fail mcp_err("document has no compositions to export as SVG"),
+            }
+        }
+        let tick = zmotion.Tick.from_seconds(opts.at_sec ?? 0.0)
+        let rr = zstudio.ir.render_frame(doc, cname, tick, true) catch {
             zstudio.ir.Error { detail, .. } => fail mcp_err(detail)
         }
-        return rr.rgba
+        let .Some(svg) = rr.svg else {
+            fail mcp_err("SVG output missing from render_frame")
+        }
+        return svg
     }
-    fail mcp_err("nothing to render (scene and comps are empty)")
+    if doc.comps.len() > 0 {
+        let rr = zstudio.ir.render_frame(doc, doc.comps[0].name, zmotion.Tick { value: 0 }, true) catch {
+            zstudio.ir.Error { detail, .. } => fail mcp_err(detail)
+        }
+        let .Some(svg) = rr.svg else {
+            fail mcp_err("SVG output missing from render_frame")
+        }
+        return svg
+    }
+    if doc.solids.parts.len() > 0 {
+        let scene = select_scene_for_export(doc, .None, opts.scene)?
+        return zcad.render_blueprint_svg(scene, opts.width.to_f64(), opts.height.to_f64())
+    }
+    fail mcp_err("nothing to export as SVG (scene and comps are empty)")
 }
 
 priv fn render_frames_for_export(
     doc: zstudio.ir.Document,
     opts: ExportOpts,
 ) -> (Vec<zmedia.ImageRgba>, zmotion.FrameRate) fails { McpErr } {
+    if opts.comp is .Some(cn) && find_comp_index(doc, cn).is_none() {
+        fail mcp_err("unknown comp '$cn'")
+    }
     let .Some(cname) = resolve_comp_name(doc, clone_opt_str(opts.comp)) else {
         let img = render_single_rgba(doc, opts)?
         return ([img], zmotion.FrameRate.fps_30())
@@ -634,6 +691,9 @@ priv fn export_single_path(
 ) needs { std.sys.Fs } fails { McpErr } {
     let lp = ascii_lower(path)
     if lp.ends_with(".lottie.json") {
+        if opts.comp is .Some(cn) && find_comp_index(doc, cn).is_none() {
+            fail mcp_err("unknown comp '$cn'")
+        }
         let .Some(cname) = resolve_comp_name(doc, clone_opt_str(opts.comp)) else {
             fail mcp_err("no composition available for .lottie.json export")
         }
@@ -643,7 +703,7 @@ priv fn export_single_path(
         let fps = doc.comps[ci].fps
         let fps_f = fps.to_f64()
         let dur_frames = (zmotion.Tick { value: doc.comps[ci].duration_ticks }.to_seconds() * fps_f)
-        let tick = zmotion.Tick.from_seconds(opts.at_sec)
+        let tick = zmotion.Tick.from_seconds(opts.at_sec ?? 0.0)
         let rr = zstudio.ir.render_frame(doc, cname, tick, true) catch {
             zstudio.ir.Error { detail, .. } => fail mcp_err(detail)
         }
@@ -706,10 +766,10 @@ priv fn export_single_path(
             .Some(cname) => match find_comp_index(doc, cname) {
                 .Some(ci) => {
                     if doc.comps[ci].audio_tracks.len() > 0 {
-                        match try zstudio.ir.render_audio(doc, cname) {
-                            .Ok(ab) => .Some(ab),
-                            .Err(_) => .None,
+                        let ab = zstudio.ir.render_audio(doc, cname) catch {
+                            zstudio.ir.Error { detail, .. } => fail mcp_err(detail)
                         }
+                        .Some(ab)
                     } else {
                         .None
                     }
@@ -756,38 +816,7 @@ priv fn export_single_path(
         return ()
     }
     if lp.ends_with(".svg") {
-        if opts.part.is_some() {
-            let scene = select_scene_for_export(doc, clone_opt_str(opts.part), opts.scene)?
-            let svg = zcad.render_blueprint_svg(scene, opts.width.to_f64(), opts.height.to_f64())
-            write_file_atomic(path, std.bytes.of_str(svg).view_of())?
-            return ()
-        }
-        if opts.comp is .Some(cname) {
-            let tick = zmotion.Tick.from_seconds(opts.at_sec)
-            let rr = zstudio.ir.render_frame(doc, cname, tick, true) catch {
-                zstudio.ir.Error { detail, .. } => fail mcp_err(detail)
-            }
-            let svg = rr.svg ?? ""
-            write_file_atomic(path, std.bytes.of_str(svg).view_of())?
-            return ()
-        }
-        if doc.solids.parts.len() > 0 {
-            let scene = select_scene_for_export(doc, .None, opts.scene)?
-            let svg = zcad.render_blueprint_svg(scene, opts.width.to_f64(), opts.height.to_f64())
-            write_file_atomic(path, std.bytes.of_str(svg).view_of())?
-            return ()
-        }
-        if doc.comps.len() > 0 {
-            let tick = zmotion.Tick.from_seconds(opts.at_sec)
-            let rr = zstudio.ir.render_frame(doc, doc.comps[0].name, tick, true) catch {
-                zstudio.ir.Error { detail, .. } => fail mcp_err(detail)
-            }
-            let svg = rr.svg ?? ""
-            write_file_atomic(path, std.bytes.of_str(svg).view_of())?
-            return ()
-        }
-        let scene = select_scene_for_export(doc, .None, opts.scene)?
-        let svg = zcad.render_blueprint_svg(scene, opts.width.to_f64(), opts.height.to_f64())
+        let svg = render_svg_for_export(doc, opts)?
         write_file_atomic(path, std.bytes.of_str(svg).view_of())?
         return ()
     }
@@ -800,19 +829,11 @@ priv fn export_single_path(
         return ()
     }
     if lp.ends_with(".stl") {
-        let solid_idx = match opts.part {
-            .Some(pname) => match find_solid_index(doc.solids, pname) {
-                .Some(i) => i,
-                .None => fail mcp_err("unknown solid '$pname'"),
-            },
-            .None => {
-                if doc.solids.parts.len() == 0 {
-                    fail mcp_err("no solids available for .stl export")
-                }
-                doc.solids.parts.len() - 1
-            }
+        let scene = select_scene_for_export(doc, clone_opt_str(opts.part), opts.scene)?
+        let merged = zcad.merge_scene_solids(scene) catch {
+            zcad.Error { detail, .. } => fail mcp_err(detail)
         }
-        let bytes = zcad.export_stl_binary(doc.solids.parts[solid_idx].1) catch {
+        let bytes = zcad.export_stl_binary(merged) catch {
             zcad.Error { detail, .. } => fail mcp_err(detail)
         }
         write_file_atomic(path, bytes.view_of())?
@@ -845,20 +866,23 @@ priv fn export_single_path(
 
 priv fn parse_export_opts(args: std.json.DocNode) -> ExportOpts {
     let comp: Option<str> = match args.get("comp") {
-        .Some(n) => n.as_str(),
+        .Some(n) => if n.is_null() { .None } else { n.as_str() },
         .None => .None,
     }
-    let at_sec: f64 = match args.get("at") {
-        .Some(n) => n.as_f64() ?? 0.0,
-        .None => 0.0,
+    let at_sec: Option<f64> = match args.get("at") {
+        .Some(n) => if n.is_null() { .None } else { n.as_f64() },
+        .None => .None,
     }
     let frames: Option<str> = match args.get("frames") {
-        .Some(n) => n.as_str(),
+        .Some(n) => if n.is_null() { .None } else { n.as_str() },
         .None => .None,
     }
-    let view: zcad.ViewPreset = match args.get("view") {
-        .Some(n) => parse_view_preset(n.as_str() ?? "iso"),
-        .None => .Iso,
+    let view: Option<zcad.ViewPreset> = match args.get("view") {
+        .Some(n) => match n.as_str() {
+            .Some(vs) => if vs.trim().is_empty() { .None } else { .Some(parse_view_preset(vs)) },
+            .None => .None,
+        },
+        .None => .None,
     }
     let width: u32 = match args.get("width") {
         .Some(n) => {
@@ -991,6 +1015,64 @@ priv fn format_lint_findings(findings: [zstudio.ir.LintFinding]) -> str {
     out
 }
 
+priv fn clone_param_val(v: zstudio.ir.ParamValue) -> zstudio.ir.ParamValue {
+    match v {
+        .Number(n) => .Number(n),
+        .Text(s) => .Text(s.clone()),
+        .Bool(b) => .Bool(b),
+        .Color(c) => .Color(c),
+        .Vec3(vec) => .Vec3(vec),
+    }
+}
+
+priv fn sibling_brand_path(zs_path: str) -> str {
+    let parent_res = try std.path.parent(zs_path)
+    match parent_res {
+        .Ok(parent) => if parent.is_empty() || parent == "." {
+            "BRAND.md"
+        } else {
+            std.path.join(parent, "BRAND.md")
+        },
+        .Err(_) => "BRAND.md",
+    }
+}
+
+priv fn load_sibling_brand(zs_path: str) -> Option<zmotion.BrandKit> needs { std.sys.Fs } fails { McpErr } {
+    let bpath = sibling_brand_path(zs_path)
+    let exists = std.sys.Fs.exists(bpath) catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    if !exists {
+        return .None
+    }
+    let md = std.sys.Fs.read_text(bpath) catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => fail mcp_err("BRAND.md '$bpath' contains invalid UTF-8"),
+    }
+    let kit = zmotion.parse_brand_md(md) catch {
+        zmotion.Error { detail, .. } => fail mcp_err("invalid BRAND.md '$bpath': $detail"),
+    }
+    .Some(kit)
+}
+
+priv fn load_sibling_overrides(zs_path: str) -> Option<zstudio.ir.OverridePatch> needs { std.sys.Fs } fails { McpErr } {
+    let opath = "$zs_path.overrides.json"
+    let exists = std.sys.Fs.exists(opath) catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    if !exists {
+        return .None
+    }
+    let json = std.sys.Fs.read_text(opath) catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => fail mcp_err("overrides file '$opath' contains invalid UTF-8"),
+    }
+    let patch = zstudio.ir.OverridePatch.from_json(json) catch {
+        zstudio.ir.Error { detail, .. } => fail mcp_err("invalid overrides '$opath': $detail"),
+    }
+    .Some(patch)
+}
+
 // --- 5 Tool Handlers ---
 
 priv fn handle_eval(
@@ -1033,6 +1115,7 @@ priv fn handle_eval(
         }
     }
 
+    let file_path_opt: Option<str> = .None
     let source = match args.get("code") {
         .Some(cn) => cn.as_str() ?? "",
         .None => match args.get("file") {
@@ -1041,6 +1124,7 @@ priv fn handle_eval(
                 if path.is_empty() {
                     return jsonrpc_error(id_opt, -32602, "eval 'file' must be a non-empty string")
                 }
+                file_path_opt = .Some(path.clone())
                 std.sys.Fs.read_text(path) catch {
                     std.sys.IoError { .. } => return tool_text_response(id_opt, "io error reading '$path'", true)
                     std.Malformed { .. } => return tool_text_response(id_opt, "invalid UTF-8 in '$path'", true)
@@ -1055,21 +1139,108 @@ priv fn handle_eval(
         }
     }
 
-    // Build all edits into a cloned working TxSession so partial failures never mutate server.session or journal.
+    // Build all edits into a cloned working TxSession and commit via ONE apply_batch
+    // so every MCP eval pushes exactly ONE undo entry and never leaks partial state.
     let working = zstudio.ir.TxSession.import_journal_json(server.session.export_journal_json()) catch {
         zstudio.ir.Error { detail, .. } => return tool_text_response(id_opt, "session snapshot error: $detail", true)
+    }
+
+    let doc_v = working.doc_view()
+    let eff_params = zstudio.ir.resolve_effective_params(doc_v)
+    let locked_params = zstudio.ir.resolve_param_overrides(doc_v)
+    let eff_bpm = zstudio.ir.resolve_effective_brand(doc_v).bpm
+    let all_cmds: Vec<zstudio.ir.Command> = []
+
+    if file_path_opt is .Some(fpath) {
+        let brand_opt = load_sibling_brand(fpath) catch {
+            McpErr { detail } => return tool_text_response(id_opt, "eval failed (rolled back): $detail", true)
+        }
+        if brand_opt is .Some(kit) {
+            eff_bpm = kit.bpm
+            all_cmds.push(.SetBrand(kit))
+        }
+        let ov_file_opt = load_sibling_overrides(fpath) catch {
+            McpErr { detail } => return tool_text_response(id_opt, "eval failed (rolled back): $detail", true)
+        }
+        if ov_file_opt is .Some(patch) {
+            for i in 0..patch.entries.len() {
+                let ko = patch.entries.key_view_at(i)
+                let vo = patch.entries.value_view_at(i)
+                if ko is .Some(k) && vo is .Some(v) {
+                    let ks = k.to_owned()
+                    if ks == "brand.bpm" {
+                        if v is .Number(n) && std.f64.is_finite(n) && n > 0.0 {
+                            eff_bpm = n
+                        }
+                    }
+                    if zstudio.ir.parse_param_override_key(ks) is .Some(pk) {
+                        eff_params.insert(pk.clone(), clone_param_val(v))
+                        locked_params.insert(pk, clone_param_val(v))
+                    }
+                    all_cmds.push(.SetOverride { path: ks, value: clone_param_val(v) })
+                }
+            }
+        }
+    }
+
+    if args.get("overrides") is .Some(ov_node) {
+        if ov_node.is_object() {
+            let ov_cmds = override_cmds_from_object(ov_node) catch {
+                McpErr { detail } => return tool_text_response(id_opt, "invalid overrides (rolled back): $detail", true)
+            }
+            let rev_ov: Vec<zstudio.ir.Command> = Vec.with_capacity(ov_cmds.len())
+            while !ov_cmds.is_empty() {
+                let c = ov_cmds.pop() catch { NotFound => break }
+                rev_ov.push(c)
+            }
+            while !rev_ov.is_empty() {
+                let c = rev_ov.pop() catch { NotFound => break }
+                if c is .SetOverride { path, value } {
+                    if path == "brand.bpm" {
+                        if value is .Number(n) && std.f64.is_finite(n) && n > 0.0 {
+                            eff_bpm = n
+                        }
+                    }
+                    if zstudio.ir.parse_param_override_key(path) is .Some(pk) {
+                        eff_params.insert(pk.clone(), clone_param_val(value))
+                        locked_params.insert(pk, clone_param_val(value))
+                    }
+                }
+                all_cmds.push(c)
+            }
+        }
+    }
+
+    if !source.trim().is_empty() {
+        let dsl_cmds = zstudio.dsl.compile_to_commands_with_overrides(
+            source,
+            eff_params,
+            locked_params,
+            eff_bpm,
+            doc_v.solids.materials.view_of(),
+            doc_v.solids.units,
+        ) catch {
+            zstudio.dsl.Error { line, col, message, .. } => {
+                return tool_text_response(id_opt, "eval failed (rolled back) at $line:$col: $message", true)
+            }
+        }
+        let rev_dsl: Vec<zstudio.ir.Command> = Vec.with_capacity(dsl_cmds.len())
+        while !dsl_cmds.is_empty() {
+            let c = dsl_cmds.pop() catch { NotFound => break }
+            rev_dsl.push(c)
+        }
+        while !rev_dsl.is_empty() {
+            let c = rev_dsl.pop() catch { NotFound => break }
+            all_cmds.push(c)
+        }
     }
 
     let changed_solids: Vec<str> = []
     let changed_comps: Vec<str> = []
     let delta_stale: Vec<str> = []
-    let summary_parts: Vec<str> = []
 
-    if !source.trim().is_empty() {
-        let delta = zstudio.dsl.eval_into_session(mut working, source, strict) catch {
-            zstudio.dsl.Error { line, col, message, .. } => {
-                return tool_text_response(id_opt, "eval failed (rolled back) at $line:$col: $message", true)
-            }
+    if all_cmds.len() > 0 {
+        let delta = working.apply_batch(all_cmds.view_of(), strict) catch {
             zstudio.ir.Error { detail, .. } => {
                 return tool_text_response(id_opt, "eval failed (rolled back): $detail", true)
             }
@@ -1082,25 +1253,6 @@ priv fn handle_eval(
         }
         for i in 0..delta.stale_outputs.len() {
             delta_stale.push(delta.stale_outputs[i].clone())
-        }
-        if !delta.summary.is_empty() {
-            summary_parts.push(delta.summary)
-        }
-    }
-
-    if args.get("overrides") is .Some(ov_node) {
-        if ov_node.is_object() {
-            let ov_cmds = override_cmds_from_object(ov_node) catch {
-                McpErr { detail } => return tool_text_response(id_opt, "invalid overrides (rolled back): $detail", true)
-            }
-            if ov_cmds.len() > 0 {
-                let d = working.apply_batch(ov_cmds.view_of(), strict) catch {
-                    zstudio.ir.Error { detail, .. } => {
-                        return tool_text_response(id_opt, "override failed (rolled back): $detail", true)
-                    }
-                }
-                summary_parts.push(d.summary)
-            }
         }
     }
 
@@ -1311,10 +1463,15 @@ priv fn handle_tx(
     id_opt: Option<std.json.DocNode>,
     args: std.json.DocNode,
 ) -> str needs { std.sys.Fs } {
-    if args.get("journal") is .Some(jn) {
-        if jn.as_str() is .Some(jp) && !jp.trim().is_empty() {
-            server.journal_path = .Some(jp.trim().clone())
+    let target_journal: Option<str> = match args.get("journal") {
+        .Some(jn) => match jn.as_str() {
+            .Some(jp) => {
+                let t = jp.trim()
+                if t.is_empty() { clone_opt_str(server.journal_path) } else { .Some(t.clone()) }
+            }
+            .None => clone_opt_str(server.journal_path),
         }
+        .None => clone_opt_str(server.journal_path),
     }
     let .Some(act_node) = args.get("action") else {
         return jsonrpc_error(id_opt, -32602, "tx requires 'action'")
@@ -1325,55 +1482,53 @@ priv fn handle_tx(
         .None => "",
     }
 
+    let working = zstudio.ir.TxSession.import_journal_json(server.session.export_journal_json()) catch {
+        zstudio.ir.Error { detail, .. } => return tool_text_response(id_opt, "session snapshot error: $detail", true)
+    }
+    let clear_stale = false
+    let msg = ""
+
     if action == "checkpoint" {
         if tag.is_empty() {
             return jsonrpc_error(id_opt, -32602, "tx checkpoint requires 'tag'")
         }
-        server.session.checkpoint(tag)
-        save_journal(server) catch {
-            McpErr { detail } => return tool_text_response(id_opt, "journal save error: $detail", true)
-        }
-        return tool_text_response(id_opt, "tx checkpoint '$tag' saved (rev=${server.session.doc_view().revision})", false)
-    }
-    if action == "rollback" {
+        working.checkpoint(tag)
+        msg = "tx checkpoint '$tag' saved (rev=${working.doc_view().revision})"
+    } else if action == "rollback" {
         if tag.is_empty() {
             return jsonrpc_error(id_opt, -32602, "tx rollback requires 'tag'")
         }
-        server.session.rollback(tag) catch {
+        working.rollback(tag) catch {
             zstudio.ir.Error { detail, .. } => return tool_text_response(id_opt, detail, true)
         }
-        save_journal(server) catch {
-            McpErr { detail } => return tool_text_response(id_opt, "journal save error: $detail", true)
-        }
-        return tool_text_response(id_opt, "tx rolled back to '$tag' (rev=${server.session.doc_view().revision})", false)
-    }
-    if action == "undo" {
-        server.session.undo() catch {
+        msg = "tx rolled back to '$tag' (rev=${working.doc_view().revision})"
+    } else if action == "undo" {
+        working.undo() catch {
             zstudio.ir.Error { detail, .. } => return tool_text_response(id_opt, detail, true)
         }
-        save_journal(server) catch {
-            McpErr { detail } => return tool_text_response(id_opt, "journal save error: $detail", true)
-        }
-        return tool_text_response(id_opt, "tx undo ok (rev=${server.session.doc_view().revision})", false)
-    }
-    if action == "redo" {
-        server.session.redo() catch {
+        msg = "tx undo ok (rev=${working.doc_view().revision})"
+    } else if action == "redo" {
+        working.redo() catch {
             zstudio.ir.Error { detail, .. } => return tool_text_response(id_opt, detail, true)
         }
-        save_journal(server) catch {
-            McpErr { detail } => return tool_text_response(id_opt, "journal save error: $detail", true)
-        }
-        return tool_text_response(id_opt, "tx redo ok (rev=${server.session.doc_view().revision})", false)
+        msg = "tx redo ok (rev=${working.doc_view().revision})"
+    } else if action == "reset" {
+        working.reset()
+        clear_stale = true
+        msg = "tx reset ok (rev=${working.doc_view().revision})"
+    } else {
+        return jsonrpc_error(id_opt, -32602, "unknown tx action '$action'")
     }
-    if action == "reset" {
-        server.session.reset()
+
+    save_session_journal(working, clone_opt_str(target_journal)) catch {
+        McpErr { detail } => return tool_text_response(id_opt, "journal save error: $detail", true)
+    }
+    server.session = working
+    server.journal_path = target_journal
+    if clear_stale {
         server.stale_outputs.clear()
-        save_journal(server) catch {
-            McpErr { detail } => return tool_text_response(id_opt, "journal save error: $detail", true)
-        }
-        return tool_text_response(id_opt, "tx reset ok (rev=${server.session.doc_view().revision})", false)
     }
-    jsonrpc_error(id_opt, -32602, "unknown tx action '$action'")
+    tool_text_response(id_opt, msg, false)
 }
 
 priv fn handle_lint(

@@ -44,6 +44,7 @@ zstudio recipes --json                            # List SHOTBOOK motion recipes
 zstudio lint --json scene.zs                      # Pre-render lint (flags STALE_OVERRIDE_PATH)
 zstudio eval --strict --out preview.png --out part.glb --view iso scene.zs
 zstudio render scene.zs --comp main --frames 0..30 --out clip.mp4
+zstudio render scene.zs --part flange --view iso --out flange.png
 zstudio inspect scene.zs --part flange --clearance flange,pin --section flange,0
 zstudio tx checkpoint baseline
 ```
@@ -77,7 +78,8 @@ Matches `zstudio.dsl.core_spec()` (load full details via `inspect(topic="2d"|"3d
 - **Compositions:** `comp "name" 1920x1080 @30fps 4s { bg("#0e131b") seq ... }`.
 - **Timeline anchors:** `seq "intro" 1.5s { ... }`, `seq "hero" after("intro", -0.25s) 2s { ... }`, `with("a", 0s)`, `beat(4)`, `at(1s)`.
 - **Layers:** `stage3d("part", view="iso")`, `text("hi", size=48, split="words"|"lines"|"chars", x=40, y=80, color="#fff")`, `rect(x=0, y=0, w=100, h=8, fill="#38bdf8", stroke="#fff", stroke_w=2)`, `path(d="M0 0 L10 10", fill="#f59e0b", stroke="#fff", stroke_w=2)`, `recipe("title_kinetic", rise_px=32)`.
-- **Materials:** `mat("steel", metallic=0.9, roughness=0.28)`, `mat("glass", ior=1.5, transmission=0.8)`, `color(r, g, b)` or `color("#rrggbb")`.
+- **Materials:** `mat("steel", metallic=0.9, roughness=0.28)` (built-in default PBR colors for `steel`, `brass`, `gold`, `copper`, `titanium`, `matte`; override with `color=[r,g,b]` or `color="#rrggbb"`), `mat("glass", ior=1.5, transmission=0.8)`, `color(r, g, b)` or `color("#rrggbb")`.
+- **Hybrid 2D+3D default precedence** (CLI & MCP for `.png`/`.exr`/`.ffv1`/`.svg`): explicit `part`/`view` → 3D; else explicit `comp`/`at` → 2D comp; else first comp; else 3D solids; else error.
 
 ---
 

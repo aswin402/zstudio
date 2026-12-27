@@ -23,6 +23,7 @@ priv struct MacroDef {
 
 priv struct Env {
     vars: std.OrderedMap<str, Value>,
+    locked_params: std.OrderedMap<str, Value>,
     macros: std.OrderedMap<str, MacroDef>,
     materials: Vec<zcad.Material>,
     units: str,
@@ -148,16 +149,6 @@ priv fn clone_param_defs(xs: [ParamDef]) -> Vec<ParamDef> {
 }
 
 // --- Value conversion helpers ---
-
-priv fn clone_ir_param(p: zstudio.ir.ParamValue) -> zstudio.ir.ParamValue {
-    match p {
-        .Number(n) => .Number(n),
-        .Text(s) => .Text(s.clone()),
-        .Bool(b) => .Bool(b),
-        .Color(c) => .Color(c),
-        .Vec3(v) => .Vec3(v),
-    }
-}
 
 priv fn param_to_value(p: zstudio.ir.ParamValue) -> Value {
     match p {
@@ -489,11 +480,45 @@ priv fn det_rand01(i: u64, seed: u64) -> f64 {
 
 // --- Material slot assignment ---
 
+priv fn clone_material(m: zcad.Material) -> zcad.Material {
+    zcad.Material {
+        name: m.name.clone(),
+        color: m.color,
+        metallic: m.metallic,
+        roughness: m.roughness,
+        emissive: m.emissive,
+        emissive_strength: m.emissive_strength,
+        transmission: m.transmission,
+        ior: m.ior,
+        double_sided: m.double_sided,
+    }
+}
+
+priv fn default_material_color(mname: str) -> [f32; 4] {
+    let k = ascii_lower_str(mname.trim())
+    if k == "steel" {
+        [0.72f32, 0.75f32, 0.79f32, 1.0f32]
+    } else if k == "brass" {
+        [0.85f32, 0.68f32, 0.32f32, 1.0f32]
+    } else if k == "gold" {
+        [0.95f32, 0.78f32, 0.30f32, 1.0f32]
+    } else if k == "copper" {
+        [0.86f32, 0.48f32, 0.33f32, 1.0f32]
+    } else if k == "titanium" {
+        [0.62f32, 0.64f32, 0.68f32, 1.0f32]
+    } else if k == "matte" {
+        [0.78f32, 0.78f32, 0.78f32, 1.0f32]
+    } else {
+        [0.76f32, 0.78f32, 0.82f32, 1.0f32]
+    }
+}
+
 priv fn assign_material(mut env: Env, mut solid: zcad.PolySolid, move mat: zcad.Material) -> zcad.PolySolid {
     let slot_idx: u32 = env.materials.len().to_u32()
     for i in 0..env.materials.len() {
         if env.materials[i].name == mat.name {
             slot_idx = i.to_u32()
+            env.commands.push(.UpsertMaterial(clone_material(mat)))
             env.materials[i] = mat
             for fi in 0..solid.fmat.len() {
                 solid.fmat[fi] = slot_idx
@@ -501,6 +526,7 @@ priv fn assign_material(mut env: Env, mut solid: zcad.PolySolid, move mat: zcad.
             return clone_solid(solid)
         }
     }
+    env.commands.push(.UpsertMaterial(clone_material(mat)))
     env.materials.push(mat)
     for fi in 0..solid.fmat.len() {
         solid.fmat[fi] = slot_idx
@@ -843,11 +869,13 @@ priv fn call_builtin(mut env: Env, name: str, args: [EvalArg], pipe_in: Option<V
     // --- Side-effect directives ---
     if name == "units" {
         let u = opt_str(args, 0, "units", "mm", line, col, name)?
-        if u.trim().is_empty() {
+        let ut = u.trim()
+        if ut.is_empty() {
             fail make_error(.EvalError, line, col, "units cannot be empty")
         }
-        env.units = u.clone()
-        return .Str(u)
+        env.units = ut.clone()
+        env.commands.push(.SetUnits(ut.clone()))
+        return .Str(ut)
     }
     if name == "del" {
         let target = opt_str(args, 0, "name", "", line, col, name)?
@@ -1273,8 +1301,11 @@ priv fn call_builtin(mut env: Env, name: str, args: [EvalArg], pipe_in: Option<V
         }
         let off: u64 = if has_pipe { 0 } else { 1 }
         let mname = opt_str(args, off, "name", "metal", line, col, name)?
-        let metallic = opt_num(args, off + 1, "metallic", 0.85, line, col, name)?.to_f32()
-        let roughness = opt_num(args, off + 2, "roughness", 0.3, line, col, name)?.to_f32()
+        let mkey = ascii_lower_str(mname.trim())
+        let def_metallic = if mkey == "matte" { 0.0 } else { 0.85 }
+        let def_roughness = if mkey == "matte" { 0.78 } else { 0.3 }
+        let metallic = opt_num(args, off + 1, "metallic", def_metallic, line, col, name)?.to_f32()
+        let roughness = opt_num(args, off + 2, "roughness", def_roughness, line, col, name)?.to_f32()
         let transmission = opt_num(args, off + 3, "transmission", 0.0, line, col, name)?.to_f32()
         let ior = opt_num(args, off + 4, "ior", 1.5, line, col, name)?.to_f32()
         let col_rgba = match find_kw(args, "color") {
@@ -1282,7 +1313,7 @@ priv fn call_builtin(mut env: Env, name: str, args: [EvalArg], pipe_in: Option<V
                 let c = value_to_color(cv, line, col, name)?
                 [c.r, c.g, c.b, c.a]
             }
-            .None => [0.76f32, 0.78f32, 0.82f32, 1.0f32],
+            .None => default_material_color(mname),
         }
         let mat = zcad.Material {
             name: mname,
@@ -1999,7 +2030,11 @@ priv fn eval_root_stmt(prog: Program, mut env: Env, sid: StmtId) fails { Error }
                     }
                 }
             }
-            env.vars.insert(name.clone(), v)
+            if !is_local && env.locked_params.get_view(name) is .Some(ov) {
+                env.vars.insert(name.clone(), clone_value(ov))
+            } else {
+                env.vars.insert(name.clone(), v)
+            }
         }
         .ExprStmt { expr } => {
             let _ = eval_expr(prog, mut env, expr)?
@@ -2055,10 +2090,13 @@ priv fn eval_root_stmt(prog: Program, mut env: Env, sid: StmtId) fails { Error }
     }
 }
 
-priv fn compile_to_commands_with_bpm(
+priv fn compile_to_commands_impl(
     source: str,
     base_params: std.OrderedMap<str, zstudio.ir.ParamValue>,
+    param_overrides: std.OrderedMap<str, zstudio.ir.ParamValue>,
     bpm: f64,
+    seed_materials: [zcad.Material],
+    seed_units: str,
 ) -> Vec<zstudio.ir.Command> fails { Error } {
     let prog = parse(source)?
     let vars: std.OrderedMap<str, Value> = std.OrderedMap.new()
@@ -2071,11 +2109,28 @@ priv fn compile_to_commands_with_bpm(
             vars.insert(k.to_owned(), param_to_value(v))
         }
     }
+    let locked_params: std.OrderedMap<str, Value> = std.OrderedMap.new()
+    for i in 0..param_overrides.len() {
+        let ko = param_overrides.key_view_at(i)
+        let vo = param_overrides.value_view_at(i)
+        if ko is .Some(k) && vo is .Some(v) {
+            let owned_k = k.to_owned()
+            let val = param_to_value(v)
+            vars.insert(owned_k.clone(), clone_value(val))
+            locked_params.insert(owned_k, val)
+        }
+    }
+    let materials: Vec<zcad.Material> = Vec.with_capacity(seed_materials.len())
+    for i in 0..seed_materials.len() {
+        materials.push(clone_material(seed_materials[i]))
+    }
+    let units = if seed_units.trim().is_empty() { "mm" } else { seed_units.trim().clone() }
     let env = Env {
         vars,
+        locked_params,
         macros: std.OrderedMap.new(),
-        materials: [],
-        units: "mm",
+        materials,
+        units,
         bpm,
         commands: [],
         depth: 0,
@@ -2086,13 +2141,37 @@ priv fn compile_to_commands_with_bpm(
     env.commands
 }
 
+/// Compile a `.zs` source script with seeded BPM, materials, and units.
+pub fn compile_to_commands_with_context(
+    source: str,
+    base_params: std.OrderedMap<str, zstudio.ir.ParamValue>,
+    bpm: f64,
+    seed_materials: [zcad.Material],
+    seed_units: str,
+) -> Vec<zstudio.ir.Command> fails { Error } {
+    let empty_ov: std.OrderedMap<str, zstudio.ir.ParamValue> = std.OrderedMap.new()
+    compile_to_commands_impl(source, base_params, empty_ov, bpm, seed_materials, seed_units)?
+}
+
+/// Compile a `.zs` source script with active `param(<k>)` overrides, BPM, materials, and units.
+pub fn compile_to_commands_with_overrides(
+    source: str,
+    base_params: std.OrderedMap<str, zstudio.ir.ParamValue>,
+    param_overrides: std.OrderedMap<str, zstudio.ir.ParamValue>,
+    bpm: f64,
+    seed_materials: [zcad.Material],
+    seed_units: str,
+) -> Vec<zstudio.ir.Command> fails { Error } {
+    compile_to_commands_impl(source, base_params, param_overrides, bpm, seed_materials, seed_units)?
+}
+
 /// Compile a `.zs` source script into a list of typed `zstudio.ir.Command`s.
 /// Uses `std.OrderedMap` (pure `caps: []` safe; no `SecureMap`).
 pub fn compile_to_commands(
     source: str,
     base_params: std.OrderedMap<str, zstudio.ir.ParamValue>,
 ) -> Vec<zstudio.ir.Command> fails { Error } {
-    compile_to_commands_with_bpm(source, base_params, 120.0)?
+    compile_to_commands_with_context(source, base_params, 120.0, [], "mm")?
 }
 
 /// Parse, compile, and atomically apply a `.zs` script into a `zstudio.ir.TxSession`.
@@ -2101,16 +2180,17 @@ pub fn eval_into_session(
     source: str,
     strict: bool,
 ) -> zstudio.ir.CommandDelta fails { Error, zstudio.ir.Error } {
-    let base_params: std.OrderedMap<str, zstudio.ir.ParamValue> = std.OrderedMap.new()
     let doc_v = session.doc_view()
-    for i in 0..doc_v.params.len() {
-        let ko = doc_v.params.key_view_at(i)
-        let vo = doc_v.params.value_view_at(i)
-        if ko is .Some(k) && vo is .Some(v) {
-            base_params.insert(k.to_owned(), clone_ir_param(v))
-        }
-    }
+    let eff_params = zstudio.ir.resolve_effective_params(doc_v)
+    let param_ov = zstudio.ir.resolve_param_overrides(doc_v)
     let eff_bpm = zstudio.ir.resolve_effective_brand(doc_v).bpm
-    let cmds = compile_to_commands_with_bpm(source, base_params, eff_bpm)?
+    let cmds = compile_to_commands_with_overrides(
+        source,
+        eff_params,
+        param_ov,
+        eff_bpm,
+        doc_v.solids.materials.view_of(),
+        doc_v.solids.units,
+    )?
     session.apply_batch(cmds.view_of(), strict)?
 }
