@@ -1,0 +1,300 @@
+namespace zstudio_cli
+
+priv fn has_bytes_at(data: [u8], offset: u64, needle: [u8]) -> bool {
+    if offset + needle.len() > data.len() {
+        return false
+    }
+    for i in 0..needle.len() {
+        if data[offset + i] != needle[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn assert_png_magic(data: [u8]) {
+    let sig: [u8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+    assert has_bytes_at(data, 0, sig)
+}
+
+priv fn assert_gif_magic(data: [u8]) {
+    let g89: [u8] = [0x47, 0x49, 0x46, 0x38, 0x39, 0x61]
+    let g87: [u8] = [0x47, 0x49, 0x46, 0x38, 0x37, 0x61]
+    assert has_bytes_at(data, 0, g89) || has_bytes_at(data, 0, g87)
+}
+
+priv fn assert_glb_magic(data: [u8]) {
+    let sig: [u8] = [0x67, 0x6C, 0x54, 0x46]
+    assert has_bytes_at(data, 0, sig)
+}
+
+priv fn assert_mp4_magic(data: [u8]) {
+    let ftyp: [u8] = [0x66, 0x74, 0x79, 0x70]
+    assert has_bytes_at(data, 4, ftyp)
+}
+
+priv fn read_file_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read(path)?
+}
+
+test "cli eval render exports valid png svg glb step gif mp4" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let td = std.r#test.TempDir.with_prefix("zstudio_cli_")?
+            defer td.close_quiet()
+            let dir = td.path().clone()
+            let zs_path = std.path.join(dir, "scene.zs")
+            let journal_path = std.path.join(std.path.join(dir, ".zstudio"), "tx.journal")
+            let png_path = std.path.join(dir, "out.png")
+            let svg_path = std.path.join(dir, "out.svg")
+            let glb_path = std.path.join(dir, "out.glb")
+            let step_path = std.path.join(dir, "out.step")
+            let gif_path = std.path.join(dir, "out.gif")
+            let mp4_path = std.path.join(dir, "out.mp4")
+
+            let script = """
+units("mm")
+flange = cyl(10, 4, 24) | mat("steel", metallic=0.85, roughness=0.3)
+
+comp "promo" 160x90 @15fps 1s {
+  bg("#0e131b")
+  seq "intro" 0.5s {
+    text("ZStudio", size=24, x=16, y=30, color="#ffffff")
+    rect(x=16, y=64, w=80, h=6, fill="#38bdf8")
+  }
+  seq "hero" after("intro", -0.1s) 0.6s {
+    stage3d("flange", view="iso")
+  }
+}
+"""
+            std.sys.Fs.write_atomic(zs_path, std.bytes.of_str(script).view_of())?
+
+            let eval_args: Vec<str> = [
+                "eval",
+                "--strict",
+                "--journal",
+                journal_path.clone(),
+                "--out",
+                png_path.clone(),
+                "--out",
+                svg_path.clone(),
+                "--out",
+                glb_path.clone(),
+                "--out",
+                step_path.clone(),
+                zs_path.clone(),
+            ]
+            let r_eval = run_cli(eval_args.view_of(), "")
+            assert r_eval.exit_code == 0
+
+            let gif_args: Vec<str> = [
+                "render",
+                zs_path.clone(),
+                "--comp",
+                "promo",
+                "--frames",
+                "0..4",
+                "--journal",
+                journal_path.clone(),
+                "--out",
+                gif_path.clone(),
+            ]
+            let r_gif = run_cli(gif_args.view_of(), "")
+            assert r_gif.exit_code == 0
+
+            let mp4_args: Vec<str> = [
+                "render",
+                zs_path.clone(),
+                "--comp",
+                "promo",
+                "--frames",
+                "0..4",
+                "--journal",
+                journal_path.clone(),
+                "--out",
+                mp4_path.clone(),
+            ]
+            let r_mp4 = run_cli(mp4_args.view_of(), "")
+            assert r_mp4.exit_code == 0
+
+            let png_bytes = read_file_bytes(png_path)?
+            assert_png_magic(png_bytes.view_of())
+
+            let svg_text = std.sys.Fs.read_text(svg_path)?
+            assert svg_text.contains("<svg")
+
+            let glb_bytes = read_file_bytes(glb_path)?
+            assert_glb_magic(glb_bytes.view_of())
+
+            let step_text = std.sys.Fs.read_text(step_path)?
+            assert step_text.starts_with("ISO-10303-21;")
+
+            let gif_bytes = read_file_bytes(gif_path)?
+            assert_gif_magic(gif_bytes.view_of())
+
+            let mp4_bytes = read_file_bytes(mp4_path)?
+            assert_mp4_magic(mp4_bytes.view_of())
+
+            assert std.sys.Fs.exists(journal_path)?
+        }
+    }
+}
+
+test "cli atomic tx checkpoint and strict failure rollback preserve journal and output" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("zstudio_cli_")?
+        defer td.close_quiet()
+        let dir = td.path().clone()
+        let good_zs = std.path.join(dir, "good.zs")
+        let bad_zs = std.path.join(dir, "bad.zs")
+        let journal_path = std.path.join(std.path.join(dir, ".zstudio"), "tx.journal")
+        let out_png = std.path.join(dir, "preview.png")
+
+        let good_script = """
+units("mm")
+part = box(10, 10, 5)
+comp "main" 128x72 @30fps 1s {
+  bg("#10141c")
+  stage3d("part", view="iso")
+}
+"""
+        std.sys.Fs.write_atomic(good_zs, std.bytes.of_str(good_script).view_of())?
+
+        let a1: Vec<str> = [
+            "eval",
+            "--strict",
+            "--journal",
+            journal_path.clone(),
+            "--out",
+            out_png.clone(),
+            good_zs.clone(),
+        ]
+        let r1 = provide { std.tasks.PoolTasks } { run_cli(a1.view_of(), "") }
+        assert r1.exit_code == 0
+
+        let cp_args: Vec<str> = ["tx", "checkpoint", "base", "--journal", journal_path.clone()]
+        let r_cp = provide { std.tasks.PoolTasks } { run_cli(cp_args.view_of(), "") }
+        assert r_cp.exit_code == 0
+
+        let journal_before = read_file_bytes(journal_path)?
+        let png_before = read_file_bytes(out_png)?
+
+        // Strict lint error: Stage3D references a nonexistent solid.
+        let bad_script = """
+units("mm")
+comp "main" 128x72 @30fps 1s {
+  bg("#ff0000")
+  stage3d("does_not_exist", view="iso")
+}
+"""
+        std.sys.Fs.write_atomic(bad_zs, std.bytes.of_str(bad_script).view_of())?
+
+        let a_bad: Vec<str> = [
+            "eval",
+            "--strict",
+            "--journal",
+            journal_path.clone(),
+            "--out",
+            out_png.clone(),
+            bad_zs.clone(),
+        ]
+        let r_bad = provide { std.tasks.PoolTasks } { run_cli(a_bad.view_of(), "") }
+        assert r_bad.exit_code == 1
+
+        let journal_after = read_file_bytes(journal_path)?
+        let png_after = read_file_bytes(out_png)?
+        assert journal_before.len() == journal_after.len()
+        for i in 0..journal_before.len() {
+            assert journal_before[i] == journal_after[i]
+        }
+        assert png_before.len() == png_after.len()
+        for i in 0..png_before.len() {
+            assert png_before[i] == png_after[i]
+        }
+    }
+}
+
+test "cli lint surfaces STALE_OVERRIDE_PATH warning after node rename" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("zstudio_cli_")?
+        defer td.close_quiet()
+        let dir = td.path().clone()
+        let zs_path = std.path.join(dir, "drift.zs")
+        let ov_path = "$zs_path.overrides.json"
+
+        // Renamed layer "headline_v2", while override patch still targets "headline".
+        let script = """
+comp "main" 320x180 @30fps 2s {
+  bg("#0e131b")
+  text("Renamed", name="headline_v2", size=24, x=16, y=24, w=200, h=60, color="#ffffff")
+}
+"""
+        let overrides_json = """
+{
+  "version": 1,
+  "entries": {
+    "comp(main).layer(headline).opacity": { "type": "number", "value": 0.5 }
+  }
+}
+"""
+        std.sys.Fs.write_atomic(zs_path, std.bytes.of_str(script).view_of())?
+        std.sys.Fs.write_atomic(ov_path, std.bytes.of_str(overrides_json).view_of())?
+
+        let lint_args: Vec<str> = ["lint", "--json", zs_path.clone()]
+        let r_warn = provide { std.tasks.PoolTasks } { run_cli(lint_args.view_of(), "") }
+        assert r_warn.exit_code == 0
+        assert r_warn.stdout.contains("STALE_OVERRIDE_PATH")
+
+        let strict_args: Vec<str> = ["lint", "--strict", "--json", zs_path.clone()]
+        let r_strict = provide { std.tasks.PoolTasks } { run_cli(strict_args.view_of(), "") }
+        assert r_strict.exit_code == 1
+        assert r_strict.stdout.contains("STALE_OVERRIDE_PATH")
+    }
+}
+
+test "cli spec recipes inspect and tx history commands" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("zstudio_cli_")?
+        defer td.close_quiet()
+        let dir = td.path().clone()
+        let zs_path = std.path.join(dir, "inspect_me.zs")
+        let journal_path = std.path.join(std.path.join(dir, ".zstudio"), "tx.journal")
+
+        let script = """
+units("mm")
+base = box(20, 20, 4)
+cap = cyl(5, 4, 24) | move(0, 0, 4)
+"""
+        std.sys.Fs.write_atomic(zs_path, std.bytes.of_str(script).view_of())?
+
+        let r_spec = provide { std.tasks.PoolTasks } { run_cli(["spec"], "") }
+        assert r_spec.exit_code == 0
+        assert r_spec.stdout.len() <= 2400
+
+        let r_topic = provide { std.tasks.PoolTasks } { run_cli(["spec", "--topic", "3d"], "") }
+        assert r_topic.exit_code == 0
+        assert r_topic.stdout.contains("PolySolid")
+
+        let r_gbnf = provide { std.tasks.PoolTasks } { run_cli(["spec", "--gbnf"], "") }
+        assert r_gbnf.exit_code == 0
+        assert r_gbnf.stdout.contains("root ::=")
+
+        let r_recipes = provide { std.tasks.PoolTasks } { run_cli(["recipes", "--json"], "") }
+        assert r_recipes.exit_code == 0
+        assert r_recipes.stdout.contains("title_kinetic")
+
+        let r_ins = provide { std.tasks.PoolTasks } { run_cli(["inspect", zs_path.clone(), "--clearance", "base,cap", "--section", "base,2.0", "--json"], "") }
+        assert r_ins.exit_code == 0
+        assert r_ins.stdout.contains("clearance")
+        assert r_ins.stdout.contains("section")
+
+        let r_ev = provide { std.tasks.PoolTasks } { run_cli(["eval", "--journal", journal_path.clone(), zs_path.clone()], "") }
+        assert r_ev.exit_code == 0
+        let r_undo = provide { std.tasks.PoolTasks } { run_cli(["tx", "undo", "--journal", journal_path.clone()], "") }
+        assert r_undo.exit_code == 0
+        let r_redo = provide { std.tasks.PoolTasks } { run_cli(["tx", "redo", "--journal", journal_path.clone()], "") }
+        assert r_redo.exit_code == 0
+        let r_reset = provide { std.tasks.PoolTasks } { run_cli(["tx", "reset", "--journal", journal_path.clone()], "") }
+        assert r_reset.exit_code == 0
+    }
+}
