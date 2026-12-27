@@ -1,12 +1,8 @@
 namespace zstudio_ui
 
-priv fn studio_bg() -> ui.Color { ui.Color.from_rgb(0x0b1120u32, 1.0) }
-priv fn studio_panel() -> ui.Color { ui.Color.from_rgb(0x111827u32, 1.0) }
-priv fn studio_surface() -> ui.Color { ui.Color.from_rgb(0x1e293bu32, 1.0) }
-priv fn studio_border() -> ui.Color { ui.Color.from_rgb(0x334155u32, 1.0) }
-priv fn studio_accent() -> ui.Color { ui.Color.from_rgb(0x38bdf8u32, 1.0) }
-priv fn studio_text() -> ui.Color { ui.Color.from_rgb(0xf8fafcu32, 1.0) }
-priv fn studio_muted() -> ui.Color { ui.Color.from_rgb(0x94a3b8u32, 1.0) }
+priv const TOPBAR_H: f32 = 44.0
+priv const TRANSPORT_H: f32 = 44.0
+priv const SIDEBAR_W: f32 = 252.0
 
 priv fn project_title(state: StudioState) -> str {
     match state.project_path {
@@ -34,7 +30,9 @@ priv fn count_lint(findings: [zstudio.ir.LintFinding]) -> (u64, u64) {
 priv fn fit_viewport_size(rgba: zmedia.ImageRgba, max_w: f32, max_h: f32) -> ui.Size {
     let iw = if rgba.width == 0 { 640.0 } else { rgba.width.to_f32() }
     let ih = if rgba.height == 0 { 360.0 } else { rgba.height.to_f32() }
-    let scale = std.f32.min(max_w / iw, max_h / ih)
+    let safe_w = std.num.max<f32>(160.0, max_w)
+    let safe_h = std.num.max<f32>(100.0, max_h)
+    let scale = std.f32.min(safe_w / iw, safe_h / ih)
     let clamped = std.f32.max(0.1, scale)
     ui.Size { w: iw * clamped, h: ih * clamped }
 }
@@ -47,114 +45,290 @@ priv fn timeline_ratio(state: StudioState) -> f32 {
     }
 }
 
-priv fn timecode_label(state: StudioState) -> str {
+priv fn timecode_compact(state: StudioState) -> str {
     let cur_tick = zmotion.Tick.from_frame(state.current_frame, state.fps)
     let end_frame = if state.total_frames > 0 { state.total_frames } else { 1 }
     let end_tick = zmotion.Tick.from_frame(end_frame, state.fps)
     let cur_s = format_fixed2(zmotion.Tick.to_seconds(cur_tick))
     let end_s = format_fixed2(zmotion.Tick.to_seconds(end_tick))
-    "f=${state.current_frame}/${end_frame}  ${cur_s}s / ${end_s}s"
+    "${cur_s} / ${end_s}s"
+}
+
+priv fn resolve_seq_frames(doc: zstudio.ir.Document) -> Vec<(str, u64, u64)> {
+    let out: Vec<(str, u64, u64)> = []
+    if doc.comps.len() == 0 || doc.comps[0].sequences.is_empty() {
+        return out
+    }
+    let comp = doc.comps[0]
+    let spans = zmotion.resolve_timeline(comp.sequences.view_of(), doc.brand.bpm) catch {
+        zmotion.Error { .. } => return out,
+    }
+    for i in 0..spans.len() {
+        let f0 = zmotion.Tick.to_frame(spans[i].start, comp.fps)
+        let f1 = zmotion.Tick.to_frame(spans[i].end, comp.fps)
+        out.push((spans[i].name.clone(), f0, f1))
+    }
+    out
+}
+
+/// Contextual shadcn segmented view switcher: renders ONLY the views relevant to this file.
+pub fn draw_view_switcher(state: StudioState, mut v: ui.View<StudioMsg>) {
+    let doc = state.session.doc_view()
+    let has_2d = doc.comps.len() > 0
+    let has_3d = doc.solids.parts.len() > 0
+    if !has_2d && !has_3d {
+        return ()
+    }
+    // Pure 2D file with no 3D solids needs no view switcher chrome at all.
+    if has_2d && !has_3d {
+        return ()
+    }
+    let track_st = v.style(ui.Style {
+        bg: .Some(z_well())
+        border: .Some(z_border())
+        border_w: 1.0
+        radius: 6.0
+        pad: ui.Insets.all(2.0)
+    })
+    v.row("view_switch", ui.Box { w: .Hug, h: .Fixed { pt: 30.0 }, gap: 2.0, align: .Center, style: track_st }) { mut v =>
+        if has_2d {
+            shadcn_seg_icon(mut v, "vm_2d", "2D Composition", .View2D, state.viewport_mode == .Comp2D, StudioMsg.SetViewportMode(0))
+            shadcn_divider_v(mut v, "vm_div", 14.0)
+        }
+        if has_3d {
+            shadcn_seg_icon(mut v, "vm_iso", "Isometric 3D", .Cube, state.viewport_mode == .Iso, StudioMsg.SetViewportMode(1))
+            shadcn_seg_icon(mut v, "vm_quad", "Quad Orthographic", .ViewQuad, state.viewport_mode == .Quad, StudioMsg.SetViewportMode(2))
+            shadcn_seg_text(mut v, "vm_top", "T", state.viewport_mode == .Top, 24.0, StudioMsg.SetViewportMode(3))
+            shadcn_seg_text(mut v, "vm_front", "F", state.viewport_mode == .Front, 24.0, StudioMsg.SetViewportMode(4))
+            shadcn_seg_text(mut v, "vm_right", "R", state.viewport_mode == .Right, 24.0, StudioMsg.SetViewportMode(5))
+        }
+    }
+}
+
+/// Minimal shadcn transport dock (icons + responsive hairline scrubber + compact timecode).
+/// Automatically omitted for static 1-frame 3D scenes.
+pub fn draw_transport_dock(state: StudioState, avail_w: f32, mut v: ui.View<StudioMsg>) {
+    if state.total_frames <= 1 {
+        return ()
+    }
+    let doc = state.session.doc_view()
+    let seqs = resolve_seq_frames(doc)
+    let show_seqs = seqs.len() > 1 && avail_w >= 720.0
+
+    let bar_st = v.style(ui.Style {
+        bg: .Some(z_chrome())
+        pad: ui.Insets.xy(14.0, 0.0)
+    })
+    let tc_st = v.style(ui.Style {
+        font: ui.Font.sized(11.5, ui.FACE_MONO)
+        color: .Some(z_muted())
+    })
+
+    // Reserve exact width for transport buttons (124), timecode (96), gaps (60), and optional sequence tabs.
+    let seq_reserve: f32 = if show_seqs { std.num.min<f32>(260.0, seqs.len().to_f32() * 68.0 + 16.0) } else { 0.0 }
+    let slider_w = std.num.clamp<f32>(avail_w - 300.0 - seq_reserve, 140.0, 680.0)
+
+    v.col("transport_wrap", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+        shadcn_divider_h(mut v, "transport_rule")
+        v.row("transport_bar", ui.Box { w: .Fill, h: .Fixed { pt: TRANSPORT_H }, gap: 12.0, align: .Center, justify: .SpaceBetween, style: bar_st }) { mut v =>
+            // Left: pure icon transport controls
+            v.row("t_controls", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                shadcn_icon_btn(mut v, "t_start", "Jump to start", .SkipStart, 26.0, 13.0, .Ghost, StudioMsg.ScrubRatio(0.0))
+                shadcn_icon_btn(mut v, "t_prev", "Previous frame", .StepBack, 26.0, 13.0, .Ghost, StudioMsg.StepFrame(-1))
+                let play_ic: StudioIcon = if state.playing { .Pause } else { .Play }
+                let play_lbl = if state.playing { "Pause" } else { "Play" }
+                shadcn_circle_btn(mut v, "t_play", play_lbl, play_ic, 28.0, 11.5, StudioMsg.TogglePlay)
+                shadcn_icon_btn(mut v, "t_next", "Next frame", .StepForward, 26.0, 13.0, .Ghost, StudioMsg.StepFrame(1))
+            }
+
+            // Center: clean responsive hairline scrubber
+            shadcn_slider(
+                mut v,
+                "timeline_scrub",
+                "Timeline",
+                timeline_ratio(state),
+                ui.kit.SliderSpec { min: 0.0, max: 1.0, step: 0.01, width: slider_w },
+                |r: f32| StudioMsg.ScrubRatio(r),
+            )
+
+            // Right: quiet tabular timecode + optional clickable sequence jump pills
+            v.row("t_right", ui.Box { w: .Hug, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                if show_seqs {
+                    v.row("seq_bar", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                        let limit = if seqs.len() > 4 { 4u64 } else { seqs.len() }
+                        for i in 0..limit {
+                            let sname = seqs[i].0
+                            let f0 = seqs[i].1
+                            let f1 = seqs[i].2
+                            let active = state.current_frame >= f0 && (state.current_frame < f1 || i + 1 == limit)
+                            let chip_bg = if active { z_active() } else { ui.Color.clear() }
+                            let chip_fg = if active { z_fg() } else { z_dim() }
+                            let chip_st = v.style(ui.Style {
+                                font: ui.Font.sized(11.0, ui.FACE_MEDIUM)
+                                bg: .Some(chip_bg)
+                                hover_bg: .Some(z_well())
+                                pressed_bg: .Some(z_active())
+                                color: .Some(chip_fg)
+                                border: .Some(if active { z_border() } else { ui.Color.clear() })
+                                border_w: if active { 1.0 } else { 0.0 }
+                                radius: 4.0
+                                pad: ui.Insets.xy(7.0, 3.0)
+                            })
+                            v.row_ix(i, ui.Box { w: .Hug, h: .Hug }) { mut v =>
+                                v.button_styled("seq_btn", sname, chip_st, StudioMsg.JumpFrame(f0))
+                            }
+                        }
+                    }
+                    shadcn_divider_v(mut v, "t_div", 14.0)
+                }
+                v.text("tc", timecode_compact(state), tc_st)
+            }
+        }
+    }
+}
+
+priv fn draw_prop_slider(
+    mut v: ui.View<StudioMsg>,
+    key: str,
+    label: str,
+    val: f32,
+    min_v: f32,
+    max_v: f32,
+    on_change: |f32| -> StudioMsg,
+) {
+    let lbl_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(z_muted()) })
+    let val_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_MONO), color: .Some(z_fg()) })
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+        v.row("hdr", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
+            v.text("lbl", label, lbl_st)
+            v.text("val", format_fixed2(val.to_f64()), val_st)
+        }
+        shadcn_slider(
+            mut v,
+            "sl",
+            label,
+            val,
+            ui.kit.SliderSpec { min: min_v, max: max_v, step: 0.02, width: 224.0 },
+            on_change,
+        )
+    }
 }
 
 priv fn draw_inspector_tab(state: StudioState, mut v: ui.View<StudioMsg>) {
     let doc = state.session.doc_view()
-    let muted_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(studio_muted()) })
-    let section_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), color: .Some(studio_text()) })
-    let val_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MONO), color: .Some(studio_accent()) })
+    let has_layers = doc.comps.len() > 0 && doc.comps[0].layers.len() > 0
+    let has_solids = doc.solids.parts.len() > 0
+    let show_layers = if has_layers && has_solids {
+        state.outliner_kind == .Layers
+    } else {
+        has_layers
+    }
+    let show_solids = !show_layers && has_solids
 
-    v.scroll("inspector_scroll", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
-        if doc.comps.len() > 0 && doc.comps[0].layers.len() > 0 {
-            let comp = doc.comps[0]
-            v.text("layers_hdr", "Layers (${comp.name})", section_st)
-            v.col("layer_list", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+    let hdr_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MEDIUM), color: .Some(z_dim()) })
+    let sel_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MEDIUM), color: .Some(z_fg()) })
+    let empty_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(z_dim()) })
+
+    v.col("insp_body", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+        // Compact 2D / 3D outliner toggle when project has both layers and solids
+        if has_layers && has_solids {
+            let sw_wrap = v.style(ui.Style { pad: ui.Insets.xy(12.0, 10.0) })
+            let track_st = v.style(ui.Style {
+                bg: .Some(z_well())
+                border: .Some(z_border())
+                border_w: 1.0
+                radius: 6.0
+                pad: ui.Insets.all(2.0)
+            })
+            v.row("kind_wrap", ui.Box { w: .Fill, h: .Hug, style: sw_wrap }) { mut v =>
+                v.row("kind_track", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, gap: 2.0, align: .Center, style: track_st }) { mut v =>
+                    shadcn_seg_text(mut v, "ok_layers", "2D (${doc.comps[0].layers.len()})", show_layers, 110.0, StudioMsg.SetOutlinerKind(0))
+                    shadcn_seg_text(mut v, "ok_solids", "3D (${doc.solids.parts.len()})", show_solids, 110.0, StudioMsg.SetOutlinerKind(1))
+                }
+            }
+        }
+
+        // Scrollable outliner list
+        let list_pad = v.style(ui.Style { pad: ui.Insets { left: 10.0, top: 6.0, right: 10.0, bottom: 10.0 } })
+        v.scroll("outliner_scroll", ui.Box { w: .Fill, h: .Fill, gap: 2.0, style: list_pad }) { mut v =>
+            if show_layers {
+                let comp = doc.comps[0]
                 for i in 0..comp.layers.len() {
                     let lname = comp.layers[i].name
-                    let kind: ui.kit.ButtonKind = if i == state.selected_layer { .Primary } else { .Secondary }
-                    let spec = ui.kit.ButtonStyle { kind, size: .Sm, fill: true }
                     v.col_ix(i, ui.Box { w: .Fill, h: .Hug }) { mut v =>
-                        ui.kit.button(mut v, "layer_btn", lname, spec, .Dark, StudioMsg.SelectLayer(i))
+                        shadcn_outliner_row(mut v, "lrow", lname, .Layers, i == state.selected_layer, StudioMsg.SelectLayer(i))
                     }
                 }
-            }
-            let op = active_layer_opacity(state)
-            v.row("op_hdr", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
-                v.text("op_lbl", "Layer Opacity", muted_st)
-                v.text("op_val", format_fixed2(op.to_f64()), val_st)
-            }
-            ui.kit.slider(
-                mut v,
-                "layer_opacity",
-                "Layer Opacity",
-                op,
-                ui.kit.SliderSpec { min: 0.0, max: 1.0, step: 0.05, width: 280.0 },
-                .Dark,
-                |val: f32| StudioMsg.SetLayerOpacity(val),
-            )
-            ui.kit.divider_oriented(mut v, "div_layers", .Horizontal, .Dark)
-        }
-
-        if doc.solids.parts.len() > 0 {
-            v.text("solids_hdr", "3D Solids (${doc.solids.units})", section_st)
-            v.col("solid_list", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+            } else if show_solids {
                 for i in 0..doc.solids.parts.len() {
                     let sname = doc.solids.parts[i].0
-                    let kind: ui.kit.ButtonKind = if i == state.selected_solid { .Primary } else { .Secondary }
-                    let spec = ui.kit.ButtonStyle { kind, size: .Sm, fill: true }
                     v.col_ix(i, ui.Box { w: .Fill, h: .Hug }) { mut v =>
-                        ui.kit.button(mut v, "solid_btn", sname, spec, .Dark, StudioMsg.SelectSolid(i))
+                        shadcn_outliner_row(mut v, "srow", sname, .Cube, i == state.selected_solid, StudioMsg.SelectSolid(i))
                     }
                 }
+            } else {
+                v.col("empty_out", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.all(12.0), align: .Center }) { mut v =>
+                    v.text("empty_lbl", "No scene items", empty_st)
+                }
             }
-            let metal = active_solid_metallic(state)
-            v.row("metal_hdr", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
-                v.text("metal_lbl", "Metallic", muted_st)
-                v.text("metal_val", format_fixed2(metal.to_f64()), val_st)
-            }
-            ui.kit.slider(
-                mut v,
-                "solid_metallic",
-                "Metallic",
-                metal,
-                ui.kit.SliderSpec { min: 0.0, max: 1.0, step: 0.05, width: 280.0 },
-                .Dark,
-                |val: f32| StudioMsg.SetSolidMetallic(val),
-            )
-            let rough = active_solid_roughness(state)
-            v.row("rough_hdr", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
-                v.text("rough_lbl", "Roughness", muted_st)
-                v.text("rough_val", format_fixed2(rough.to_f64()), val_st)
-            }
-            ui.kit.slider(
-                mut v,
-                "solid_roughness",
-                "Roughness",
-                rough,
-                ui.kit.SliderSpec { min: 0.0, max: 1.0, step: 0.05, width: 280.0 },
-                .Dark,
-                |val: f32| StudioMsg.SetSolidRoughness(val),
-            )
-            ui.kit.divider_oriented(mut v, "div_solids", .Horizontal, .Dark)
         }
 
-        v.text("ov_note", "Edits write to .zs.overrides.json (canonical .zs untouched)", muted_st)
+        // Pinned bottom properties dock (always visible without scrolling!)
+        if show_layers && doc.comps.len() > 0 && doc.comps[0].layers.len() > 0 {
+            let comp = doc.comps[0]
+            let li = if state.selected_layer < comp.layers.len() { state.selected_layer } else { 0 }
+            let lname = comp.layers[li].name
+            let op = active_layer_opacity(state)
+            shadcn_divider_h(mut v, "props_div")
+            let prop_st = v.style(ui.Style { pad: ui.Insets.all(14.0) })
+            v.col("layer_props", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: prop_st }) { mut v =>
+                v.row("sel_hdr", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                    studio_icon(mut v, "sel_ic", .Layers, 13.0, z_muted())
+                    v.text("sel_name", lname, sel_st)
+                }
+                draw_prop_slider(mut v, "p_opacity", "Opacity", op, 0.0, 1.0, |val: f32| StudioMsg.SetLayerOpacity(val))
+            }
+        } else if show_solids && doc.solids.parts.len() > 0 {
+            let si = if state.selected_solid < doc.solids.parts.len() { state.selected_solid } else { 0 }
+            let sname = doc.solids.parts[si].0
+            let metal = active_solid_metallic(state)
+            let rough = active_solid_roughness(state)
+            shadcn_divider_h(mut v, "props_div")
+            let prop_st = v.style(ui.Style { pad: ui.Insets.all(14.0) })
+            v.col("solid_props", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: prop_st }) { mut v =>
+                v.row("sel_hdr", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
+                    v.row("sel_l", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                        studio_icon(mut v, "sel_ic", .Cube, 13.0, z_muted())
+                        v.text("sel_name", sname, sel_st)
+                    }
+                    v.text("units_t", doc.solids.units, hdr_st)
+                }
+                draw_prop_slider(mut v, "p_metal", "Metallic", metal, 0.0, 1.0, |val: f32| StudioMsg.SetSolidMetallic(val))
+                draw_prop_slider(mut v, "p_rough", "Roughness", rough, 0.04, 1.0, |val: f32| StudioMsg.SetSolidRoughness(val))
+            }
+        }
     }
 }
 
 priv fn draw_shotbook_tab(mut v: ui.View<StudioMsg>) {
     let recipes = zmotion.list_recipes()
-    let id_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), color: .Some(studio_text()) })
-    let sum_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(studio_muted()) })
+    let id_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MEDIUM), color: .Some(z_fg()) })
+    let cat_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_REGULAR), color: .Some(z_dim()) })
+    let sum_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(z_muted()) })
+    let list_st = v.style(ui.Style { pad: ui.Insets.xy(12.0, 8.0) })
 
-    v.scroll("shotbook_scroll", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
+    v.scroll("shotbook_scroll", ui.Box { w: .Fill, h: .Fill, gap: 0.0, style: list_st }) { mut v =>
         for i in 0..recipes.len() {
             let rec = recipes[i]
-            v.col_ix(i, ui.Box { w: .Fill, h: .Hug }) { mut v =>
-                ui.kit.card_toned(mut v, "recipe_card", .Default, .Dark) { mut v =>
-                    v.row("hdr", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, gap: 6.0 }) { mut v =>
-                        v.text("rid", rec.id, id_st)
-                        ui.kit.badge(mut v, "cat", rec.category, .Link, .Dark)
-                    }
-                    v.text("sum", rec.summary, sum_st)
+            let item_st = v.style(ui.Style { pad: ui.Insets.xy(2.0, 8.0) })
+            v.col_ix(i, ui.Box { w: .Fill, h: .Hug, gap: 3.0, style: item_st }) { mut v =>
+                v.row("hdr", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, gap: 6.0 }) { mut v =>
+                    v.text("rid", rec.id, id_st)
+                    v.text("cat", rec.category, cat_st)
+                }
+                v.text("sum", rec.summary, sum_st)
+                if i + 1 < recipes.len() {
+                    shadcn_divider_h(mut v, "rdiv")
                 }
             }
         }
@@ -162,26 +336,32 @@ priv fn draw_shotbook_tab(mut v: ui.View<StudioMsg>) {
 }
 
 priv fn draw_lint_tab(state: StudioState, mut v: ui.View<StudioMsg>) {
-    let code_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MONO), color: .Some(studio_text()) })
-    let path_st = v.style(ui.Style { font: ui.Font.sized(10.0, ui.FACE_MONO), color: .Some(studio_accent()) })
-    let msg_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(studio_muted()) })
+    let code_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_MONO), color: .Some(z_fg()) })
+    let path_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_MONO), color: .Some(z_dim()) })
+    let msg_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(z_muted()) })
+    let ok_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_MEDIUM), color: .Some(z_muted()) })
+    let list_st = v.style(ui.Style { pad: ui.Insets.all(12.0) })
 
-    v.scroll("lint_scroll", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
+    v.scroll("lint_scroll", ui.Box { w: .Fill, h: .Fill, gap: 8.0, style: list_st }) { mut v =>
         if state.lint_findings.is_empty() {
-            ui.kit.callout(mut v, "lint_ok", .Ok, "All Checks Passed", "0 errors, 0 warnings", .Dark)
+            v.col("lint_empty", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, pad: ui.Insets.xy(0.0, 28.0) }) { mut v =>
+                studio_icon(mut v, "ok_ic", .CheckCircle, 20.0, z_ok())
+                v.text("ok_txt", "No issues", ok_st)
+            }
         } else {
             for i in 0..state.lint_findings.len() {
                 let f = state.lint_findings[i]
-                let tone: ui.kit.BadgeTone = if f.severity == .Error { .Danger } else { .Warn }
-                let sev_label = if f.severity == .Error { "ERR" } else { "WARN" }
-                v.col_ix(i, ui.Box { w: .Fill, h: .Hug }) { mut v =>
-                    ui.kit.card_toned(mut v, "finding", .Default, .Dark) { mut v =>
-                        v.row("fhdr", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
-                            ui.kit.badge(mut v, "sev", sev_label, tone, .Dark)
-                            v.text("code", f.code, code_st)
-                        }
-                        v.text("path", f.path, path_st)
-                        v.text("msg", f.message, msg_st)
+                let dot_col = if f.severity == .Error { z_danger() } else { z_warn() }
+                let row_st = v.style(ui.Style { pad: ui.Insets.xy(2.0, 6.0) })
+                v.col_ix(i, ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: row_st }) { mut v =>
+                    v.row("fhdr", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 7.0 }) { mut v =>
+                        status_dot(mut v, "fdot", dot_col, 6.0)
+                        v.text("code", f.code, code_st)
+                    }
+                    v.text("path", f.path, path_st)
+                    v.text("msg", f.message, msg_st)
+                    if i + 1 < state.lint_findings.len() {
+                        shadcn_divider_h(mut v, "fdiv")
                     }
                 }
             }
@@ -189,147 +369,173 @@ priv fn draw_lint_tab(state: StudioState, mut v: ui.View<StudioMsg>) {
     }
 }
 
-/// Render the full interactive ZStudio desktop workspace.
+priv fn bind_common_shortcuts(mut v: ui.View<StudioMsg>) {
+    v.key(.Space, ui.Mods {}, StudioMsg.TogglePlay)
+    v.key(.Left, ui.Mods {}, StudioMsg.StepFrame(-1))
+    v.key(.Right, ui.Mods {}, StudioMsg.StepFrame(1))
+    v.key(.Char { ch: 49u32 }, ui.Mods {}, StudioMsg.SetViewportMode(0))
+    v.key(.Char { ch: 50u32 }, ui.Mods {}, StudioMsg.SetViewportMode(1))
+    v.key(.Char { ch: 51u32 }, ui.Mods {}, StudioMsg.SetViewportMode(2))
+    v.key(.Char { ch: 52u32 }, ui.Mods {}, StudioMsg.SetViewportMode(3))
+    v.key(.Char { ch: 53u32 }, ui.Mods {}, StudioMsg.SetViewportMode(4))
+    v.key(.Char { ch: 54u32 }, ui.Mods {}, StudioMsg.SetViewportMode(5))
+}
+
+/// Render the shadcn/ui-minimal, icon-first ZStudio desktop workspace.
 pub fn draw_studio(state: StudioState, mut v: ui.View<StudioMsg>) {
-    let doc = state.session.doc_view()
+    let vp = v.vp()
+    let win_w = if vp.w > 100.0 { vp.w } else { 1180.0 }
+    let win_h = if vp.h > 100.0 { vp.h } else { 740.0 }
+    let has_transport = state.total_frames > 1
+    let sidebar_w: f32 = if state.sidebar_open { SIDEBAR_W } else { 0.0 }
+    let transport_h: f32 = if has_transport { TRANSPORT_H + 1.0 } else { 0.0 }
+    let stage_max_w = std.num.max<f32>(240.0, win_w - sidebar_w - 48.0)
+    let stage_max_h = std.num.max<f32>(160.0, win_h - TOPBAR_H - 1.0 - transport_h - 48.0)
+
     let (errs, warns) = count_lint(state.lint_findings.view_of())
-    let root_st = v.style(ui.Style { bg: .Some(studio_bg()) })
-    let bar_st = v.style(ui.Style {
-        bg: .Some(studio_panel())
-        border: .Some(studio_border())
-        border_w: 1.0
-        pad: ui.Insets.xy(12.0, 8.0)
+    let lint_dot_col = if errs > 0 { z_danger() } else if warns > 0 { z_warn() } else { z_ok() }
+
+    let root_st = v.style(ui.Style { bg: .Some(z_bg()) })
+    let topbar_st = v.style(ui.Style {
+        bg: .Some(z_chrome())
+        pad: ui.Insets.xy(14.0, 0.0)
     })
-    let title_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(studio_text()) })
-    let meta_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MONO), color: .Some(studio_muted()) })
-    let sidebar_st = v.style(ui.Style {
-        bg: .Some(studio_panel())
-        border: .Some(studio_border())
-        border_w: 1.0
-        pad: ui.Insets.all(10.0)
-    })
-    let vp_frame_st = v.style(ui.Style {
-        bg: .Some(studio_surface())
-        border: .Some(studio_border())
+    let title_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MEDIUM), color: .Some(z_fg()) })
+    let count_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MONO), color: .Some(if errs > 0 { z_danger() } else { z_warn() }) })
+    let tab_lbl_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_MEDIUM), color: .Some(z_dim()) })
+    let toast_st = v.style(ui.Style {
+        bg: .Some(z_well())
+        border: .Some(z_border())
         border_w: 1.0
         radius: 6.0
-        pad: ui.Insets.all(4.0)
+        pad: ui.Insets.xy(10.0, 5.0)
     })
-    let modes: [str] = ["2D", "Iso", "Quad", "Top", "Front", "Right"]
-    let tab_labels: [str] = ["Inspector", "Shotbook", "Lint"]
+    let toast_txt_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(z_muted()) })
+    let err_box_st = v.style(ui.Style {
+        bg: .Some(z_danger_bg())
+        border: .Some(z_danger_border())
+        border_w: 1.0
+        radius: 6.0
+        pad: ui.Insets.xy(12.0, 8.0)
+    })
+    let err_txt_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(z_fg()) })
+    let sidebar_st = v.style(ui.Style { bg: .Some(z_chrome()) })
+    let vp_frame_st = v.style(ui.Style {
+        bg: .Some(z_surface())
+        border: .Some(z_border())
+        border_w: 1.0
+        radius: 8.0
+        clip_children: true
+    })
+
+    // Studio keyboard shortcuts
+    bind_common_shortcuts(mut v)
+    v.key(.Char { ch: 105u32 }, ui.Mods {}, StudioMsg.ToggleSidebar)
+    v.key(.Char { ch: 122u32 }, ui.Mods { cmd: true }, StudioMsg.Undo)
+    v.key(.Char { ch: 122u32 }, ui.Mods { cmd: true, shift: true }, StudioMsg.Redo)
+    v.key(.Char { ch: 115u32 }, ui.Mods { cmd: true }, StudioMsg.SaveOverrides)
+    v.key(.Char { ch: 101u32 }, ui.Mods { cmd: true }, StudioMsg.ExportPng)
 
     v.col("studio_root", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
-        // Top toolbar
-        v.row("topbar", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween, style: bar_st }) { mut v =>
-            v.row("brand_group", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                ui.kit.badge(mut v, "brand_badge", "ZSTUDIO", .Accent, .Dark)
+        // Top Bar: BrandMark + file + status dot | contextual view switcher | icon-only actions
+        v.row("topbar", ui.Box { w: .Fill, h: .Fixed { pt: TOPBAR_H }, gap: 12.0, align: .Center, justify: .SpaceBetween, style: topbar_st }) { mut v =>
+            v.row("top_left", ui.Box { w: .Hug, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                studio_icon(mut v, "brand_ic", .BrandMark, 15.0, z_fg())
                 v.text("proj_title", project_title(state), title_st)
-                ui.kit.badge(mut v, "rev_badge", "rev=${doc.revision}", .Neutral, .Dark)
-                let lint_tone: ui.kit.BadgeTone = if errs > 0 { .Danger } else if warns > 0 { .Warn } else { .Ok }
-                let lint_text = if errs > 0 { "ERR ${errs}" } else if warns > 0 { "WARN ${warns}" } else { "OK" }
-                ui.kit.badge(mut v, "lint_badge", lint_text, lint_tone, .Dark)
+                let dot_btn_st = v.style(ui.Style {
+                    bg: .Some(ui.Color.clear())
+                    hover_bg: .Some(z_well())
+                    radius: 5.0
+                    pad: ui.Insets.xy(5.0, 4.0)
+                })
+                v.row("lint_trigger", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center, style: dot_btn_st }) { mut v =>
+                    v.on_click(StudioMsg.SetTab(2))
+                    status_dot(mut v, "lint_dot", lint_dot_col, 6.0)
+                    if errs + warns > 0 {
+                        v.text("lint_n", "${errs + warns}", count_st)
+                    }
+                }
             }
 
-            ui.kit.segments(
-                mut v,
-                "view_modes",
-                modes,
-                viewport_mode_index(state.viewport_mode),
-                312.0,
-                .Dark,
-                |idx: u64| StudioMsg.SetViewportMode(idx),
-            )
+            draw_view_switcher(state, mut v)
 
-            v.row("actions", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
-                ui.kit.button(mut v, "btn_undo", "Undo", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, StudioMsg.Undo)
-                ui.kit.button(mut v, "btn_redo", "Redo", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, StudioMsg.Redo)
-                ui.kit.button(mut v, "btn_save", "Save", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, .Dark, StudioMsg.SaveOverrides)
-                ui.kit.button(mut v, "btn_png", "PNG", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, StudioMsg.ExportPng)
+            v.row("top_right", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                let undo_tone: IconBtnTone = if state.undo_count > 0 { .Ghost } else { .Disabled }
+                let redo_tone: IconBtnTone = if state.redo_count > 0 { .Ghost } else { .Disabled }
+                let save_tone: IconBtnTone = if state.dirty_overrides { .Primary } else { .Ghost }
+                let panel_tone: IconBtnTone = if state.sidebar_open { .Active } else { .Ghost }
+
+                shadcn_icon_btn(mut v, "btn_undo", "Undo", .Undo, 28.0, 14.0, undo_tone, StudioMsg.Undo)
+                shadcn_icon_btn(mut v, "btn_redo", "Redo", .Redo, 28.0, 14.0, redo_tone, StudioMsg.Redo)
+                shadcn_divider_v(mut v, "act_div1", 14.0)
+                shadcn_icon_btn(mut v, "btn_save", "Save overrides", .Save, 28.0, 14.0, save_tone, StudioMsg.SaveOverrides)
+                shadcn_icon_btn(mut v, "btn_export", "Export PNG", .Export, 28.0, 14.0, .Ghost, StudioMsg.ExportPng)
+                shadcn_divider_v(mut v, "act_div2", 14.0)
+                shadcn_icon_btn(mut v, "btn_panel", "Toggle inspector", .PanelRight, 28.0, 14.0, panel_tone, StudioMsg.ToggleSidebar)
             }
         }
+        shadcn_divider_h(mut v, "top_rule")
 
-        // Center workspace
+        // Center Workspace: Full-bleed responsive stage + collapsible shadcn right inspector
         v.row("workspace", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
-            // Left/Center viewport column
-            v.col("viewport_col", ui.Box { w: .Fill, h: .Fill, gap: 10.0, align: .Center, justify: .Center, pad: ui.Insets.all(14.0) }) { mut v =>
+            v.col("stage_col", ui.Box { w: .Fill, h: .Fill, gap: 12.0, align: .Center, justify: .Center, pad: ui.Insets.all(24.0) }) { mut v =>
                 if state.error_banner is .Some(err_msg) {
-                    ui.kit.callout(
-                        mut v,
-                        "err_callout",
-                        .Danger,
-                        "Reload Error (showing last valid frame)",
-                        err_msg,
-                        .Dark,
-                    )
+                    v.row("err_bar", ui.Box { w: .Hug, h: .Hug, max_w: stage_max_w, gap: 8.0, align: .Center, style: err_box_st }) { mut v =>
+                        studio_icon(mut v, "err_ic", .AlertTriangle, 14.0, z_danger())
+                        v.text("err_msg", err_msg, err_txt_st)
+                    }
                 }
 
-                let disp = fit_viewport_size(state.viewport_rgba, 760.0, 480.0)
-                v.col("vp_frame", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: vp_frame_st }) { mut v =>
+                let disp = fit_viewport_size(state.viewport_rgba, stage_max_w, stage_max_h)
+                v.col("vp_frame", ui.Box { w: .Fixed { pt: disp.w }, h: .Fixed { pt: disp.h }, align: .Center, justify: .Center, style: vp_frame_st }) { mut v =>
                     if !state.viewport_img.is_none() {
                         v.image("vp_img", disp, state.viewport_img)
                     } else {
-                        let ph_st = v.style(ui.Style { bg: .Some(studio_bg()), radius: 4.0 })
-                        v.col("vp_placeholder", ui.Box { w: .Fixed { pt: disp.w }, h: .Fixed { pt: disp.h }, align: .Center, justify: .Center, gap: 6.0, style: ph_st }) { mut v =>
-                            v.text("ph_title", "${state.viewport_rgba.width}x${state.viewport_rgba.height}", title_st)
-                            v.text("ph_ms", "${format_fixed1(state.last_render_ms)}ms", meta_st)
-                        }
+                        v.text("ph_dim", "${state.viewport_rgba.width}x${state.viewport_rgba.height}", tab_lbl_st)
                     }
                 }
 
-                let meta = "${state.viewport_rgba.width}x${state.viewport_rgba.height}  |  ${format_fixed1(state.last_render_ms)}ms  |  solids=${doc.solids.parts.len()}  comps=${doc.comps.len()}  overrides=${doc.overrides.entries.len()}  |  ${state.status_text}"
-                v.text("vp_meta", meta, meta_st)
-            }
-
-            // Right sidebar
-            v.col("sidebar", ui.Box { w: .Fixed { pt: 320.0 }, h: .Fill, gap: 10.0, style: sidebar_st }) { mut v =>
-                ui.kit.tabs(
-                    mut v,
-                    "right_tabs",
-                    tab_labels,
-                    tab_index(state.active_tab),
-                    .Pill,
-                    .Dark,
-                    |idx: u64| StudioMsg.SetTab(idx),
-                )
-                ui.kit.divider_oriented(mut v, "sidebar_div", .Horizontal, .Dark)
-                match state.active_tab {
-                    .Inspector => draw_inspector_tab(state, mut v),
-                    .Shotbook => draw_shotbook_tab(mut v),
-                    .Lint => draw_lint_tab(state, mut v),
+                if state.toast_text is .Some(msg) {
+                    v.row("toast", ui.Box { w: .Hug, h: .Hug, style: toast_st }) { mut v =>
+                        v.text("toast_t", msg, toast_txt_st)
+                    }
                 }
             }
-        }
 
-        // Bottom timeline and transport bar
-        v.col("transport_wrap", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: bar_st }) { mut v =>
-            v.row("transport_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                let play_label = if state.playing { "Pause" } else { "Play" }
-                ui.kit.button(mut v, "btn_start", "Start", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, StudioMsg.ScrubRatio(0.0))
-                ui.kit.button(mut v, "btn_prev", "-1f", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, StudioMsg.StepFrame(-1))
-                ui.kit.button(mut v, "btn_play", play_label, ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, .Dark, StudioMsg.TogglePlay)
-                ui.kit.button(mut v, "btn_next", "+1f", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, StudioMsg.StepFrame(1))
-                ui.kit.slider(
-                    mut v,
-                    "timeline_scrub",
-                    "Timeline",
-                    timeline_ratio(state),
-                    ui.kit.SliderSpec { min: 0.0, max: 1.0, step: 0.01, width: 420.0 },
-                    .Dark,
-                    |r: f32| StudioMsg.ScrubRatio(r),
-                )
-                ui.kit.badge(mut v, "timecode", timecode_label(state), .Neutral, .Dark)
-            }
-            if doc.comps.len() > 0 && doc.comps[0].sequences.len() > 0 {
-                let seqs = doc.comps[0].sequences.view_of()
-                v.row("seq_chips", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
-                    v.text("seq_lbl", "Seq:", meta_st)
-                    for i in 0..seqs.len() {
-                        v.row_ix(i, ui.Box { w: .Hug, h: .Hug }) { mut v =>
-                            ui.kit.badge(mut v, "seq_badge", seqs[i].name, .Link, .Dark)
+            if state.sidebar_open {
+                let rail_rule = v.style(ui.Style { bg: .Some(z_hairline()), corners: .Sharp })
+                v.col("sb_rule", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: rail_rule }) { mut v =>
+                    v.decorative()
+                }
+                v.col("sidebar", ui.Box { w: .Fixed { pt: SIDEBAR_W }, h: .Fill, gap: 0.0, style: sidebar_st }) { mut v =>
+                    let hdr_st = v.style(ui.Style { pad: ui.Insets.xy(12.0, 8.0) })
+                    let sb_track_st = v.style(ui.Style {
+                        bg: .Some(z_well())
+                        border: .Some(z_border())
+                        border_w: 1.0
+                        radius: 6.0
+                        pad: ui.Insets.all(2.0)
+                    })
+                    v.row("sb_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, style: hdr_st }) { mut v =>
+                        v.row("sb_tabs", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, gap: 2.0, align: .Center, style: sb_track_st }) { mut v =>
+                            let lint_ic: StudioIcon = if errs + warns > 0 { .AlertTriangle } else { .CheckCircle }
+                            shadcn_seg_icon_w(mut v, "tab_insp", "Inspector", .Sliders, state.active_tab == .Inspector, 72.6, 13.5, StudioMsg.SetTab(0))
+                            shadcn_seg_icon_w(mut v, "tab_shot", "Recipes", .Sparkles, state.active_tab == .Shotbook, 72.6, 13.5, StudioMsg.SetTab(1))
+                            shadcn_seg_icon_w(mut v, "tab_lint", "Checks", lint_ic, state.active_tab == .Lint, 72.6, 13.5, StudioMsg.SetTab(2))
                         }
+                    }
+                    shadcn_divider_h(mut v, "sb_hdr_rule")
+
+                    match state.active_tab {
+                        .Inspector => draw_inspector_tab(state, mut v),
+                        .Shotbook => draw_shotbook_tab(mut v),
+                        .Lint => draw_lint_tab(state, mut v),
                     }
                 }
             }
         }
+
+        // Bottom Transport Dock (only when total_frames > 1)
+        draw_transport_dock(state, win_w, mut v)
     }
 }

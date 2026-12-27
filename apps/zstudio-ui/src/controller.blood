@@ -140,7 +140,7 @@ pub fn render_viewport(mut state: StudioState) {
                 doc.solids
             }
         }
-        let res = try zcad.render_studio(eff_scene, 640, 360, preset)
+        let res = try zcad.render_studio(eff_scene, 840, 472, preset)
         match res {
             .Ok(mrt) => {
                 state.viewport_rgba = mrt.rgba
@@ -221,6 +221,7 @@ pub fn open_from_source(source: str, project_path: Option<str>, read_only: bool)
 
     let doc = session.doc_view()
     let mode: ViewportMode = if doc.comps.len() > 0 { .Comp2D } else { .Quad }
+    let outliner: OutlinerKind = if doc.comps.len() > 0 && mode == .Comp2D { .Layers } else { .Solids }
     let (total_frames, fps) = compute_total_frames(doc)
     let ov_path: Option<str> = match project_path {
         .Some(p) => .Some("${p}.overrides.json"),
@@ -239,6 +240,8 @@ pub fn open_from_source(source: str, project_path: Option<str>, read_only: bool)
         session,
         viewport_mode: mode,
         active_tab: .Inspector,
+        outliner_kind: outliner,
+        sidebar_open: true,
         read_only,
         current_frame: 0,
         total_frames,
@@ -246,12 +249,16 @@ pub fn open_from_source(source: str, project_path: Option<str>, read_only: bool)
         playing: false,
         selected_layer: 0,
         selected_solid: 0,
+        undo_count: 0,
+        redo_count: 0,
+        dirty_overrides: false,
         viewport_img: ui.ImageId.none(),
         viewport_rgba: empty_rgba(),
         viewport_dirty: true,
         last_render_ms: 0.0,
         lint_findings: [],
         status_text: status,
+        toast_text: .None,
         error_banner: err_banner,
         saved_override_hash: 0,
         write_gen: 0,
@@ -325,6 +332,8 @@ pub fn open_project_from_disk(zs_path: str, read_only: bool) -> StudioState need
         session: zstudio.ir.TxSession.new(empty_document()),
         viewport_mode: .Comp2D,
         active_tab: .Inspector,
+        outliner_kind: .Layers,
+        sidebar_open: true,
         read_only,
         current_frame: 0,
         total_frames: 1,
@@ -332,12 +341,16 @@ pub fn open_project_from_disk(zs_path: str, read_only: bool) -> StudioState need
         playing: false,
         selected_layer: 0,
         selected_solid: 0,
+        undo_count: 0,
+        redo_count: 0,
+        dirty_overrides: false,
         viewport_img: ui.ImageId.none(),
         viewport_rgba: empty_rgba(),
         viewport_dirty: true,
         last_render_ms: 0.0,
         lint_findings: [],
         status_text: "Ready",
+        toast_text: .None,
         error_banner: .None,
         saved_override_hash: hash_file_or_zero(ov_path),
         write_gen: 0,
@@ -428,7 +441,12 @@ priv fn load_project_from_disk_mode(mut state: StudioState, select_default_view:
 
     if select_default_view {
         state.viewport_mode = if new_doc.comps.len() > 0 { .Comp2D } else { .Quad }
+        state.outliner_kind = if new_doc.comps.len() > 0 && state.viewport_mode == .Comp2D { .Layers } else { .Solids }
     }
+    state.undo_count = 0
+    state.redo_count = 0
+    state.dirty_overrides = false
+    state.toast_text = .None
     render_viewport(mut state)
     refresh_lint(mut state)
     state.status_text = "Reloaded #${state.reload_count} (rev=${new_doc.revision})"
@@ -460,6 +478,8 @@ pub fn save_overrides_atomic(mut state: StudioState) -> bool needs { std.sys.Fs 
             return false
         }
     }
+    state.dirty_overrides = false
+    state.toast_text = .Some("Saved overrides")
     state.status_text = "Saved overrides (gen=${state.write_gen})"
     true
 }
@@ -481,10 +501,12 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
     match move msg {
         .TogglePlay => {
             state.playing = !state.playing
+            state.toast_text = .None
             state.status_text = if state.playing { "Playing" } else { "Paused" }
         }
         .StepFrame(delta) => {
             state.playing = false
+            state.toast_text = .None
             if state.total_frames > 0 {
                 let cur = state.current_frame.to_i64()
                 let max_i = (state.total_frames - 1).to_i64()
@@ -494,8 +516,21 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
                 state.status_text = "Frame ${state.current_frame}/${state.total_frames}"
             }
         }
+        .JumpFrame(target) => {
+            state.playing = false
+            state.toast_text = .None
+            if state.total_frames > 0 {
+                state.current_frame = if target >= state.total_frames {
+                    state.total_frames - 1
+                } else {
+                    target
+                }
+                render_viewport(mut state)
+            }
+        }
         .ScrubRatio(ratio) => {
             state.playing = false
+            state.toast_text = .None
             let r = std.f32.clamp(if std.f32.is_finite(ratio) { ratio } else { 0.0 }, 0.0, 1.0)
             if state.total_frames > 1 {
                 let max_f = (state.total_frames - 1).to_f32()
@@ -506,17 +541,34 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
             render_viewport(mut state)
         }
         .SetViewportMode(idx) => {
-            state.viewport_mode = viewport_mode_from_index(idx)
+            let next_mode = viewport_mode_from_index(idx)
+            state.viewport_mode = next_mode
+            state.toast_text = .None
+            let doc = state.session.doc_view()
+            if next_mode == .Comp2D && doc.comps.len() > 0 {
+                state.outliner_kind = .Layers
+            } else if doc.solids.parts.len() > 0 {
+                state.outliner_kind = .Solids
+            }
             render_viewport(mut state)
         }
         .SetTab(idx) => {
             state.active_tab = tab_from_index(idx)
+            state.sidebar_open = true
+        }
+        .ToggleSidebar => {
+            state.sidebar_open = !state.sidebar_open
+        }
+        .SetOutlinerKind(idx) => {
+            state.outliner_kind = if idx == 1 { .Solids } else { .Layers }
         }
         .SelectLayer(idx) => {
             state.selected_layer = idx
+            state.outliner_kind = .Layers
         }
         .SelectSolid(idx) => {
             state.selected_solid = idx
+            state.outliner_kind = .Solids
         }
         .SetLayerOpacity(alpha) => {
             if state.read_only {
@@ -539,6 +591,10 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
                     return ()
                 }
             }
+            state.undo_count += 1
+            state.redo_count = 0
+            state.dirty_overrides = true
+            state.toast_text = .None
             render_viewport(mut state)
             state.status_text = "Opacity -> ${format_fixed2(clamped.to_f64())}"
         }
@@ -559,6 +615,10 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
                     return ()
                 }
             }
+            state.undo_count += 1
+            state.redo_count = 0
+            state.dirty_overrides = true
+            state.toast_text = .None
             render_viewport(mut state)
             state.status_text = "Metallic -> ${format_fixed2(clamped.to_f64())}"
         }
@@ -579,6 +639,10 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
                     return ()
                 }
             }
+            state.undo_count += 1
+            state.redo_count = 0
+            state.dirty_overrides = true
+            state.toast_text = .None
             render_viewport(mut state)
             state.status_text = "Roughness -> ${format_fixed2(clamped.to_f64())}"
         }
@@ -592,6 +656,12 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
                     return ()
                 }
             }
+            if state.undo_count > 0 {
+                state.undo_count -= 1
+            }
+            state.redo_count += 1
+            state.dirty_overrides = true
+            state.toast_text = .None
             render_viewport(mut state)
             refresh_lint(mut state)
             state.status_text = "Undo (rev=${state.session.doc_view().revision})"
@@ -606,6 +676,12 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
                     return ()
                 }
             }
+            if state.redo_count > 0 {
+                state.redo_count -= 1
+            }
+            state.undo_count += 1
+            state.dirty_overrides = true
+            state.toast_text = .None
             render_viewport(mut state)
             refresh_lint(mut state)
             state.status_text = "Redo (rev=${state.session.doc_view().revision})"
