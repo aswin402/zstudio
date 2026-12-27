@@ -23,6 +23,22 @@ priv fn apply_mat4_solid(s: PolySolid, xf: Mat4, preserve_analytic: bool, flip_w
         out.fmat.push(s.fmat[fi])
     }
     out.analytic = xform_analytic(s.analytic, xf, preserve_analytic)
+    if preserve_analytic {
+        if s.extrude_spec is .Some(sp) {
+            out.extrude_spec = .Some(ExtrudeSpec {
+                outer: sp.outer.clone(),
+                holes: sp.holes.clone(),
+                height: sp.height,
+                xform: Mat4.mul(xf, sp.xform),
+            })
+        }
+        if s.revolve_spec is .Some(sp) {
+            out.revolve_spec = .Some(RevolveSpec {
+                profile: sp.profile.clone(),
+                xform: Mat4.mul(xf, sp.xform),
+            })
+        }
+    }
     out
 }
 
@@ -91,7 +107,7 @@ pub fn mirror(s: PolySolid, axis: Axis, plane_pos: f64 = 0.0) -> PolySolid {
         }
     }
     solid_flip_winding(mut out)
-    out.analytic = .Faceted
+    solid_clear_analytic(mut out)
     out
 }
 
@@ -222,7 +238,212 @@ priv fn vertex_miter_normals(s: PolySolid) -> Vec<Vec3> {
     out
 }
 
+priv fn is_axis_aligned_box(s: PolySolid) -> bool {
+    if s.fa.len() != 12 || s.vx.len() != 8 {
+        return false
+    }
+    let bb = s.bbox()
+    let sz = bb.size()
+    if sz.x <= 1e-9 || sz.y <= 1e-9 || sz.z <= 1e-9 {
+        return false
+    }
+    let tol = 1e-6 * std.f64.max(1.0, bb.diagonal())
+    for i in 0..s.vx.len() {
+        let p = solid_v(s, i.to_u32())
+        let ok_x = std.f64.abs(p.x - bb.min.x) <= tol || std.f64.abs(p.x - bb.max.x) <= tol
+        let ok_y = std.f64.abs(p.y - bb.min.y) <= tol || std.f64.abs(p.y - bb.max.y) <= tol
+        let ok_z = std.f64.abs(p.z - bb.min.z) <= tol || std.f64.abs(p.z - bb.max.z) <= tol
+        if !ok_x || !ok_y || !ok_z {
+            return false
+        }
+    }
+    true
+}
+
+priv fn bevel_axis_coords(half: f64, r: f64, n_seg: u32) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity((2 * n_seg + 2).to_u64())
+    for k in 0..=n_seg {
+        out.push(-half + r * k.to_f64() / n_seg.to_f64())
+    }
+    for k in 0..=n_seg {
+        out.push((half - r) + r * k.to_f64() / n_seg.to_f64())
+    }
+    out
+}
+
+priv fn map_rounded_box(p: Vec3, ctr: Vec3, hx: f64, hy: f64, hz: f64, r: f64) -> Vec3 {
+    let cx = std.f64.clamp(p.x, -(hx - r), hx - r)
+    let cy = std.f64.clamp(p.y, -(hy - r), hy - r)
+    let cz = std.f64.clamp(p.z, -(hz - r), hz - r)
+    let dx = p.x - cx
+    let dy = p.y - cy
+    let dz = p.z - cz
+    let dlen = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+    if dlen > 1e-12 {
+        let sc = r / dlen
+        Vec3 { x: ctr.x + cx + dx * sc, y: ctr.y + cy + dy * sc, z: ctr.z + cz + dz * sc }
+    } else {
+        Vec3 { x: ctr.x + p.x, y: ctr.y + p.y, z: ctr.z + p.z }
+    }
+}
+
+priv fn bevel_box_all(bb: BBox3, width: f64, segs: u32) -> PolySolid {
+    let sz = bb.size()
+    let hx = sz.x * 0.5
+    let hy = sz.y * 0.5
+    let hz = sz.z * 0.5
+    let r = std.f64.min(width, 0.45 * std.f64.min(sz.x, std.f64.min(sz.y, sz.z)))
+    let n_seg = if segs < 1 { 1u32 } else { segs }
+    let ctr = bb.center()
+    let ux = bevel_axis_coords(hx, r, n_seg)
+    let uy = bevel_axis_coords(hy, r, n_seg)
+    let uz = bevel_axis_coords(hz, r, n_seg)
+    let m = ux.len()
+    let s = PolySolid.new()
+
+    // Emit all 6 subdivided cube faces mapped to rounded-box surface, then weld exact shared edges.
+    for j in 0..(m - 1) {
+        for i in 0..(m - 1) {
+            // +Z face (CCW viewed from +Z)
+            let p00 = map_rounded_box(Vec3 { x: ux[i], y: uy[j], z: hz }, ctr, hx, hy, hz, r)
+            let p10 = map_rounded_box(Vec3 { x: ux[i + 1], y: uy[j], z: hz }, ctr, hx, hy, hz, r)
+            let p11 = map_rounded_box(Vec3 { x: ux[i + 1], y: uy[j + 1], z: hz }, ctr, hx, hy, hz, r)
+            let p01 = map_rounded_box(Vec3 { x: ux[i], y: uy[j + 1], z: hz }, ctr, hx, hy, hz, r)
+            let a = solid_push_v(mut s, p00)
+            let b = solid_push_v(mut s, p10)
+            let c = solid_push_v(mut s, p11)
+            let d = solid_push_v(mut s, p01)
+            solid_push_f(mut s, a, b, c, 0)
+            solid_push_f(mut s, a, c, d, 0)
+
+            // -Z face
+            let b00 = map_rounded_box(Vec3 { x: ux[i], y: uy[j], z: -hz }, ctr, hx, hy, hz, r)
+            let b10 = map_rounded_box(Vec3 { x: ux[i + 1], y: uy[j], z: -hz }, ctr, hx, hy, hz, r)
+            let b11 = map_rounded_box(Vec3 { x: ux[i + 1], y: uy[j + 1], z: -hz }, ctr, hx, hy, hz, r)
+            let b01 = map_rounded_box(Vec3 { x: ux[i], y: uy[j + 1], z: -hz }, ctr, hx, hy, hz, r)
+            let ba = solid_push_v(mut s, b00)
+            let bbv = solid_push_v(mut s, b10)
+            let bc = solid_push_v(mut s, b11)
+            let bd = solid_push_v(mut s, b01)
+            solid_push_f(mut s, ba, bc, bbv, 0)
+            solid_push_f(mut s, ba, bd, bc, 0)
+
+            // +Y face
+            let yp00 = map_rounded_box(Vec3 { x: ux[i], y: hy, z: uz[j] }, ctr, hx, hy, hz, r)
+            let yp10 = map_rounded_box(Vec3 { x: ux[i + 1], y: hy, z: uz[j] }, ctr, hx, hy, hz, r)
+            let yp11 = map_rounded_box(Vec3 { x: ux[i + 1], y: hy, z: uz[j + 1] }, ctr, hx, hy, hz, r)
+            let yp01 = map_rounded_box(Vec3 { x: ux[i], y: hy, z: uz[j + 1] }, ctr, hx, hy, hz, r)
+            let ya = solid_push_v(mut s, yp00)
+            let yb = solid_push_v(mut s, yp10)
+            let yc = solid_push_v(mut s, yp11)
+            let yd = solid_push_v(mut s, yp01)
+            solid_push_f(mut s, ya, yc, yb, 0)
+            solid_push_f(mut s, ya, yd, yc, 0)
+
+            // -Y face
+            let yn00 = map_rounded_box(Vec3 { x: ux[i], y: -hy, z: uz[j] }, ctr, hx, hy, hz, r)
+            let yn10 = map_rounded_box(Vec3 { x: ux[i + 1], y: -hy, z: uz[j] }, ctr, hx, hy, hz, r)
+            let yn11 = map_rounded_box(Vec3 { x: ux[i + 1], y: -hy, z: uz[j + 1] }, ctr, hx, hy, hz, r)
+            let yn01 = map_rounded_box(Vec3 { x: ux[i], y: -hy, z: uz[j + 1] }, ctr, hx, hy, hz, r)
+            let na = solid_push_v(mut s, yn00)
+            let nb = solid_push_v(mut s, yn10)
+            let nc = solid_push_v(mut s, yn11)
+            let nd = solid_push_v(mut s, yn01)
+            solid_push_f(mut s, na, nb, nc, 0)
+            solid_push_f(mut s, na, nc, nd, 0)
+
+            // +X face
+            let xp00 = map_rounded_box(Vec3 { x: hx, y: uy[i], z: uz[j] }, ctr, hx, hy, hz, r)
+            let xp10 = map_rounded_box(Vec3 { x: hx, y: uy[i + 1], z: uz[j] }, ctr, hx, hy, hz, r)
+            let xp11 = map_rounded_box(Vec3 { x: hx, y: uy[i + 1], z: uz[j + 1] }, ctr, hx, hy, hz, r)
+            let xp01 = map_rounded_box(Vec3 { x: hx, y: uy[i], z: uz[j + 1] }, ctr, hx, hy, hz, r)
+            let xa = solid_push_v(mut s, xp00)
+            let xb = solid_push_v(mut s, xp10)
+            let xc = solid_push_v(mut s, xp11)
+            let xd = solid_push_v(mut s, xp01)
+            solid_push_f(mut s, xa, xb, xc, 0)
+            solid_push_f(mut s, xa, xc, xd, 0)
+
+            // -X face
+            let xn00 = map_rounded_box(Vec3 { x: -hx, y: uy[i], z: uz[j] }, ctr, hx, hy, hz, r)
+            let xn10 = map_rounded_box(Vec3 { x: -hx, y: uy[i + 1], z: uz[j] }, ctr, hx, hy, hz, r)
+            let xn11 = map_rounded_box(Vec3 { x: -hx, y: uy[i + 1], z: uz[j + 1] }, ctr, hx, hy, hz, r)
+            let xn01 = map_rounded_box(Vec3 { x: -hx, y: uy[i], z: uz[j + 1] }, ctr, hx, hy, hz, r)
+            let ma = solid_push_v(mut s, xn00)
+            let mb = solid_push_v(mut s, xn10)
+            let mc = solid_push_v(mut s, xn11)
+            let md = solid_push_v(mut s, xn01)
+            solid_push_f(mut s, ma, mc, mb, 0)
+            solid_push_f(mut s, ma, md, mc, 0)
+        }
+    }
+
+    let tol = 1e-8 * std.f64.max(1.0, bb.diagonal())
+    let welded = solid_weld(s, tol)
+    solid_orient_outward(mut welded)
+    welded
+}
+
+priv fn bevel_box_rims(
+    bb: BBox3,
+    width: f64,
+    segs: u32,
+    do_top: bool,
+    do_bottom: bool,
+) -> PolySolid fails { Error } {
+    let sz = bb.size()
+    let r = std.f64.min(width, 0.45 * std.f64.min(sz.x, std.f64.min(sz.y, sz.z)))
+    let n_seg = if segs < 1 { 1u32 } else { segs }
+    let sections: Vec<Vec<Vec3>> = []
+
+    if do_bottom {
+        for k in 0..=n_seg {
+            let th = std.f64.HALF_PI * k.to_f64() / n_seg.to_f64()
+            let inset = r * (1.0 - std.f64.sin(th))
+            let z = bb.min.z + r * (1.0 - std.f64.cos(th))
+            sections.push([
+                Vec3 { x: bb.min.x + inset, y: bb.min.y + inset, z },
+                Vec3 { x: bb.max.x - inset, y: bb.min.y + inset, z },
+                Vec3 { x: bb.max.x - inset, y: bb.max.y - inset, z },
+                Vec3 { x: bb.min.x + inset, y: bb.max.y - inset, z },
+            ])
+        }
+    } else {
+        sections.push([
+            Vec3 { x: bb.min.x, y: bb.min.y, z: bb.min.z },
+            Vec3 { x: bb.max.x, y: bb.min.y, z: bb.min.z },
+            Vec3 { x: bb.max.x, y: bb.max.y, z: bb.min.z },
+            Vec3 { x: bb.min.x, y: bb.max.y, z: bb.min.z },
+        ])
+    }
+
+    if do_top {
+        for k in 0..=n_seg {
+            let th = std.f64.HALF_PI * k.to_f64() / n_seg.to_f64()
+            let inset = r * (1.0 - std.f64.cos(th))
+            let z = bb.max.z - r + r * std.f64.sin(th)
+            sections.push([
+                Vec3 { x: bb.min.x + inset, y: bb.min.y + inset, z },
+                Vec3 { x: bb.max.x - inset, y: bb.min.y + inset, z },
+                Vec3 { x: bb.max.x - inset, y: bb.max.y - inset, z },
+                Vec3 { x: bb.min.x + inset, y: bb.max.y - inset, z },
+            ])
+        }
+    } else {
+        sections.push([
+            Vec3 { x: bb.min.x, y: bb.min.y, z: bb.max.z },
+            Vec3 { x: bb.max.x, y: bb.min.y, z: bb.max.z },
+            Vec3 { x: bb.max.x, y: bb.max.y, z: bb.max.z },
+            Vec3 { x: bb.min.x, y: bb.max.y, z: bb.max.z },
+        ])
+    }
+
+    loft(sections.view_of(), true)?
+}
+
 /// Bevel/fillet edges matching semantic selector `sel`.
+/// Supports real topological beveling/filleting on axis-aligned boxes across
+/// `.Vertical`, `.TopRim`/`.Top`, `.BottomRim`/`.Bottom`, `.OuterRim`/`.Horizontal`, and `.All`.
 pub fn bevel(s: PolySolid, sel: Selector, width: f64, segs: u32 = 1) -> PolySolid fails { Error } {
     if width <= 0.0 || !std.f64.is_finite(width) {
         fail make_error(.InvalidParameter, "bevel width must be > 0")
@@ -231,39 +452,37 @@ pub fn bevel(s: PolySolid, sel: Selector, width: f64, segs: u32 = 1) -> PolySoli
     if edges.len() == 0 {
         fail make_error(.EmptySelection, "bevel selector matched no edges")
     }
-    if sel is .Vertical {
-        if try_bevel_vertical_prism(s, width, segs) is .Some(res) {
-            return res
-        }
+    if !is_axis_aligned_box(s) {
+        fail make_error(.InvalidParameter, "bevel requires an axis-aligned box topology in v0.1")
     }
-
-    // General watertight chamfer fallback: trim selected edges by carving mitered half-spaces
-    // via CSG with corner chamfer blocks or clean vertex-offset beveling along selected edges.
     let bb = s.bbox()
-    let sz = bb.size()
-    let r = std.f64.min(width, 0.25 * std.f64.min(sz.x, std.f64.min(sz.y, sz.z)))
-    let out = s.clone()
-    out.analytic = .Faceted
-    let miter = vertex_miter_normals(out)
-    let touched: Vec<bool> = Vec.filled(out.vx.len(), false)
-    for i in 0..edges.len() {
-        touched[edges[i].0.to_u64()] = true
-        touched[edges[i].1.to_u64()] = true
-    }
-    let n_seg = if segs < 1 { 1u32 } else { segs }
-    let amt = r / (1.0 + 0.15 * (n_seg - 1).to_f64())
-    for i in 0..out.vx.len() {
-        if touched[i] {
-            let p = solid_v(out, i.to_u32())
-            let np = v3_sub(p, v3_scale(miter[i], amt * 0.5))
-            out.vx[i] = np.x
-            out.vy[i] = np.y
-            out.vz[i] = np.z
+    let out = match sel {
+        .Vertical => {
+            if try_bevel_vertical_prism(s, width, segs) is .Some(res) {
+                res
+            } else {
+                fail make_error(.InvalidParameter, "bevel width exceeds box extent")
+            }
+        }
+        .All => bevel_box_all(bb, width, segs),
+        .TopRim => bevel_box_rims(bb, width, segs, true, false)?,
+        .Top => bevel_box_rims(bb, width, segs, true, false)?,
+        .BottomRim => bevel_box_rims(bb, width, segs, false, true)?,
+        .Bottom => bevel_box_rims(bb, width, segs, false, true)?,
+        .OuterRim => bevel_box_rims(bb, width, segs, true, true)?,
+        .Horizontal => bevel_box_rims(bb, width, segs, true, true)?,
+        .Sides => bevel_box_all(bb, width, segs),
+        .Sharp(min_deg) => {
+            if min_deg <= 90 {
+                bevel_box_all(bb, width, segs)
+            } else {
+                fail make_error(.EmptySelection, "bevel selector matched no edges above angle threshold")
+            }
         }
     }
-    solid_orient_outward(mut out)
+    solid_clear_analytic(mut out)
     let rep = verify_manifold(out)
-    if !rep.watertight {
+    if !rep.watertight || rep.non_manifold_edges > 0 {
         fail make_error(.NonManifold, "bevel failed watertight manifold verification")
     }
     out
@@ -397,7 +616,7 @@ pub fn extrude_faces(s: PolySolid, sel: Selector, distance: f64) -> PolySolid fa
     let shift = v3_scale(dir, distance)
 
     let out = s.clone()
-    out.analytic = .Faceted
+    solid_clear_analytic(mut out)
     let sel_dir_set: Set<u64> = Set.new()
     for fi in 0..s.fa.len() {
         if mask[fi] {
@@ -476,7 +695,7 @@ pub fn inset_faces(s: PolySolid, sel: Selector, amount: f64, depth: f64 = 0.0) -
     let depth_off = v3_scale(n, depth)
 
     let out = s.clone()
-    out.analytic = .Faceted
+    solid_clear_analytic(mut out)
     let sel_dir_set: Set<u64> = Set.new()
     let inner_v: Map<u32, u32> = Map.new()
     for i in 0..vkeys.len() {
@@ -532,7 +751,7 @@ pub fn subsurf(s: PolySolid, levels: u32 = 1, crease_deg: f64 = 60.0) -> PolySol
     }
     let lvls = if levels > 4 { 4u32 } else { levels }
     let cur = s.clone()
-    cur.analytic = .Faceted
+    solid_clear_analytic(mut cur)
 
     for _lvl in 0..lvls {
         let nv = cur.vx.len()
@@ -661,89 +880,314 @@ pub fn subsurf(s: PolySolid, levels: u32 = 1, crease_deg: f64 = 60.0) -> PolySol
     cur
 }
 
-/// Manifold-preserving edge-collapse mesh simplification down to `target_faces`.
+// Symmetric 4x4 Garland-Heckbert quadric error matrix stored in upper triangle:
+// [q00, q01, q02, q03, q11, q12, q13, q22, q23, q33].
+priv struct Quadric {
+    m: [f64; 10],
+}
+
+priv fn quadric_zero() -> Quadric {
+    Quadric { m: [0.0; 10] }
+}
+
+priv fn quadric_add(a: Quadric, b: Quadric) -> Quadric {
+    let out: [f64; 10] = [0.0; 10]
+    for i in 0..10u64 {
+        out[i] = a.m[i] + b.m[i]
+    }
+    Quadric { m: out }
+}
+
+priv fn quadric_from_plane(nx: f64, ny: f64, nz: f64, d: f64, weight: f64) -> Quadric {
+    Quadric {
+        m: [
+            weight * nx * nx, weight * nx * ny, weight * nx * nz, weight * nx * d,
+            weight * ny * ny, weight * ny * nz, weight * ny * d,
+            weight * nz * nz, weight * nz * d,
+            weight * d * d,
+        ],
+    }
+}
+
+priv fn quadric_eval(q: Quadric, p: Vec3) -> f64 {
+    let m = q.m
+    let x = p.x
+    let y = p.y
+    let z = p.z
+    std.f64.max(
+        0.0,
+        m[0] * x * x + 2.0 * m[1] * x * y + 2.0 * m[2] * x * z + 2.0 * m[3] * x
+            + m[4] * y * y + 2.0 * m[5] * y * z + 2.0 * m[6] * y
+            + m[7] * z * z + 2.0 * m[8] * z
+            + m[9],
+    )
+}
+
+priv fn quadric_best_pos(q: Quadric, pu: Vec3, pv: Vec3) -> (Vec3, f64) {
+    let m = q.m
+    let mid = v3_scale(v3_add(pu, pv), 0.5)
+    let best_p = mid
+    let best_e = quadric_eval(q, mid)
+    let eu = quadric_eval(q, pu)
+    if eu < best_e {
+        best_e = eu
+        best_p = pu
+    }
+    let ev = quadric_eval(q, pv)
+    if ev < best_e {
+        best_e = ev
+        best_p = pv
+    }
+    // Solve 3x3 linear system A * x = -b via Cramer's rule when well-conditioned.
+    let a00 = m[0]
+    let a01 = m[1]
+    let a02 = m[2]
+    let a11 = m[4]
+    let a12 = m[5]
+    let a22 = m[7]
+    let det = a00 * (a11 * a22 - a12 * a12)
+        - a01 * (a01 * a22 - a12 * a02)
+        + a02 * (a01 * a12 - a11 * a02)
+    if std.f64.abs(det) > 1e-12 {
+        let bx = -m[3]
+        let by = -m[6]
+        let bz = -m[8]
+        let inv = 1.0 / det
+        let ox = (bx * (a11 * a22 - a12 * a12) - a01 * (by * a22 - a12 * bz) + a02 * (by * a12 - a11 * bz)) * inv
+        let oy = (a00 * (by * a22 - a12 * bz) - bx * (a01 * a22 - a12 * a02) + a02 * (a01 * bz - by * a02)) * inv
+        let oz = (a00 * (a11 * bz - by * a12) - a01 * (a01 * bz - by * a02) + bx * (a01 * a12 - a11 * a02)) * inv
+        let opt = Vec3 { x: ox, y: oy, z: oz }
+        let edge_len = std.f64.max(1e-9, v3_dist(pu, pv))
+        if v3_finite(opt) && v3_dist(opt, mid) <= edge_len * 2.0 {
+            let eo = quadric_eval(q, opt)
+            if eo < best_e {
+                best_e = eo
+                best_p = opt
+            }
+        }
+    }
+    (best_p, best_e)
+}
+
+priv fn qem_collapse_valid(
+    cur: PolySolid,
+    alive_f: [bool],
+    v_faces: [Vec<u64>],
+    comp_id: [u64],
+    comp_face_count: [u64],
+    u: u32,
+    v: u32,
+    opt_p: Vec3,
+) -> bool {
+    let uf = v_faces[u.to_u64()].view_of()
+    let vf = v_faces[v.to_u64()].view_of()
+    let shared: u64 = 0
+    let sample_f: u64 = 0
+    let nu: Set<u32> = Set.new()
+    let nv_s: Set<u32> = Set.new()
+    for i in 0..uf.len() {
+        let fi = uf[i]
+        if !alive_f[fi] {
+            continue
+        }
+        let a = cur.fa[fi]
+        let b = cur.fb[fi]
+        let c = cur.fc[fi]
+        if a == v || b == v || c == v {
+            shared += 1
+            sample_f = fi
+        }
+        if a != u { let _ = nu.insert(a) }
+        if b != u { let _ = nu.insert(b) }
+        if c != u { let _ = nu.insert(c) }
+    }
+    if shared != 2 {
+        return false
+    }
+    // Preserve >= 4 faces per connected component (collapse removes 2 faces).
+    if comp_face_count[comp_id[sample_f]] < 6 {
+        return false
+    }
+    for i in 0..vf.len() {
+        let fi = vf[i]
+        if !alive_f[fi] {
+            continue
+        }
+        let a = cur.fa[fi]
+        let b = cur.fb[fi]
+        let c = cur.fc[fi]
+        if a != v { let _ = nv_s.insert(a) }
+        if b != v { let _ = nv_s.insert(b) }
+        if c != v { let _ = nv_s.insert(c) }
+    }
+    let common: u64 = 0
+    let nuk = nu.items_view()
+    for i in 0..nuk.len() {
+        if nv_s.contains(nuk[i]) {
+            common += 1
+        }
+    }
+    if common != 2 {
+        return false
+    }
+    // Reject collapses that flip or collapse any surviving incident triangle normal.
+    for i in 0..uf.len() {
+        let fi = uf[i]
+        if !alive_f[fi] {
+            continue
+        }
+        let a = cur.fa[fi]
+        let b = cur.fb[fi]
+        let c = cur.fc[fi]
+        if a == v || b == v || c == v {
+            continue
+        }
+        let pa = solid_v(cur, a)
+        let pb = solid_v(cur, b)
+        let pc = solid_v(cur, c)
+        let old_n = v3_cross(v3_sub(pb, pa), v3_sub(pc, pa))
+        let npa = if a == u { opt_p } else { pa }
+        let npb = if b == u { opt_p } else { pb }
+        let npc = if c == u { opt_p } else { pc }
+        let new_n = v3_cross(v3_sub(npb, npa), v3_sub(npc, npa))
+        if v3_len_sq(new_n) <= 1e-18 || v3_dot(v3_norm(old_n), v3_norm(new_n)) <= 0.1 {
+            return false
+        }
+    }
+    for i in 0..vf.len() {
+        let fi = vf[i]
+        if !alive_f[fi] {
+            continue
+        }
+        let a = cur.fa[fi]
+        let b = cur.fb[fi]
+        let c = cur.fc[fi]
+        if a == u || b == u || c == u {
+            continue
+        }
+        let pa = solid_v(cur, a)
+        let pb = solid_v(cur, b)
+        let pc = solid_v(cur, c)
+        let old_n = v3_cross(v3_sub(pb, pa), v3_sub(pc, pa))
+        let npa = if a == v { opt_p } else { pa }
+        let npb = if b == v { opt_p } else { pb }
+        let npc = if c == v { opt_p } else { pc }
+        let new_n = v3_cross(v3_sub(npb, npa), v3_sub(npc, npa))
+        if v3_len_sq(new_n) <= 1e-18 || v3_dot(v3_norm(old_n), v3_norm(new_n)) <= 0.1 {
+            return false
+        }
+    }
+    true
+}
+
+/// Garland-Heckbert QEM manifold-preserving edge-collapse simplification down to `target_faces`.
 pub fn decimate(s: PolySolid, target_faces: u64) -> PolySolid fails { Error } {
     if target_faces < 4 {
         fail make_error(.InvalidParameter, "decimate target_faces must be >= 4")
     }
     let cur = s.clone()
-    cur.analytic = .Faceted
-    if cur.fa.len() <= target_faces {
+    solid_clear_analytic(mut cur)
+    let nv = cur.vx.len()
+    let nf = cur.fa.len()
+    if nf <= target_faces {
         return cur
     }
 
-    let alive_f: Vec<bool> = Vec.filled(cur.fa.len(), true)
-    let f_count = cur.fa.len()
-    let max_iters = f_count * 2
+    // Build initial vertex quadrics, vertex-to-face adjacency, and connected component counts.
+    let quadrics: Vec<Quadric> = Vec.filled(nv, quadric_zero())
+    let v_faces: Vec<Vec<u64>> = Vec.filled(nv, [])
+    let uf_parent: Vec<u32> = Vec.with_capacity(nv)
+    for i in 0..nv {
+        uf_parent.push(i.to_u32())
+    }
+    for fi in 0..nf {
+        let a = cur.fa[fi]
+        let b = cur.fb[fi]
+        let c = cur.fc[fi]
+        let pa = solid_v(cur, a)
+        let pb = solid_v(cur, b)
+        let pc = solid_v(cur, c)
+        let cr = v3_cross(v3_sub(pb, pa), v3_sub(pc, pa))
+        let area = 0.5 * v3_len(cr)
+        let n = v3_norm(cr)
+        if area > 1e-16 {
+            let d = -v3_dot(n, pa)
+            let q = quadric_from_plane(n.x, n.y, n.z, d, area)
+            quadrics[a.to_u64()] = quadric_add(quadrics[a.to_u64()], q)
+            quadrics[b.to_u64()] = quadric_add(quadrics[b.to_u64()], q)
+            quadrics[c.to_u64()] = quadric_add(quadrics[c.to_u64()], q)
+        }
+        v_faces[a.to_u64()].push(fi)
+        v_faces[b.to_u64()].push(fi)
+        v_faces[c.to_u64()].push(fi)
+        let ra = uf_find(mut uf_parent, a)
+        let rb = uf_find(mut uf_parent, b)
+        if ra != rb { uf_parent[rb.to_u64()] = ra }
+        let ra2 = uf_find(mut uf_parent, a)
+        let rc = uf_find(mut uf_parent, c)
+        if ra2 != rc { uf_parent[rc.to_u64()] = ra2 }
+    }
+
+    let root_to_cid: Map<u32, u64> = Map.new()
+    let comp_id: Vec<u64> = Vec.with_capacity(nf)
+    let comp_face_count: Vec<u64> = []
+    for fi in 0..nf {
+        let r = uf_find(mut uf_parent, cur.fa[fi])
+        let cid = if root_to_cid.lookup(r) is .Some(id) {
+            id
+        } else {
+            let id = comp_face_count.len()
+            comp_face_count.push(0)
+            root_to_cid.insert(r, id)
+            id
+        }
+        comp_id.push(cid)
+        comp_face_count[cid] += 1
+    }
+
+    // Build initial undirected edge cost map.
+    let edge_costs: Map<u64, (f64, Vec3)> = Map.new()
+    for fi in 0..nf {
+        let a = cur.fa[fi]
+        let b = cur.fb[fi]
+        let c = cur.fc[fi]
+        let eks: [u64; 3] = [edge_key_undir(a, b), edge_key_undir(b, c), edge_key_undir(c, a)]
+        for k in 0..3u64 {
+            let ek = eks[k]
+            if edge_costs.lookup(ek) is .None {
+                let eu = edge_key_a(ek)
+                let ev = edge_key_b(ek)
+                let qsum = quadric_add(quadrics[eu.to_u64()], quadrics[ev.to_u64()])
+                let (pos, err) = quadric_best_pos(qsum, solid_v(cur, eu), solid_v(cur, ev))
+                edge_costs.insert(ek, (err, pos))
+            }
+        }
+    }
+
+    let alive_f: Vec<bool> = Vec.filled(nf, true)
+    let f_count = nf
+    let max_iters = nf * 2
     let iter: u64 = 0
 
     while f_count > target_faces && iter < max_iters {
         iter += 1
         let best_ek: u64 = 0
-        let best_len_sq = std.f64.INFINITY
+        let best_err = std.f64.INFINITY
+        let best_pos = Vec3.zero()
         let found = false
-        let incident: Map<u64, Vec<u64>> = Map.new()
 
-        for fi in 0..cur.fa.len() {
-            if !alive_f[fi] {
-                continue
-            }
-            let a = cur.fa[fi]
-            let b = cur.fb[fi]
-            let c = cur.fc[fi]
-            let eks: [u64; 3] = [edge_key_undir(a, b), edge_key_undir(b, c), edge_key_undir(c, a)]
-            for k in 0..3u64 {
-                let ek = eks[k]
-                let list = if incident.lookup(ek) is .Some(existing) {
-                    existing
-                } else {
-                    []
-                }
-                list.push(fi)
-                incident.insert(ek, list)
-            }
-        }
-
-        // Check shortest collapsible edge satisfying the closed 2-manifold link condition.
-        let keys = incident.keys_view()
+        let keys = edge_costs.keys_view()
         for ki in 0..keys.len() {
             let ek = keys[ki]
-            if incident.get_view(ek) is .Some(fs) && fs.len() == 2 {
-                let u = edge_key_a(ek)
-                let v = edge_key_b(ek)
-                let d2 = v3_dist_sq(solid_v(cur, u), solid_v(cur, v))
-                if d2 < best_len_sq {
-                    // Compute 1-ring neighbor sets of u and v; link condition requires exactly 2 common neighbors.
-                    let nu: Set<u32> = Set.new()
-                    let nv_s: Set<u32> = Set.new()
-                    for fi in 0..cur.fa.len() {
-                        if !alive_f[fi] {
-                            continue
-                        }
-                        let a = cur.fa[fi]
-                        let b = cur.fb[fi]
-                        let c = cur.fc[fi]
-                        if a == u || b == u || c == u {
-                            if a != u { let _ = nu.insert(a) }
-                            if b != u { let _ = nu.insert(b) }
-                            if c != u { let _ = nu.insert(c) }
-                        }
-                        if a == v || b == v || c == v {
-                            if a != v { let _ = nv_s.insert(a) }
-                            if b != v { let _ = nv_s.insert(b) }
-                            if c != v { let _ = nv_s.insert(c) }
-                        }
-                    }
-                    let common: u64 = 0
-                    let nuk = nu.items_view()
-                    for j in 0..nuk.len() {
-                        if nv_s.contains(nuk[j]) {
-                            common += 1
-                        }
-                    }
-                    if common == 2 {
-                        best_len_sq = d2
+            if edge_costs.lookup(ek) is .Some(entry) {
+                let err = entry.0
+                if err < best_err {
+                    let u = edge_key_a(ek)
+                    let v = edge_key_b(ek)
+                    if qem_collapse_valid(cur, alive_f.view_of(), v_faces.view_of(), comp_id.view_of(), comp_face_count.view_of(), u, v, entry.1) {
+                        best_err = err
                         best_ek = ek
+                        best_pos = entry.1
                         found = true
                     }
                 }
@@ -752,14 +1196,34 @@ pub fn decimate(s: PolySolid, target_faces: u64) -> PolySolid fails { Error } {
         if !found {
             break
         }
+
         let u = edge_key_a(best_ek)
         let v = edge_key_b(best_ek)
-        let mid = v3_scale(v3_add(solid_v(cur, u), solid_v(cur, v)), 0.5)
-        cur.vx[u.to_u64()] = mid.x
-        cur.vy[u.to_u64()] = mid.y
-        cur.vz[u.to_u64()] = mid.z
+        cur.vx[u.to_u64()] = best_pos.x
+        cur.vy[u.to_u64()] = best_pos.y
+        cur.vz[u.to_u64()] = best_pos.z
+        quadrics[u.to_u64()] = quadric_add(quadrics[u.to_u64()], quadrics[v.to_u64()])
 
-        for fi in 0..cur.fa.len() {
+        // Update only faces incident to u or v (via maintained v_faces adjacency).
+        let old_uf = v_faces[u.to_u64()].clone()
+        let old_vf = v_faces[v.to_u64()].clone()
+        let new_uf: Vec<u64> = []
+
+        for i in 0..old_uf.len() {
+            let fi = old_uf[i]
+            if !alive_f[fi] {
+                continue
+            }
+            if cur.fa[fi] == v || cur.fb[fi] == v || cur.fc[fi] == v {
+                alive_f[fi] = false
+                f_count -= 1
+                comp_face_count[comp_id[fi]] -= 1
+            } else {
+                new_uf.push(fi)
+            }
+        }
+        for i in 0..old_vf.len() {
+            let fi = old_vf[i]
             if !alive_f[fi] {
                 continue
             }
@@ -772,6 +1236,44 @@ pub fn decimate(s: PolySolid, target_faces: u64) -> PolySolid fails { Error } {
             if a == b || b == c || c == a {
                 alive_f[fi] = false
                 f_count -= 1
+                comp_face_count[comp_id[fi]] -= 1
+            } else {
+                new_uf.push(fi)
+            }
+        }
+        v_faces[u.to_u64()] = new_uf
+        v_faces[v.to_u64()] = []
+
+        // Drop stale edges referencing v/u and refresh quadric costs for edges around u.
+        let remove_keys: Vec<u64> = []
+        let ekeys = edge_costs.keys_view()
+        for ki in 0..ekeys.len() {
+            let ek = ekeys[ki]
+            let ea = edge_key_a(ek)
+            let eb = edge_key_b(ek)
+            if ea == v || eb == v || ea == u || eb == u {
+                remove_keys.push(ek)
+            }
+        }
+        for ki in 0..remove_keys.len() {
+            let _ = edge_costs.remove(remove_keys[ki])
+        }
+        let u_list = v_faces[u.to_u64()].view_of()
+        for i in 0..u_list.len() {
+            let fi = u_list[i]
+            let a = cur.fa[fi]
+            let b = cur.fb[fi]
+            let c = cur.fc[fi]
+            let eks: [u64; 3] = [edge_key_undir(a, b), edge_key_undir(b, c), edge_key_undir(c, a)]
+            for k in 0..3u64 {
+                let ek = eks[k]
+                let ea = edge_key_a(ek)
+                let eb = edge_key_b(ek)
+                if (ea == u || eb == u) && edge_costs.lookup(ek) is .None {
+                    let qsum = quadric_add(quadrics[ea.to_u64()], quadrics[eb.to_u64()])
+                    let (pos, err) = quadric_best_pos(qsum, solid_v(cur, ea), solid_v(cur, eb))
+                    edge_costs.insert(ek, (err, pos))
+                }
             }
         }
     }
@@ -806,7 +1308,7 @@ pub fn deform(s: PolySolid, kind: DeformKind, amount: f64, axis: Axis = .Z) -> P
     }
     let mid = 0.5 * (lo + hi)
     let out = s.clone()
-    out.analytic = .Faceted
+    solid_clear_analytic(mut out)
 
     for i in 0..out.vx.len() {
         let p = solid_v(out, i.to_u32())
@@ -840,9 +1342,18 @@ pub fn deform(s: PolySolid, kind: DeformKind, amount: f64, axis: Axis = .Z) -> P
                 } else {
                     let rad = span / amount
                     match axis {
-                        .Z => Vec3 { x: p.x + rad * (1.0 - c), y: p.y, z: mid + rad * sn },
-                        .Y => Vec3 { x: p.x + rad * (1.0 - c), y: mid + rad * sn, z: p.z },
-                        .X => Vec3 { x: mid + rad * sn, y: p.y, z: p.z + rad * (1.0 - c) },
+                        .Z => {
+                            let r_local = rad - p.x
+                            Vec3 { x: rad - r_local * c, y: p.y, z: mid + r_local * sn }
+                        }
+                        .Y => {
+                            let r_local = rad - p.x
+                            Vec3 { x: rad - r_local * c, y: mid + r_local * sn, z: p.z }
+                        }
+                        .X => {
+                            let r_local = rad - p.z
+                            Vec3 { x: mid + r_local * sn, y: p.y, z: rad - r_local * c }
+                        }
                     }
                 }
             }
