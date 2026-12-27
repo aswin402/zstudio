@@ -1,0 +1,173 @@
+namespace zmotion
+
+pub enum Anchor {
+    Absolute(Tick),
+    Beat(f64),
+    After { target: str, offset_ticks: i64 },
+    With { target: str, offset_ticks: i64 },
+}
+
+pub struct SequenceSpec {
+    pub name: str,
+    pub start: Anchor,
+    pub duration_ticks: u64,
+}
+
+pub struct ResolvedSpan {
+    pub name: str,
+    pub start: Tick,
+    pub end: Tick,
+}
+
+priv fn add_u64_i64(base: u64, offset: i64) -> u64 fails { Error } {
+    if offset >= 0 {
+        let delta = offset.to_u64()
+        let sum = try std.u64.checked_add(base, delta)
+        match sum {
+            .Ok(v) => v,
+            .Err(_) => fail make_error(.InvalidParameter, "anchor offset overflows u64 tick"),
+        }
+    } else {
+        // Compute magnitude safely even when offset == std.i64.MIN
+        let mag: u64 = if offset == std.i64.MIN {
+            9_223_372_036_854_775_808
+        } else {
+            (-offset).to_u64()
+        }
+        if mag > base {
+            fail make_error(.NegativeStartTime, "anchor offset pushes start before tick 0")
+        }
+        base - mag
+    }
+}
+
+pub fn resolve_timeline(specs: [SequenceSpec], bpm: f64) -> Vec<ResolvedSpan> fails { Error } {
+    let n = specs.len()
+    if n == 0 {
+        return []
+    }
+
+    let name_to_idx: std.OrderedMap<str, u64> = std.OrderedMap.with_capacity(n)
+    for i in 0..n {
+        if specs[i].duration_ticks == 0 {
+            fail make_error(.NonPositiveDuration, "sequence duration_ticks must be > 0")
+        }
+        if name_to_idx.contains(specs[i].name) {
+            fail make_error(.InvalidParameter, "duplicate sequence name in timeline")
+        }
+        name_to_idx.insert(specs[i].name.clone(), i)
+    }
+
+    // Build adjacency list (dependents) and in-degree counts for Kahn's topological sort
+    let in_deg: Vec<u64> = Vec.filled(n, 0)
+    let dep_idx: Vec<u64> = Vec.filled(n, 0)
+    let adj: Vec<Vec<u64>> = Vec.with_capacity(n)
+    for _ in 0..n {
+        adj.push([])
+    }
+
+    for i in 0..n {
+        match specs[i].start {
+            .Absolute(_) => {}
+            .Beat(_) => {
+                if !std.f64.is_finite(bpm) || bpm <= 0.0 {
+                    fail make_error(.InvalidParameter, "bpm must be finite and > 0 for beat anchors")
+                }
+            }
+            .After { target, offset_ticks: _ } => {
+                let .Some(t_idx) = name_to_idx.get_cloned(target) else {
+                    fail make_error(.UnknownAnchor, "unknown anchor target")
+                }
+                if t_idx == i {
+                    fail make_error(.AnchorCycle, "sequence cannot anchor to itself")
+                }
+                dep_idx[i] = t_idx
+                in_deg[i] += 1
+                adj[t_idx].push(i)
+            }
+            .With { target, offset_ticks: _ } => {
+                let .Some(t_idx) = name_to_idx.get_cloned(target) else {
+                    fail make_error(.UnknownAnchor, "unknown anchor target")
+                }
+                if t_idx == i {
+                    fail make_error(.AnchorCycle, "sequence cannot anchor to itself")
+                }
+                dep_idx[i] = t_idx
+                in_deg[i] += 1
+                adj[t_idx].push(i)
+            }
+        }
+    }
+
+    let queue: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n {
+        if in_deg[i] == 0 {
+            queue.push(i)
+        }
+    }
+
+    let resolved_start: Vec<u64> = Vec.filled(n, 0)
+    let resolved_end: Vec<u64> = Vec.filled(n, 0)
+    let head: u64 = 0
+    let visited: u64 = 0
+
+    while head < queue.len() {
+        let u = queue[head]
+        head += 1
+        visited += 1
+
+        let start_u: u64 = match specs[u].start {
+            .Absolute(tick) => tick.value,
+            .Beat(beat) => {
+                let t = ticks_from_beat(beat, bpm)?
+                t.value
+            }
+            .After { target: _, offset_ticks } => {
+                let base = resolved_end[dep_idx[u]]
+                add_u64_i64(base, offset_ticks)?
+            }
+            .With { target: _, offset_ticks } => {
+                let base = resolved_start[dep_idx[u]]
+                add_u64_i64(base, offset_ticks)?
+            }
+        }
+
+        let end_res = try std.u64.checked_add(start_u, specs[u].duration_ticks)
+        let end_u = match end_res {
+            .Ok(v) => v,
+            .Err(_) => fail make_error(.InvalidParameter, "sequence end tick overflows u64"),
+        }
+
+        resolved_start[u] = start_u
+        resolved_end[u] = end_u
+
+        for k in 0..adj[u].len() {
+            let v = adj[u][k]
+            in_deg[v] -= 1
+            if in_deg[v] == 0 {
+                queue.push(v)
+            }
+        }
+    }
+
+    if visited != n {
+        fail make_error(.AnchorCycle, "timeline contains a circular anchor dependency")
+    }
+
+    let out: Vec<ResolvedSpan> = Vec.with_capacity(n)
+    for i in 0..n {
+        out.push(ResolvedSpan {
+            name: specs[i].name.clone(),
+            start: Tick { value: resolved_start[i] },
+            end: Tick { value: resolved_end[i] },
+        })
+    }
+    out
+}
+
+pub fn resolve_timeline_with_beats(
+    specs: [SequenceSpec],
+    beats: zmedia.BeatAnalysis,
+) -> Vec<ResolvedSpan> fails { Error } {
+    resolve_timeline(specs, beats.bpm)?
+}
