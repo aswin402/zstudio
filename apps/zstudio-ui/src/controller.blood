@@ -1,0 +1,637 @@
+namespace zstudio_ui
+
+/// Resolve sibling `BRAND.md` path for a `.zs` script.
+pub fn sibling_brand_path(zs_path: str) -> str {
+    let parent_res = try std.path.parent(zs_path)
+    match parent_res {
+        .Ok(parent) => if parent.is_empty() || parent == "." {
+            "BRAND.md"
+        } else {
+            std.path.join(parent, "BRAND.md")
+        },
+        .Err(_) => "BRAND.md",
+    }
+}
+
+/// Compute `(total_frames, fps)` from the active composition (or default 1 frame @ 30fps).
+pub fn compute_total_frames(doc: zstudio.ir.Document) -> (u64, zmotion.FrameRate) {
+    if doc.comps.len() == 0 {
+        return (1, zmotion.FrameRate.fps_30())
+    }
+    let comp = doc.comps[0]
+    let end_tick = zmotion.Tick { value: comp.duration_ticks }
+    let fr = zmotion.Tick.to_frame(end_tick, comp.fps)
+    let total = if fr == 0 { 1 } else { fr }
+    (total, comp.fps)
+}
+
+priv fn str_to_bytes(s: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    out.push_str(s)
+    out
+}
+
+priv fn find_override_number(doc: zstudio.ir.Document, path: str) -> Option<f32> {
+    if doc.overrides.entries.get_view(path) is .Some(val) {
+        if val is .Number(n) && std.f64.is_finite(n) {
+            return .Some(n.to_f32())
+        }
+    }
+    .None
+}
+
+/// Effective opacity of the currently selected layer (override takes precedence over base).
+pub fn active_layer_opacity(state: StudioState) -> f32 {
+    let doc = state.session.doc_view()
+    if doc.comps.len() == 0 {
+        return 1.0
+    }
+    let comp = doc.comps[0]
+    if comp.layers.len() == 0 {
+        return 1.0
+    }
+    let idx = if state.selected_layer < comp.layers.len() { state.selected_layer } else { 0 }
+    let layer = comp.layers[idx]
+    let path = "comp(${comp.name}).layer(${layer.name}).opacity"
+    match find_override_number(doc, path) {
+        .Some(v) => std.f32.clamp(v, 0.0, 1.0),
+        .None => std.f32.clamp(layer.opacity, 0.0, 1.0),
+    }
+}
+
+priv fn solid_base_material_factors(doc: zstudio.ir.Document, solid_idx: u64) -> Option<(f32, f32)> {
+    if solid_idx >= doc.solids.parts.len() {
+        return .None
+    }
+    let fmat = doc.solids.parts[solid_idx].1.fmat.view_of()
+    let mat_idx: u64 = if fmat.len() > 0 { fmat[0].to_u64() } else { 0 }
+    if mat_idx < doc.solids.materials.len() {
+        let m = doc.solids.materials[mat_idx]
+        .Some((m.metallic, m.roughness))
+    } else {
+        .None
+    }
+}
+
+/// Effective metallic factor of the currently selected 3D solid.
+pub fn active_solid_metallic(state: StudioState) -> f32 {
+    let doc = state.session.doc_view()
+    if doc.solids.parts.len() == 0 {
+        return 0.5
+    }
+    let idx = if state.selected_solid < doc.solids.parts.len() { state.selected_solid } else { 0 }
+    let sname = doc.solids.parts[idx].0
+    let path = "solid(${sname}).metallic"
+    match find_override_number(doc, path) {
+        .Some(v) => std.f32.clamp(v, 0.0, 1.0),
+        .None => match solid_base_material_factors(doc, idx) {
+            .Some((metallic, _roughness)) => std.f32.clamp(metallic, 0.0, 1.0),
+            .None => 0.5,
+        },
+    }
+}
+
+/// Effective roughness factor of the currently selected 3D solid.
+pub fn active_solid_roughness(state: StudioState) -> f32 {
+    let doc = state.session.doc_view()
+    if doc.solids.parts.len() == 0 {
+        return 0.4
+    }
+    let idx = if state.selected_solid < doc.solids.parts.len() { state.selected_solid } else { 0 }
+    let sname = doc.solids.parts[idx].0
+    let path = "solid(${sname}).roughness"
+    match find_override_number(doc, path) {
+        .Some(v) => std.f32.clamp(v, 0.04, 1.0),
+        .None => match solid_base_material_factors(doc, idx) {
+            .Some((_metallic, roughness)) => std.f32.clamp(roughness, 0.04, 1.0),
+            .None => 0.4,
+        },
+    }
+}
+
+/// Re-render `state.viewport_rgba` for the active viewport mode and frame, timing with `std.perf.now_ns()`.
+pub fn render_viewport(mut state: StudioState) {
+    let t0 = std.perf.now_ns()
+    let doc = state.session.doc_view()
+    let rendered = false
+    if state.viewport_mode == .Comp2D && doc.comps.len() > 0 {
+        let comp = doc.comps[0]
+        let tick = zmotion.Tick.from_frame(state.current_frame, comp.fps)
+        let res = try zstudio.ir.render_frame(doc, comp.name, tick, false)
+        match res {
+            .Ok(r) => {
+                state.viewport_rgba = r.rgba
+                rendered = true
+            }
+            .Err(err) => {
+                state.status_text = "Render error: ${err.detail}"
+            }
+        }
+    } else if doc.solids.parts.len() > 0 {
+        let preset = view_preset_for_mode(state.viewport_mode)
+        let eff_scene = zstudio.ir.resolve_effective_scene(doc) catch {
+            zstudio.ir.Error { detail, .. } => {
+                state.status_text = "3D override error: $detail"
+                doc.solids
+            }
+        }
+        let res = try zcad.render_studio(eff_scene, 640, 360, preset)
+        match res {
+            .Ok(mrt) => {
+                state.viewport_rgba = mrt.rgba
+                rendered = true
+            }
+            .Err(err) => {
+                state.status_text = "3D render error: ${err.detail}"
+            }
+        }
+    } else if doc.comps.len() > 0 {
+        let comp = doc.comps[0]
+        let tick = zmotion.Tick.from_frame(state.current_frame, comp.fps)
+        let res = try zstudio.ir.render_frame(doc, comp.name, tick, false)
+        match res {
+            .Ok(r) => {
+                state.viewport_rgba = r.rgba
+                rendered = true
+            }
+            .Err(err) => {
+                state.status_text = "Render error: ${err.detail}"
+            }
+        }
+    }
+    let dt_ns = std.perf.now_ns().saturating_sub(t0)
+    state.last_render_ms = dt_ns.to_f64() / 1_000_000.0
+    if rendered {
+        state.viewport_dirty = true
+    }
+    state.lint_findings = zstudio.ir.lint_document(state.session.doc_view())
+}
+
+priv fn compile_into_session(mut session: zstudio.ir.TxSession, source: str) -> Option<str> {
+    let _prog = zstudio.dsl.parse(source) catch {
+        zstudio.dsl.Error { line, col, message, .. } => {
+            return .Some("DSL error at ${line}:${col}: ${message}")
+        }
+    }
+    let cmds: Vec<zstudio.ir.Command> = []
+    let compile_err: Option<str> = .None
+    {
+        let doc_v = session.doc_view()
+        let eff_params = zstudio.ir.resolve_effective_params(doc_v)
+        let param_ov = zstudio.ir.resolve_param_overrides(doc_v)
+        let eff_bpm = zstudio.ir.resolve_effective_brand(doc_v).bpm
+        cmds = zstudio.dsl.compile_to_commands_with_session(
+            source,
+            eff_params,
+            param_ov,
+            eff_bpm,
+            doc_v.solids.materials.view_of(),
+            doc_v.solids.units,
+            doc_v.solids.parts.view_of(),
+        ) catch {
+            zstudio.dsl.Error { line, col, message, .. } => {
+                compile_err = .Some("DSL error at ${line}:${col}: ${message}")
+                []
+            }
+        }
+    }
+    if compile_err is .Some(msg) {
+        return .Some(msg)
+    }
+    let _delta = session.apply_batch(cmds.view_of(), false) catch {
+        zstudio.ir.Error { detail, .. } => {
+            return .Some("IR error: ${detail}")
+        }
+    }
+    .None
+}
+
+/// Compile a `.zs` source string into a fresh `StudioState` and render its initial frame.
+pub fn open_from_source(source: str, project_path: Option<str>, read_only: bool) -> StudioState {
+    let session = zstudio.ir.TxSession.new(empty_document())
+    let err_banner: Option<str> = compile_into_session(mut session, source)
+    let status = match err_banner {
+        .Some(_) => "Initial DSL error",
+        .None => if read_only { "Player ready (read-only)" } else { "Loaded scene" },
+    }
+
+    let doc = session.doc_view()
+    let mode: ViewportMode = if doc.comps.len() > 0 { .Comp2D } else { .Quad }
+    let (total_frames, fps) = compute_total_frames(doc)
+    let ov_path: Option<str> = match project_path {
+        .Some(p) => .Some("${p}.overrides.json"),
+        .None => .None,
+    }
+    let br_path: Option<str> = match project_path {
+        .Some(p) => .Some(sibling_brand_path(p)),
+        .None => .None,
+    }
+
+    let state = StudioState {
+        project_path: clone_opt_str(project_path),
+        overrides_path: ov_path,
+        brand_path: br_path,
+        source_cache: source.clone(),
+        session,
+        viewport_mode: mode,
+        active_tab: .Inspector,
+        read_only,
+        current_frame: 0,
+        total_frames,
+        fps,
+        playing: false,
+        selected_layer: 0,
+        selected_solid: 0,
+        viewport_img: ui.ImageId.none(),
+        viewport_rgba: empty_rgba(),
+        viewport_dirty: true,
+        last_render_ms: 0.0,
+        lint_findings: [],
+        status_text: status,
+        error_banner: err_banner,
+        saved_override_hash: 0,
+        write_gen: 0,
+        reload_count: 0,
+        quit_requested: false,
+        pending_save: false,
+        pending_export: false,
+        watch_tick_pending: false,
+    }
+    render_viewport(mut state)
+    state
+}
+
+priv fn seed_sibling_brand(mut session: zstudio.ir.TxSession, bpath: str) -> Option<str> needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(bpath) catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    if !exists {
+        return .None
+    }
+    let md = std.sys.Fs.read_text(bpath) catch {
+        std.sys.IoError { .. } => return .Some("Failed to read BRAND.md '$bpath'"),
+        std.Malformed { .. } => return .Some("BRAND.md '$bpath' contains invalid UTF-8"),
+    }
+    let kit = zmotion.parse_brand_md(md) catch {
+        zmotion.Error { detail, .. } => return .Some("Invalid BRAND.md: $detail"),
+    }
+    let _ = session.apply(.SetBrand(kit), false) catch {
+        zstudio.ir.Error { detail, .. } => return .Some("Failed to apply BRAND.md: $detail"),
+    }
+    .None
+}
+
+priv fn seed_sibling_overrides(mut session: zstudio.ir.TxSession, opath: str) -> Option<str> needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(opath) catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    if !exists {
+        return .None
+    }
+    let json = std.sys.Fs.read_text(opath) catch {
+        std.sys.IoError { .. } => return .Some("Failed to read overrides '$opath'"),
+        std.Malformed { .. } => return .Some("Overrides file '$opath' contains invalid UTF-8"),
+    }
+    let patch = zstudio.ir.OverridePatch.from_json(json) catch {
+        zstudio.ir.Error { detail, .. } => return .Some("Invalid overrides JSON: $detail"),
+    }
+    for i in 0..patch.entries.len() {
+        let ko = patch.entries.key_view_at(i)
+        let vo = patch.entries.value_view_at(i)
+        if ko is .Some(k) && vo is .Some(v) {
+            let _ = session.apply(.SetOverride { path: k.to_owned(), value: clone_param_value(v) }, false) catch {
+                zstudio.ir.Error { detail, .. } => return .Some("Invalid override entry: $detail"),
+            }
+        }
+    }
+    .None
+}
+
+/// Open a project file from disk once (loading sibling `BRAND.md` and `.zs.overrides.json`
+/// without double-compiling or incrementing `reload_count`).
+pub fn open_project_from_disk(zs_path: str, read_only: bool) -> StudioState needs { std.sys.Fs } {
+    let ov_path = "${zs_path}.overrides.json"
+    let br_path = sibling_brand_path(zs_path)
+    let state = StudioState {
+        project_path: .Some(zs_path.clone()),
+        overrides_path: .Some(ov_path.clone()),
+        brand_path: .Some(br_path),
+        source_cache: "",
+        session: zstudio.ir.TxSession.new(empty_document()),
+        viewport_mode: .Comp2D,
+        active_tab: .Inspector,
+        read_only,
+        current_frame: 0,
+        total_frames: 1,
+        fps: zmotion.FrameRate.fps_30(),
+        playing: false,
+        selected_layer: 0,
+        selected_solid: 0,
+        viewport_img: ui.ImageId.none(),
+        viewport_rgba: empty_rgba(),
+        viewport_dirty: true,
+        last_render_ms: 0.0,
+        lint_findings: [],
+        status_text: "Ready",
+        error_banner: .None,
+        saved_override_hash: hash_file_or_zero(ov_path),
+        write_gen: 0,
+        reload_count: 0,
+        quit_requested: false,
+        pending_save: false,
+        pending_export: false,
+        watch_tick_pending: false,
+    }
+    load_project_from_disk(mut state)
+    state.reload_count = 0
+    let doc = state.session.doc_view()
+    state.viewport_mode = if doc.comps.len() > 0 { .Comp2D } else { .Quad }
+    render_viewport(mut state)
+    state
+}
+
+/// Reload `state.project_path` + sibling `BRAND.md` + sibling `.zs.overrides.json`.
+/// On ANY parse/eval error, keeps the last valid `state.session` and `state.viewport_rgba` intact
+/// and surfaces the diagnostic in `state.error_banner`.
+pub fn load_project_from_disk(mut state: StudioState) needs { std.sys.Fs } {
+    let p_opt = clone_opt_str(state.project_path)
+    let .Some(zs_path) = p_opt else {
+        return ()
+    }
+    let src = std.sys.Fs.read_text(zs_path) catch {
+        std.sys.IoError { .. } => {
+            state.error_banner = .Some("Could not read '$zs_path' (retaining last valid frame)")
+            state.status_text = "Reload error"
+            return ()
+        }
+        std.Malformed { .. } => {
+            state.error_banner = .Some("Invalid UTF-8 in '$zs_path' (retaining last valid frame)")
+            state.status_text = "Reload error"
+            return ()
+        }
+    }
+
+    let next_session = zstudio.ir.TxSession.new(empty_document())
+    if state.brand_path is .Some(bpath) {
+        if seed_sibling_brand(mut next_session, bpath) is .Some(err) {
+            state.error_banner = .Some(err)
+            state.status_text = "Reload error"
+            return ()
+        }
+    }
+    if state.overrides_path is .Some(opath) {
+        if seed_sibling_overrides(mut next_session, opath) is .Some(err) {
+            state.error_banner = .Some(err)
+            state.status_text = "Reload error"
+            return ()
+        }
+    }
+
+    if compile_into_session(mut next_session, src) is .Some(err) {
+        state.error_banner = .Some(err)
+        state.status_text = "Reload error (last valid frame kept)"
+        return ()
+    }
+
+    state.session = next_session
+    state.source_cache = src
+    state.error_banner = .None
+    state.reload_count += 1
+
+    let new_doc = state.session.doc_view()
+    let (total_frames, fps) = compute_total_frames(new_doc)
+    state.total_frames = total_frames
+    state.fps = fps
+    if state.current_frame >= total_frames {
+        state.current_frame = total_frames - 1
+    }
+    if new_doc.comps.len() > 0 && new_doc.comps[0].layers.len() > 0 {
+        if state.selected_layer >= new_doc.comps[0].layers.len() {
+            state.selected_layer = 0
+        }
+    } else {
+        state.selected_layer = 0
+    }
+    if new_doc.solids.parts.len() > 0 {
+        if state.selected_solid >= new_doc.solids.parts.len() {
+            state.selected_solid = 0
+        }
+    } else {
+        state.selected_solid = 0
+    }
+
+    render_viewport(mut state)
+    state.status_text = "Reloaded #${state.reload_count} (rev=${new_doc.revision})"
+}
+
+/// Atomically persist `doc.overrides` to `.zs.overrides.json`.
+/// Never modifies the canonical `.zs` file.
+pub fn save_overrides_atomic(mut state: StudioState) -> bool needs { std.sys.Fs } {
+    if state.read_only {
+        return false
+    }
+    let ov_opt = clone_opt_str(state.overrides_path)
+    let .Some(ov_path) = ov_opt else {
+        state.status_text = "No project file (save skipped)"
+        return false
+    }
+    let json = state.session.doc_view().overrides.to_json()
+    let bytes = str_to_bytes(json)
+    let h = fnv1a64(bytes.view_of())
+    let prev_h = state.saved_override_hash
+    state.saved_override_hash = h
+    state.write_gen += 1
+
+    std.sys.Fs.write_atomic(ov_path, bytes.view_of()) catch {
+        std.sys.IoError { .. } => {
+            state.saved_override_hash = prev_h
+            state.error_banner = .Some("Failed to write '$ov_path'")
+            state.status_text = "Save failed"
+            return false
+        }
+    }
+    state.status_text = "Saved overrides (gen=${state.write_gen})"
+    true
+}
+
+/// Encode `state.viewport_rgba` as PNG and write it atomically to `out_path`.
+pub fn export_viewport_png(state: StudioState, out_path: str) -> bool needs { std.sys.Fs } {
+    let png = zmedia.encode_png(state.viewport_rgba) catch {
+        zmedia.Error { .. } => return false,
+    }
+    std.sys.Fs.write_atomic(out_path, png.view_of()) catch {
+        std.sys.IoError { .. } => return false,
+    }
+    true
+}
+
+/// Pure message reducer routed directly inside `ui.app.Runner.next`'s `update` callback.
+/// Every mutation goes strictly through `state.session.apply` / `undo` / `redo` / `checkpoint`.
+pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
+    match move msg {
+        .TogglePlay => {
+            state.playing = !state.playing
+            state.status_text = if state.playing { "Playing" } else { "Paused" }
+        }
+        .StepFrame(delta) => {
+            state.playing = false
+            if state.total_frames > 0 {
+                let cur = state.current_frame.to_i64()
+                let max_i = (state.total_frames - 1).to_i64()
+                let next_i = std.num.clamp<i64>(cur + delta, 0, max_i)
+                state.current_frame = next_i.to_u64()
+                render_viewport(mut state)
+                state.status_text = "Frame ${state.current_frame}/${state.total_frames}"
+            }
+        }
+        .ScrubRatio(ratio) => {
+            state.playing = false
+            let r = std.f32.clamp(if std.f32.is_finite(ratio) { ratio } else { 0.0 }, 0.0, 1.0)
+            if state.total_frames > 1 {
+                let max_f = (state.total_frames - 1).to_f32()
+                state.current_frame = std.f32.round(r * max_f).to_u64()
+            } else {
+                state.current_frame = 0
+            }
+            render_viewport(mut state)
+        }
+        .SetViewportMode(idx) => {
+            state.viewport_mode = viewport_mode_from_index(idx)
+            render_viewport(mut state)
+        }
+        .SetTab(idx) => {
+            state.active_tab = tab_from_index(idx)
+        }
+        .SelectLayer(idx) => {
+            state.selected_layer = idx
+        }
+        .SelectSolid(idx) => {
+            state.selected_solid = idx
+        }
+        .SetLayerOpacity(alpha) => {
+            if state.read_only {
+                return ()
+            }
+            let clamped = std.f32.clamp(if std.f32.is_finite(alpha) { alpha } else { 1.0 }, 0.0, 1.0)
+            let doc = state.session.doc_view()
+            if doc.comps.len() == 0 {
+                return ()
+            }
+            let comp = doc.comps[0]
+            if comp.layers.len() == 0 {
+                return ()
+            }
+            let li = if state.selected_layer < comp.layers.len() { state.selected_layer } else { 0 }
+            let path = "comp(${comp.name}).layer(${comp.layers[li].name}).opacity"
+            let _ = state.session.apply(.SetOverride { path, value: .Number(clamped.to_f64()) }, false) catch {
+                zstudio.ir.Error { detail, .. } => {
+                    state.status_text = "Override error: $detail"
+                    return ()
+                }
+            }
+            render_viewport(mut state)
+            state.status_text = "Opacity -> ${format_fixed2(clamped.to_f64())}"
+        }
+        .SetSolidMetallic(val) => {
+            if state.read_only {
+                return ()
+            }
+            let clamped = std.f32.clamp(if std.f32.is_finite(val) { val } else { 0.5 }, 0.0, 1.0)
+            let doc = state.session.doc_view()
+            if doc.solids.parts.len() == 0 {
+                return ()
+            }
+            let si = if state.selected_solid < doc.solids.parts.len() { state.selected_solid } else { 0 }
+            let path = "solid(${doc.solids.parts[si].0}).metallic"
+            let _ = state.session.apply(.SetOverride { path, value: .Number(clamped.to_f64()) }, false) catch {
+                zstudio.ir.Error { detail, .. } => {
+                    state.status_text = "Override error: $detail"
+                    return ()
+                }
+            }
+            render_viewport(mut state)
+            state.status_text = "Metallic -> ${format_fixed2(clamped.to_f64())}"
+        }
+        .SetSolidRoughness(val) => {
+            if state.read_only {
+                return ()
+            }
+            let clamped = std.f32.clamp(if std.f32.is_finite(val) { val } else { 0.4 }, 0.04, 1.0)
+            let doc = state.session.doc_view()
+            if doc.solids.parts.len() == 0 {
+                return ()
+            }
+            let si = if state.selected_solid < doc.solids.parts.len() { state.selected_solid } else { 0 }
+            let path = "solid(${doc.solids.parts[si].0}).roughness"
+            let _ = state.session.apply(.SetOverride { path, value: .Number(clamped.to_f64()) }, false) catch {
+                zstudio.ir.Error { detail, .. } => {
+                    state.status_text = "Override error: $detail"
+                    return ()
+                }
+            }
+            render_viewport(mut state)
+            state.status_text = "Roughness -> ${format_fixed2(clamped.to_f64())}"
+        }
+        .Undo => {
+            if state.read_only {
+                return ()
+            }
+            state.session.undo() catch {
+                zstudio.ir.Error { .. } => {
+                    state.status_text = "Nothing to undo"
+                    return ()
+                }
+            }
+            render_viewport(mut state)
+            state.status_text = "Undo (rev=${state.session.doc_view().revision})"
+        }
+        .Redo => {
+            if state.read_only {
+                return ()
+            }
+            state.session.redo() catch {
+                zstudio.ir.Error { .. } => {
+                    state.status_text = "Nothing to redo"
+                    return ()
+                }
+            }
+            render_viewport(mut state)
+            state.status_text = "Redo (rev=${state.session.doc_view().revision})"
+        }
+        .Checkpoint => {
+            if state.read_only {
+                return ()
+            }
+            let rev = state.session.doc_view().revision
+            state.session.checkpoint("rev_${rev}")
+            state.status_text = "Checkpointed rev_${rev}"
+        }
+        .SaveOverrides => {
+            if state.read_only {
+                return ()
+            }
+            state.pending_save = true
+        }
+        .ExportPng => {
+            if state.read_only {
+                return ()
+            }
+            state.pending_export = true
+        }
+        .ReloadFromDisk => {
+            state.watch_tick_pending = true
+        }
+        .PlaybackTick => {
+            if state.playing && state.total_frames > 1 {
+                state.current_frame = (state.current_frame + 1) % state.total_frames
+                render_viewport(mut state)
+            }
+        }
+        .WatchTick => {
+            state.watch_tick_pending = true
+        }
+        .Quit => {
+            state.quit_requested = true
+        }
+    }
+}

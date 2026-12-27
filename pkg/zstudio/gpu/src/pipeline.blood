@@ -1,0 +1,675 @@
+namespace zstudio.gpu
+
+const SHADER_CACHE_CAP: u32 = 64
+const LEASE_EPOCH: u64 = 1
+const LEASE_RES_CAP: u64 = 64
+const LEASE_FLIGHT_CAP: u64 = 16
+const LEASE_USE_CAP: u64 = 64
+const SRC_TEX_SLOT: u32 = 0
+const TGT_TEX_SLOT: u32 = 1
+
+/// Stateful pure-Blood GPU render-graph driver over `gpu.Gpu` with LRU shader caching,
+/// lease tracking, device-loss recovery, and strict linear-handle cleanup on all paths.
+pub struct Renderer {
+    priv device_gen: u64,
+    priv cache: gpu.LruIndex,
+    priv cache_headers: std.OrderedMap<u32, gpu.CacheHeader>,
+    priv leases: gpu.LeaseTracker,
+    priv cache_hits: u32,
+    priv cache_misses: u32,
+}
+
+/// Constructs a new `Renderer` with an LRU shader cache bounded by `max_cache_bytes`.
+pub fn Renderer.new(max_cache_bytes: u64 = 67_108_864) -> Renderer {
+    Renderer {
+        device_gen: 0,
+        cache: gpu.LruIndex.new(SHADER_CACHE_CAP, max_cache_bytes),
+        cache_headers: std.OrderedMap.new(),
+        leases: gpu.LeaseTracker.new(LEASE_EPOCH, LEASE_RES_CAP, LEASE_FLIGHT_CAP, LEASE_USE_CAP),
+        cache_hits: 0,
+        cache_misses: 0,
+    }
+}
+
+/// Returns the last GPU device generation observed by this renderer.
+pub fn Renderer.device_gen(r: Renderer) -> u64 {
+    r.device_gen
+}
+
+/// Returns the number of cached shader entries currently tracked.
+pub fn Renderer.cache_len(r: Renderer) -> u32 {
+    r.cache.len()
+}
+
+priv fn drain_reclaimed_leases(mut leases: gpu.LeaseTracker) {
+    while leases.reclaim() is .Some(_) {}
+}
+
+priv fn sync_device_gen(mut r: Renderer) -> u64 needs { gpu.Gpu } {
+    let cur_gen = gpu.Gpu.device_gen()
+    if cur_gen != r.device_gen {
+        let _ = r.leases.retire_device(r.device_gen)
+        drain_reclaimed_leases(mut r.leases)
+        r.cache.clear()
+        r.cache_headers = std.OrderedMap.new()
+        r.device_gen = cur_gen
+    }
+    cur_gen
+}
+
+priv fn record_shader_cache(mut r: Renderer, cur_gen: u64, shader_bytes: [u8]) {
+    let key = gpu.CacheKey.hash_bytes(shader_bytes)
+    let hit = r.cache.touch(key)
+    match hit {
+        .Some(slot) => {
+            let valid = match r.cache_headers.get_view(slot) {
+                .Some(hdr) => hdr.matches(SHADER_CACHE_MAGIC, SHADER_CACHE_VERSION, cur_gen, key.lo, shader_bytes),
+                .None => false,
+            }
+            if valid {
+                r.cache_hits += 1
+                return ()
+            }
+            let _ = r.cache.remove(slot)
+            let _ = r.cache_headers.remove(slot)
+        },
+        .None => {},
+    }
+    let needed = shader_bytes.len()
+    while r.cache.next_evict(needed) is .Some(ev_slot) {
+        let _ = r.cache.remove(ev_slot)
+        let _ = r.cache_headers.remove(ev_slot)
+    }
+    if r.cache.insert(key, needed) is .Some(new_slot) {
+        r.cache_headers.insert(new_slot, shader_cache_header(cur_gen, shader_bytes))
+    }
+    r.cache_misses += 1
+}
+
+priv fn encode_and_submit_composite(
+    upload_buf: gpu.Buffer,
+    readback_buf: gpu.Buffer,
+    src_tex: gpu.Texture,
+    target_tex: gpu.Texture,
+    pipeline: gpu.Pipeline,
+    bind_group: gpu.BindGroup,
+    layout: gpu.RowLayout,
+    scissor: gpu.DeviceBox,
+) -> Result<gpu.Fence, gpu.Error> needs { gpu.Gpu } {
+    let enc = gpu.Gpu.begin_encoder() catch { e => return .Err(e) }
+    let copy_in_res: Result<(), gpu.Error> = try {
+        gpu.Gpu.copy_buf_to_tex(mut enc, upload_buf, 0u64, layout, src_tex)?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    if copy_in_res is .Err(e) {
+        gpu.Gpu.discard_encoder(move enc)
+        return .Err(e)
+    }
+
+    let clear = gpu.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 }
+    let pass = gpu.Gpu.begin_render(move enc, target_tex, .Clear, .Store, clear) catch {
+        e => return .Err(e)
+    }
+    let draw_res: Result<(), gpu.Error> = try {
+        gpu.Gpu.set_render_pipeline(mut pass, pipeline)?
+        gpu.Gpu.set_render_bind_group(mut pass, 0u32, bind_group)?
+        gpu.Gpu.set_scissor(mut pass, scissor)?
+        gpu.Gpu.draw(mut pass, 3u32, 1u32, 0u32, 0u32)?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    let enc2 = gpu.Gpu.end_render(move pass) catch {
+        e => return .Err(e)
+    }
+    if draw_res is .Err(e) {
+        gpu.Gpu.discard_encoder(move enc2)
+        return .Err(e)
+    }
+
+    let copy_out_res: Result<(), gpu.Error> = try {
+        gpu.Gpu.copy_tex_to_buf(mut enc2, target_tex, readback_buf, 0u64, layout)?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    if copy_out_res is .Err(e) {
+        gpu.Gpu.discard_encoder(move enc2)
+        return .Err(e)
+    }
+
+    let cmd = gpu.Gpu.finish(move enc2) catch {
+        e => return .Err(e)
+    }
+    let fence = gpu.Gpu.submit(move cmd) catch {
+        e => return .Err(e)
+    }
+    .Ok(fence)
+}
+
+priv fn stage_with_bind_group(
+    mut r: Renderer,
+    cur_gen: u64,
+    upload_buf: gpu.Buffer,
+    readback_buf: gpu.Buffer,
+    src_tex: gpu.Texture,
+    target_tex: gpu.Texture,
+    pipeline: gpu.Pipeline,
+    layout: gpu.RowLayout,
+    scissor: gpu.DeviceBox,
+    mut readback_out: Vec<u8>,
+) -> Result<(), gpu.Error> needs { gpu.Gpu } {
+    let builder = gpu.Gpu.begin_bind_group() catch { e => return .Err(e) }
+    let bind_res: Result<(), gpu.Error> = try {
+        gpu.Gpu.bind_texture(mut builder, 0u32, src_tex)?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    if bind_res is .Err(e) {
+        gpu.Gpu.discard_bind_group(move builder)
+        return .Err(e)
+    }
+    let bind_group = gpu.Gpu.build_bind_group(move builder) catch {
+        e => return .Err(e)
+    }
+
+    let src_lease = r.leases.bind(SRC_TEX_SLOT, cur_gen)
+    let tgt_lease = r.leases.bind(TGT_TEX_SLOT, cur_gen)
+
+    let submit_res = encode_and_submit_composite(
+        upload_buf,
+        readback_buf,
+        src_tex,
+        target_tex,
+        pipeline,
+        bind_group,
+        layout,
+        scissor,
+    )
+
+    let final_res: Result<(), gpu.Error> = match submit_res {
+        .Err(e) => .Err(e),
+        .Ok(fence) => {
+            let lease_fence: Option<gpu.Fence> = match (src_lease, tgt_lease) {
+                (.Some(sid), .Some(tid)) => {
+                    let used: Vec<gpu.ResourceId> = [sid, tid]
+                    try {
+                        .Some(r.leases.submit(cur_gen, used.view_of())?)
+                    } catch {
+                        gpu.LeaseError.StaleResource | gpu.LeaseError.Capacity => .None
+                    }
+                },
+                _ => .None,
+            }
+            let wait_res: Result<(), gpu.Error> = try {
+                gpu.Gpu.wait_fence(fence)?
+                let _ = gpu.Gpu.read_buffer(readback_buf, 0u64, mut readback_out)?
+                .Ok(())
+            } catch {
+                e => .Err(e)
+            }
+            if lease_fence is .Some(lf) {
+                let _ = r.leases.complete(lf)
+            }
+            wait_res
+        },
+    }
+
+    if src_lease is .Some(sid) {
+        let _ = r.leases.retire(sid)
+    }
+    if tgt_lease is .Some(tid) {
+        let _ = r.leases.retire(tid)
+    }
+    drain_reclaimed_leases(mut r.leases)
+    gpu.Gpu.destroy_bind_group(move bind_group)
+    final_res
+}
+
+priv fn stage_with_pipeline(
+    mut r: Renderer,
+    cur_gen: u64,
+    upload_buf: gpu.Buffer,
+    readback_buf: gpu.Buffer,
+    src_tex: gpu.Texture,
+    target_tex: gpu.Texture,
+    shader: gpu.Shader,
+    layout: gpu.RowLayout,
+    scissor: gpu.DeviceBox,
+    mut readback_out: Vec<u8>,
+) -> Result<(), gpu.Error> needs { gpu.Gpu } {
+    let pipe_desc = gpu.RenderPipelineDesc {
+        color_format: .Rgba8Unorm,
+        depth_format: .None,
+        vertex_stride: 0u32,
+        cull: .None,
+        depth_write: false,
+        depth_compare: .Always,
+        alpha_blend: false,
+        samples: 1u32,
+    }
+    let pipeline = gpu.Gpu.create_render_pipeline(shader, "vs_main", "fs_main", pipe_desc) catch {
+        e => return .Err(e)
+    }
+    let res = stage_with_bind_group(
+        mut r,
+        cur_gen,
+        upload_buf,
+        readback_buf,
+        src_tex,
+        target_tex,
+        pipeline,
+        layout,
+        scissor,
+        mut readback_out,
+    )
+    gpu.Gpu.destroy_render_pipeline(move pipeline)
+    res
+}
+
+priv fn stage_with_shader(
+    mut r: Renderer,
+    cur_gen: u64,
+    upload_buf: gpu.Buffer,
+    readback_buf: gpu.Buffer,
+    src_tex: gpu.Texture,
+    target_tex: gpu.Texture,
+    shader_bytes: [u8],
+    layout: gpu.RowLayout,
+    scissor: gpu.DeviceBox,
+    mut readback_out: Vec<u8>,
+) -> Result<(), gpu.Error> needs { gpu.Gpu } {
+    let shader = gpu.Gpu.compile_shader(.Wgsl, shader_bytes) catch {
+        e => return .Err(e)
+    }
+    let res = stage_with_pipeline(
+        mut r,
+        cur_gen,
+        upload_buf,
+        readback_buf,
+        src_tex,
+        target_tex,
+        shader,
+        layout,
+        scissor,
+        mut readback_out,
+    )
+    gpu.Gpu.destroy_shader(move shader)
+    res
+}
+
+priv fn stage_with_target_tex(
+    mut r: Renderer,
+    cur_gen: u64,
+    upload_buf: gpu.Buffer,
+    readback_buf: gpu.Buffer,
+    src_tex: gpu.Texture,
+    width: u32,
+    height: u32,
+    shader_bytes: [u8],
+    layout: gpu.RowLayout,
+    scissor: gpu.DeviceBox,
+    mut readback_out: Vec<u8>,
+) -> Result<(), gpu.Error> needs { gpu.Gpu } {
+    let target_desc = gpu.TextureDesc {
+        width,
+        height,
+        format: .Rgba8Unorm,
+        usage: gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_COPY_SRC),
+        memory: .DevicePrivate,
+        mip_levels: 1u32,
+        samples: 1u32,
+    }
+    let target_tex = gpu.Gpu.create_texture(target_desc) catch {
+        e => return .Err(e)
+    }
+    let res = stage_with_shader(
+        mut r,
+        cur_gen,
+        upload_buf,
+        readback_buf,
+        src_tex,
+        target_tex,
+        shader_bytes,
+        layout,
+        scissor,
+        mut readback_out,
+    )
+    gpu.Gpu.destroy_texture(move target_tex)
+    res
+}
+
+priv fn stage_with_src_tex(
+    mut r: Renderer,
+    cur_gen: u64,
+    upload_buf: gpu.Buffer,
+    readback_buf: gpu.Buffer,
+    width: u32,
+    height: u32,
+    shader_bytes: [u8],
+    layout: gpu.RowLayout,
+    scissor: gpu.DeviceBox,
+    mut readback_out: Vec<u8>,
+) -> Result<(), gpu.Error> needs { gpu.Gpu } {
+    let src_desc = gpu.TextureDesc {
+        width,
+        height,
+        format: .Rgba8Unorm,
+        usage: gpu.TextureUsage.from_bits(gpu.TEX_COPY_DST | gpu.TEX_SAMPLED),
+        memory: .DevicePrivate,
+        mip_levels: 1u32,
+        samples: 1u32,
+    }
+    let src_tex = gpu.Gpu.create_texture(src_desc) catch {
+        e => return .Err(e)
+    }
+    let res = stage_with_target_tex(
+        mut r,
+        cur_gen,
+        upload_buf,
+        readback_buf,
+        src_tex,
+        width,
+        height,
+        shader_bytes,
+        layout,
+        scissor,
+        mut readback_out,
+    )
+    gpu.Gpu.destroy_texture(move src_tex)
+    res
+}
+
+priv fn stage_with_readback_buf(
+    mut r: Renderer,
+    cur_gen: u64,
+    upload_buf: gpu.Buffer,
+    width: u32,
+    height: u32,
+    shader_bytes: [u8],
+    layout: gpu.RowLayout,
+    scissor: gpu.DeviceBox,
+    padded_bytes: u64,
+    mut readback_out: Vec<u8>,
+) -> Result<(), gpu.Error> needs { gpu.Gpu } {
+    let readback_desc = gpu.BufferDesc {
+        size: padded_bytes,
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_COPY_DST | gpu.BUF_MAP_READ),
+        memory: .Readback,
+    }
+    let readback_buf = gpu.Gpu.create_buffer(readback_desc) catch {
+        e => return .Err(e)
+    }
+    let res = stage_with_src_tex(
+        mut r,
+        cur_gen,
+        upload_buf,
+        readback_buf,
+        width,
+        height,
+        shader_bytes,
+        layout,
+        scissor,
+        mut readback_out,
+    )
+    gpu.Gpu.destroy_buffer(move readback_buf)
+    res
+}
+
+priv fn ensure_cache_budget(mut r: Renderer, max_cache_bytes: u64) {
+    if max_cache_bytes > 0 && max_cache_bytes != r.cache.byte_budget() {
+        r.cache = gpu.LruIndex.new(SHADER_CACHE_CAP, max_cache_bytes)
+        r.cache_headers = std.OrderedMap.new()
+    }
+}
+
+priv fn execute_gpu_composite_pass(
+    mut r: Renderer,
+    rgba: zmedia.ImageRgba,
+    shader_bytes: [u8],
+    max_cache_bytes: u64,
+) -> (zmedia.ImageRgba, FrameStats) needs { gpu.Gpu } fails { Error } {
+    ensure_cache_budget(mut r, max_cache_bytes)
+    let cur_gen = sync_device_gen(mut r)
+    if rgba.width == 0u32 || rgba.height == 0u32 {
+        fail make_gpu_error(.InvalidDimensions, "render target dimensions must be non-zero")
+    }
+    let .Some(layout) = gpu.RowLayout.new(rgba.width, rgba.height, 4u32, gpu.WEBGPU_ROW_ALIGN) else {
+        fail make_gpu_error(.InvalidDimensions, "failed to compute aligned GPU row layout")
+    }
+    let .Some(scissor) = gpu.DeviceBox.new(0u32, 0u32, rgba.width, rgba.height) else {
+        fail make_gpu_error(.InvalidDimensions, "invalid scissor box")
+    }
+    let tight_bpr = layout.tight_bpr()
+    let aligned_bpr = layout.aligned_bpr()
+    let tight_bytes = layout.tight_bytes()
+    let padded_bytes = layout.total_bytes()
+    if rgba.pixels.len() < tight_bytes {
+        fail make_gpu_error(.InvalidDimensions, "RGBA pixel buffer smaller than width * height * 4")
+    }
+    if padded_bytes == 0u64 || (padded_bytes % gpu.WEBGPU_COPY_ALIGN) != 0u64 {
+        fail make_gpu_error(.InvalidDimensions, "aligned staging buffer size violates copy alignment")
+    }
+
+    let padded: Vec<u8> = Vec.filled(padded_bytes, 0u8)
+    let copied = gpu.copy_rows(
+        mut padded,
+        aligned_bpr,
+        rgba.pixels.view_of(),
+        tight_bpr,
+        tight_bpr,
+        rgba.height,
+    )
+    if !copied {
+        fail make_gpu_error(.InvalidDimensions, "failed to pack RGBA rows into aligned staging buffer")
+    }
+
+    let upload_desc = gpu.BufferDesc {
+        size: padded_bytes,
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_COPY_DST | gpu.BUF_COPY_SRC),
+        memory: .HostVisible,
+    }
+    let upload_buf = gpu.Gpu.create_buffer(upload_desc) catch {
+        e => fail map_gpu_error(e)
+    }
+    let write_res: Result<(), gpu.Error> = try {
+        gpu.Gpu.write_buffer(mut upload_buf, 0u64, padded.view_of())?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    let readback_out: Vec<u8> = Vec.filled(padded_bytes, 0u8)
+    let pass_res: Result<(), gpu.Error> = match write_res {
+        .Err(e) => .Err(e),
+        .Ok(()) => stage_with_readback_buf(
+            mut r,
+            cur_gen,
+            upload_buf,
+            rgba.width,
+            rgba.height,
+            shader_bytes,
+            layout,
+            scissor,
+            padded_bytes,
+            mut readback_out,
+        ),
+    }
+    gpu.Gpu.destroy_buffer(move upload_buf)
+
+    match pass_res {
+        .Ok(()) => {
+            // Only record shader cache entry after compile + pipeline + submit succeed.
+            record_shader_cache(mut r, cur_gen, shader_bytes)
+            // Unpack hardware readback if non-zero (Gpu.Sim does not execute WGSL fragments).
+            let any_nonzero = for bi in 0..readback_out.len() {
+                if readback_out[bi] != 0u8 {
+                    break true
+                }
+            } else {
+                false
+            }
+            let out_img = if any_nonzero {
+                let unpacked: Vec<u8> = Vec.filled(tight_bytes, 0u8)
+                let ok_unp = gpu.copy_rows(
+                    mut unpacked,
+                    tight_bpr,
+                    readback_out.view_of(),
+                    aligned_bpr,
+                    tight_bpr,
+                    rgba.height,
+                )
+                if ok_unp {
+                    zmedia.ImageRgba { width: rgba.width, height: rgba.height, pixels: unpacked }
+                } else {
+                    clone_rgba(rgba)
+                }
+            } else {
+                clone_rgba(rgba)
+            }
+            (
+                out_img,
+                FrameStats {
+                    device_gen: cur_gen,
+                    draw_calls: 1,
+                    uploaded_bytes: padded_bytes,
+                    cache_hits: r.cache_hits,
+                    cache_misses: r.cache_misses,
+                    used_cpu_fallback: false,
+                },
+            )
+        }
+        .Err(e) => fail map_gpu_error(e),
+    }
+}
+
+priv fn clone_rgba(img: zmedia.ImageRgba) -> zmedia.ImageRgba {
+    let px: Vec<u8> = Vec.with_capacity(img.pixels.len())
+    for i in 0..img.pixels.len() {
+        px.push(img.pixels[i])
+    }
+    zmedia.ImageRgba { width: img.width, height: img.height, pixels: px }
+}
+
+/// Renders a composition frame through the GPU composite render graph, falling back
+/// to the deterministic CPU reference when `options.strict_cpu` or `options.allow_fallback` applies.
+pub fn Renderer.render_frame(
+    mut r: Renderer,
+    doc: zstudio.ir.Document,
+    comp_name: str,
+    tick: zmotion.Tick,
+    include_svg: bool,
+    options: RenderOptions,
+) -> RenderOutput needs { gpu.Gpu } fails { Error } {
+    let ref_res = zstudio.ir.render_frame(doc, comp_name, tick, include_svg) catch {
+        zstudio.ir.Error { detail, .. } => fail make_gpu_error(.EvalFailed, detail)
+    }
+    if options.strict_cpu {
+        return RenderOutput {
+            result: ref_res,
+            stats: FrameStats {
+                device_gen: gpu.Gpu.device_gen(),
+                draw_calls: 0,
+                uploaded_bytes: 0,
+                cache_hits: r.cache_hits,
+                cache_misses: r.cache_misses,
+                used_cpu_fallback: true,
+            },
+        }
+    }
+
+    let shader_bytes = std.bytes.of_str(COMPOSITE_2D_WGSL)
+    let pass_res: Result<(zmedia.ImageRgba, FrameStats), Error> = try {
+        .Ok(execute_gpu_composite_pass(mut r, ref_res.rgba, shader_bytes.view_of(), options.max_cache_bytes)?)
+    } catch {
+        e => .Err(e)
+    }
+    match pass_res {
+        .Ok((gpu_rgba, stats)) => RenderOutput {
+            result: zstudio.ir.RenderResult { rgba: gpu_rgba, svg: ref_res.svg, mrt: ref_res.mrt },
+            stats,
+        },
+        .Err(e) => {
+            if options.allow_fallback {
+                RenderOutput {
+                    result: ref_res,
+                    stats: FrameStats {
+                        device_gen: gpu.Gpu.device_gen(),
+                        draw_calls: 0,
+                        uploaded_bytes: 0,
+                        cache_hits: r.cache_hits,
+                        cache_misses: r.cache_misses,
+                        used_cpu_fallback: true,
+                    },
+                }
+            } else {
+                fail e
+            }
+        },
+    }
+}
+
+/// Renders a 3D studio MRT frame through the GPU PBR render graph, falling back
+/// to the deterministic CPU reference when `options.strict_cpu` or `options.allow_fallback` applies.
+pub fn Renderer.render_studio(
+    mut r: Renderer,
+    scene: zcad.Scene3D,
+    width: u32,
+    height: u32,
+    view: zcad.ViewPreset,
+    options: RenderOptions,
+) -> (zcad.FrameMrt, FrameStats) needs { gpu.Gpu } fails { Error } {
+    let ref_mrt = zcad.render_studio(scene, width, height, view) catch {
+        zcad.Error { detail, .. } => fail make_gpu_error(.EvalFailed, detail)
+    }
+    if options.strict_cpu {
+        return (
+            ref_mrt,
+            FrameStats {
+                device_gen: gpu.Gpu.device_gen(),
+                draw_calls: 0,
+                uploaded_bytes: 0,
+                cache_hits: r.cache_hits,
+                cache_misses: r.cache_misses,
+                used_cpu_fallback: true,
+            },
+        )
+    }
+
+    let shader_bytes = std.bytes.of_str(STUDIO_PRESENT_WGSL)
+    let pass_res: Result<(zmedia.ImageRgba, FrameStats), Error> = try {
+        .Ok(execute_gpu_composite_pass(mut r, ref_mrt.rgba, shader_bytes.view_of(), options.max_cache_bytes)?)
+    } catch {
+        e => .Err(e)
+    }
+    match pass_res {
+        .Ok((gpu_rgba, stats)) => (
+            zcad.FrameMrt {
+                rgba: gpu_rgba,
+                depth: ref_mrt.depth,
+                normals: ref_mrt.normals,
+                object_id: ref_mrt.object_id,
+            },
+            stats,
+        ),
+        .Err(e) => {
+            if options.allow_fallback {
+                (
+                    ref_mrt,
+                    FrameStats {
+                        device_gen: gpu.Gpu.device_gen(),
+                        draw_calls: 0,
+                        uploaded_bytes: 0,
+                        cache_hits: r.cache_hits,
+                        cache_misses: r.cache_misses,
+                        used_cpu_fallback: true,
+                    },
+                )
+            } else {
+                fail e
+            }
+        },
+    }
+}

@@ -1,6 +1,6 @@
 ---
 name: zstudio
-description: Author, lint, inspect, render, and export unified 2D motion graphics, SVG/Lottie vectors, watertight 3D CAD solids, audio mixes, and hybrid 2D+3D videos from a single declarative `.zs` script using ZStudio (pure Blood, zero external binaries). Use for kinetic typography, UI/diagram promos, mechanical CAD parts (flanges, gears, enclosures), blueprints, `.png`/`.apng`/`.gif`/`.exr`/`.svg`/`.lottie.json`/`.wav`/`.flac`/`.ffv1`/`.mp4` renders, and `.glb`/`.step`/`.3mf`/`.stl`/`.obj` exports.
+description: Author, lint, inspect, render, and export unified 2D motion graphics, SVG/Lottie vectors, watertight 3D CAD solids, audio mixes, and hybrid 2D+3D videos from a single declarative `.zs` script using ZStudio (pure Blood, zero external binaries). Use for kinetic typography, UI/diagram promos, mechanical CAD parts (flanges, gears, enclosures), blueprints, `.png`/`.apng`/`.gif`/`.exr`/`.svg`/`.lottie.json`/`.wav`/`.flac`/`.ffv1`/`.mkv`/`.mp4` renders, `.glb`/`.step`/`.3mf`/`.stl`/`.obj` exports, and live previews in `zstudio-ui`.
 ---
 
 # ZStudio — Unified 2D, 3D CAD & Motion Studio
@@ -31,9 +31,9 @@ Exposed tools (**5 tools**, compact schema under 4,400 chars / 1,100 tokens):
 | `inspect` | Read scene state without mutating: full summary, single `part` (`WT`, `NM`, `genus`, `vol`, `bbox`), pairwise `clearance`, planar `section`, MRT `pick`, `recipes`, or spec `topic`. | `part?`, `clearance?: [a,b]`, `section?: {part,z}`, `pick?: {x,y,view?,width?,height?}`, `recipes?`, `topic?: "core\|2d\|3d\|motion\|shaders\|recipes\|audio\|gbnf"` |
 | `tx` | Instant copy-on-write state control with atomic journal sync. | `action: "checkpoint"\|"rollback"\|"undo"\|"redo"\|"reset"`, `tag?`, `journal?` |
 | `lint` | Static pre-render lint across solids, contact overlap, layout/text overflow, timeline cycles, negative-z occlusion, audio clipping/loudness, and `STALE_OVERRIDE_PATH` drift. | `overrides?` (`.zs.overrides.json` path) |
-| `export` | Export one `path` or batch `paths[]` across all 15 supported formats (pure Blood). | `path?`, `paths?`, `comp?`, `at?`, `frames?: "a..b"`, `view?`, `width?`, `height?`, `scene?=true`, `part?` |
+| `export` | Export one `path` or batch `paths[]` across all 16 supported formats (pure Blood). | `path?`, `paths?`, `comp?`, `at?`, `frames?: "a..b"`, `view?`, `width?`, `height?`, `scene?=true`, `part?` |
 
-Supported export extensions: `.png`, `.apng`, `.gif`, `.exr`, `.svg`, `.lottie.json`, `.wav`, `.flac`, `.ffv1`, `.mp4`, `.glb`, `.stl`, `.obj`, `.3mf`, `.step` (`.stp`).
+Supported export extensions: `.png`, `.apng`, `.gif`, `.exr`, `.svg`, `.lottie.json`, `.wav`, `.flac`, `.ffv1`, `.mkv` (lossless FFV1 v3 + PCM16 audio), `.mp4`, `.glb`, `.stl`, `.obj`, `.3mf`, `.step` (`.stp`).
 
 ### Option B — CLI (single-shot pipelines)
 ```bash
@@ -44,10 +44,19 @@ zstudio recipes --json                            # List SHOTBOOK motion recipes
 zstudio lint --json scene.zs                      # Pre-render lint (flags STALE_OVERRIDE_PATH)
 zstudio eval --strict --out preview.png --out part.glb --view iso scene.zs
 zstudio render scene.zs --comp main --frames 0..30 --out clip.mp4
+zstudio render scene.zs --comp main --frames 0..30 --out master.mkv
 zstudio render scene.zs --part flange --view iso --out flange.png
 zstudio inspect scene.zs --part flange --clearance flange,pin --section flange,0
 zstudio tx checkpoint baseline
 ```
+
+### Option C — Native Desktop Studio & Player (`zstudio-ui`)
+```bash
+zstudio-ui scene.zs                               # Live-reloading desktop Studio
+zstudio-ui --player scene.zs                      # Read-only viewer mode
+zstudio-ui scene.zs --view iso --at 0 --screenshot out/preview.png
+```
+`zstudio-ui` watches the `.zs` file via `pkg/watch` and live-reloads external agent edits automatically while keeping human visual tweaks non-destructively in `.zs.overrides.json`.
 
 ---
 
@@ -58,6 +67,7 @@ zstudio tx checkpoint baseline
 3. **Skip routine checkpoints.** `eval` with `strict: true` (default) snapshots the `TxSession` and rolls back both memory and `.zstudio/tx.journal` on any DSL error, non-manifold solid, or `Severity.Error` lint finding. Call `tx(action="checkpoint", tag="...")` only before speculative edits that may pass lint yet be visually unwanted.
 4. **Verify numbers first, pixels once.** Check `WT=ok NM=0`, `genus`, `vol`, `bbox`, `clearance`, and `section` directly in `eval`/`inspect` output before exporting a preview image.
 5. **Iterate non-destructively with overrides.** Keep layout tweaks, copy edits, camera adjustments, and material color swaps in `.zs.overrides.json` instead of regenerating the base `.zs` script. Run `lint` after structural renames to catch `STALE_OVERRIDE_PATH` drift immediately.
+6. **Build incrementally across MCP turns.** Named solids persist in the active session, so follow-up `eval` calls can reference prior solids directly without re-declaring them: `Turn 1: eval(code="a = box(10, 10, 4)")` → `Turn 2: eval(code="b = cyl(3, 4, 16) | on(a)")`.
 
 ---
 
@@ -77,7 +87,15 @@ Matches `zstudio.dsl.core_spec()` (load full details via `inspect(topic="2d"|"3d
 - **Batch placement:** `at=` accepts `[x,y,z]` or a list of `[x,y,z]` points to repeat `add`/`cut`.
 - **Compositions:** `comp "name" 1920x1080 @30fps 4s { bg("#0e131b") seq ... }`.
 - **Timeline anchors:** `seq "intro" 1.5s { ... }`, `seq "hero" after("intro", -0.25s) 2s { ... }`, `with("a", 0s)`, `beat(4)`, `at(1s)`.
-- **Layers:** `stage3d("part", view="iso")`, `text("hi", size=48, split="words"|"lines"|"chars", x=40, y=80, color="#fff")`, `rect(x=0, y=0, w=100, h=8, fill="#38bdf8", stroke="#fff", stroke_w=2)`, `path(d="M0 0 L10 10", fill="#f59e0b", stroke="#fff", stroke_w=2)`, `recipe("title_kinetic", rise_px=32)`.
+- **Layers & audio:**
+  - `stage3d("part", view="iso")`
+  - `text("hi", size=48, split="words"|"lines"|"chars", align="left"|"center"|"right", x=40, y=80, w=200, h=60, color="#fff")`
+  - `rect(x=0, y=0, w=100, h=40, rx=8, ry=8, fill="#38bdf8", fill_to="#0f172a", grad_dir="h"|"v"|"d", stroke="#fff", stroke_w=2, blend="normal"|"multiply"|"screen"|"overlay"|"add")`
+  - `circle(cx=40, cy=40, r=16, fill="#38bdf8", stroke="#fff", stroke_w=2, blend="normal")`
+  - `ellipse(cx=40, cy=40, rx=24, ry=12, fill="#38bdf8", stroke="#a78bfa", stroke_w=2, blend="normal")`
+  - `path(d="M0 0 L10 10", fill="#f59e0b", stroke="#fff", stroke_w=2)`
+  - `tone(freq=440, dur=0.4s, wave="sine"|"triangle"|"saw"|"square", gain=0.25, at=0s)`
+  - `recipe("title_kinetic", rise_px=32)`
 - **Materials:** `mat("steel", metallic=0.9, roughness=0.28)` (built-in default PBR colors for `steel`, `brass`, `gold`, `copper`, `titanium`, `matte`; override with `color=[r,g,b]` or `color="#rrggbb"`), `mat("glass", ior=1.5, transmission=0.8)`, `color(r, g, b)` or `color("#rrggbb")`.
 - **Hybrid 2D+3D default precedence** (CLI & MCP for `.png`/`.exr`/`.ffv1`/`.svg`): explicit `part`/`view` → 3D; else explicit `comp`/`at` → 2D comp; else first comp; else 3D solids; else error.
 

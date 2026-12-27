@@ -1,0 +1,226 @@
+namespace zstudio_ui
+
+priv fn step_headless_studio(state: StudioState) {
+    let scene = ui.Scene.open<StudioMsg>(4096, 1180.0, 740.0)
+    defer scene.close()
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let _kind = scene.step_outline_with(state, mut shell, text, draw_studio)
+    assert shell.presented > 0
+}
+
+priv fn step_headless_player(state: StudioState) {
+    let scene = ui.Scene.open<StudioMsg>(4096, 1180.0, 740.0)
+    defer scene.close()
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let _kind = scene.step_outline_with(state, mut shell, text, draw_player)
+    assert shell.presented > 0
+}
+
+test "studio headless draw works on all showcase scenes" {
+    let src_2d = """
+    units("mm")
+    comp "promo" 320x180 @15fps 2s {
+      bg("#0b1120")
+      seq "intro" 1.0s {
+        rect(name="accent_bar", x=24, y=28, w=72, h=6, rx=3, fill="#38bdf8", z=5)
+        text("ZSTUDIO 0.1", name="title", size=28, x=24, y=56, w=272, h=48, color="#f8fafc", z=10)
+      }
+    }
+    """
+    let st_2d = open_from_source(src_2d, .None, false)
+    assert st_2d.viewport_rgba.width > 0
+    assert st_2d.viewport_rgba.height > 0
+    assert st_2d.viewport_rgba.pixels.len() > 0
+    step_headless_studio(st_2d)
+
+    let src_3d = """
+    units("mm")
+    def bore_hole(r, h) = cyl(r, h + 2, 16) | move(0, 0, -1)
+    _axle = bore_hole(3.0, 6.0)
+    plate = box(32, 24, 4) | bevel(vertical, 0.4) | cut(_axle) | mat("steel", metallic=0.9, roughness=0.25)
+    """
+    let st_3d = open_from_source(src_3d, .None, false)
+    assert st_3d.viewport_mode == .Quad
+    assert st_3d.viewport_rgba.width == 640
+    assert st_3d.viewport_rgba.height == 360
+    assert st_3d.viewport_rgba.pixels.len() > 0
+    step_headless_studio(st_3d)
+
+    let st_hybrid = open_from_source(default_demo_source(), .None, false)
+    assert st_hybrid.viewport_rgba.width > 0
+    assert st_hybrid.viewport_rgba.pixels.len() > 0
+    step_headless_studio(st_hybrid)
+}
+
+test "studio inspector tweak saves overrides json without touching zs source" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("zstudio_ui_ov_")?
+        defer td.close_quiet()
+
+        let zs_src = """
+        // Keep this exact comment and macro untouched!
+        units("mm")
+        def make_housing(w) = box(w, w, 8) | bevel(vertical, 0.5)
+        housing = make_housing(24) | mat("titanium", metallic=0.5, roughness=0.4)
+        comp "film" 320x180 @15fps 2s {
+          bg("#0b1120")
+          seq "open" 1.0s {
+            stage3d("housing", view="iso", z=0)
+            rect(name="panel", x=16, y=120, w=180, h=40, fill="#1e293b", z=5)
+          }
+        }
+        """
+        let zs_path = std.path.join(td.path(), "scene.zs")
+        let ov_path = "${zs_path}.overrides.json"
+        let zs_bytes = std.bytes.Bytes.with_capacity(zs_src.len())
+        zs_bytes.push_str(zs_src)
+        std.sys.Fs.write_atomic(zs_path, zs_bytes.view_of())?
+
+        let state = open_from_source(zs_src, .Some(zs_path.clone()), false)
+        assert state.session.doc_view().comps.len() == 1
+        assert state.session.doc_view().solids.parts.len() == 1
+
+        // Select the rect layer and tweak opacity + solid metallic/roughness in 3D view
+        apply_msg(mut state, .SelectLayer(1))
+        apply_msg(mut state, .SetLayerOpacity(0.45))
+        apply_msg(mut state, .SetViewportMode(1)) // Iso 3D view
+        let px_before_mat: Vec<u8> = Vec.with_capacity(state.viewport_rgba.pixels.len())
+        for bi in 0..state.viewport_rgba.pixels.len() {
+            px_before_mat.push(state.viewport_rgba.pixels[bi])
+        }
+        apply_msg(mut state, .SelectSolid(0))
+        apply_msg(mut state, .SetSolidMetallic(0.05))
+        apply_msg(mut state, .SetSolidRoughness(0.95))
+        let mat_changed = false
+        for bi in 0..state.viewport_rgba.pixels.len() {
+            if bi < px_before_mat.len() && state.viewport_rgba.pixels[bi] != px_before_mat[bi] {
+                mat_changed = true
+                break
+            }
+        }
+        assert mat_changed
+
+        let saved = save_overrides_atomic(mut state)
+        assert saved
+        assert std.sys.Fs.exists(ov_path)?
+
+        // Verify .zs file bytes are 100% byte-identical
+        let zs_after = std.sys.Fs.read_text(zs_path) catch {
+            _ => {
+                assert false
+                return ()
+            }
+        }
+        assert zs_after == zs_src
+
+        // Verify overrides JSON parses cleanly and contains both overrides
+        let ov_json = std.sys.Fs.read_text(ov_path) catch {
+            _ => {
+                assert false
+                return ()
+            }
+        }
+        let patch = zstudio.ir.OverridePatch.from_json(ov_json) catch {
+            _ => {
+                assert false
+                return ()
+            }
+        }
+        assert patch.entries.len() == 3
+
+        // Undo reverts the last mutation cleanly
+        apply_msg(mut state, .Undo)
+        assert state.session.doc_view().overrides.entries.len() == 2
+    }
+}
+
+test "studio watcher suppresses self-reload and survives invalid external zs edit" {
+    provide { std.sys.Host } {
+        provide { std.os.Libc } {
+            let td = std.r#test.TempDir.with_prefix("zstudio_ui_watch_")?
+            defer td.close_quiet()
+
+            let zs_v1 = """
+            units("mm")
+            housing = box(20, 20, 10) | mat("steel", metallic=0.8, roughness=0.3)
+            """
+            let zs_path = std.path.join(td.path(), "live.zs")
+            let v1_bytes = std.bytes.Bytes.with_capacity(zs_v1.len())
+            v1_bytes.push_str(zs_v1)
+            std.sys.Fs.write_atomic(zs_path, v1_bytes.view_of())?
+
+            let state = open_from_source(zs_v1, .Some(zs_path.clone()), false)
+            let pw = ProjectWatcher.open_for(zs_path)
+            defer pw.close()
+
+            // Self-save echo must be suppressed (no reload loop).
+            apply_msg(mut state, .SetSolidMetallic(0.6))
+            assert save_overrides_atomic(mut state)
+            let self_changed = pw.poll_external_change(state.saved_override_hash)
+            assert !self_changed
+
+            let prev_pixels_len = state.viewport_rgba.pixels.len()
+            let prev_solids = state.session.doc_view().solids.parts.len()
+            assert prev_pixels_len > 0
+            assert prev_solids == 1
+
+            // Write broken syntax externally -> watcher detects, load keeps last valid frame & sets error_banner.
+            let zs_bad = "housing = box(20, 20, "
+            let bad_bytes = std.bytes.Bytes.with_capacity(zs_bad.len())
+            bad_bytes.push_str(zs_bad)
+            std.sys.Fs.write_atomic(zs_path, bad_bytes.view_of())?
+
+            assert pw.poll_external_change(state.saved_override_hash)
+            load_project_from_disk(mut state)
+            assert state.error_banner.is_some()
+            assert state.session.doc_view().solids.parts.len() == prev_solids
+            assert state.viewport_rgba.pixels.len() == prev_pixels_len
+
+            // Fix syntax externally -> error clears and reload_count increments.
+            let zs_v2 = """
+            units("mm")
+            housing = box(24, 24, 12) | mat("brass", metallic=0.9, roughness=0.2)
+            """
+            let v2_bytes = std.bytes.Bytes.with_capacity(zs_v2.len())
+            v2_bytes.push_str(zs_v2)
+            std.sys.Fs.write_atomic(zs_path, v2_bytes.view_of())?
+
+            assert pw.poll_external_change(state.saved_override_hash)
+            load_project_from_disk(mut state)
+            assert state.error_banner.is_none()
+            assert state.reload_count == 1
+        }
+    }
+}
+
+test "studio read-only player renders cleanly and rejects write actions" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("zstudio_ui_ro_")?
+        defer td.close_quiet()
+
+        let src = default_demo_source()
+        let zs_path = std.path.join(td.path(), "player.zs")
+        let ov_path = "${zs_path}.overrides.json"
+        let bytes = std.bytes.Bytes.with_capacity(src.len())
+        bytes.push_str(src)
+        std.sys.Fs.write_atomic(zs_path, bytes.view_of())?
+
+        let state = open_from_source(src, .Some(zs_path), true)
+        assert state.read_only
+        step_headless_player(state)
+
+        let rev_before = state.session.doc_view().revision
+        apply_msg(mut state, .SelectLayer(1))
+        apply_msg(mut state, .SetLayerOpacity(0.1))
+        apply_msg(mut state, .SetSolidMetallic(0.1))
+        apply_msg(mut state, .Undo)
+        apply_msg(mut state, .SaveOverrides)
+        assert !state.pending_save
+        assert !save_overrides_atomic(mut state)
+        assert state.session.doc_view().revision == rev_before
+        assert state.session.doc_view().overrides.entries.len() == 0
+        assert !(std.sys.Fs.exists(ov_path)?)
+    }
+}

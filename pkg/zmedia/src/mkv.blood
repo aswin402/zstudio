@@ -1,0 +1,285 @@
+namespace zmedia
+
+// Pure-Blood Matroska (.mkv) container muxer:
+//   EBML header + Segment (Info + Tracks + Cluster SimpleBlocks)
+//   Video track: V_FFV1 (RFC 9043 v3 ConfigRecord in CodecPrivate, slice packets in SimpleBlock)
+//   Optional audio track: A_PCM/INT/LIT (16-bit LE interleaved PCM chunks)
+
+@derive(Copy)
+pub struct MkvOptions {
+    pub fps_num: u32 = 30,
+    pub fps_den: u32 = 1,
+}
+
+priv fn ebml_write_id(mut out: std.bytes.Writer, id: u32) {
+    if id <= 0xFF {
+        out.push_u8(id.to_u8())
+    } else if id <= 0xFFFF {
+        out.push_u16_be(id.to_u16())
+    } else if id <= 0xFFFFFF {
+        out.push_u8(((id >> 16) & 0xFF).to_u8())
+        out.push_u8(((id >> 8) & 0xFF).to_u8())
+        out.push_u8((id & 0xFF).to_u8())
+    } else {
+        out.push_u32_be(id)
+    }
+}
+
+priv fn ebml_write_vint_size(mut out: std.bytes.Writer, size: u64) {
+    if size < 0x7F {
+        out.push_u8((0x80 | size).to_u8())
+    } else if size < 0x3FFF {
+        out.push_u16_be((0x4000 | size).to_u16())
+    } else if size < 0x1FFFFF {
+        let v = 0x200000 | size
+        out.push_u8(((v >> 16) & 0xFF).to_u8())
+        out.push_u8(((v >> 8) & 0xFF).to_u8())
+        out.push_u8((v & 0xFF).to_u8())
+    } else if size < 0x0FFFFFFF {
+        out.push_u32_be((0x10000000 | size).to_u32())
+    } else {
+        out.push_u64_be(0x0100000000000000 | size)
+    }
+}
+
+priv fn ebml_elem_bytes(id: u32, payload: [u8]) -> Vec<u8> {
+    let out = std.bytes.Writer.with_capacity(12 + payload.len())
+    ebml_write_id(mut out, id)
+    ebml_write_vint_size(mut out, payload.len())
+    out.push_bytes(payload)
+    out.into_vec()
+}
+
+priv fn ebml_elem_u64(id: u32, val: u64) -> Vec<u8> {
+    let payload: Vec<u8> = Vec.with_capacity(8)
+    let len: u64 = 1
+    let tmp = val >> 8
+    while tmp > 0 {
+        len += 1
+        tmp = tmp >> 8
+    }
+    let rem = len
+    while rem > 0 {
+        rem -= 1
+        payload.push(((val >> (rem * 8)) & 0xFF).to_u8())
+    }
+    ebml_elem_bytes(id, payload)
+}
+
+priv fn ebml_elem_f64(id: u32, val: f64) -> Vec<u8> {
+    let payload = std.bytes.Writer.with_capacity(8)
+    payload.push_u64_be(std.f64.to_bits(val))
+    ebml_elem_bytes(id, payload.view_of())
+}
+
+priv fn ebml_elem_str(id: u32, s: str) -> Vec<u8> {
+    let b = std.bytes.of_str(s)
+    ebml_elem_bytes(id, b)
+}
+
+priv fn mkv_build_ebml_header() -> Vec<u8> {
+    let hdr = std.bytes.Writer.with_capacity(48)
+    hdr.push_bytes(ebml_elem_u64(0x4286, 1))          // EBMLVersion
+    hdr.push_bytes(ebml_elem_u64(0x42F7, 1))          // EBMLReadVersion
+    hdr.push_bytes(ebml_elem_u64(0x42F2, 4))          // EBMLMaxIDLength
+    hdr.push_bytes(ebml_elem_u64(0x42F3, 8))          // EBMLMaxSizeLength
+    hdr.push_bytes(ebml_elem_str(0x4282, "matroska")) // DocType
+    hdr.push_bytes(ebml_elem_u64(0x4287, 4))          // DocTypeVersion
+    hdr.push_bytes(ebml_elem_u64(0x4285, 2))          // DocTypeReadVersion
+    ebml_elem_bytes(0x1A45DFA3, hdr.view_of())
+}
+
+priv fn mkv_build_info(duration_ms: f64) -> Vec<u8> {
+    let info = std.bytes.Writer.with_capacity(64)
+    info.push_bytes(ebml_elem_u64(0x2AD7B1, 1000000)) // TimestampScale (1ms)
+    info.push_bytes(ebml_elem_str(0x4D80, "zmedia"))  // MuxingApp
+    info.push_bytes(ebml_elem_str(0x5741, "zstudio")) // WritingApp
+    info.push_bytes(ebml_elem_f64(0x4489, duration_ms)) // Duration (ms)
+    ebml_elem_bytes(0x1549A966, info.view_of())
+}
+
+priv fn mkv_build_tracks(
+    width: u32,
+    height: u32,
+    default_duration_ns: u64,
+    has_audio: bool,
+    audio_sr: u32,
+    audio_ch: u16,
+) -> Vec<u8> {
+    let tracks = std.bytes.Writer.with_capacity(256)
+
+    // Video TrackEntry (V_FFV1)
+    let v_cfg = ffv1_config_record_bytes()
+    let v_sub = std.bytes.Writer.with_capacity(24)
+    v_sub.push_bytes(ebml_elem_u64(0xB0, width.to_u64()))  // PixelWidth
+    v_sub.push_bytes(ebml_elem_u64(0xBA, height.to_u64())) // PixelHeight
+    let v_entry = std.bytes.Writer.with_capacity(96 + v_cfg.len())
+    v_entry.push_bytes(ebml_elem_u64(0xD7, 1))                    // TrackNumber
+    v_entry.push_bytes(ebml_elem_u64(0x73C5, 1))                  // TrackUID
+    v_entry.push_bytes(ebml_elem_u64(0x83, 1))                    // TrackType (video)
+    v_entry.push_bytes(ebml_elem_u64(0x9C, 0))                    // FlagLacing
+    v_entry.push_bytes(ebml_elem_u64(0x23E383, default_duration_ns)) // DefaultDuration
+    v_entry.push_bytes(ebml_elem_str(0x86, "V_FFV1"))             // CodecID
+    v_entry.push_bytes(ebml_elem_bytes(0x63A2, v_cfg))            // CodecPrivate
+    v_entry.push_bytes(ebml_elem_bytes(0xE0, v_sub.view_of()))    // Video
+    tracks.push_bytes(ebml_elem_bytes(0xAE, v_entry.view_of()))   // TrackEntry
+
+    // Optional Audio TrackEntry (A_PCM/INT/LIT 16-bit LE)
+    if has_audio {
+        let a_sub = std.bytes.Writer.with_capacity(32)
+        a_sub.push_bytes(ebml_elem_f64(0xB5, audio_sr.to_f64())) // SamplingFrequency
+        a_sub.push_bytes(ebml_elem_u64(0x9F, audio_ch.to_u64())) // Channels
+        a_sub.push_bytes(ebml_elem_u64(0x6264, 16))              // BitDepth
+        let a_entry = std.bytes.Writer.with_capacity(96)
+        a_entry.push_bytes(ebml_elem_u64(0xD7, 2))                       // TrackNumber
+        a_entry.push_bytes(ebml_elem_u64(0x73C5, 2))                     // TrackUID
+        a_entry.push_bytes(ebml_elem_u64(0x83, 2))                       // TrackType (audio)
+        a_entry.push_bytes(ebml_elem_u64(0x9C, 0))                       // FlagLacing
+        a_entry.push_bytes(ebml_elem_str(0x86, "A_PCM/INT/LIT"))         // CodecID
+        a_entry.push_bytes(ebml_elem_bytes(0xE1, a_sub.view_of()))       // Audio
+        tracks.push_bytes(ebml_elem_bytes(0xAE, a_entry.view_of()))      // TrackEntry
+    }
+
+    ebml_elem_bytes(0x1654AE6B, tracks.view_of())
+}
+
+pub fn encode_mkv_ffv1(
+    frames: [ImageRgba],
+    audio: Option<AudioBuffer>,
+    options: MkvOptions,
+) -> Vec<u8> fails { Error } {
+    if frames.len() == 0 {
+        fail make_error(.EmptySequence, "MKV requires at least one video frame")
+    }
+    if options.fps_num == 0 || options.fps_den == 0 {
+        fail make_error(.InvalidParameter, "MKV fps_num and fps_den must be > 0")
+    }
+    let width = frames[0].width
+    let height = frames[0].height
+    for f in frames {
+        validate_rgba(f)?
+        if f.width != width || f.height != height {
+            fail make_error(.InvalidDimensions, "all MKV video frames must share dimensions")
+        }
+    }
+
+    let has_audio = false
+    let audio_sr: u32 = 0
+    let audio_ch: u16 = 0
+    let total_audio_frames: u64 = 0
+    if audio is .Some(a) {
+        validate_audio(a)?
+        has_audio = true
+        audio_sr = a.sample_rate
+        audio_ch = a.channels
+        total_audio_frames = a.samples.len() / a.channels.to_u64()
+    }
+
+    let fps_num_u64 = options.fps_num.to_u64()
+    let fps_den_u64 = options.fps_den.to_u64()
+    let duration_ms = (frames.len().to_f64() * fps_den_u64.to_f64() * 1000.0) / fps_num_u64.to_f64()
+    let default_duration_ns = (fps_den_u64 * 1000000000) / fps_num_u64
+
+    let ebml_header = mkv_build_ebml_header()
+    let info_elem = mkv_build_info(duration_ms)
+    let tracks_elem = mkv_build_tracks(width, height, default_duration_ns, has_audio, audio_sr, audio_ch)
+
+    let clusters_out = std.bytes.Writer.with_capacity(
+        1024 + frames.len() * width.to_u64() * height.to_u64()
+    )
+    let cluster_body = std.bytes.Writer.new()
+    let has_cluster = false
+    let cluster_start_ms: u64 = 0
+
+    let audio_sr_u64 = audio_sr.to_u64()
+    let audio_ch_u64 = audio_ch.to_u64()
+    let max_bytes_frames: u64 = if audio_ch_u64 > 0 {
+        std.num.max(16384u64 / (audio_ch_u64 * 2), 1)
+    } else {
+        1
+    }
+    let chunk_frames: u64 = if audio_sr_u64 > 0 {
+        std.num.min(std.num.max(audio_sr_u64 / 50, 1), max_bytes_frames)
+    } else {
+        1
+    }
+
+    let v_idx: u64 = 0
+    let a_pos: u64 = 0
+    loop {
+        let has_more_video = v_idx < frames.len()
+        let has_more_audio = has_audio && a_pos < total_audio_frames
+        if !has_more_video && !has_more_audio {
+            break
+        }
+        let take_video = if has_more_video && has_more_audio {
+            let v_ts = (v_idx * fps_den_u64 * 1000) / fps_num_u64
+            let a_ts = (a_pos * 1000) / audio_sr_u64
+            v_ts <= a_ts
+        } else {
+            has_more_video
+        }
+        let ts_ms: u64 = if take_video {
+            (v_idx * fps_den_u64 * 1000) / fps_num_u64
+        } else {
+            (a_pos * 1000) / audio_sr_u64
+        }
+
+        if !has_cluster {
+            has_cluster = true
+            cluster_start_ms = ts_ms
+            cluster_body.push_bytes(ebml_elem_u64(0xE7, cluster_start_ms)) // Timestamp
+        } else if ts_ms < cluster_start_ms || (ts_ms - cluster_start_ms) > 30000 {
+            clusters_out.push_bytes(ebml_elem_bytes(0x1F43B675, cluster_body.view_of()))
+            cluster_body = std.bytes.Writer.new()
+            cluster_start_ms = ts_ms
+            cluster_body.push_bytes(ebml_elem_u64(0xE7, cluster_start_ms)) // Timestamp
+        }
+        let rel_ts = (ts_ms - cluster_start_ms).to_u16()
+
+        if take_video {
+            let slice_pkt = ffv1_encode_slice_packet(frames[v_idx])?
+            let blk = std.bytes.Writer.with_capacity(4 + slice_pkt.len())
+            blk.push_u8(0x81) // Track 1 VINT
+            blk.push_u16_be(rel_ts)
+            blk.push_u8(0x80) // Keyframe flag
+            blk.push_bytes(slice_pkt)
+            cluster_body.push_bytes(ebml_elem_bytes(0xA3, blk.view_of())) // SimpleBlock
+            v_idx += 1
+        } else {
+            let end_pos = std.num.min(a_pos + chunk_frames, total_audio_frames)
+            let sample_start = a_pos * audio_ch_u64
+            let sample_end = end_pos * audio_ch_u64
+            let blk = std.bytes.Writer.with_capacity(4 + (sample_end - sample_start) * 2)
+            blk.push_u8(0x82) // Track 2 VINT
+            blk.push_u16_be(rel_ts)
+            blk.push_u8(0x80) // Keyframe flag
+            if audio is .Some(a) {
+                for si in sample_start..sample_end {
+                    let raw_s = a.samples[si]
+                    let safe_s = if std.f32.is_finite(raw_s) { raw_s } else { 0.0 }
+                    let c = std.f32.clamp(safe_s, -1.0, 1.0)
+                    let q = std.f32.round(c * 32767.0).to_i32()
+                    let clamped = std.num.clamp(q, -32768, 32767).to_i16()
+                    blk.push_u16_le(clamped.to_u16())
+                }
+            }
+            cluster_body.push_bytes(ebml_elem_bytes(0xA3, blk.view_of())) // SimpleBlock
+            a_pos = end_pos
+        }
+    }
+
+    if has_cluster {
+        clusters_out.push_bytes(ebml_elem_bytes(0x1F43B675, cluster_body.view_of()))
+    }
+
+    let seg_size = info_elem.len() + tracks_elem.len() + clusters_out.len()
+    let out = std.bytes.Writer.with_capacity(ebml_header.len() + 12 + seg_size)
+    out.push_bytes(ebml_header)
+    ebml_write_id(mut out, 0x18538067) // Segment
+    ebml_write_vint_size(mut out, seg_size)
+    out.push_bytes(info_elem)
+    out.push_bytes(tracks_elem)
+    out.push_bytes(clusters_out.view_of())
+    out.into_vec()
+}

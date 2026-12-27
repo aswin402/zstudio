@@ -1,0 +1,157 @@
+namespace zstudio_ui
+
+/// Filesystem watcher wrapping `watch.Watch` with FNV-1a self-save suppression.
+/// Gracefully falls back to hash-polling if the OS watcher cannot be opened.
+pub linear struct ProjectWatcher {
+    priv watch: Option<watch.Watch>,
+    priv project_path: str,
+    priv overrides_path: str,
+    priv brand_path: str,
+    priv last_zs_hash: u64,
+    priv last_ov_hash: u64,
+    priv last_brand_hash: u64,
+}
+
+priv fn hash_file_or_zero(path: str) -> u64 needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => return 0,
+    }
+    if !exists {
+        return 0
+    }
+    let bytes = std.sys.Fs.read_regular_bounded(path, 16 * 1024 * 1024) catch {
+        std.sys.IoError { .. } => return 0,
+    }
+    fnv1a64(bytes.view_of())
+}
+
+priv fn watch_dir_for(zs_path: str) -> str {
+    let parent_res = try std.path.parent(zs_path)
+    match parent_res {
+        .Ok(p) => if p.is_empty() { "." } else { p },
+        .Err(_) => ".",
+    }
+}
+
+/// Open a `ProjectWatcher` for `project_path` and its sibling overrides and `BRAND.md` files.
+pub fn ProjectWatcher.open_for(project_path: str) -> ProjectWatcher needs { std.sys.Fs } {
+    let overrides_path = "${project_path}.overrides.json"
+    let brand_path = sibling_brand_path(project_path)
+    let dir = watch_dir_for(project_path)
+    let cfg = watch.Config.new()
+    cfg.coalesce_ms = 0
+    let w_opt: Option<watch.Watch> = match try watch.Watch.open(cfg) {
+        .Ok(w) => {
+            let _ = w.attach(dir)
+            .Some(w)
+        }
+        .Err(_) => .None,
+    }
+    let last_zs_hash = hash_file_or_zero(project_path)
+    let last_ov_hash = hash_file_or_zero(overrides_path)
+    let last_brand_hash = hash_file_or_zero(brand_path)
+    ProjectWatcher {
+        watch: w_opt,
+        project_path: project_path.clone(),
+        overrides_path,
+        brand_path,
+        last_zs_hash,
+        last_ov_hash,
+        last_brand_hash,
+    }
+}
+
+priv fn path_basename(p: str) -> str {
+    let idx: u64 = p.len()
+    while idx > 0 {
+        let ch = p.byte(idx - 1)
+        if ch == 47 || ch == 92 {
+            return p[idx..p.len()]
+        }
+        idx -= 1
+    }
+    p.clone()
+}
+
+priv fn event_touches_watched(evs: [watch.Event], zs_base: str, ov_base: str, br_base: str) -> bool {
+    for i in 0..evs.len() {
+        let b = path_basename(evs[i].path)
+        if b == zs_base || b == ov_base || b == br_base {
+            return true
+        }
+    }
+    false
+}
+
+/// Poll for genuine external changes to `.zs`, `.zs.overrides.json`, or `BRAND.md`.
+/// When the OS `watch.Watch` handle is active, avoids disk I/O completely on idle ticks
+/// and hashes files only when a matching watch event or overflow occurred.
+/// Suppresses self-write echoes when the overrides file hash matches `saved_override_hash`.
+pub fn ProjectWatcher.poll_external_change(
+    mut pw: ProjectWatcher,
+    saved_override_hash: u64,
+) -> bool needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
+    let has_os_watch = false
+    let should_hash = false
+    let zs_base = path_basename(pw.project_path)
+    let ov_base = path_basename(pw.overrides_path)
+    let br_base = path_basename(pw.brand_path)
+
+    match std.mem.replace(mut pw.watch, .None) {
+        .Some(w) => {
+            has_os_watch = true
+            let evs: Vec<watch.Event> = []
+            let n_evs = w.next_batch(mut evs, 0) catch {
+                std.sys.IoError { .. } => 0,
+            }
+            let ovs: Vec<watch.Overflow> = []
+            let n_ov = w.take_overflow(mut ovs)
+            if n_ov > 0 || (n_evs > 0 && event_touches_watched(evs.view_of(), zs_base, ov_base, br_base)) {
+                should_hash = true
+            }
+            match std.mem.replace(mut pw.watch, .Some(move w)) {
+                .Some(ow) => ow.close(),
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+
+    if has_os_watch && !should_hash {
+        return false
+    }
+
+    let zs_h = hash_file_or_zero(pw.project_path)
+    let ov_h = hash_file_or_zero(pw.overrides_path)
+    let br_h = hash_file_or_zero(pw.brand_path)
+
+    let zs_changed = zs_h != pw.last_zs_hash
+    let br_changed = br_h != pw.last_brand_hash
+    let ov_changed = ov_h != pw.last_ov_hash
+
+    if zs_changed || br_changed {
+        pw.last_zs_hash = zs_h
+        pw.last_brand_hash = br_h
+        pw.last_ov_hash = ov_h
+        return true
+    }
+
+    if ov_changed {
+        pw.last_ov_hash = ov_h
+        if saved_override_hash != 0 && ov_h == saved_override_hash {
+            return false
+        }
+        return true
+    }
+
+    false
+}
+
+/// Close the underlying OS watcher handle, if open.
+pub fn ProjectWatcher.close(move pw: ProjectWatcher) needs { std.sys.Fs } {
+    let ProjectWatcher { watch, .. } = move pw
+    match move watch {
+        .Some(w) => w.close(),
+        .None => {}
+    }
+}

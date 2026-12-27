@@ -1,0 +1,289 @@
+namespace zstudio_ui
+
+priv struct LaunchOpts {
+    file_path: Option<str>,
+    player_mode: bool,
+    view_mode: Option<ViewportMode>,
+    at_seconds: Option<f64>,
+    screenshot_path: Option<str>,
+    show_help: bool,
+    error: Option<str>,
+}
+
+priv fn usage_text() -> str {
+    """
+    zstudio-ui - live-reloading native desktop Studio & read-only Player
+    Usage:
+      zstudio-ui [file.zs] [--player] [--view 2d|iso|quad|top|front|right] [--at <sec>] [--screenshot <path.png>] [--help]
+    """
+}
+
+priv fn write_stdout_line(s: str) -> bool needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.with_capacity(s.len() + 1)
+    buf.push_str(s)
+    buf.push_byte(10)
+    let ok = true
+    std.sys.Stdio.write_out(buf.view_of()) catch {
+        std.sys.IoError { .. } => { ok = false }
+    }
+    ok
+}
+
+priv fn parse_args(args: [str]) -> LaunchOpts {
+    let opts = LaunchOpts {
+        file_path: .None,
+        player_mode: false,
+        view_mode: .None,
+        at_seconds: .None,
+        screenshot_path: .None,
+        show_help: false,
+        error: .None,
+    }
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--help" || a == "-h" {
+            opts.show_help = true
+            return opts
+        } else if a == "--player" {
+            opts.player_mode = true
+        } else if a == "--view" && i + 1 < args.len() {
+            i += 1
+            match viewport_mode_from_name(args[i]) {
+                .Some(m) => { opts.view_mode = .Some(m) }
+                .None => {
+                    opts.error = .Some("unknown view '${args[i]}' (expected 2d|iso|quad|top|front|right)")
+                    return opts
+                }
+            }
+        } else if a.starts_with("--view=") {
+            let raw = a[7..a.len()]
+            match viewport_mode_from_name(raw) {
+                .Some(m) => { opts.view_mode = .Some(m) }
+                .None => {
+                    opts.error = .Some("unknown view '$raw' (expected 2d|iso|quad|top|front|right)")
+                    return opts
+                }
+            }
+        } else if a == "--at" && i + 1 < args.len() {
+            i += 1
+            let sec = std.num.parse_f64(args[i].trim()) catch {
+                std.Malformed { .. } => {
+                    opts.error = .Some("invalid --at seconds '${args[i]}'")
+                    return opts
+                }
+            }
+            if !std.f64.is_finite(sec) || sec < 0.0 {
+                opts.error = .Some("--at must be a non-negative finite number")
+                return opts
+            }
+            opts.at_seconds = .Some(sec)
+        } else if a.starts_with("--at=") {
+            let raw = a[5..a.len()]
+            let sec = std.num.parse_f64(raw.trim()) catch {
+                std.Malformed { .. } => {
+                    opts.error = .Some("invalid --at seconds '$raw'")
+                    return opts
+                }
+            }
+            if !std.f64.is_finite(sec) || sec < 0.0 {
+                opts.error = .Some("--at must be a non-negative finite number")
+                return opts
+            }
+            opts.at_seconds = .Some(sec)
+        } else if a == "--screenshot" && i + 1 < args.len() {
+            i += 1
+            opts.screenshot_path = .Some(args[i].clone())
+        } else if a.starts_with("--screenshot=") {
+            opts.screenshot_path = .Some(a[13..a.len()].clone())
+        } else if a.starts_with("--") {
+            opts.error = .Some("unknown flag '$a'")
+            return opts
+        } else {
+            opts.file_path = .Some(a.clone())
+        }
+        i += 1
+    }
+    opts
+}
+
+priv fn frame_interval_ms(fps: zmotion.FrameRate) -> i64 {
+    let f = fps.to_f64()
+    if !std.f64.is_finite(f) || f <= 0.0 {
+        33
+    } else {
+        let ms = std.f64.round(1000.0 / f).to_i64()
+        std.num.clamp<i64>(ms, 16, 1000)
+    }
+}
+
+priv fn run_app(opts: LaunchOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, ui.WindowHost } {
+    let state = match opts.file_path {
+        .Some(path) => {
+            let exists = std.sys.Fs.exists(path) catch {
+                std.sys.IoError { .. } => false
+            }
+            if !exists {
+                std.sys.Stdio.eprintln("zstudio-ui: failed to read '$path'")
+                return 1
+            }
+            open_project_from_disk(path, opts.player_mode)
+        }
+        .None => open_from_source(default_demo_source(), .None, opts.player_mode),
+    }
+
+    let need_rerender = false
+    if opts.view_mode is .Some(m) {
+        state.viewport_mode = m
+        need_rerender = true
+    }
+    if opts.at_seconds is .Some(sec) {
+        let tick = zmotion.Tick.from_seconds(sec)
+        let f = zmotion.Tick.to_frame(tick, state.fps)
+        state.current_frame = if state.total_frames > 0 && f >= state.total_frames {
+            state.total_frames - 1
+        } else {
+            f
+        }
+        need_rerender = true
+    }
+    if need_rerender {
+        render_viewport(mut state)
+    }
+
+    if opts.screenshot_path is .Some(out_path) {
+        if export_viewport_png(state, out_path) {
+            let _ = write_stdout_line("wrote screenshot '$out_path' (${state.viewport_rgba.width}x${state.viewport_rgba.height})")
+            return 0
+        }
+        std.sys.Stdio.eprintln("zstudio-ui: failed to write screenshot '$out_path'")
+        return 1
+    }
+
+    let r = ui.app.Runner.open<StudioWin, StudioMsg>()
+    defer r.close()
+
+    let watcher_opt: Option<ProjectWatcher> = match state.project_path {
+        .Some(p) => .Some(ProjectWatcher.open_for(p)),
+        .None => .None,
+    }
+    defer {
+        match move watcher_opt {
+            .Some(pw) => pw.close(),
+            .None => {}
+        }
+    }
+
+    let win_title = if state.read_only {
+        "ZStudio Player — ${project_title(state)}"
+    } else {
+        "ZStudio — ${project_title(state)}"
+    }
+
+    while r.next(
+        mut state,
+        |s: StudioState, mut sh: ui.app.Shell<StudioWin, StudioMsg>| {
+            sh.window(StudioWin.Main, win_title, 1180.0, 740.0)
+            sh.on_close(StudioMsg.Quit)
+            sh.every("watch", std.time.Duration { ns: 200_000_000 }, StudioMsg.WatchTick)
+            if s.playing {
+                let fms = frame_interval_ms(s.fps)
+                sh.every("play", std.time.Duration { ns: fms * 1_000_000 }, StudioMsg.PlaybackTick)
+            }
+        },
+        |_wid: StudioWin, s: StudioState, mut v: ui.View<StudioMsg>| {
+            if s.read_only {
+                draw_player(s, mut v)
+            } else {
+                draw_studio(s, mut v)
+            }
+        },
+        |mut s: StudioState, move msg: StudioMsg, mut _cmds: ui.Cmds<StudioMsg>| {
+            apply_msg(mut s, move msg)
+        },
+    ) {
+        if state.pending_save {
+            state.pending_save = false
+            let _ = save_overrides_atomic(mut state)
+            r.invalidate(StudioWin.Main)
+        }
+        if state.pending_export {
+            state.pending_export = false
+            if export_viewport_png(state, "zstudio_preview.png") {
+                state.status_text = "Exported zstudio_preview.png"
+            } else {
+                state.status_text = "PNG export failed"
+            }
+            r.invalidate(StudioWin.Main)
+        }
+        if state.watch_tick_pending {
+            state.watch_tick_pending = false
+            match std.mem.replace(mut watcher_opt, .None) {
+                .Some(pw) => {
+                    let changed = pw.poll_external_change(state.saved_override_hash)
+                    match std.mem.replace(mut watcher_opt, .Some(move pw)) {
+                        .Some(old_pw) => old_pw.close(),
+                        .None => {}
+                    }
+                    if changed {
+                        load_project_from_disk(mut state)
+                        r.invalidate(StudioWin.Main)
+                    }
+                }
+                .None => {}
+            }
+        }
+        if state.viewport_dirty {
+            let cur_img = state.viewport_img
+            let pixels = state.viewport_rgba.pixels.view_of()
+            let iw = state.viewport_rgba.width.to_u64()
+            let ih = state.viewport_rgba.height.to_u64()
+            let uploaded = cur_img
+            let ok = r.with_window(StudioWin.Main, |mut w: ui.Window| {
+                uploaded = if cur_img.is_none() {
+                    w.upload_image(pixels, iw, ih)
+                } else {
+                    w.replace_image(cur_img, pixels, iw, ih)
+                }
+            })
+            if ok {
+                state.viewport_img = uploaded
+                state.viewport_dirty = false
+                r.invalidate(StudioWin.Main)
+            }
+        }
+        if state.quit_requested {
+            break
+        }
+    }
+    let final_img = state.viewport_img
+    if !final_img.is_none() {
+        let _ = r.with_window(StudioWin.Main, |mut w: ui.Window| {
+            w.release_image(final_img)
+        })
+    }
+    0
+}
+
+/// Native desktop entrypoint for ZStudio Studio and read-only Player.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        provide { std.os.Libc } {
+            provide { std.tasks.PoolTasks } {
+                provide { ui.WindowHost } {
+                    let args = std.os.args()
+                    let opts = parse_args(args.view_of())
+                    if opts.show_help {
+                        let _ = write_stdout_line(usage_text())
+                        return 0
+                    }
+                    if opts.error is .Some(err) {
+                        std.sys.Stdio.eprintln("zstudio-ui: $err")
+                        return 1
+                    }
+                    run_app(opts)
+                }
+            }
+        }
+    }
+}

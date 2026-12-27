@@ -1,0 +1,244 @@
+namespace zstudio.gpu
+
+priv fn make_test_doc() -> zstudio.ir.Document {
+    let brand = zmotion.BrandKit {
+        name: "GpuTest",
+        colors: std.OrderedMap.new(),
+        fonts: std.OrderedMap.new(),
+        easings: std.OrderedMap.new(),
+        bpm: 120.0,
+        safe_margin_px: 8.0,
+    }
+    let box_s = zcad.box_solid(2.0, 2.0, 2.0) catch {
+        zcad.Error { .. } => zcad.PolySolid.new()
+    }
+    let mat = zcad.Material.matte("hero_orange", 0.92, 0.36, 0.14)
+    let scene = zcad.Scene3D {
+        units: "mm",
+        parts: [("hero_box", box_s)],
+        materials: [mat],
+    }
+
+    let bg_style = zlayout.Style {
+        position: .Absolute,
+        inset: zlayout.Edges { top: 0.0, right: 0.0, bottom: 0.0, left: 0.0 },
+        width: .Px(32.0),
+        height: .Px(24.0),
+        z_index: 0,
+    }
+    let stage = zstudio.ir.Layer {
+        name: "stage",
+        layout: bg_style,
+        kind: .Stage3D {
+            solid_names: ["hero_box"],
+            camera_eye: zcad.Vec3.new(4.0, -4.2, 2.8),
+            camera_target: zcad.Vec3.new(0.0, 0.0, 0.0),
+            fov_deg: 38.0,
+            view: .None,
+        },
+        fill: .None,
+        stroke: .None,
+        opacity: 1.0,
+        blend: .Normal,
+        tracks: [],
+        children: [],
+    }
+    let badge_style = zlayout.Style {
+        position: .Absolute,
+        inset: zlayout.Edges { top: 4.0, right: 0.0, bottom: 0.0, left: 4.0 },
+        width: .Px(12.0),
+        height: .Px(8.0),
+        z_index: 5,
+    }
+    let badge = zstudio.ir.Layer {
+        name: "badge",
+        layout: badge_style,
+        kind: .Box,
+        fill: .Some(.Solid(zvector.Color.rgb(0.95, 0.42, 0.16))),
+        stroke: .None,
+        opacity: 1.0,
+        blend: .Normal,
+        tracks: [],
+        children: [],
+    }
+    let comp = zstudio.ir.Composition {
+        name: "main",
+        width: 32,
+        height: 24,
+        fps: zmotion.FrameRate.fps_30(),
+        duration_ticks: zmotion.TICKS_PER_SEC,
+        background: zvector.Color.rgb(0.05, 0.07, 0.12),
+        sequences: [
+            zmotion.SequenceSpec {
+                name: "intro",
+                start: .Absolute(zmotion.Tick { value: 0 }),
+                duration_ticks: zmotion.TICKS_PER_SEC,
+            },
+        ],
+        layers: [stage, badge],
+        audio_tracks: [],
+    }
+    zstudio.ir.Document {
+        brand,
+        params: std.OrderedMap.new(),
+        solids: scene,
+        comps: [comp],
+        overrides: zstudio.ir.OverridePatch.new(),
+        revision: 0,
+    }
+}
+
+priv fn make_test_scene() -> zcad.Scene3D {
+    let cube = zcad.box_solid(2.0, 2.0, 2.0) catch {
+        zcad.Error { .. } => zcad.PolySolid.new()
+    }
+    let mat = zcad.Material.matte("studio_slate", 0.35, 0.62, 0.88)
+    zcad.Scene3D {
+        units: "mm",
+        parts: [("cube", cube)],
+        materials: [mat],
+    }
+}
+
+priv fn assert_zero_gpu_leaks() needs { gpu.SimGpuTape } {
+    assert gpu.SimGpuTape.live_buffers() == 0u64
+    assert gpu.SimGpuTape.live_textures() == 0u64
+    assert gpu.SimGpuTape.live_shaders() == 0u64
+    assert gpu.SimGpuTape.live_pipelines() == 0u64
+    assert gpu.SimGpuTape.live_bind_builders() == 0u64
+    assert gpu.SimGpuTape.live_bind_groups() == 0u64
+    assert gpu.SimGpuTape.live_encoders() == 0u64
+    assert gpu.SimGpuTape.in_flight_fences() == 0u64
+}
+
+test "gpu renderer submits render pass with zero linear handle leaks and cpu parity" {
+    provide { gpu.Gpu.Sim } {
+        let doc = make_test_doc()
+        let tick = zmotion.Tick { value: 0 }
+        let cpu_ref = zstudio.ir.render_frame(doc, "main", tick, false)?
+
+        let r = Renderer.new()
+        let out = r.render_frame(doc, "main", tick, false, RenderOptions {})?
+
+        assert gpu.SimGpuTape.op_count() > 0u64
+        assert_zero_gpu_leaks()
+        assert out.stats.draw_calls == 1u32
+        assert out.stats.used_cpu_fallback == false
+        assert out.stats.uploaded_bytes > 0u64
+        assert max_channel_diff_u8(out.result.rgba, cpu_ref.rgba) <= 2u8
+    }
+}
+
+test "gpu renderer handles device loss recovery and cache invalidation" {
+    provide { gpu.Gpu.Sim } {
+        let doc = make_test_doc()
+        let tick = zmotion.Tick { value: 0 }
+        let r = Renderer.new()
+
+        let out1 = r.render_frame(doc, "main", tick, false, RenderOptions {})?
+        assert out1.stats.cache_misses == 1u32
+        assert out1.stats.cache_hits == 0u32
+        assert r.cache_len() == 1u32
+        assert_zero_gpu_leaks()
+
+        let out2 = r.render_frame(doc, "main", tick, false, RenderOptions {})?
+        assert out2.stats.cache_misses == 1u32
+        assert out2.stats.cache_hits == 1u32
+        assert_zero_gpu_leaks()
+
+        let prev_gen = out2.stats.device_gen
+        gpu.SimGpuTape.trigger_device_loss()
+        assert gpu.SimGpuTape.recover_device()
+
+        let out3 = r.render_frame(doc, "main", tick, false, RenderOptions {})?
+        assert out3.stats.device_gen > prev_gen
+        assert out3.stats.cache_misses == 2u32
+        assert out3.stats.used_cpu_fallback == false
+        assert r.device_gen() == out3.stats.device_gen
+        assert r.cache_len() == 1u32
+        assert_zero_gpu_leaks()
+    }
+}
+
+test "gpu renderer cleans up linear handles on injected allocation fault and respects allow_fallback" {
+    provide { gpu.Gpu.Sim } {
+        let doc = make_test_doc()
+        let tick = zmotion.Tick { value: 0 }
+        let cpu_ref = zstudio.ir.render_frame(doc, "main", tick, false)?
+        let r = Renderer.new()
+
+        gpu.SimGpuTape.inject_fault(.CreateBuffer, 1u32, 1u32)
+        let fb_out = r.render_frame(
+            doc,
+            "main",
+            tick,
+            false,
+            RenderOptions { allow_fallback: true },
+        )?
+        assert fb_out.stats.used_cpu_fallback == true
+        assert fb_out.stats.draw_calls == 0u32
+        assert max_channel_diff_u8(fb_out.result.rgba, cpu_ref.rgba) == 0u8
+        assert_zero_gpu_leaks()
+
+        gpu.SimGpuTape.inject_fault(.CreatePipeline, 0u32, 1u32)
+        let strict_res: Result<RenderOutput, Error> = try {
+            .Ok(
+                r.render_frame(
+                    doc,
+                    "main",
+                    tick,
+                    false,
+                    RenderOptions { allow_fallback: false },
+                )?,
+            )
+        } catch {
+            e => .Err(e)
+        }
+        assert strict_res.is_err()
+        assert r.cache_len() == 0u32
+        assert_zero_gpu_leaks()
+
+        gpu.SimGpuTape.inject_fault(.Submit, 0u32, 1u32)
+        let submit_res: Result<RenderOutput, Error> = try {
+            .Ok(
+                r.render_frame(
+                    doc,
+                    "main",
+                    tick,
+                    false,
+                    RenderOptions { allow_fallback: false },
+                )?,
+            )
+        } catch {
+            e => .Err(e)
+        }
+        assert submit_res.is_err()
+        assert_zero_gpu_leaks()
+    }
+}
+
+test "gpu renderer studio 3d pass and strict_cpu bit-exact parity" {
+    provide { gpu.Gpu.Sim } {
+        let scene = make_test_scene()
+        let cpu_mrt = zcad.render_studio(scene, 32u32, 24u32, .Iso)?
+        let r = Renderer.new()
+
+        let (gpu_mrt, gpu_stats) = r.render_studio(scene, 32u32, 24u32, .Iso, RenderOptions {})?
+        assert gpu_stats.draw_calls == 1u32
+        assert gpu_stats.used_cpu_fallback == false
+        assert max_channel_diff_u8(gpu_mrt.rgba, cpu_mrt.rgba) == 0u8
+        assert_zero_gpu_leaks()
+
+        let (strict_mrt, strict_stats) = r.render_studio(
+            scene,
+            32u32,
+            24u32,
+            .Iso,
+            RenderOptions { strict_cpu: true },
+        )?
+        assert strict_stats.draw_calls == 0u32
+        assert strict_stats.used_cpu_fallback == true
+        assert max_channel_diff_u8(strict_mrt.rgba, cpu_mrt.rgba) == 0u8
+        assert_zero_gpu_leaks()
+    }
+}

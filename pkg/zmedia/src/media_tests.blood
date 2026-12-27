@@ -310,22 +310,23 @@ test "ffv1 intra frame encoding" {
     let packet = encode_ffv1_frame(img)?
     assert packet.len() > 24
 
-    // Parse separate configuration record: [len: u32_be][payload][crc32: u32_le]
+    // Parse separate configuration record: [len: u32_be][payload][crc32: u32_be]
+    // RFC 9043 §4.1.14 uses non-reflected MPEG-2 CRC-32 (0x04C11DB7, init 0, xorout 0),
+    // stored big-endian so CRC over payload+trailer equals 0.
     let cfg_len = read_u32_be_at(packet, 0).to_u64()
     assert cfg_len > 4
     assert 4 + cfg_len + 8 < packet.len()
     let cfg_start: u64 = 4
-    let cfg_payload_end = cfg_start + cfg_len - 4
-    let cfg_crc_expected = std.hash.crc32(packet[cfg_start..cfg_payload_end])
-    let cfg_crc_stored = packet[cfg_payload_end].to_u32()
-        | (packet[cfg_payload_end + 1].to_u32() << 8)
-        | (packet[cfg_payload_end + 2].to_u32() << 16)
-        | (packet[cfg_payload_end + 3].to_u32() << 24)
+    let cfg_end = cfg_start + cfg_len
+    let cfg_payload_end = cfg_end - 4
+    let cfg_crc_expected = ffv1_crc32(packet[cfg_start..cfg_payload_end])
+    let cfg_crc_stored = read_u32_be_at(packet, cfg_payload_end)
     assert cfg_crc_stored == cfg_crc_expected
+    assert ffv1_crc32(packet[cfg_start..cfg_end]) == 0
 
     // Parse slice payload + RFC 9043 v3 slice footer:
-    //   [slice_payload][slice_size: u24_be][error_status: u8][slice_crc32: u32_le]
-    let slice_start = cfg_start + cfg_len
+    //   [slice_payload][slice_size: u24_be][error_status: u8][slice_crc32: u32_be]
+    let slice_start = cfg_end
     let footer_start = packet.len() - 8
     assert footer_start > slice_start
     let slice_size = (packet[footer_start].to_u64() << 16)
@@ -336,12 +337,10 @@ test "ffv1 intra frame encoding" {
     let error_status = packet[footer_start + 3]
     assert error_status == 0
 
-    let slice_crc_expected = std.hash.crc32(packet[slice_start..(footer_start + 4)])
-    let slice_crc_stored = packet[footer_start + 4].to_u32()
-        | (packet[footer_start + 5].to_u32() << 8)
-        | (packet[footer_start + 6].to_u32() << 16)
-        | (packet[footer_start + 7].to_u32() << 24)
+    let slice_crc_expected = ffv1_crc32(packet[slice_start..(footer_start + 4)])
+    let slice_crc_stored = read_u32_be_at(packet, footer_start + 4)
     assert slice_crc_stored == slice_crc_expected
+    assert ffv1_crc32(packet[slice_start..packet.len()]) == 0
 }
 
 test "jpeg and mp4 mjpeg container" {
@@ -588,4 +587,116 @@ test "flac frame bps override and unsupported modes" {
     let flac_bad_ch = build_custom_flac_stream(16, 2, 0, 4, s16_bytes)
     let r_bad_ch = try decode_flac(flac_bad_ch)
     assert r_bad_ch is .Err(e) && e.kind == .BadHeader
+}
+
+priv fn read_ebml_id_at(bytes: [u8], pos: u64) -> (u32, u64) {
+    let b0 = bytes[pos]
+    if (b0 & 0x80) != 0 {
+        (b0.to_u32(), 1)
+    } else if (b0 & 0x40) != 0 {
+        (((b0.to_u32() << 8) | bytes[pos + 1].to_u32()), 2)
+    } else if (b0 & 0x20) != 0 {
+        (((b0.to_u32() << 16) | (bytes[pos + 1].to_u32() << 8) | bytes[pos + 2].to_u32()), 3)
+    } else {
+        (read_u32_be_at(bytes, pos), 4)
+    }
+}
+
+priv fn read_ebml_size_at(bytes: [u8], pos: u64) -> (u64, u64) {
+    let b0 = bytes[pos]
+    let mask: u8 = 0x80
+    let len: u64 = 1
+    while len <= 8 && (b0 & mask) == 0 {
+        mask = mask >> 1
+        len += 1
+    }
+    let val = (b0 & (mask - 1)).to_u64()
+    for i in 1..len {
+        val = (val << 8) | bytes[pos + i].to_u64()
+    }
+    (val, len)
+}
+
+test "mkv ffv1 muxes valid ebml header tracks and clusters" {
+    let f0 = make_solid_rgba(16, 16, 220, 40, 40, 255)
+    let f1 = make_solid_rgba(16, 16, 40, 200, 80, 255)
+    let f2 = make_gradient_rgba(16, 16)
+    let frames: Vec<ImageRgba> = [f0, f1, f2]
+    let audio = make_sine_stereo(48000, 4800, 440.0, 0.3)
+
+    let mkv = encode_mkv_ffv1(frames, .Some(audio), MkvOptions { fps_num: 30, fps_den: 1 })?
+    assert mkv.len() > 128
+
+    // Exact EBML magic at offset 0
+    assert mkv[0] == 0x1A
+    assert mkv[1] == 0x45
+    assert mkv[2] == 0xDF
+    assert mkv[3] == 0xA3
+
+    // Walk top-level EBML elements to verify exact VINT framing
+    let (hdr_id, hdr_id_len) = read_ebml_id_at(mkv, 0)
+    assert hdr_id == 0x1A45DFA3
+    let (hdr_sz, hdr_sz_len) = read_ebml_size_at(mkv, hdr_id_len)
+    let seg_pos = hdr_id_len + hdr_sz_len + hdr_sz
+    assert seg_pos < mkv.len()
+
+    let (seg_id, seg_id_len) = read_ebml_id_at(mkv, seg_pos)
+    assert seg_id == 0x18538067
+    let (seg_sz, seg_sz_len) = read_ebml_size_at(mkv, seg_pos + seg_id_len)
+    let seg_data = seg_pos + seg_id_len + seg_sz_len
+    assert seg_data + seg_sz == mkv.len()
+
+    let saw_info = false
+    let saw_tracks = false
+    let cluster_count: u64 = 0
+    let pos = seg_data
+    while pos < mkv.len() {
+        let (eid, elen) = read_ebml_id_at(mkv, pos)
+        let (esz, esz_len) = read_ebml_size_at(mkv, pos + elen)
+        let next = pos + elen + esz_len + esz
+        assert next <= mkv.len()
+        if eid == 0x1549A966 {
+            saw_info = true
+        } else if eid == 0x1654AE6B {
+            saw_tracks = true
+        } else if eid == 0x1F43B675 {
+            cluster_count += 1
+        }
+        pos = next
+    }
+    assert pos == mkv.len()
+    assert saw_info
+    assert saw_tracks
+    assert cluster_count >= 1
+
+    assert has_bytes(mkv, b"matroska")
+    assert has_bytes(mkv, b"V_FFV1")
+    assert has_bytes(mkv, b"A_PCM/INT/LIT")
+    assert has_bytes(mkv, [0x1F, 0x43, 0xB6, 0x75])
+
+    // Video-only MKV omits audio track
+    let mkv_no_audio = encode_mkv_ffv1(frames, .None, MkvOptions { fps_num: 30, fps_den: 1 })?
+    assert mkv_no_audio[0] == 0x1A && mkv_no_audio[1] == 0x45 && mkv_no_audio[2] == 0xDF && mkv_no_audio[3] == 0xA3
+    assert has_bytes(mkv_no_audio, b"V_FFV1")
+    assert !has_bytes(mkv_no_audio, b"A_PCM/INT/LIT")
+    assert has_bytes(mkv_no_audio, [0x1F, 0x43, 0xB6, 0x75])
+}
+
+test "mkv ffv1 rejects empty sequence mismatched dims and zero fps" {
+    let empty_frames: Vec<ImageRgba> = []
+    let r_empty = try encode_mkv_ffv1(empty_frames, .None, MkvOptions { fps_num: 30, fps_den: 1 })
+    assert r_empty is .Err(e) && e.kind == .EmptySequence
+
+    let f_small = make_solid_rgba(8, 8, 10, 20, 30, 255)
+    let f_big = make_solid_rgba(16, 16, 10, 20, 30, 255)
+    let mismatched: Vec<ImageRgba> = [f_small, f_big]
+    let r_mismatch = try encode_mkv_ffv1(mismatched, .None, MkvOptions { fps_num: 30, fps_den: 1 })
+    assert r_mismatch is .Err(e) && e.kind == .InvalidDimensions
+
+    let valid: Vec<ImageRgba> = [make_solid_rgba(8, 8, 10, 20, 30, 255)]
+    let r_zero_num = try encode_mkv_ffv1(valid, .None, MkvOptions { fps_num: 0, fps_den: 1 })
+    assert r_zero_num is .Err(e) && e.kind == .InvalidParameter
+
+    let r_zero_den = try encode_mkv_ffv1(valid, .None, MkvOptions { fps_num: 30, fps_den: 0 })
+    assert r_zero_den is .Err(e) && e.kind == .InvalidParameter
 }
