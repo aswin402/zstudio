@@ -1,0 +1,329 @@
+namespace zlayout
+
+@derive(Copy)
+priv struct FlexItem {
+    id: NodeId
+    basis: f32
+    main_size: f32
+    cross_size: f32
+    min_main: f32
+    max_main: f32
+    has_max_main: bool
+    grow: f32
+    shrink: f32
+    margin_main_start: f32
+    margin_main_end: f32
+    margin_cross_start: f32
+    margin_cross_end: f32
+    cross_auto: bool
+    align_self: Option<Align>
+    frozen: bool
+}
+
+@derive(Copy)
+priv struct FlexLine {
+    start: u64
+    end: u64
+    cross_size: f32
+}
+
+priv fn layout_flex(mut nodes: Vec<Node>, id: NodeId, width: f32, height: f32, measure: (NodeId, KnownSize) -> Size) -> Size {
+    let idx = id.index.to_u64()
+    let direction = nodes[idx].style.direction
+    let wrap = nodes[idx].style.wrap
+    let justify = nodes[idx].style.justify
+    let align_items = nodes[idx].style.align_items
+    let is_row = direction == .Row || direction == .RowReverse
+    let is_reverse = direction == .RowReverse || direction == .ColumnReverse
+
+    let ix = inner_offset_x(nodes[idx].style)
+    let iy = inner_offset_y(nodes[idx].style)
+    let iw = std.f32.max(0.0, width - inner_extra_x(nodes[idx].style))
+    let ih = std.f32.max(0.0, height - inner_extra_y(nodes[idx].style))
+    let avail_main = if is_row { iw } else { ih }
+    let avail_cross = if is_row { ih } else { iw }
+    let gap_main = std.f32.max(0.0, if is_row { nodes[idx].style.gap_x } else { nodes[idx].style.gap_y })
+    let gap_cross = std.f32.max(0.0, if is_row { nodes[idx].style.gap_y } else { nodes[idx].style.gap_x })
+
+    let items: Vec<FlexItem> = []
+    let ci: u64 = 0
+    while ci < nodes[idx].children.len() {
+        let child = nodes[idx].children[ci]
+        let cidx = child.index.to_u64()
+        if nodes[cidx].style.display != .None && nodes[cidx].style.position != .Absolute {
+            let cs = nodes[cidx].style
+            let main_dim = if is_row { cs.width } else { cs.height }
+            let cross_dim = if is_row { cs.height } else { cs.width }
+            let min_main_dim = if is_row { cs.min_width } else { cs.min_height }
+            let max_main_dim = if is_row { cs.max_width } else { cs.max_height }
+            let main_basis_opt: Option<f32> = .Some(avail_main)
+            let cross_basis_opt: Option<f32> = .Some(avail_cross)
+
+            let basis_opt: Option<f32> = match resolve_dim(cs.flex_basis, main_basis_opt) {
+                .Some(bv) => .Some(bv)
+                .None => resolve_dim(main_dim, main_basis_opt)
+            }
+            let cross_opt = resolve_dim(cross_dim, cross_basis_opt)
+            let need_measure = basis_opt.is_none() || cross_opt.is_none()
+            let measured = if need_measure {
+                measure_node(mut nodes, child, KnownSize { width: .None, height: .None }, .Some(iw), .Some(ih), measure)
+            } else {
+                Size { width: 0.0, height: 0.0 }
+            }
+            let meas_main = if is_row { measured.width } else { measured.height }
+            let meas_cross = if is_row { measured.height } else { measured.width }
+            let raw_basis = match basis_opt {
+                .Some(bv) => bv
+                .None => meas_main
+            }
+            let min_main = match resolve_dim(min_main_dim, main_basis_opt) {
+                .Some(lo) => lo
+                .None => {
+                    // CSS automatic minimum size protects intrinsic content on auto-sized leaves.
+                    if basis_opt.is_none() && nodes[cidx].children.len() == 0 {
+                        meas_main
+                    } else {
+                        0.0
+                    }
+                }
+            }
+            let max_main_opt = resolve_dim(max_main_dim, main_basis_opt)
+            let max_main = max_main_opt ?? 0.0
+            let has_max = max_main_opt.is_some()
+            let clamped_basis = std.f32.max(min_main, if has_max { std.f32.min(raw_basis, max_main) } else { raw_basis })
+            let min_cross_dim = if is_row { cs.min_height } else { cs.min_width }
+            let max_cross_dim = if is_row { cs.max_height } else { cs.max_width }
+            let clamped_cross = clamp_axis(cross_opt ?? meas_cross, min_cross_dim, max_cross_dim, cross_basis_opt)
+            let m = cs.margin
+            let mm_start = if is_row { m.left } else { m.top }
+            let mm_end = if is_row { m.right } else { m.bottom }
+            let mc_start = if is_row { m.top } else { m.left }
+            let mc_end = if is_row { m.bottom } else { m.right }
+            items.push(FlexItem {
+                id: child
+                basis: clamped_basis
+                main_size: clamped_basis
+                cross_size: clamped_cross
+                min_main: min_main
+                max_main: max_main
+                has_max_main: has_max
+                grow: std.f32.max(0.0, cs.flex_grow)
+                shrink: std.f32.max(0.0, cs.flex_shrink)
+                margin_main_start: mm_start
+                margin_main_end: mm_end
+                margin_cross_start: mc_start
+                margin_cross_end: mc_end
+                cross_auto: cross_opt.is_none()
+                align_self: cs.align_self
+                frozen: false
+            })
+        }
+        ci += 1
+    }
+
+    if items.len() == 0 {
+        return Size { width: 0.0, height: 0.0 }
+    }
+
+    // Break items into flex lines.
+    let lines: Vec<FlexLine> = []
+    let line_start: u64 = 0
+    let line_main: f32 = 0.0
+    let i: u64 = 0
+    while i < items.len() {
+        let outer_main = items[i].basis + items[i].margin_main_start + items[i].margin_main_end
+        let gap_before = if i > line_start { gap_main } else { 0.0 }
+        let overflows = wrap != .NoWrap && i > line_start && line_main + gap_before + outer_main > avail_main + OVERFLOW_EPS
+        if overflows {
+            lines.push(FlexLine { start: line_start, end: i, cross_size: 0.0 })
+            line_start = i
+            line_main = outer_main
+        } else {
+            line_main += gap_before + outer_main
+        }
+        i += 1
+    }
+    lines.push(FlexLine { start: line_start, end: items.len(), cross_size: 0.0 })
+
+    // Resolve flexible main sizes and compute line cross sizes.
+    let li: u64 = 0
+    while li < lines.len() {
+        let ls = lines[li].start
+        let le = lines[li].end
+        resolve_flex_line(mut items, ls, le, avail_main, gap_main)
+        let max_cross: f32 = 0.0
+        let k = ls
+        while k < le {
+            let outer_cross = items[k].cross_size + items[k].margin_cross_start + items[k].margin_cross_end
+            max_cross = std.f32.max(max_cross, outer_cross)
+            k += 1
+        }
+        lines[li].cross_size = max_cross
+        li += 1
+    }
+
+    // Position lines and items.
+    let total_cross_used: f32 = 0.0
+    let lsum: u64 = 0
+    while lsum < lines.len() {
+        if lsum > 0 {
+            total_cross_used += gap_cross
+        }
+        total_cross_used += lines[lsum].cross_size
+        lsum += 1
+    }
+
+    let cursor_cross: f32 = if wrap == .WrapReverse {
+        std.f32.max(0.0, avail_cross - total_cross_used)
+    } else {
+        0.0
+    }
+    let content_main_max: f32 = 0.0
+    let content_cross_max: f32 = 0.0
+
+    let line_step: u64 = 0
+    while line_step < lines.len() {
+        let line_idx = if wrap == .WrapReverse { lines.len() - 1 - line_step } else { line_step }
+        let ls = lines[line_idx].start
+        let le = lines[line_idx].end
+        let line_cross = lines[line_idx].cross_size
+        let count = le - ls
+
+        let used_main: f32 = 0.0
+        let k = ls
+        while k < le {
+            if k > ls {
+                used_main += gap_main
+            }
+            used_main += items[k].main_size + items[k].margin_main_start + items[k].margin_main_end
+            k += 1
+        }
+        let free_main = avail_main - used_main
+        let (lead_offset, extra_gap) = main_align_offset(justify, free_main, count)
+        let cursor_main = lead_offset
+
+        let item_step: u64 = 0
+        while item_step < count {
+            let item_idx = if is_reverse { le - 1 - item_step } else { ls + item_step }
+            let item = items[item_idx]
+            let align = resolved_align(align_items, item.align_self)
+            let avail_item_cross = std.f32.max(0.0, line_cross - item.margin_cross_start - item.margin_cross_end)
+            let item_cross = if align == .Stretch && item.cross_auto {
+                let cidx = item.id.index.to_u64()
+                let min_c = if is_row { nodes[cidx].style.min_height } else { nodes[cidx].style.min_width }
+                let max_c = if is_row { nodes[cidx].style.max_height } else { nodes[cidx].style.max_width }
+                clamp_axis(avail_item_cross, min_c, max_c, .Some(avail_cross))
+            } else {
+                item.cross_size
+            }
+            let cross_free = line_cross - (item_cross + item.margin_cross_start + item.margin_cross_end)
+            let cross_off = cross_align_offset(align, cross_free)
+
+            let pos_main = cursor_main + item.margin_main_start
+            let pos_cross = cursor_cross + item.margin_cross_start + cross_off
+            let child_x = if is_row { ix + pos_main } else { ix + pos_cross }
+            let child_y = if is_row { iy + pos_cross } else { iy + pos_main }
+            let child_w = if is_row { item.main_size } else { item_cross }
+            let child_h = if is_row { item_cross } else { item.main_size }
+
+            layout_node(mut nodes, item.id, child_x, child_y, child_w, child_h, measure)
+
+            let item_end_main = pos_main + item.main_size + item.margin_main_end
+            let item_end_cross = pos_cross + item_cross + item.margin_cross_end
+            content_main_max = std.f32.max(content_main_max, item_end_main)
+            content_cross_max = std.f32.max(content_cross_max, item_end_cross)
+
+            cursor_main += item.margin_main_start + item.main_size + item.margin_main_end + gap_main + extra_gap
+            item_step += 1
+        }
+        cursor_cross += line_cross + gap_cross
+        line_step += 1
+    }
+
+    if is_row {
+        Size { width: content_main_max, height: content_cross_max }
+    } else {
+        Size { width: content_cross_max, height: content_main_max }
+    }
+}
+
+priv fn resolve_flex_line(mut items: Vec<FlexItem>, start: u64, end: u64, avail_main: f32, gap_main: f32) {
+    let count = end - start
+    if count == 0 {
+        return
+    }
+    let total_gaps = if count > 1 { gap_main * (count - 1).to_f32() } else { 0.0 }
+    let base_sum: f32 = 0.0
+    let k = start
+    while k < end {
+        base_sum += items[k].basis + items[k].margin_main_start + items[k].margin_main_end
+        items[k].main_size = items[k].basis
+        items[k].frozen = false
+        k += 1
+    }
+    let growing = base_sum + total_gaps < avail_main
+    let iter: u64 = 0
+    while iter < count + 1 {
+        let used: f32 = total_gaps
+        let weight_sum: f32 = 0.0
+        let active: u64 = 0
+        let j = start
+        while j < end {
+            used += items[j].margin_main_start + items[j].margin_main_end
+            if items[j].frozen {
+                used += items[j].main_size
+            } else {
+                used += items[j].basis
+                if growing {
+                    if items[j].grow > 0.0 {
+                        weight_sum += items[j].grow
+                        active += 1
+                    } else {
+                        items[j].frozen = true
+                        items[j].main_size = items[j].basis
+                    }
+                } else {
+                    let w = items[j].shrink * items[j].basis
+                    if w > 0.0 {
+                        weight_sum += w
+                        active += 1
+                    } else {
+                        items[j].frozen = true
+                        items[j].main_size = items[j].basis
+                    }
+                }
+            }
+            j += 1
+        }
+        if active == 0 || weight_sum <= 0.0 {
+            return
+        }
+        let free = avail_main - used
+        let clamped_any = false
+        let m = start
+        while m < end {
+            if !items[m].frozen {
+                let delta = if growing {
+                    free * (items[m].grow / weight_sum)
+                } else {
+                    free * ((items[m].shrink * items[m].basis) / weight_sum)
+                }
+                let raw = items[m].basis + delta
+                let clamped = std.f32.max(
+                    items[m].min_main,
+                    if items[m].has_max_main { std.f32.min(raw, items[m].max_main) } else { raw },
+                )
+                items[m].main_size = clamped
+                if std.f32.abs(clamped - raw) > OVERFLOW_EPS {
+                    items[m].frozen = true
+                    clamped_any = true
+                }
+            }
+            m += 1
+        }
+        if !clamped_any {
+            return
+        }
+        iter += 1
+    }
+}
