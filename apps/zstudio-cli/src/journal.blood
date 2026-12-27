@@ -1,0 +1,245 @@
+namespace zstudio_cli
+
+priv struct CliError {
+    detail: str,
+}
+
+priv fn cli_err(detail: str) -> CliError {
+    CliError { detail: detail.clone() }
+}
+
+priv fn default_journal_path() -> str {
+    ".zstudio/tx.journal"
+}
+
+priv fn empty_document() -> zstudio.ir.Document {
+    zstudio.ir.Document {
+        brand: zmotion.BrandKit {
+            name: "default",
+            colors: std.OrderedMap.new(),
+            fonts: std.OrderedMap.new(),
+            easings: std.OrderedMap.new(),
+            bpm: 120.0,
+            safe_margin_px: 32.0,
+        },
+        params: std.OrderedMap.new(),
+        solids: zcad.Scene3D {
+            units: "mm",
+            parts: [],
+            materials: [],
+        },
+        comps: [],
+        overrides: zstudio.ir.OverridePatch.new(),
+        revision: 0,
+    }
+}
+
+priv fn ensure_parent_dir(path: str) needs { std.sys.Fs } fails { CliError } {
+    let parent_res = try std.path.parent(path)
+    match parent_res {
+        .Ok(parent) => {
+            if !parent.is_empty() && parent != "." {
+                std.sys.Fs.make_dir_all(parent) catch {
+                    std.sys.IoError { .. } => fail cli_err("failed to create directory '$parent'"),
+                }
+            }
+        }
+        .Err(_) => {}
+    }
+}
+
+priv fn write_file_atomic(path: str, bytes: [u8]) needs { std.sys.Fs } fails { CliError } {
+    ensure_parent_dir(path)?
+    std.sys.Fs.write_atomic(path, bytes) catch {
+        std.sys.IoError { .. } => fail cli_err("failed to write '$path' atomically"),
+    }
+}
+
+priv fn load_journal_or_empty(path: str) -> zstudio.ir.TxSession needs { std.sys.Fs } fails { CliError } {
+    let exists = std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => fail cli_err("failed to stat journal '$path'"),
+    }
+    if !exists {
+        return zstudio.ir.TxSession.new(empty_document())
+    }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail cli_err("failed to read journal '$path'"),
+        std.Malformed { .. } => fail cli_err("journal '$path' contains invalid UTF-8"),
+    }
+    zstudio.ir.TxSession.import_journal_json(text) catch {
+        zstudio.ir.Error { detail, .. } => fail cli_err("invalid journal '$path': $detail"),
+    }
+}
+
+priv fn save_journal_atomic(path: str, session: zstudio.ir.TxSession) needs { std.sys.Fs } fails { CliError } {
+    let json = session.export_journal_json()
+    write_file_atomic(path, std.bytes.of_str(json).view_of())?
+}
+
+/// Skip one RFC 8259 JSON value starting at `pos` and return the end offset.
+priv fn skip_json_value(src: str, start: u64) -> u64 fails { CliError } {
+    let n = src.len()
+    let i = start
+    while i < n {
+        let b = src.byte(i)
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            i += 1
+        } else {
+            break
+        }
+    }
+    if i >= n {
+        fail cli_err("unexpected end of JSON value")
+    }
+    let first = src.byte(i)
+    if first == 34 {
+        // String literal
+        i += 1
+        while i < n {
+            let b = src.byte(i)
+            if b == 92 {
+                i += 2
+            } else if b == 34 {
+                return i + 1
+            } else {
+                i += 1
+            }
+        }
+        fail cli_err("unterminated JSON string")
+    }
+    if first == 123 || first == 91 {
+        // Object or array
+        let depth: u64 = 1
+        i += 1
+        let in_str = false
+        while i < n && depth > 0 {
+            let b = src.byte(i)
+            if in_str {
+                if b == 92 {
+                    i += 2
+                    continue
+                }
+                if b == 34 {
+                    in_str = false
+                }
+            } else {
+                if b == 34 {
+                    in_str = true
+                } else if b == 123 || b == 91 {
+                    depth += 1
+                } else if b == 125 || b == 93 {
+                    depth -= 1
+                }
+            }
+            i += 1
+        }
+        if depth != 0 {
+            fail cli_err("unterminated JSON container")
+        }
+        return i
+    }
+    while i < n {
+        let b = src.byte(i)
+        if b == 44 || b == 125 || b == 93 || b == 32 || b == 9 || b == 10 || b == 13 {
+            break
+        }
+        i += 1
+    }
+    i
+}
+
+/// Extract a single-document v1 journal JSON (`{"version":1,"doc":...}`) from `session`,
+/// omitting `initial_doc`, `undo_stack`, `redo_stack`, and `checkpoints`.
+priv fn active_doc_json(session: zstudio.ir.TxSession) -> str fails { CliError } {
+    let full = session.export_journal_json()
+    let n = full.len()
+    let i: u64 = 0
+    while i < n && (full.byte(i) == 32 || full.byte(i) == 9 || full.byte(i) == 10 || full.byte(i) == 13) {
+        i += 1
+    }
+    if i >= n || full.byte(i) != 123 {
+        fail cli_err("journal JSON must start with '{'")
+    }
+    i += 1
+    while i < n {
+        while i < n && (full.byte(i) == 32 || full.byte(i) == 9 || full.byte(i) == 10 || full.byte(i) == 13 || full.byte(i) == 44) {
+            i += 1
+        }
+        if i >= n || full.byte(i) == 125 {
+            break
+        }
+        if full.byte(i) != 34 {
+            fail cli_err("expected string key in journal JSON")
+        }
+        let key_start = i + 1
+        let key_end = skip_json_value(full, i)? - 1
+        let key = full[key_start..key_end]
+        i = key_end + 1
+        while i < n && (full.byte(i) == 32 || full.byte(i) == 9 || full.byte(i) == 10 || full.byte(i) == 13) {
+            i += 1
+        }
+        if i >= n || full.byte(i) != 58 {
+            fail cli_err("expected ':' after key in journal JSON")
+        }
+        i += 1
+        while i < n && (full.byte(i) == 32 || full.byte(i) == 9 || full.byte(i) == 10 || full.byte(i) == 13) {
+            i += 1
+        }
+        let val_start = i
+        let val_end = skip_json_value(full, val_start)?
+        if key == "doc" {
+            let doc_raw = full[val_start..val_end]
+            return "{\"version\":1,\"doc\":$doc_raw}"
+        }
+        i = val_end
+    }
+    fail cli_err("journal JSON missing 'doc' field")
+}
+
+priv fn sibling_brand_path(zs_path: str) -> str {
+    let parent_res = try std.path.parent(zs_path)
+    match parent_res {
+        .Ok(parent) => if parent.is_empty() || parent == "." {
+            "BRAND.md"
+        } else {
+            std.path.join(parent, "BRAND.md")
+        },
+        .Err(_) => "BRAND.md",
+    }
+}
+
+priv fn load_sibling_brand(zs_path: str) -> Option<zmotion.BrandKit> needs { std.sys.Fs } fails { CliError } {
+    let bpath = sibling_brand_path(zs_path)
+    let exists = std.sys.Fs.exists(bpath) catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    if !exists {
+        return .None
+    }
+    let md = std.sys.Fs.read_text(bpath) catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => fail cli_err("BRAND.md '$bpath' contains invalid UTF-8"),
+    }
+    let kit = zmotion.parse_brand_md(md) catch {
+        zmotion.Error { detail, .. } => fail cli_err("invalid BRAND.md '$bpath': $detail"),
+    }
+    .Some(kit)
+}
+
+priv fn load_sibling_overrides(zs_path: str) -> Option<zstudio.ir.OverridePatch> needs { std.sys.Fs } fails { CliError } {
+    let opath = "$zs_path.overrides.json"
+    let exists = std.sys.Fs.exists(opath) catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    if !exists {
+        return .None
+    }
+    let json = std.sys.Fs.read_text(opath) catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => fail cli_err("overrides file '$opath' contains invalid UTF-8"),
+    }
+    let patch = zstudio.ir.OverridePatch.from_json(json) catch {
+        zstudio.ir.Error { detail, .. } => fail cli_err("invalid overrides '$opath': $detail"),
+    }
+    .Some(patch)
+}

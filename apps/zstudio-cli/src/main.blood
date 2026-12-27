@@ -1,0 +1,1466 @@
+namespace zstudio_cli
+
+priv struct CliOutput {
+    exit_code: u8,
+    stdout: str,
+    stderr: str,
+}
+
+priv fn ok_out(stdout: str) -> CliOutput {
+    CliOutput { exit_code: 0, stdout: stdout.clone(), stderr: "" }
+}
+
+priv fn err_out(stderr: str) -> CliOutput {
+    CliOutput { exit_code: 1, stdout: "", stderr: stderr.clone() }
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let b = std.text.Builder.new()
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if ch >= 65 && ch <= 90 {
+            b.push_byte(ch + 32)
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    b.finish()
+}
+
+priv fn usage_text() -> str {
+    """
+    zstudio - headless pure-Blood 2D/3D/motion studio CLI
+    Usage:
+      zstudio eval [--strict] [--json] [--set k=v] [--out path]... [--at t] [--view preset] [--comp name] [--journal path] [file.zs]
+      zstudio render <file.zs> [--comp name] [--at t | --frames a..b] [--set k=v] [--view preset] [--journal path] --out <path>
+      zstudio inspect <file.zs> [--part name] [--pick x,y] [--clearance a,b] [--section part,z] [--json]
+      zstudio lint <file.zs> [--strict] [--json]
+      zstudio tx <checkpoint|rollback|undo|redo|reset> [tag] [--journal path]
+      zstudio spec [--topic 2d|3d|motion|shaders|recipes|audio | --gbnf]
+      zstudio recipes [--json]
+    """
+}
+
+priv fn parse_view_preset(raw: str) -> zcad.ViewPreset fails { CliError } {
+    let k = ascii_lower(raw.trim())
+    if k == "iso" {
+        .Iso
+    } else if k == "front" {
+        .Front
+    } else if k == "back" {
+        .Back
+    } else if k == "left" {
+        .Left
+    } else if k == "right" {
+        .Right
+    } else if k == "top" {
+        .Top
+    } else if k == "quad" {
+        .Quad
+    } else {
+        fail cli_err("unknown view preset '$raw'")
+    }
+}
+
+priv fn parse_param_kv(raw: str) -> (str, zstudio.ir.ParamValue) fails { CliError } {
+    let eq = raw.find("=") catch {
+        NotFound => fail cli_err("expected key=value for --set, got '$raw'"),
+    }
+    let key = raw[0..eq].trim()
+    let val_s = raw[(eq + 1)..raw.len()].trim()
+    if key.is_empty() {
+        fail cli_err("empty key in --set '$raw'")
+    }
+    if val_s == "true" {
+        return (key, .Bool(true))
+    }
+    if val_s == "false" {
+        return (key, .Bool(false))
+    }
+    if val_s.starts_with("#") {
+        let c = zvector.Color.from_hex(val_s) catch {
+            zvector.Error { detail, .. } => fail cli_err("invalid color '$val_s': $detail"),
+        }
+        return (key, .Color(c))
+    }
+    let num_res = try std.num.parse_f64(val_s)
+    if num_res is .Ok(n) && std.f64.is_finite(n) {
+        return (key, .Number(n))
+    }
+    (key, .Text(val_s))
+}
+
+priv fn parse_time_to_tick(raw: str, fps: zmotion.FrameRate) -> zmotion.Tick fails { CliError } {
+    let s = raw.trim()
+    if s.ends_with("ms") {
+        let body = s[0..(s.len() - 2)].trim()
+        let ms = std.num.parse_f64(body) catch {
+            _ => fail cli_err("invalid time '$raw'"),
+        }
+        return zmotion.Tick.from_seconds(ms / 1000.0)
+    }
+    if s.ends_with("s") {
+        let body = s[0..(s.len() - 1)].trim()
+        let sec = std.num.parse_f64(body) catch {
+            _ => fail cli_err("invalid time '$raw'"),
+        }
+        return zmotion.Tick.from_seconds(sec)
+    }
+    if s.ends_with("f") {
+        let body = s[0..(s.len() - 1)].trim()
+        let fr = std.num.parse_u64(body) catch {
+            _ => fail cli_err("invalid frame time '$raw'"),
+        }
+        return zmotion.Tick.from_frame(fr, fps)
+    }
+    let sec = std.num.parse_f64(s) catch {
+        _ => fail cli_err("invalid time '$raw'"),
+    }
+    zmotion.Tick.from_seconds(sec)
+}
+
+priv fn parse_frame_range(raw: str) -> (u64, u64) fails { CliError } {
+    let s = raw.trim()
+    let inc_pos = try s.find("..=")
+    if inc_pos is .Ok(pos) {
+        let a_s = s[0..pos].trim()
+        let b_s = s[(pos + 3)..s.len()].trim()
+        let a = std.num.parse_u64(a_s) catch {
+            _ => fail cli_err("invalid frame start '$a_s'"),
+        }
+        let b = std.num.parse_u64(b_s) catch {
+            _ => fail cli_err("invalid frame end '$b_s'"),
+        }
+        if b < a {
+            fail cli_err("frame range end < start: '$raw'")
+        }
+        return (a, b + 1)
+    }
+    let pos = s.find("..") catch {
+        NotFound => fail cli_err("expected frame range a..b, got '$raw'"),
+    }
+    let a_s = s[0..pos].trim()
+    let b_s = s[(pos + 2)..s.len()].trim()
+    let a = std.num.parse_u64(a_s) catch {
+        _ => fail cli_err("invalid frame start '$a_s'"),
+    }
+    let b = std.num.parse_u64(b_s) catch {
+        _ => fail cli_err("invalid frame end '$b_s'"),
+    }
+    if b <= a {
+        fail cli_err("frame range must be non-empty: '$raw'")
+    }
+    (a, b)
+}
+
+priv fn parse_pair_str(raw: str, flag: str) -> (str, str) fails { CliError } {
+    let comma = raw.find(",") catch {
+        NotFound => fail cli_err("expected a,b for $flag, got '$raw'"),
+    }
+    let a = raw[0..comma].trim()
+    let b = raw[(comma + 1)..raw.len()].trim()
+    if a.is_empty() || b.is_empty() {
+        fail cli_err("invalid pair '$raw' for $flag")
+    }
+    (a, b)
+}
+
+priv fn merge_solids_for_stl(scene: zcad.Scene3D) -> zcad.PolySolid fails { CliError } {
+    if scene.parts.is_empty() {
+        fail cli_err("no 3D solids to export")
+    }
+    if scene.parts.len() == 1 {
+        let p = scene.parts[0].1
+        let vx: Vec<f64> = []
+        let vy: Vec<f64> = []
+        let vz: Vec<f64> = []
+        let fa: Vec<u32> = []
+        let fb: Vec<u32> = []
+        let fc: Vec<u32> = []
+        let fmat: Vec<u32> = []
+        for i in 0..p.vx.len() {
+            vx.push(p.vx[i])
+            vy.push(p.vy[i])
+            vz.push(p.vz[i])
+        }
+        for i in 0..p.fa.len() {
+            fa.push(p.fa[i])
+            fb.push(p.fb[i])
+            fc.push(p.fc[i])
+            fmat.push(p.fmat[i])
+        }
+        return zcad.PolySolid {
+            vx,
+            vy,
+            vz,
+            fa,
+            fb,
+            fc,
+            fmat,
+            analytic: p.analytic,
+            extrude_spec: .None,
+            revolve_spec: .None,
+        }
+    }
+    let vx: Vec<f64> = []
+    let vy: Vec<f64> = []
+    let vz: Vec<f64> = []
+    let fa: Vec<u32> = []
+    let fb: Vec<u32> = []
+    let fc: Vec<u32> = []
+    let fmat: Vec<u32> = []
+    for pi in 0..scene.parts.len() {
+        let p = scene.parts[pi].1
+        let base = vx.len().to_u32()
+        for vi in 0..p.vx.len() {
+            vx.push(p.vx[vi])
+            vy.push(p.vy[vi])
+            vz.push(p.vz[vi])
+        }
+        for fi in 0..p.fa.len() {
+            fa.push(p.fa[fi] + base)
+            fb.push(p.fb[fi] + base)
+            fc.push(p.fc[fi] + base)
+            fmat.push(p.fmat[fi])
+        }
+    }
+    zcad.PolySolid {
+        vx,
+        vy,
+        vz,
+        fa,
+        fb,
+        fc,
+        fmat,
+        analytic: .Faceted,
+        extrude_spec: .None,
+        revolve_spec: .None,
+    }
+}
+
+priv fn image_rgba_to_f32(img: zmedia.ImageRgba) -> zmedia.ImageRgbaF32 {
+    let px: Vec<f32> = Vec.with_capacity(img.pixels.len())
+    for i in 0..img.pixels.len() {
+        px.push(img.pixels[i].to_f32() / 255.0)
+    }
+    zmedia.ImageRgbaF32 {
+        width: img.width,
+        height: img.height,
+        pixels: px,
+    }
+}
+
+priv fn resolve_comp_name(doc: zstudio.ir.Document, requested: Option<str>) -> Option<str> {
+    match requested {
+        .Some(name) => .Some(name.clone()),
+        .None => if doc.comps.len() > 0 { .Some(doc.comps[0].name.clone()) } else { .None },
+    }
+}
+
+priv fn find_comp_idx(doc: zstudio.ir.Document, name: str) -> Option<u64> {
+    for i in 0..doc.comps.len() {
+        if doc.comps[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_solid_idx(scene: zcad.Scene3D, name: str) -> Option<u64> {
+    for i in 0..scene.parts.len() {
+        if scene.parts[i].0 == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn render_single_rgba(
+    doc: zstudio.ir.Document,
+    comp_opt: Option<str>,
+    at_opt: Option<str>,
+    view_opt: Option<zcad.ViewPreset>,
+) -> zmedia.ImageRgba fails { CliError } {
+    if resolve_comp_name(doc, comp_opt) is .Some(cname) {
+        let .Some(ci) = find_comp_idx(doc, cname) else {
+            fail cli_err("unknown composition '$cname'")
+        }
+        let fps = doc.comps[ci].fps
+        let tick = match at_opt {
+            .Some(raw_t) => parse_time_to_tick(raw_t, fps)?,
+            .None => zmotion.Tick { value: 0 },
+        }
+        let res = zstudio.ir.render_frame(doc, cname, tick, false) catch {
+            zstudio.ir.Error { detail, .. } => fail cli_err("render failed: $detail"),
+        }
+        return res.rgba
+    }
+    if doc.solids.parts.is_empty() {
+        fail cli_err("document has no compositions or 3D solids to render")
+    }
+    let vp = view_opt ?? .Iso
+    let mrt = zcad.render_studio(doc.solids, 640, 360, vp) catch {
+        zcad.Error { detail, .. } => fail cli_err("studio render failed: $detail"),
+    }
+    mrt.rgba
+}
+
+priv fn render_svg_text(
+    doc: zstudio.ir.Document,
+    comp_opt: Option<str>,
+    at_opt: Option<str>,
+) -> str fails { CliError } {
+    if resolve_comp_name(doc, comp_opt) is .Some(cname) {
+        let .Some(ci) = find_comp_idx(doc, cname) else {
+            fail cli_err("unknown composition '$cname'")
+        }
+        let fps = doc.comps[ci].fps
+        let tick = match at_opt {
+            .Some(raw_t) => parse_time_to_tick(raw_t, fps)?,
+            .None => zmotion.Tick { value: 0 },
+        }
+        let res = zstudio.ir.render_frame(doc, cname, tick, true) catch {
+            zstudio.ir.Error { detail, .. } => fail cli_err("SVG render failed: $detail"),
+        }
+        if res.svg is .Some(svg) {
+            return svg
+        }
+        fail cli_err("SVG output missing from render_frame")
+    }
+    if doc.solids.parts.is_empty() {
+        fail cli_err("document has no compositions or 3D solids to export as SVG")
+    }
+    zcad.render_blueprint_svg(doc.solids, 800.0, 600.0)
+}
+
+priv struct FrameJob {
+    doc_json: str,
+    comp_name: str,
+    frame: u64,
+    fps_num: u32,
+    fps_den: u32,
+}
+
+priv struct FrameOut {
+    ok: bool,
+    width: u32,
+    height: u32,
+    pixels: Vec<u8>,
+    err: str,
+}
+
+priv fn render_one_frame_job(job: FrameJob) -> FrameOut {
+    let sess = zstudio.ir.TxSession.import_journal_json(job.doc_json) catch {
+        zstudio.ir.Error { detail, .. } => {
+            return FrameOut { ok: false, width: 0, height: 0, pixels: [], err: detail }
+        }
+    }
+    let fr = zmotion.FrameRate.new(job.fps_num, job.fps_den) catch {
+        zmotion.Error { detail, .. } => {
+            return FrameOut { ok: false, width: 0, height: 0, pixels: [], err: detail }
+        }
+    }
+    let tick = zmotion.Tick.from_frame(job.frame, fr)
+    let res = zstudio.ir.render_frame(sess.doc_view(), job.comp_name, tick, false) catch {
+        zstudio.ir.Error { detail, .. } => {
+            return FrameOut { ok: false, width: 0, height: 0, pixels: [], err: detail }
+        }
+    }
+    FrameOut {
+        ok: true,
+        width: res.rgba.width,
+        height: res.rgba.height,
+        pixels: res.rgba.pixels,
+        err: "",
+    }
+}
+
+priv fn render_frames_seq(
+    session: zstudio.ir.TxSession,
+    comp_opt: Option<str>,
+    frames_opt: Option<str>,
+) -> (Vec<zmedia.ImageRgba>, zmotion.FrameRate, Option<zmedia.AudioBuffer>) needs { std.tasks.Tasks } fails { CliError } {
+    let doc = session.doc_view()
+    let .Some(cname) = resolve_comp_name(doc, comp_opt) else {
+        fail cli_err("sequence export requires a composition")
+    }
+    let .Some(ci) = find_comp_idx(doc, cname) else {
+        fail cli_err("unknown composition '$cname'")
+    }
+    let fps = doc.comps[ci].fps
+    let dur_ticks = doc.comps[ci].duration_ticks
+    let total_frames = std.num.max(zmotion.Tick { value: dur_ticks }.to_frame(fps), 1)
+    let (start_f, end_f) = match frames_opt {
+        .Some(raw) => parse_frame_range(raw)?,
+        .None => (0u64, std.num.min(total_frames, 30u64)),
+    }
+    let count = end_f - start_f
+    let frames: Vec<zmedia.ImageRgba> = Vec.with_capacity(count)
+    if count <= 1 {
+        let seq = zstudio.ir.render_sequence(doc, cname, start_f, end_f) catch {
+            zstudio.ir.Error { detail, .. } => fail cli_err("sequence render failed: $detail"),
+        }
+        frames = seq
+    } else {
+        let doc_json = active_doc_json(session)?
+        let jobs: Vec<FrameJob> = Vec.with_capacity(count)
+        for f in start_f..end_f {
+            jobs.push(FrameJob {
+                doc_json: doc_json.clone(),
+                comp_name: cname.clone(),
+                frame: f,
+                fps_num: fps.num,
+                fps_den: fps.den,
+            })
+        }
+        let outs = std.tasks.par_map_dynamic(jobs.view_of(), 1, { job => render_one_frame_job(job) })
+        for i in 0..outs.len() {
+            if !outs[i].ok {
+                fail cli_err("frame render failed: ${outs[i].err}")
+            }
+            let px: Vec<u8> = Vec.with_capacity(outs[i].pixels.len())
+            for pi in 0..outs[i].pixels.len() {
+                px.push(outs[i].pixels[pi])
+            }
+            frames.push(zmedia.ImageRgba {
+                width: outs[i].width,
+                height: outs[i].height,
+                pixels: px,
+            })
+        }
+    }
+    let audio_opt: Option<zmedia.AudioBuffer> = if doc.comps[ci].audio_tracks.len() > 0 {
+        let ab = zstudio.ir.render_audio(doc, cname) catch {
+            zstudio.ir.Error { detail, .. } => fail cli_err("audio render failed: $detail"),
+        }
+        .Some(ab)
+    } else {
+        .None
+    }
+    (frames, fps, audio_opt)
+}
+
+priv fn export_output(
+    session: zstudio.ir.TxSession,
+    out_path: str,
+    comp_opt: Option<str>,
+    at_opt: Option<str>,
+    frames_opt: Option<str>,
+    view_opt: Option<zcad.ViewPreset>,
+) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { CliError } {
+    let doc = session.doc_view()
+    let lower = ascii_lower(out_path)
+    if lower.ends_with(".lottie.json") {
+        let svg = render_svg_text(doc, comp_opt, at_opt)?
+        let canvas = zvector.import_svg(svg) catch {
+            zvector.Error { detail, .. } => fail cli_err("lottie conversion failed: $detail"),
+        }
+        let (fps_f, dur_frames): (f64, f64) = if resolve_comp_name(doc, comp_opt) is .Some(cname) {
+            match find_comp_idx(doc, cname) {
+                .Some(ci) => {
+                    let fr = doc.comps[ci].fps
+                    let df = std.num.max(zmotion.Tick { value: doc.comps[ci].duration_ticks }.to_frame(fr), 1).to_f64()
+                    (fr.to_f64(), df)
+                }
+                .None => (30.0, 60.0),
+            }
+        } else {
+            (30.0, 60.0)
+        }
+        let lottie = zvector.export_lottie(canvas, fps_f, dur_frames)
+        let bytes = std.bytes.of_str(lottie)
+        write_file_atomic(out_path, bytes.view_of())?
+        return bytes.len()
+    }
+    if lower.ends_with(".png") {
+        let img = render_single_rgba(doc, comp_opt, at_opt, view_opt)?
+        let bytes = zmedia.encode_png(img) catch {
+            zmedia.Error { detail, .. } => fail cli_err("PNG encode failed: $detail"),
+        }
+        write_file_atomic(out_path, bytes.view_of())?
+        return bytes.len()
+    }
+    if lower.ends_with(".apng") {
+        let (frames, fps, _audio) = render_frames_seq(session, comp_opt, frames_opt)?
+        let delay_num = std.num.max(fps.den, 1).to_u16()
+        let delay_den = std.num.max(fps.num, 1).to_u16()
+        let bytes = zmedia.encode_apng(frames.view_of(), delay_num, delay_den, 0) catch {
+            zmedia.Error { detail, .. } => fail cli_err("APNG encode failed: $detail"),
+        }
+        write_file_atomic(out_path, bytes.view_of())?
+        return bytes.len()
+    }
+    if lower.ends_with(".gif") {
+        let (frames, fps, _audio) = render_frames_seq(session, comp_opt, frames_opt)?
+        let cs = std.num.max(std.f64.round(100.0 / fps.to_f64()).to_u16(), 2u16)
+        let bytes = zmedia.encode_gif(frames.view_of(), cs, 0) catch {
+            zmedia.Error { detail, .. } => fail cli_err("GIF encode failed: $detail"),
+        }
+        write_file_atomic(out_path, bytes.view_of())?
+        return bytes.len()
+    }
+    if lower.ends_with(".exr") {
+        let img = render_single_rgba(doc, comp_opt, at_opt, view_opt)?
+        let f32_img = image_rgba_to_f32(img)
+        let bytes = zmedia.encode_exr(f32_img, .Zip) catch {
+            zmedia.Error { detail, .. } => fail cli_err("EXR encode failed: $detail"),
+        }
+        write_file_atomic(out_path, bytes.view_of())?
+        return bytes.len()
+    }
+    if lower.ends_with(".svg") {
+        let svg = render_svg_text(doc, comp_opt, at_opt)?
+        let bytes = std.bytes.of_str(svg)
+        write_file_atomic(out_path, bytes.view_of())?
+        return bytes.len()
+    }
+    if lower.ends_with(".wav") {
+        let .Some(cname) = resolve_comp_name(doc, comp_opt) else {
+            fail cli_err("WAV export requires a composition")
+        }
+        let ab = zstudio.ir.render_audio(doc, cname) catch {
+            zstudio.ir.Error { detail, .. } => fail cli_err("audio render failed: $detail"),
+        }
+        let bytes = zmedia.encode_wav(ab, .Pcm16) catch {
+            zmedia.Error { detail, .. } => fail cli_err("WAV encode failed: $detail"),
+        }
+        write_file_atomic(out_path, bytes.view_of())?
+        return bytes.len()
+    }
+    if lower.ends_with(".flac") {
+        let .Some(cname) = resolve_comp_name(doc, comp_opt) else {
+            fail cli_err("FLAC export requires a composition")
+        }
+        let ab = zstudio.ir.render_audio(doc, cname) catch {
+            zstudio.ir.Error { detail, .. } => fail cli_err("audio render failed: $detail"),
+        }
+        let bytes = zmedia.encode_flac(ab) catch {
+            zmedia.Error { detail, .. } => fail cli_err("FLAC encode failed: $detail"),
+        }
+        write_file_atomic(out_path, bytes.view_of())?
+        return bytes.len()
+    }
+    if lower.ends_with(".ffv1") {
+        let img = render_single_rgba(doc, comp_opt, at_opt, view_opt)?
+        let bytes = zmedia.encode_ffv1_frame(img) catch {
+            zmedia.Error { detail, .. } => fail cli_err("FFV1 encode failed: $detail"),
+        }
+        write_file_atomic(out_path, bytes.view_of())?
+        return bytes.len()
+    }
+    if lower.ends_with(".mp4") {
+        let (frames, fps, audio_opt) = render_frames_seq(session, comp_opt, frames_opt)?
+        let opts = zmedia.Mp4Options {
+            fps_num: fps.num,
+            fps_den: fps.den,
+            jpeg_quality: 88,
+        }
+        let bytes = zmedia.encode_mp4_mjpeg(frames.view_of(), audio_opt, opts) catch {
+            zmedia.Error { detail, .. } => fail cli_err("MP4 encode failed: $detail"),
+        }
+        write_file_atomic(out_path, bytes.view_of())?
+        return bytes.len()
+    }
+    if lower.ends_with(".glb") {
+        let bytes = zcad.export_glb(doc.solids) catch {
+            zcad.Error { detail, .. } => fail cli_err("GLB export failed: $detail"),
+        }
+        write_file_atomic(out_path, bytes.view_of())?
+        return bytes.len()
+    }
+    if lower.ends_with(".stl") {
+        let merged = merge_solids_for_stl(doc.solids)?
+        let bytes = zcad.export_stl_binary(merged) catch {
+            zcad.Error { detail, .. } => fail cli_err("STL export failed: $detail"),
+        }
+        write_file_atomic(out_path, bytes.view_of())?
+        return bytes.len()
+    }
+    if lower.ends_with(".obj") {
+        let obj = zcad.export_obj(doc.solids)
+        let bytes = std.bytes.of_str(obj)
+        write_file_atomic(out_path, bytes.view_of())?
+        return bytes.len()
+    }
+    if lower.ends_with(".3mf") {
+        let bytes = zcad.export_3mf(doc.solids) catch {
+            zcad.Error { detail, .. } => fail cli_err("3MF export failed: $detail"),
+        }
+        write_file_atomic(out_path, bytes.view_of())?
+        return bytes.len()
+    }
+    if lower.ends_with(".step") || lower.ends_with(".stp") {
+        let step = zcad.export_step(doc.solids) catch {
+            zcad.Error { detail, .. } => fail cli_err("STEP export failed: $detail"),
+        }
+        let bytes = std.bytes.of_str(step)
+        write_file_atomic(out_path, bytes.view_of())?
+        return bytes.len()
+    }
+    fail cli_err("unsupported output extension for '$out_path'")
+}
+
+priv fn retime_comp_bpm(mut comp: zstudio.ir.Composition, eff_bpm: f64) {
+    if comp.sequences.is_empty() || std.f64.abs(eff_bpm - 120.0) < 1e-6 {
+        return ()
+    }
+    let old_spans = zmotion.resolve_timeline(comp.sequences.view_of(), 120.0) catch {
+        zmotion.Error { .. } => return (),
+    }
+    let new_spans = zmotion.resolve_timeline(comp.sequences.view_of(), eff_bpm) catch {
+        zmotion.Error { .. } => return (),
+    }
+    for li in 0..comp.layers.len() {
+        let base_op = comp.layers[li].opacity
+        for ti in 0..comp.layers[li].tracks.len() {
+            let tr = comp.layers[li].tracks[ti]
+            if tr.property != "opacity" || tr.blend != .Replace {
+                continue
+            }
+            let kfs = tr.keyframes.view_of()
+            let old_s: u64 = 0
+            let old_e: u64 = 0
+            if kfs.len() == 2 && kfs[0].easing is .Hold && kfs[1].easing is .Hold {
+                old_s = kfs[0].tick.value
+                old_e = kfs[1].tick.value
+            } else if kfs.len() == 3 && kfs[0].tick.value == 0 && kfs[0].easing is .Hold && kfs[1].easing is .Hold {
+                old_s = kfs[1].tick.value
+                old_e = kfs[2].tick.value
+            } else {
+                continue
+            }
+            for si in 0..old_spans.len() {
+                if old_spans[si].start.value == old_s && old_spans[si].end.value == old_e {
+                    let ns = new_spans[si].start.value
+                    let ne = new_spans[si].end.value
+                    let next_kfs: Vec<zmotion.Keyframe> = []
+                    if ns > 0 {
+                        next_kfs.push(zmotion.Keyframe { tick: zmotion.Tick { value: 0 }, value: 0.0, easing: .Hold })
+                    }
+                    next_kfs.push(zmotion.Keyframe { tick: zmotion.Tick { value: ns }, value: base_op.to_f64(), easing: .Hold })
+                    next_kfs.push(zmotion.Keyframe { tick: zmotion.Tick { value: ne }, value: 0.0, easing: .Hold })
+                    comp.layers[li].tracks[ti].keyframes = next_kfs
+                    break
+                }
+            }
+        }
+    }
+}
+
+priv fn load_source_and_prepare_session(
+    file_opt: Option<str>,
+    stdin_text: str,
+    journal_path: str,
+    sets: [str],
+    strict: bool,
+) -> (zstudio.ir.TxSession, zstudio.ir.CommandDelta) needs { std.sys.Fs } fails { CliError } {
+    let source = match file_opt {
+        .Some(path) => std.sys.Fs.read_text(path) catch {
+            std.sys.IoError { .. } => fail cli_err("failed to read '$path'"),
+            std.Malformed { .. } => fail cli_err("'$path' contains invalid UTF-8"),
+        },
+        .None => stdin_text.clone(),
+    }
+
+    let session = load_journal_or_empty(journal_path)?
+
+    // Collect BRAND.md, sibling overrides, --set params, and compiled DSL commands
+    // into ONE apply_batch call so each eval pushes exactly ONE undo entry.
+    let all_cmds: Vec<zstudio.ir.Command> = []
+    let base_params: std.OrderedMap<str, zstudio.ir.ParamValue> = std.OrderedMap.new()
+    let doc_v = session.doc_view()
+    for i in 0..doc_v.params.len() {
+        let ko = doc_v.params.key_view_at(i)
+        let vo = doc_v.params.value_view_at(i)
+        if ko is .Some(k) && vo is .Some(v) {
+            base_params.insert(k.to_owned(), clone_param(v))
+        }
+    }
+    let eff_bpm = zstudio.ir.resolve_effective_brand(doc_v).bpm
+
+    if file_opt is .Some(path) {
+        if load_sibling_brand(path)? is .Some(kit) {
+            eff_bpm = kit.bpm
+            all_cmds.push(.SetBrand(kit))
+        }
+        if load_sibling_overrides(path)? is .Some(patch) {
+            for i in 0..patch.entries.len() {
+                let ko = patch.entries.key_view_at(i)
+                let vo = patch.entries.value_view_at(i)
+                if ko is .Some(k) && vo is .Some(v) {
+                    let ks = k.to_owned()
+                    if ks == "brand.bpm" {
+                        if v is .Number(n) && std.f64.is_finite(n) && n > 0.0 {
+                            eff_bpm = n
+                        }
+                    }
+                    all_cmds.push(.SetOverride { path: ks, value: clone_param(v) })
+                }
+            }
+        }
+    }
+
+    for i in 0..sets.len() {
+        let (k, v) = parse_param_kv(sets[i])?
+        if k.contains("(") || k.starts_with("brand.") {
+            if k == "brand.bpm" {
+                if v is .Number(n) && std.f64.is_finite(n) && n > 0.0 {
+                    eff_bpm = n
+                }
+            }
+            all_cmds.push(.SetOverride { path: k, value: v })
+        } else {
+            base_params.insert(k.clone(), clone_param(v))
+            all_cmds.push(.SetParam { key: k, value: v })
+        }
+    }
+
+    let dsl_cmds = zstudio.dsl.compile_to_commands(source, base_params) catch {
+        zstudio.dsl.Error { line, col, message, .. } => {
+            fail cli_err("DSL error at $line:$col: $message")
+        }
+    }
+    let rev_cmds: Vec<zstudio.ir.Command> = Vec.with_capacity(dsl_cmds.len())
+    while !dsl_cmds.is_empty() {
+        let cmd = dsl_cmds.pop() catch { NotFound => break }
+        rev_cmds.push(cmd)
+    }
+    while !rev_cmds.is_empty() {
+        let cmd = rev_cmds.pop() catch { NotFound => break }
+        match cmd {
+            .UpsertComp(comp) => {
+                retime_comp_bpm(mut comp, eff_bpm)
+                all_cmds.push(.UpsertComp(comp))
+            }
+            other => all_cmds.push(other),
+        }
+    }
+
+    let delta = session.apply_batch(all_cmds.view_of(), strict) catch {
+        zstudio.ir.Error { detail, .. } => {
+            fail cli_err("IR/strict error: $detail")
+        }
+    }
+    (session, delta)
+}
+
+priv fn clone_param(v: zstudio.ir.ParamValue) -> zstudio.ir.ParamValue {
+    match v {
+        .Number(n) => .Number(n),
+        .Text(s) => .Text(s.clone()),
+        .Bool(b) => .Bool(b),
+        .Color(c) => .Color(c),
+        .Vec3(vec) => .Vec3(vec),
+    }
+}
+
+priv fn cmd_eval(args: [str], stdin_text: str) -> CliOutput needs { std.sys.Fs, std.tasks.Tasks } {
+    let strict = false
+    let as_json = false
+    let journal_path = default_journal_path()
+    let file_opt: Option<str> = .None
+    let comp_opt: Option<str> = .None
+    let at_opt: Option<str> = .None
+    let view_opt: Option<zcad.ViewPreset> = .None
+    let sets: Vec<str> = []
+    let outs: Vec<str> = []
+
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--strict" {
+            strict = true
+        } else if a == "--json" {
+            as_json = true
+        } else if a == "--journal" {
+            i += 1
+            if i >= args.len() { return err_out("missing value for --journal") }
+            journal_path = args[i].clone()
+        } else if a == "--set" {
+            i += 1
+            if i >= args.len() { return err_out("missing value for --set") }
+            sets.push(args[i].clone())
+        } else if a == "--out" {
+            i += 1
+            if i >= args.len() { return err_out("missing value for --out") }
+            outs.push(args[i].clone())
+        } else if a == "--comp" {
+            i += 1
+            if i >= args.len() { return err_out("missing value for --comp") }
+            comp_opt = .Some(args[i].clone())
+        } else if a == "--at" {
+            i += 1
+            if i >= args.len() { return err_out("missing value for --at") }
+            at_opt = .Some(args[i].clone())
+        } else if a == "--view" {
+            i += 1
+            if i >= args.len() { return err_out("missing value for --view") }
+            let vp = view_opt_parse(args[i]) catch {
+                CliError { detail } => return err_out(detail),
+            }
+            view_opt = .Some(vp)
+        } else if a.starts_with("--") {
+            return err_out("unknown flag '$a'")
+        } else {
+            file_opt = .Some(a.clone())
+        }
+        i += 1
+    }
+
+    let (session, delta) = load_source_and_prepare_session(
+        file_opt,
+        stdin_text,
+        journal_path,
+        sets.view_of(),
+        strict,
+    ) catch {
+        CliError { detail } => return err_out(detail),
+    }
+
+    let doc = session.doc_view()
+    let written: Vec<(str, u64)> = []
+    for oi in 0..outs.len() {
+        let sz = export_output(session, outs[oi], comp_opt, at_opt, .None, view_opt) catch {
+            CliError { detail } => return err_out(detail),
+        }
+        written.push((outs[oi].clone(), sz))
+    }
+
+    save_journal_atomic(journal_path, session) catch {
+        CliError { detail } => return err_out(detail),
+    }
+
+    if as_json {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_u64("revision", delta.revision)
+        w.field_u64("solids", doc.solids.parts.len())
+        w.field_u64("comps", doc.comps.len())
+        w.field_str("summary", delta.summary)
+        w.key("outputs")
+        w.begin_array()
+        for wi in 0..written.len() {
+            w.begin_object()
+            w.field_str("path", written[wi].0)
+            w.field_u64("bytes", written[wi].1)
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+        return ok_out("${w.finish()}\n")
+    }
+    ok_out("ok rev=${delta.revision} solids=${doc.solids.parts.len()} comps=${doc.comps.len()} outputs=${written.len()}\n")
+}
+
+priv fn view_opt_parse(raw: str) -> zcad.ViewPreset fails { CliError } {
+    parse_view_preset(raw)?
+}
+
+priv fn cmd_render(args: [str], stdin_text: str) -> CliOutput needs { std.sys.Fs, std.tasks.Tasks } {
+    let journal_path = default_journal_path()
+    let file_opt: Option<str> = .None
+    let comp_opt: Option<str> = .None
+    let at_opt: Option<str> = .None
+    let frames_opt: Option<str> = .None
+    let out_opt: Option<str> = .None
+    let view_opt: Option<zcad.ViewPreset> = .None
+    let sets: Vec<str> = []
+
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--comp" {
+            i += 1
+            if i >= args.len() { return err_out("missing value for --comp") }
+            comp_opt = .Some(args[i].clone())
+        } else if a == "--at" {
+            i += 1
+            if i >= args.len() { return err_out("missing value for --at") }
+            at_opt = .Some(args[i].clone())
+        } else if a == "--frames" {
+            i += 1
+            if i >= args.len() { return err_out("missing value for --frames") }
+            frames_opt = .Some(args[i].clone())
+        } else if a == "--out" {
+            i += 1
+            if i >= args.len() { return err_out("missing value for --out") }
+            out_opt = .Some(args[i].clone())
+        } else if a == "--view" {
+            i += 1
+            if i >= args.len() { return err_out("missing value for --view") }
+            let vp = view_opt_parse(args[i]) catch {
+                CliError { detail } => return err_out(detail),
+            }
+            view_opt = .Some(vp)
+        } else if a == "--set" {
+            i += 1
+            if i >= args.len() { return err_out("missing value for --set") }
+            sets.push(args[i].clone())
+        } else if a == "--journal" {
+            i += 1
+            if i >= args.len() { return err_out("missing value for --journal") }
+            journal_path = args[i].clone()
+        } else if a.starts_with("--") {
+            return err_out("unknown flag '$a'")
+        } else {
+            file_opt = .Some(a.clone())
+        }
+        i += 1
+    }
+
+    let .Some(out_path) = out_opt else {
+        return err_out("render requires --out <path>")
+    }
+    let (session, _delta) = load_source_and_prepare_session(
+        file_opt,
+        stdin_text,
+        journal_path,
+        sets.view_of(),
+        false,
+    ) catch {
+        CliError { detail } => return err_out(detail),
+    }
+    let sz = export_output(session, out_path, comp_opt, at_opt, frames_opt, view_opt) catch {
+        CliError { detail } => return err_out(detail),
+    }
+    ok_out("rendered $out_path ($sz bytes)\n")
+}
+
+priv fn cmd_inspect(args: [str], stdin_text: str) -> CliOutput needs { std.sys.Fs } {
+    let as_json = false
+    let journal_path = default_journal_path()
+    let file_opt: Option<str> = .None
+    let part_opt: Option<str> = .None
+    let pick_opt: Option<str> = .None
+    let clearance_opt: Option<str> = .None
+    let section_opt: Option<str> = .None
+
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--json" {
+            as_json = true
+        } else if a == "--part" {
+            i += 1
+            if i >= args.len() { return err_out("missing value for --part") }
+            part_opt = .Some(args[i].clone())
+        } else if a == "--pick" {
+            i += 1
+            if i >= args.len() { return err_out("missing value for --pick") }
+            pick_opt = .Some(args[i].clone())
+        } else if a == "--clearance" {
+            i += 1
+            if i >= args.len() { return err_out("missing value for --clearance") }
+            clearance_opt = .Some(args[i].clone())
+        } else if a == "--section" {
+            i += 1
+            if i >= args.len() { return err_out("missing value for --section") }
+            section_opt = .Some(args[i].clone())
+        } else if a == "--journal" {
+            i += 1
+            if i >= args.len() { return err_out("missing value for --journal") }
+            journal_path = args[i].clone()
+        } else if a.starts_with("--") {
+            return err_out("unknown flag '$a'")
+        } else {
+            file_opt = .Some(a.clone())
+        }
+        i += 1
+    }
+
+    let (session, _delta) = load_source_and_prepare_session(
+        file_opt,
+        stdin_text,
+        journal_path,
+        [],
+        false,
+    ) catch {
+        CliError { detail } => return err_out(detail),
+    }
+    let doc = session.doc_view()
+
+    let clr_val: Option<f64> = match clearance_opt {
+        .Some(raw) => {
+            let (na, nb) = parse_pair_str(raw, "--clearance") catch {
+                CliError { detail } => return err_out(detail),
+            }
+            let .Some(ia) = find_solid_idx(doc.solids, na) else {
+                return err_out("unknown solid '$na' for --clearance")
+            }
+            let .Some(ib) = find_solid_idx(doc.solids, nb) else {
+                return err_out("unknown solid '$nb' for --clearance")
+            }
+            .Some(zcad.clearance(doc.solids.parts[ia].1, doc.solids.parts[ib].1))
+        }
+        .None => .None,
+    }
+
+    let sec_info: Option<(str, f64, u64, f64)> = match section_opt {
+        .Some(raw) => {
+            let (sname, z_s) = parse_pair_str(raw, "--section") catch {
+                CliError { detail } => return err_out(detail),
+            }
+            let z = std.num.parse_f64(z_s) catch {
+                std.Malformed { .. } => return err_out("invalid Z height '$z_s' for --section"),
+            }
+            let .Some(si) = find_solid_idx(doc.solids, sname) else {
+                return err_out("unknown solid '$sname' for --section")
+            }
+            let sec = zcad.section(doc.solids.parts[si].1, z)
+            .Some((sname, sec.z, sec.loops.len(), sec.area))
+        }
+        .None => .None,
+    }
+
+    let pick_id: Option<u32> = match pick_opt {
+        .Some(raw) => {
+            let (xs, ys) = parse_pair_str(raw, "--pick") catch {
+                CliError { detail } => return err_out(detail),
+            }
+            let px = std.num.parse_u64(xs) catch {
+                std.Malformed { .. } => return err_out("invalid x '$xs' for --pick"),
+                std.Overflow { .. } => return err_out("invalid x '$xs' for --pick"),
+            }
+            let py = std.num.parse_u64(ys) catch {
+                std.Malformed { .. } => return err_out("invalid y '$ys' for --pick"),
+                std.Overflow { .. } => return err_out("invalid y '$ys' for --pick"),
+            }
+            if doc.solids.parts.is_empty() {
+                return err_out("--pick requires at least one 3D solid")
+            }
+            let mrt = zcad.render_studio(doc.solids, 640, 360, .Iso) catch {
+                zcad.Error { detail, .. } => return err_out("pick render failed: $detail"),
+            }
+            if px >= 640 || py >= 360 {
+                return err_out("--pick coordinates out of bounds (640x360)")
+            }
+            .Some(mrt.object_id[py * 640 + px])
+        }
+        .None => .None,
+    }
+
+    if as_json {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.key("solids")
+        w.begin_array()
+        for si in 0..doc.solids.parts.len() {
+            let sname = doc.solids.parts[si].0
+            if part_opt is .Some(only) && sname != only {
+                continue
+            }
+            let rep = zcad.verify_manifold(doc.solids.parts[si].1)
+            w.begin_object()
+            w.field_str("name", sname)
+            w.field_bool("watertight", rep.watertight)
+            w.field_u64("open_edges", rep.open_edges)
+            w.field_u64("non_manifold_edges", rep.non_manifold_edges)
+            w.field_u64("vertices", rep.vertex_count)
+            w.field_u64("faces", rep.face_count)
+            w.key("volume")
+            w.f64(rep.volume)
+            w.end_object()
+        }
+        w.end_array()
+        w.key("comps")
+        w.begin_array()
+        for ci in 0..doc.comps.len() {
+            let c = doc.comps[ci]
+            w.begin_object()
+            w.field_str("name", c.name)
+            w.field_u64("width", c.width.to_u64())
+            w.field_u64("height", c.height.to_u64())
+            w.field_u64("layers", c.layers.len())
+            w.field_u64("sequences", c.sequences.len())
+            w.end_object()
+        }
+        w.end_array()
+        if clr_val is .Some(cv) {
+            w.key("clearance")
+            w.f64(cv)
+        }
+        if sec_info is .Some((sname, z, loops, area)) {
+            w.key("section")
+            w.begin_object()
+            w.field_str("part", sname)
+            w.key("z")
+            w.f64(z)
+            w.field_u64("loops", loops)
+            w.key("area")
+            w.f64(area)
+            w.end_object()
+        }
+        if pick_id is .Some(pid) {
+            w.field_u64("pick_object_id", pid.to_u64())
+        }
+        w.end_object()
+        return ok_out("${w.finish()}\n")
+    }
+
+    let b = std.text.Builder.new()
+    for si in 0..doc.solids.parts.len() {
+        let sname = doc.solids.parts[si].0
+        if part_opt is .Some(only) && sname != only {
+            continue
+        }
+        let rep = zcad.verify_manifold(doc.solids.parts[si].1)
+        let wt = if rep.watertight { "ok" } else { "open" }
+        b.push_str("solid $sname WT=$wt V=${rep.vertex_count} F=${rep.face_count} vol=${rep.volume}\n")
+    }
+    for ci in 0..doc.comps.len() {
+        let c = doc.comps[ci]
+        b.push_str("comp ${c.name} ${c.width}x${c.height} layers=${c.layers.len()} seqs=${c.sequences.len()}\n")
+    }
+    if clr_val is .Some(cv) {
+        b.push_str("clearance=$cv\n")
+    }
+    if sec_info is .Some((sname, z, loops, area)) {
+        b.push_str("section $sname z=$z loops=$loops area=$area\n")
+    }
+    if pick_id is .Some(pid) {
+        b.push_str("pick_object_id=$pid\n")
+    }
+    ok_out(b.finish())
+}
+
+priv fn cmd_lint(args: [str], stdin_text: str) -> CliOutput needs { std.sys.Fs } {
+    let strict = false
+    let as_json = false
+    let file_opt: Option<str> = .None
+
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--strict" {
+            strict = true
+        } else if a == "--json" {
+            as_json = true
+        } else if a.starts_with("--") {
+            return err_out("unknown flag '$a'")
+        } else {
+            file_opt = .Some(a.clone())
+        }
+        i += 1
+    }
+
+    // Lint runs against a fresh in-memory session so stale overrides and hard errors are inspected, not rejected early.
+    let source = match file_opt {
+        .Some(path) => std.sys.Fs.read_text(path) catch {
+            std.sys.IoError { .. } => return err_out("failed to read '$path'"),
+            std.Malformed { .. } => return err_out("'$path' contains invalid UTF-8"),
+        },
+        .None => stdin_text.clone(),
+    }
+    let session = zstudio.ir.TxSession.new(empty_document())
+    if file_opt is .Some(path) {
+        let brand_opt = load_sibling_brand(path) catch {
+            CliError { detail } => return err_out(detail),
+        }
+        if brand_opt is .Some(kit) {
+            let _ = session.apply(.SetBrand(kit), false) catch {
+                zstudio.ir.Error { detail, .. } => return err_out(detail),
+            }
+        }
+        let ov_opt = load_sibling_overrides(path) catch {
+            CliError { detail } => return err_out(detail),
+        }
+        if ov_opt is .Some(patch) {
+            for pi in 0..patch.entries.len() {
+                let ko = patch.entries.key_view_at(pi)
+                let vo = patch.entries.value_view_at(pi)
+                if ko is .Some(k) && vo is .Some(v) {
+                    let _ = session.apply(.SetOverride { path: k.to_owned(), value: clone_param(v) }, false) catch {
+                        zstudio.ir.Error { detail, .. } => return err_out(detail),
+                    }
+                }
+            }
+        }
+    }
+    let _ = zstudio.dsl.eval_into_session(mut session, source, false) catch {
+        zstudio.dsl.Error { line, col, message, .. } => return err_out("DSL error at $line:$col: $message"),
+        zstudio.ir.Error { detail, .. } => return err_out("IR error: $detail"),
+    }
+
+    let findings = zstudio.ir.lint_document(session.doc_view())
+    let errors: u64 = 0
+    let warnings: u64 = 0
+    for fi in 0..findings.len() {
+        if findings[fi].severity == .Error {
+            errors += 1
+        } else {
+            warnings += 1
+        }
+    }
+    let failed = errors > 0 || (strict && warnings > 0)
+    let exit_code: u8 = if failed { 1 } else { 0 }
+
+    if as_json {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("ok", !failed)
+        w.field_u64("errors", errors)
+        w.field_u64("warnings", warnings)
+        w.key("findings")
+        w.begin_array()
+        for fi in 0..findings.len() {
+            let f = findings[fi]
+            let sev = if f.severity == .Error { "error" } else { "warning" }
+            w.begin_object()
+            w.field_str("code", f.code)
+            w.field_str("severity", sev)
+            w.field_str("path", f.path)
+            w.field_str("message", f.message)
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+        return CliOutput { exit_code, stdout: "${w.finish()}\n", stderr: "" }
+    }
+
+    let b = std.text.Builder.new()
+    for fi in 0..findings.len() {
+        let f = findings[fi]
+        let sev = if f.severity == .Error { "ERROR" } else { "WARN" }
+        b.push_str("$sev ${f.code} ${f.path}: ${f.message}\n")
+    }
+    b.push_str("lint errors=$errors warnings=$warnings\n")
+    CliOutput { exit_code, stdout: b.finish(), stderr: "" }
+}
+
+priv fn cmd_tx(args: [str]) -> CliOutput needs { std.sys.Fs } {
+    let journal_path = default_journal_path()
+    let pos: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--journal" {
+            i += 1
+            if i >= args.len() { return err_out("missing value for --journal") }
+            journal_path = args[i].clone()
+        } else if a.starts_with("--") {
+            return err_out("unknown flag '$a'")
+        } else {
+            pos.push(a.clone())
+        }
+        i += 1
+    }
+    if pos.is_empty() {
+        return err_out("tx requires subcommand: checkpoint|rollback|undo|redo|reset")
+    }
+    let op = pos[0]
+    let session = load_journal_or_empty(journal_path) catch {
+        CliError { detail } => return err_out(detail),
+    }
+
+    if op == "checkpoint" {
+        let tag = if pos.len() > 1 { pos[1] } else { "cp" }
+        session.checkpoint(tag)
+        save_journal_atomic(journal_path, session) catch {
+            CliError { detail } => return err_out(detail),
+        }
+        return ok_out("checkpoint '$tag' saved\n")
+    }
+    if op == "rollback" {
+        if pos.len() < 2 {
+            return err_out("tx rollback requires <tag>")
+        }
+        let tag = pos[1]
+        session.rollback(tag) catch {
+            zstudio.ir.Error { detail, .. } => return err_out("rollback failed: $detail"),
+        }
+        save_journal_atomic(journal_path, session) catch {
+            CliError { detail } => return err_out(detail),
+        }
+        return ok_out("rolled back to '$tag'\n")
+    }
+    if op == "undo" {
+        session.undo() catch {
+            zstudio.ir.Error { detail, .. } => return err_out("undo failed: $detail"),
+        }
+        save_journal_atomic(journal_path, session) catch {
+            CliError { detail } => return err_out(detail),
+        }
+        return ok_out("undone\n")
+    }
+    if op == "redo" {
+        session.redo() catch {
+            zstudio.ir.Error { detail, .. } => return err_out("redo failed: $detail"),
+        }
+        save_journal_atomic(journal_path, session) catch {
+            CliError { detail } => return err_out(detail),
+        }
+        return ok_out("redone\n")
+    }
+    if op == "reset" {
+        session.reset()
+        save_journal_atomic(journal_path, session) catch {
+            CliError { detail } => return err_out(detail),
+        }
+        return ok_out("session reset\n")
+    }
+    err_out("unknown tx op '$op'; expected checkpoint|rollback|undo|redo|reset")
+}
+
+priv fn cmd_spec(args: [str]) -> CliOutput {
+    let topic_opt: Option<str> = .None
+    let want_gbnf = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--gbnf" {
+            want_gbnf = true
+        } else if a == "--topic" {
+            i += 1
+            if i >= args.len() { return err_out("missing value for --topic") }
+            topic_opt = .Some(args[i].clone())
+        } else {
+            return err_out("unknown spec arg '$a'")
+        }
+        i += 1
+    }
+    if want_gbnf {
+        return ok_out(zstudio.dsl.gbnf_grammar())
+    }
+    if topic_opt is .Some(topic) {
+        let text = zstudio.dsl.topic_spec(topic) catch {
+            zstudio.dsl.Error { message, .. } => return err_out(message),
+        }
+        return ok_out(text)
+    }
+    ok_out(zstudio.dsl.core_spec())
+}
+
+priv fn cmd_recipes(args: [str]) -> CliOutput {
+    let as_json = false
+    for i in 0..args.len() {
+        if args[i] == "--json" {
+            as_json = true
+        } else {
+            return err_out("unknown recipes arg '${args[i]}'")
+        }
+    }
+    let recipes = zmotion.list_recipes()
+    if as_json {
+        let w = std.json.Writer.new()
+        w.begin_array()
+        for i in 0..recipes.len() {
+            let r = recipes[i]
+            w.begin_object()
+            w.field_str("id", r.id)
+            w.field_str("category", r.category)
+            w.field_str("summary", r.summary)
+            w.key("params")
+            w.begin_array()
+            for pi in 0..r.params.len() {
+                w.str(r.params[pi])
+            }
+            w.end_array()
+            w.end_object()
+        }
+        w.end_array()
+        return ok_out("${w.finish()}\n")
+    }
+    let b = std.text.Builder.new()
+    for i in 0..recipes.len() {
+        let r = recipes[i]
+        b.push_str("${r.id} [${r.category}] - ${r.summary}\n")
+    }
+    ok_out(b.finish())
+}
+
+priv fn run_cli(args: [str], stdin_text: str) -> CliOutput needs { std.sys.Fs, std.tasks.Tasks } {
+    if args.is_empty() {
+        return ok_out(usage_text())
+    }
+    let sub = args[0]
+    let rest = args[1..args.len()]
+    if sub == "--help" || sub == "-h" || sub == "help" {
+        return ok_out(usage_text())
+    }
+    if sub == "eval" {
+        return cmd_eval(rest, stdin_text)
+    }
+    if sub == "render" {
+        return cmd_render(rest, stdin_text)
+    }
+    if sub == "inspect" {
+        return cmd_inspect(rest, stdin_text)
+    }
+    if sub == "lint" {
+        return cmd_lint(rest, stdin_text)
+    }
+    if sub == "tx" {
+        return cmd_tx(rest)
+    }
+    if sub == "spec" {
+        return cmd_spec(rest)
+    }
+    if sub == "recipes" {
+        return cmd_recipes(rest)
+    }
+    err_out("unknown subcommand '$sub'\n${usage_text()}")
+}
+
+priv fn args_need_stdin(args: [str]) -> bool {
+    if args.is_empty() {
+        return false
+    }
+    let sub = args[0]
+    if sub != "eval" && sub != "lint" && sub != "inspect" {
+        return false
+    }
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--journal" || a == "--set" || a == "--out" || a == "--comp" || a == "--at" || a == "--view" || a == "--part" || a == "--pick" || a == "--clearance" || a == "--section" {
+            i += 2
+            continue
+        }
+        if a.starts_with("--") {
+            i += 1
+            continue
+        }
+        return false
+    }
+    true
+}
+
+priv fn read_stdin_all() -> str needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let n = std.sys.Stdio.read_in(mut buf)?
+        if n == 0 {
+            break
+        }
+    }
+    buf.to_str()?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let stdin_text = if args_need_stdin(args.view_of()) {
+            read_stdin_all() catch {
+                _ => {
+                    std.sys.Stdio.eprintln("failed to read stdin")
+                    return 1
+                }
+            }
+        } else {
+            ""
+        }
+        let out = provide { std.tasks.PoolTasks } {
+            run_cli(args.view_of(), stdin_text)
+        }
+        if !out.stdout.is_empty() {
+            std.sys.Stdio.write_out(std.bytes.of_str(out.stdout).view_of()) catch {
+                std.sys.IoError { .. } => return 1,
+            }
+        }
+        if !out.stderr.is_empty() {
+            std.sys.Stdio.eprintln(out.stderr)
+        }
+        out.exit_code
+    }
+}
