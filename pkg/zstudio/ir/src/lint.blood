@@ -1,0 +1,456 @@
+namespace zstudio.ir
+
+/// Diagnostic severity for pre-render static lint checks.
+@derive(Copy, Eq)
+pub enum Severity {
+    Error,
+    Warning,
+}
+
+/// Structured lint finding emitted by `lint_document`.
+pub struct LintFinding {
+    pub code: str,
+    pub severity: Severity,
+    pub path: str,
+    pub message: str,
+}
+
+priv fn push_finding(mut out: Vec<LintFinding>, code: str, severity: Severity, path: str, message: str) {
+    out.push(LintFinding {
+        code: code.clone(),
+        severity,
+        path: path.clone(),
+        message: message.clone(),
+    })
+}
+
+priv fn bboxes_strictly_overlap(a: zcad.BBox3, b: zcad.BBox3, eps: f64) -> bool {
+    if !a.is_valid() || !b.is_valid() {
+        return false
+    }
+    let ox = std.f64.min(a.max.x, b.max.x) - std.f64.max(a.min.x, b.min.x)
+    let oy = std.f64.min(a.max.y, b.max.y) - std.f64.max(a.min.y, b.min.y)
+    let oz = std.f64.min(a.max.z, b.max.z) - std.f64.max(a.min.z, b.min.z)
+    ox > eps && oy > eps && oz > eps
+}
+
+priv fn lint_solids(doc: Document, mut out: Vec<LintFinding>) {
+    for i in 0..doc.solids.parts.len() {
+        let name = doc.solids.parts[i].0
+        let report = zcad.verify_manifold(doc.solids.parts[i].1)
+        if !report.watertight || report.non_manifold_edges > 0 || report.open_edges > 0 {
+            push_finding(
+                mut out,
+                "NON_MANIFOLD_SOLID",
+                .Error,
+                "solid($name)",
+                "solid is not watertight manifold (open_edges=${report.open_edges}, non_manifold_edges=${report.non_manifold_edges})",
+            )
+        }
+    }
+
+    let contacts = zcad.contact_graph(doc.solids)
+    for i in 0..contacts.len() {
+        let a_name = contacts[i].0
+        let b_name = contacts[i].1
+        let a_opt = find_solid_index(doc.solids, a_name)
+        let b_opt = find_solid_index(doc.solids, b_name)
+        if a_opt is .Some(ai) && b_opt is .Some(bi) {
+            let ba = doc.solids.parts[ai].1.bbox()
+            let bb = doc.solids.parts[bi].1.bbox()
+            if bboxes_strictly_overlap(ba, bb, 1e-3) {
+                push_finding(
+                    mut out,
+                    "SOLID_OVERLAP",
+                    .Warning,
+                    "solid($a_name):solid($b_name)",
+                    "unintended overlapping 3D part contact between '$a_name' and '$b_name'",
+                )
+            }
+        }
+    }
+}
+
+priv fn lint_overrides(doc: Document, mut out: Vec<LintFinding>) {
+    for i in 0..doc.overrides.entries.len() {
+        let k_opt = doc.overrides.entries.key_view_at(i)
+        if k_opt is .Some(path) {
+            let owned = path.to_owned()
+            if validate_override_path(doc, owned) is .Some(reason) {
+                push_finding(mut out, "STALE_OVERRIDE_PATH", .Warning, owned, reason)
+            }
+        }
+    }
+}
+
+priv fn lint_comp_timeline(brand: zmotion.BrandKit, comp: Composition, mut out: Vec<LintFinding>) {
+    let cpath = "comp(${comp.name})"
+    if comp.width == 0 || comp.height == 0 {
+        push_finding(mut out, "COMP_INVALID_DIMENSIONS", .Error, cpath, "composition width and height must be > 0")
+    }
+    if comp.duration_ticks == 0 {
+        push_finding(mut out, "COMP_ZERO_DURATION", .Error, cpath, "composition duration_ticks must be > 0")
+    }
+    if comp.sequences.is_empty() {
+        return ()
+    }
+    let resolved = try zmotion.resolve_timeline(comp.sequences.view_of(), brand.bpm)
+    match resolved {
+        .Ok(spans) => {
+            for i in 0..spans.len() {
+                if comp.duration_ticks > 0 && spans[i].end.value > comp.duration_ticks {
+                    push_finding(
+                        mut out,
+                        "TIMELINE_EXCEEDS_COMP",
+                        .Warning,
+                        "$cpath.seq(${spans[i].name})",
+                        "sequence ends past composition duration_ticks",
+                    )
+                }
+            }
+        }
+        .Err(err) => {
+            let code = match err.kind {
+                .AnchorCycle => "TIMELINE_ANCHOR_CYCLE",
+                .UnknownAnchor => "TIMELINE_UNKNOWN_ANCHOR",
+                .NonPositiveDuration => "TIMELINE_ZERO_DURATION",
+                .NegativeStartTime => "TIMELINE_NEGATIVE_START",
+                _ => "TIMELINE_INVALID",
+            }
+            push_finding(mut out, code, .Error, cpath, err.detail)
+        }
+    }
+}
+
+priv fn lint_comp_layout(doc: Document, comp: Composition, mut out: Vec<LintFinding>) {
+    let cpath = "comp(${comp.name})"
+    let n = comp.layers.len()
+    if n == 0 {
+        return ()
+    }
+
+    let seen_names: std.OrderedMap<str, u64> = std.OrderedMap.new()
+    let is_child: Vec<bool> = Vec.filled(n, false)
+
+    for i in 0..n {
+        let l = comp.layers[i]
+        let lpath = "$cpath.layer(${l.name})"
+        if seen_names.contains(l.name) {
+            push_finding(mut out, "DUPLICATE_LAYER_NAME", .Warning, lpath, "duplicate layer name '${l.name}'")
+        } else {
+            seen_names.insert(l.name.clone(), i)
+        }
+
+        if comp.background.a >= 0.999 && l.layout.z_index < 0 {
+            push_finding(
+                mut out,
+                "NEGATIVE_Z_OCCLUDED",
+                .Warning,
+                lpath,
+                "layer z_index (${l.layout.z_index}) is negative behind an opaque background",
+            )
+        }
+
+        for j in 0..l.children.len() {
+            let ci = l.children[j].to_u64()
+            if ci >= n {
+                push_finding(
+                    mut out,
+                    "INVALID_CHILD_INDEX",
+                    .Error,
+                    lpath,
+                    "child index $ci out of bounds (layer count $n)",
+                )
+            } else {
+                is_child[ci] = true
+            }
+        }
+
+        match l.kind {
+            .Stage3D { solid_names, .. } => {
+                for si in 0..solid_names.len() {
+                    let sname = solid_names[si]
+                    if find_solid_index(doc.solids, sname) is .None {
+                        push_finding(
+                            mut out,
+                            "UNKNOWN_SOLID_REF",
+                            .Error,
+                            lpath,
+                            "Stage3D references unknown solid '$sname'",
+                        )
+                    }
+                }
+            }
+            .RecipeRef { recipe_id, params } => {
+                let dur = if comp.duration_ticks > 0 { comp.duration_ticks } else { 1 }
+                let exp = try zmotion.expand_recipe(
+                    recipe_id,
+                    l.name,
+                    .Absolute(zmotion.Tick { value: 0 }),
+                    dur,
+                    params,
+                )
+                if exp is .Err(err) {
+                    push_finding(mut out, "UNKNOWN_RECIPE", .Error, lpath, err.detail)
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Build zlayout tree and measure text layers.
+    let tree = zlayout.Tree.new()
+    let root_style = zlayout.Style {
+        display: .Block,
+        width: .Px(comp.width.to_f32()),
+        height: .Px(comp.height.to_f32()),
+    }
+    let root_id = tree.add_leaf(root_style)
+    let node_ids: Vec<zlayout.NodeId> = Vec.with_capacity(n)
+    let nid_to_layer: Vec<u64> = []
+    // Root occupies node index 0.
+    nid_to_layer.push(n)
+
+    for i in 0..n {
+        let nid = tree.add_leaf(clone_style(comp.layers[i].layout))
+        node_ids.push(nid)
+        nid_to_layer.push(i)
+    }
+
+    let cycle_found = false
+    for i in 0..n {
+        let pid = node_ids[i]
+        for j in 0..comp.layers[i].children.len() {
+            let ci = comp.layers[i].children[j].to_u64()
+            if ci < n {
+                let res = try tree.append_child(pid, node_ids[ci])
+                if res is .Err(_) {
+                    cycle_found = true
+                    push_finding(
+                        mut out,
+                        "LAYER_CYCLE",
+                        .Error,
+                        "$cpath.layer(${comp.layers[i].name})",
+                        "cycle detected in layer child hierarchy",
+                    )
+                }
+            }
+        }
+    }
+    for i in 0..n {
+        if !is_child[i] {
+            let attach_res = try tree.append_child(root_id, node_ids[i])
+            if attach_res is .Err(_) {
+                push_finding(
+                    mut out,
+                    "LAYOUT_FAILED",
+                    .Error,
+                    "$cpath.layer(${comp.layers[i].name})",
+                    "failed to attach layer to layout root",
+                )
+            }
+        }
+    }
+    if cycle_found {
+        return ()
+    }
+
+    let font = zfont.Font.builtin_sans()
+    let vp = zlayout.Size { width: comp.width.to_f32(), height: comp.height.to_f32() }
+    let layout_res = try tree.compute_with(root_id, vp, { nid, known =>
+        let slot = nid.index.to_u64()
+        if slot >= nid_to_layer.len() {
+            return zlayout.Size { width: 0.0, height: 0.0 }
+        }
+        let li = nid_to_layer[slot]
+        if li >= n {
+            return zlayout.Size { width: 0.0, height: 0.0 }
+        }
+        match comp.layers[li].kind {
+            .Text { content, font_size, .. } => {
+                let tl = font.layout_text(
+                    content,
+                    zfont.TextOptions { size_px: font_size, max_width: known.width },
+                )
+                zlayout.Size { width: tl.width, height: tl.height }
+            }
+            _ => zlayout.Size { width: 0.0, height: 0.0 },
+        }
+    })
+    if layout_res is .Err(_) {
+        push_finding(mut out, "LAYOUT_FAILED", .Error, cpath, "failed to compute layout tree")
+        return ()
+    }
+
+    for i in 0..n {
+        let l = comp.layers[i]
+        let lpath = "$cpath.layer(${l.name})"
+        let rect = tree.rect(node_ids[i]) catch { zlayout.Error { .. } => continue }
+        if rect.overflow_x || rect.overflow_y {
+            push_finding(
+                mut out,
+                "LAYOUT_OVERFLOW",
+                .Warning,
+                lpath,
+                "layer content (${rect.content_width}x${rect.content_height}) overflows box (${rect.width}x${rect.height})",
+            )
+        }
+        if l.kind is .Text { content, font_size, .. } {
+            let max_w: Option<f32> = if rect.width > 0.0 { .Some(rect.width) } else { .None }
+            let tl = font.layout_text(content, zfont.TextOptions { size_px: font_size, max_width: max_w })
+            if tl.overflow_x || (rect.width > 0.0 && tl.width > rect.width + 0.5) || (rect.height > 0.0 && tl.height > rect.height + 0.5) {
+                push_finding(
+                    mut out,
+                    "TEXT_OVERFLOW",
+                    .Warning,
+                    lpath,
+                    "text '${content}' (${tl.width}x${tl.height}) overflows layer box (${rect.width}x${rect.height})",
+                )
+            }
+        }
+    }
+}
+
+@derive(Copy)
+priv struct AudioSpan {
+    start: u64,
+    end: u64,
+}
+
+priv fn lint_comp_audio(comp: Composition, mut out: Vec<LintFinding>) {
+    if comp.audio_tracks.is_empty() {
+        return ()
+    }
+    let cpath = "comp(${comp.name}).audio"
+    let sr = comp.audio_tracks[0].buffer.sample_rate
+    if sr == 0 {
+        push_finding(mut out, "AUDIO_INVALID", .Error, cpath, "audio sample_rate must be > 0")
+        return ()
+    }
+    // Validate track metadata and collect scaled [start, end) spans in destination sample rate.
+    let raw_spans: Vec<AudioSpan> = []
+    for i in 0..comp.audio_tracks.len() {
+        let t = comp.audio_tracks[i]
+        let t_sr = t.buffer.sample_rate
+        let ch = t.buffer.channels.to_u64()
+        if t_sr == 0 || ch == 0 || t.buffer.samples.len() % ch != 0 {
+            push_finding(mut out, "AUDIO_INVALID", .Error, cpath, "audio track has invalid sample_rate, channels, or buffer length")
+            return ()
+        }
+        let frames = t.buffer.samples.len() / ch
+        let scaled_frames = std.f64.ceil(frames.to_f64() * (sr.to_f64() / t_sr.to_f64())).to_u64()
+        if scaled_frames > 0 {
+            raw_spans.push(AudioSpan { start: t.start_sample, end: t.start_sample + scaled_frames })
+        }
+    }
+    if raw_spans.is_empty() {
+        return ()
+    }
+
+    // Merge overlapping active spans so arbitrarily late tail audio is always scanned without allocating huge silent gaps.
+    raw_spans.sort_by { a, b =>
+        if a.start < b.start {
+            .Less
+        } else if a.start > b.start {
+            .Greater
+        } else if a.end < b.end {
+            .Less
+        } else if a.end > b.end {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    let merged: Vec<AudioSpan> = []
+    let cur = raw_spans[0]
+    for i in 1..raw_spans.len() {
+        let s = raw_spans[i]
+        if s.start <= cur.end {
+            if s.end > cur.end {
+                cur.end = s.end
+            }
+        } else {
+            merged.push(cur)
+            cur = s
+        }
+    }
+    merged.push(cur)
+
+    let total_clipped: u64 = 0
+    let max_peak_dbtp: f64 = -120.0
+    let max_lufs: f64 = -70.0
+    for si in 0..merged.len() {
+        let seg = merged[si]
+        let seg_len = seg.end - seg.start
+        if seg_len == 0 {
+            continue
+        }
+        let seg_tracks: Vec<zmedia.AudioTrack> = []
+        for i in 0..comp.audio_tracks.len() {
+            let t = comp.audio_tracks[i]
+            let ch = t.buffer.channels.to_u64()
+            let frames = t.buffer.samples.len() / ch
+            let scaled_frames = std.f64.ceil(frames.to_f64() * (sr.to_f64() / t.buffer.sample_rate.to_f64())).to_u64()
+            let t_end = t.start_sample + scaled_frames
+            if t.start_sample < seg.end && t_end > seg.start {
+                let shifted = clone_audio_track(t)
+                shifted.start_sample = t.start_sample - seg.start
+                seg_tracks.push(shifted)
+            }
+        }
+        let mixed = zmedia.mix_tracks(seg_tracks.view_of(), sr, seg_len) catch {
+            zmedia.Error { detail, .. } => {
+                push_finding(mut out, "AUDIO_INVALID", .Error, cpath, detail)
+                return ()
+            }
+        }
+        let report = zmedia.measure_loudness(mixed) catch {
+            zmedia.Error { detail, .. } => {
+                push_finding(mut out, "AUDIO_INVALID", .Error, cpath, detail)
+                return ()
+            }
+        }
+        total_clipped += report.clipped_samples
+        if report.true_peak_dbtp > max_peak_dbtp {
+            max_peak_dbtp = report.true_peak_dbtp
+        }
+        if report.integrated_lufs > max_lufs {
+            max_lufs = report.integrated_lufs
+        }
+    }
+
+    if total_clipped > 0 || max_peak_dbtp > 0.0 {
+        push_finding(
+            mut out,
+            "AUDIO_CLIPPING",
+            .Error,
+            cpath,
+            "audio clips (clipped_samples=$total_clipped, true_peak_dbtp=$max_peak_dbtp)",
+        )
+    }
+    if max_lufs > -10.0 && max_lufs > -69.9 {
+        push_finding(
+            mut out,
+            "AUDIO_LOUDNESS",
+            .Warning,
+            cpath,
+            "integrated loudness $max_lufs LUFS exceeds -10.0 LUFS target ceiling",
+        )
+    }
+}
+
+/// Run comprehensive pre-render static lint checks across solids, timelines, layouts,
+/// text overflow, occlusion, audio loudness/clipping, and stale override paths.
+pub fn lint_document(doc: Document) -> Vec<LintFinding> {
+    let out: Vec<LintFinding> = []
+    let eff_brand = resolve_effective_brand(doc)
+    lint_solids(doc, mut out)
+    lint_overrides(doc, mut out)
+    for i in 0..doc.comps.len() {
+        let (eff_comp, _vis) = resolve_effective_comp(doc, doc.comps[i])
+        lint_comp_timeline(eff_brand, eff_comp, mut out)
+        lint_comp_layout(doc, eff_comp, mut out)
+        lint_comp_audio(eff_comp, mut out)
+    }
+    out
+}
