@@ -581,3 +581,160 @@ test "analytic STEP for cones extrude2d and revolve" {
         assert(cyl_f == 1)
     }
 }
+
+priv fn parse_svg_attr_f64(tag: str, attr: str) -> f64 fails { Error } {
+    let needle = "${attr}=\""
+    let pos = tag.find(needle) catch { NotFound => fail make_error(.InvalidParameter, "missing svg attr") }
+    let start = pos + needle.len()
+    let end = tag.find_from("\"", start) catch { NotFound => fail make_error(.InvalidParameter, "unclosed svg attr") }
+    std.num.parse_f64(tag[start..end]) catch { Malformed => fail make_error(.InvalidParameter, "bad svg float") }
+}
+
+test "smooth vertex normals on sphere and quad MRT invariants" {
+    let sp = sphere(1.0, 20, 14)?
+    let mat = Material.matte("clay", 0.72, 0.74, 0.78)
+    let scene = Scene3D {
+        units: "mm",
+        parts: [("ball", sp)],
+        materials: [mat],
+    }
+
+    let front = render_studio(scene, 96, 96, .Front)?
+    let total_pairs: u64 = 0
+    let varying_pairs: u64 = 0
+    for y in 0..96u64 {
+        for x in 0..95u64 {
+            let i0 = y * 96 + x
+            let i1 = i0 + 1
+            if front.object_id[i0] > 0 && front.object_id[i1] > 0 {
+                let n0 = i0 * 3
+                let n1 = i1 * 3
+                let dx = (front.normals[n1] - front.normals[n0]).to_f64()
+                let dy = (front.normals[n1 + 1] - front.normals[n0 + 1]).to_f64()
+                let dz = (front.normals[n1 + 2] - front.normals[n0 + 2]).to_f64()
+                let delta = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+                total_pairs += 1
+                if delta > 0.005 && delta < 0.45 {
+                    varying_pairs += 1
+                }
+            }
+        }
+    }
+    assert(total_pairs > 500)
+    assert(varying_pairs > 200)
+    assert(varying_pairs * 2 > total_pairs)
+
+    let quad = render_studio(scene, 128, 96, .Quad)?
+    assert(quad.rgba.width == 128)
+    assert(quad.rgba.height == 96)
+    assert(quad.rgba.pixels.len() == 128 * 96 * 4)
+    assert(quad.depth.len() == 128 * 96)
+    assert(quad.normals.len() == 128 * 96 * 3)
+    assert(quad.object_id.len() == 128 * 96)
+    let tl_hits: u64 = 0
+    let tr_hits: u64 = 0
+    let bl_hits: u64 = 0
+    let br_hits: u64 = 0
+    for y in 0..96u64 {
+        for x in 0..128u64 {
+            let idx = y * 128 + x
+            assert(std.f32.is_finite(quad.depth[idx]))
+            if quad.object_id[idx] > 0 {
+                let ni = idx * 3
+                let nx = quad.normals[ni].to_f64()
+                let ny = quad.normals[ni + 1].to_f64()
+                let nz = quad.normals[ni + 2].to_f64()
+                let nl = std.f64.sqrt(nx * nx + ny * ny + nz * nz)
+                assert(nl > 0.95 && nl < 1.05)
+                if y < 48 {
+                    if x < 64 { tl_hits += 1 } else { tr_hits += 1 }
+                } else {
+                    if x < 64 { bl_hits += 1 } else { br_hits += 1 }
+                }
+            }
+        }
+    }
+    assert(tl_hits > 20)
+    assert(tr_hits > 20)
+    assert(bl_hits > 20)
+    assert(br_hits > 20)
+}
+
+test "blueprint SVG dedup hidden order and stroke opacity" {
+    // 1. Standalone box: TOP view deduplicates overlapping top/bottom edges (4 edges + 2 dims = 6 lines).
+    let b = box_solid(2.0, 2.0, 2.0)?
+    let box_scene = Scene3D {
+        units: "mm",
+        parts: [("cube", b)],
+        materials: [],
+    }
+    let box_svg = render_blueprint_svg(box_scene, 800.0, 600.0)
+    let top_start = box_svg.find("TOP") catch { NotFound => 0 }
+    let iso_start = box_svg.find("ISO") catch { NotFound => box_svg.len() }
+    let top_slice = box_svg[top_start..iso_start].clone()
+    let top_lines = top_slice.lines()
+    let top_line_count: u64 = 0
+    let top_hidden_count: u64 = 0
+    for i in 0..top_lines.len() {
+        if top_lines[i].starts_with("<line ") {
+            top_line_count += 1
+            if top_lines[i].contains("stroke-dasharray=\"3,3\"") {
+                top_hidden_count += 1
+            }
+        }
+    }
+    assert(top_line_count == 6)
+    assert(top_hidden_count == 0)
+
+    // 2. Box with smaller box behind it: hidden lines precede visible lines, no zero-length lines, crisp stroke-opacity.
+    let rear = translate(box_solid(0.6, 0.6, 0.6)?, Vec3 { x: 0.0, y: 0.0, z: -2.0 })
+    let occ_scene = Scene3D {
+        units: "mm",
+        parts: [("front_box", box_solid(2.0, 2.0, 2.0)?), ("rear_box", rear)],
+        materials: [],
+    }
+    let svg = render_blueprint_svg(occ_scene, 800.0, 600.0)
+    assert(svg.contains("stroke-opacity=\"1\""))
+    let all_lines = svg.lines()
+    let found_rect_opacity = false
+    for i in 0..all_lines.len() {
+        let ln = all_lines[i]
+        if ln.starts_with("<rect ") && ln.contains("stroke=") {
+            assert(ln.contains("stroke-opacity=\"1\""))
+            found_rect_opacity = true
+        }
+        if ln.starts_with("<line ") {
+            let x1 = parse_svg_attr_f64(ln, "x1")?
+            let y1 = parse_svg_attr_f64(ln, "y1")?
+            let x2 = parse_svg_attr_f64(ln, "x2")?
+            let y2 = parse_svg_attr_f64(ln, "y2")?
+            let dx = x2 - x1
+            let dy = y2 - y1
+            assert(dx * dx + dy * dy >= 0.1)
+            if !ln.contains("stroke-dasharray=") {
+                assert(ln.contains("stroke-opacity=\"1\""))
+            }
+        }
+    }
+    assert(found_rect_opacity)
+
+    let o_top_start = svg.find("TOP") catch { NotFound => 0 }
+    let o_iso_start = svg.find("ISO") catch { NotFound => svg.len() }
+    let o_top = svg[o_top_start..o_iso_start].clone()
+    let o_lines = o_top.lines()
+    let last_hidden: i64 = -1
+    let first_visible: i64 = -1
+    for i in 0..o_lines.len() {
+        let ln = o_lines[i]
+        if ln.starts_with("<line ") {
+            if ln.contains("stroke-dasharray=\"3,3\"") {
+                last_hidden = i.to_i64()
+            } else if ln.contains("stroke=\"#0f172a\"") && first_visible < 0 {
+                first_visible = i.to_i64()
+            }
+        }
+    }
+    assert(last_hidden >= 0)
+    assert(first_visible >= 0)
+    assert(last_hidden < first_visible)
+}

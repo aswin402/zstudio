@@ -466,6 +466,129 @@ priv fn parse_split_mode(s: str, line: u32, col: u32) -> zfont.SplitMode fails {
     }
 }
 
+priv fn parse_text_align(s: str, line: u32, col: u32) -> zfont.TextAlign fails { Error } {
+    let k = ascii_lower_str(s.trim())
+    if k == "left" {
+        .Left
+    } else if k == "center" || k == "middle" {
+        .Center
+    } else if k == "right" {
+        .Right
+    } else {
+        fail make_error(.EvalError, line, col, "unknown text align '$s'; expected left, center, or right")
+    }
+}
+
+priv fn parse_blend_mode_name(s: str, line: u32, col: u32) -> zvector.BlendMode fails { Error } {
+    let k = ascii_lower_str(s.trim())
+    if k == "normal" {
+        .Normal
+    } else if k == "multiply" {
+        .Multiply
+    } else if k == "screen" {
+        .Screen
+    } else if k == "overlay" {
+        .Overlay
+    } else if k == "add" || k == "plus-lighter" {
+        .Add
+    } else {
+        fail make_error(.EvalError, line, col, "unknown blend mode '$s'; expected normal, multiply, screen, overlay, or add")
+    }
+}
+
+priv struct PendingTone {
+    seq_name: Option<str>,
+    rel_at_sec: f64,
+    buffer: zmedia.AudioBuffer,
+    gain: f32,
+}
+
+priv fn synth_tone_stereo(
+    wave: str,
+    freq: f64,
+    dur_sec: f64,
+    attack: f64,
+    decay: f64,
+    sustain: f64,
+    release: f64,
+    line: u32,
+    col: u32,
+) -> zmedia.AudioBuffer fails { Error } {
+    if freq <= 0.0 || !std.f64.is_finite(freq) {
+        fail make_error(.EvalError, line, col, "tone freq must be > 0")
+    }
+    if dur_sec <= 0.0 || !std.f64.is_finite(dur_sec) {
+        fail make_error(.EvalError, line, col, "tone dur must be > 0")
+    }
+    let wf = ascii_lower_str(wave.trim())
+    let wf_kind: u8 = if wf == "sine" {
+        0
+    } else if wf == "triangle" || wf == "tri" {
+        1
+    } else if wf == "saw" || wf == "sawtooth" {
+        2
+    } else if wf == "square" || wf == "sq" {
+        3
+    } else {
+        fail make_error(.EvalError, line, col, "unknown tone wave '$wave'; expected sine, triangle, saw, or square")
+    }
+    let sr: u32 = 48000
+    let sr_f = sr.to_f64()
+    let total_samples = std.num.max(std.f64.round(dur_sec * sr_f).to_u64(), 1u64)
+    let sus = std.f64.clamp(sustain, 0.0, 1.0)
+    let att_f = std.f64.max(attack, 0.0)
+    let dec_f = std.f64.max(decay, 0.0)
+    let rel_f = std.f64.max(release, 0.0)
+    let env_sum = att_f + dec_f + rel_f
+    let env_scale = if env_sum > dur_sec && env_sum > 1e-9 { dur_sec / env_sum } else { 1.0 }
+    let att_n = std.f64.round(att_f * env_scale * sr_f).to_u64()
+    let dec_n = std.f64.round(dec_f * env_scale * sr_f).to_u64()
+    let rel_n = std.f64.round(rel_f * env_scale * sr_f).to_u64()
+    let rel_start = if total_samples > rel_n { total_samples - rel_n } else { 0u64 }
+
+    let samples: Vec<f32> = Vec.with_capacity(total_samples * 2)
+    for i in 0..total_samples {
+        let cyc = (i.to_f64() * freq) / sr_f
+        let phase = cyc - std.f64.floor(cyc)
+        let raw = if wf_kind == 0 {
+            std.f64.sin(phase * std.f64.TAU)
+        } else if wf_kind == 1 {
+            if phase < 0.25 {
+                phase * 4.0
+            } else if phase < 0.75 {
+                2.0 - phase * 4.0
+            } else {
+                phase * 4.0 - 4.0
+            }
+        } else if wf_kind == 2 {
+            2.0 * phase - 1.0
+        } else {
+            if phase < 0.5 { 1.0 } else { -1.0 }
+        }
+        let env: f64 = if i >= rel_start && rel_n > 0 {
+            let rem = total_samples - i
+            let start_lvl = if rel_start < att_n && att_n > 0 {
+                rel_start.to_f64() / att_n.to_f64()
+            } else if rel_start < att_n + dec_n && dec_n > 0 {
+                1.0 - (1.0 - sus) * ((rel_start - att_n).to_f64() / dec_n.to_f64())
+            } else {
+                sus
+            }
+            start_lvl * (rem.to_f64() / rel_n.to_f64())
+        } else if i < att_n && att_n > 0 {
+            i.to_f64() / att_n.to_f64()
+        } else if i < att_n + dec_n && dec_n > 0 {
+            1.0 - (1.0 - sus) * ((i - att_n).to_f64() / dec_n.to_f64())
+        } else {
+            sus
+        }
+        let s = (raw * env).to_f32()
+        samples.push(s)
+        samples.push(s)
+    }
+    zmedia.AudioBuffer { sample_rate: sr, channels: 2, samples }
+}
+
 // --- Deterministic PRNG for `rand(i, seed)` ---
 
 @overflow(wrap)
@@ -1679,6 +1802,7 @@ priv fn eval_layer_call(
     line: u32,
     col: u32,
     mut layer_seq_tags: Vec<Option<str>>,
+    mut pending_tones: Vec<PendingTone>,
 ) -> bool fails { Error } {
     let evaled = eval_call_args(prog, mut env, name, args, false)?
     let seq_tag: Option<str> = if seq_name.is_empty() { .None } else { .Some(seq_name.clone()) }
@@ -1756,6 +1880,10 @@ priv fn eval_layer_call(
             .Some(sv) => .Some(parse_split_mode(value_to_str(sv, line, col, name)?, line, col)?),
             .None => .None,
         }
+        let align_val: zfont.TextAlign = match find_kw(evaled.view_of(), "align") {
+            .Some(av) => parse_text_align(value_to_str(av, line, col, name)?, line, col)?,
+            .None => .Left,
+        }
         let col_val = match find_kw(evaled.view_of(), "color") {
             .Some(cv) => value_to_color(cv, line, col, name)?,
             .None => zvector.Color.rgb(1.0, 1.0, 1.0),
@@ -1786,6 +1914,7 @@ priv fn eval_layer_call(
                 content,
                 font_size: size,
                 split: split_opt,
+                align: align_val,
             },
             fill: .Some(.Solid(col_val)),
             stroke: .None,
@@ -1803,9 +1932,43 @@ priv fn eval_layer_call(
         let y = opt_num(evaled.view_of(), 99, "y", 0.0, line, col, name)?.to_f32()
         let w = opt_num(evaled.view_of(), 99, "w", 100.0, line, col, name)?.to_f32()
         let h = opt_num(evaled.view_of(), 99, "h", 40.0, line, col, name)?.to_f32()
-        let fill_opt: Option<zvector.Paint> = match find_kw(evaled.view_of(), "fill") {
-            .Some(fv) => .Some(.Solid(value_to_color(fv, line, col, name)?)),
-            .None => .Some(.Solid(zvector.Color.rgb(0.22, 0.74, 0.97))),
+        let rx_kw = find_kw(evaled.view_of(), "rx")
+        let ry_kw = find_kw(evaled.view_of(), "ry")
+        let rx: f32 = match rx_kw {
+            .Some(rv) => value_to_num(rv, line, col, name)?.to_f32(),
+            .None => match ry_kw {
+                .Some(ryv) => value_to_num(ryv, line, col, name)?.to_f32(),
+                .None => 0.0,
+            },
+        }
+        let ry: f32 = match ry_kw {
+            .Some(ryv) => value_to_num(ryv, line, col, name)?.to_f32(),
+            .None => rx,
+        }
+        let base_col = match find_kw(evaled.view_of(), "fill") {
+            .Some(fv) => value_to_color(fv, line, col, name)?,
+            .None => zvector.Color.rgb(0.22, 0.74, 0.97),
+        }
+        let fill_opt: Option<zvector.Paint> = match find_kw(evaled.view_of(), "fill_to") {
+            .Some(ftv) => {
+                let end_col = value_to_color(ftv, line, col, name)?
+                let gdir = ascii_lower_str(opt_str(evaled.view_of(), 99, "grad_dir", "d", line, col, name)?.trim())
+                let (gx, gy): (f32, f32) = if gdir == "h" {
+                    (w, 0.0)
+                } else if gdir == "v" {
+                    (0.0, h)
+                } else {
+                    (w, h)
+                }
+                .Some(.LinearGradient {
+                    x0: x,
+                    y0: y,
+                    x1: x + gx,
+                    y1: y + gy,
+                    stops: [(0.0f32, base_col), (1.0f32, end_col)],
+                })
+            }
+            .None => .Some(.Solid(base_col)),
         }
         let stroke_opt: Option<zvector.StrokeStyle> = match find_kw(evaled.view_of(), "stroke") {
             .Some(sv) => {
@@ -1817,9 +1980,18 @@ priv fn eval_layer_call(
             }
             .None => .None,
         }
+        let blend_val: zvector.BlendMode = match find_kw(evaled.view_of(), "blend") {
+            .Some(bv) => parse_blend_mode_name(value_to_str(bv, line, col, name)?, line, col)?,
+            .None => .Normal,
+        }
         let opacity = opt_num(evaled.view_of(), 99, "opacity", 1.0, line, col, name)?.to_f32()
         let z_idx = opt_num(evaled.view_of(), 99, "z", 5.0, line, col, name)?.to_i32()
         let lname = opt_str(evaled.view_of(), 99, "name", "rect_$layer_counter", line, col, name)?
+        let kind: zstudio.ir.LayerKind = if rx > 0.0 || ry > 0.0 {
+            .Path(zvector.VectorPath.rounded_rect(0.0, 0.0, w, h, rx, ry))
+        } else {
+            .Box
+        }
         comp.layers.push(zstudio.ir.Layer {
             name: lname,
             layout: zlayout.Style {
@@ -1829,15 +2001,148 @@ priv fn eval_layer_call(
                 height: .Px(h),
                 z_index: z_idx,
             },
-            kind: .Box,
+            kind,
             fill: fill_opt,
             stroke: stroke_opt,
             opacity,
-            blend: .Normal,
+            blend: blend_val,
             tracks: [],
             children: [],
         })
         layer_seq_tags.push(seq_tag)
+        return true
+    }
+
+    if name == "circle" {
+        let cx = opt_num(evaled.view_of(), 99, "cx", 0.0, line, col, name)?.to_f32()
+        let cy = opt_num(evaled.view_of(), 99, "cy", 0.0, line, col, name)?.to_f32()
+        let r = opt_num(evaled.view_of(), 99, "r", 20.0, line, col, name)?.to_f32()
+        if r <= 0.0 {
+            fail make_error(.EvalError, line, col, "circle radius 'r' must be > 0")
+        }
+        let has_stroke = find_kw(evaled.view_of(), "stroke").is_some()
+        let fill_opt: Option<zvector.Paint> = match find_kw(evaled.view_of(), "fill") {
+            .Some(fv) => .Some(.Solid(value_to_color(fv, line, col, name)?)),
+            .None => if has_stroke { .None } else { .Some(.Solid(zvector.Color.rgb(0.22, 0.74, 0.97))) },
+        }
+        let stroke_opt: Option<zvector.StrokeStyle> = match find_kw(evaled.view_of(), "stroke") {
+            .Some(sv) => {
+                let sw = opt_num(evaled.view_of(), 99, "stroke_w", 1.0, line, col, name)?.to_f32()
+                .Some(zvector.StrokeStyle {
+                    paint: .Solid(value_to_color(sv, line, col, name)?),
+                    width: sw,
+                })
+            }
+            .None => .None,
+        }
+        let blend_val: zvector.BlendMode = match find_kw(evaled.view_of(), "blend") {
+            .Some(bv) => parse_blend_mode_name(value_to_str(bv, line, col, name)?, line, col)?,
+            .None => .Normal,
+        }
+        let opacity = opt_num(evaled.view_of(), 99, "opacity", 1.0, line, col, name)?.to_f32()
+        let z_idx = opt_num(evaled.view_of(), 99, "z", 5.0, line, col, name)?.to_i32()
+        let lname = opt_str(evaled.view_of(), 99, "name", "circle_$layer_counter", line, col, name)?
+        comp.layers.push(zstudio.ir.Layer {
+            name: lname,
+            layout: zlayout.Style {
+                position: .Absolute,
+                inset: zlayout.Edges { top: cy - r, left: cx - r },
+                width: .Px(r * 2.0),
+                height: .Px(r * 2.0),
+                z_index: z_idx,
+            },
+            kind: .Path(zvector.VectorPath.circle(r, r, r)),
+            fill: fill_opt,
+            stroke: stroke_opt,
+            opacity,
+            blend: blend_val,
+            tracks: [],
+            children: [],
+        })
+        layer_seq_tags.push(seq_tag)
+        return true
+    }
+
+    if name == "ellipse" {
+        let cx = opt_num(evaled.view_of(), 99, "cx", 0.0, line, col, name)?.to_f32()
+        let cy = opt_num(evaled.view_of(), 99, "cy", 0.0, line, col, name)?.to_f32()
+        let rx = opt_num(evaled.view_of(), 99, "rx", 30.0, line, col, name)?.to_f32()
+        let ry = opt_num(evaled.view_of(), 99, "ry", 20.0, line, col, name)?.to_f32()
+        if rx <= 0.0 || ry <= 0.0 {
+            fail make_error(.EvalError, line, col, "ellipse radii 'rx' and 'ry' must be > 0")
+        }
+        let has_stroke = find_kw(evaled.view_of(), "stroke").is_some()
+        let fill_opt: Option<zvector.Paint> = match find_kw(evaled.view_of(), "fill") {
+            .Some(fv) => .Some(.Solid(value_to_color(fv, line, col, name)?)),
+            .None => if has_stroke { .None } else { .Some(.Solid(zvector.Color.rgb(0.22, 0.74, 0.97))) },
+        }
+        let stroke_opt: Option<zvector.StrokeStyle> = match find_kw(evaled.view_of(), "stroke") {
+            .Some(sv) => {
+                let sw = opt_num(evaled.view_of(), 99, "stroke_w", 1.0, line, col, name)?.to_f32()
+                .Some(zvector.StrokeStyle {
+                    paint: .Solid(value_to_color(sv, line, col, name)?),
+                    width: sw,
+                })
+            }
+            .None => .None,
+        }
+        let blend_val: zvector.BlendMode = match find_kw(evaled.view_of(), "blend") {
+            .Some(bv) => parse_blend_mode_name(value_to_str(bv, line, col, name)?, line, col)?,
+            .None => .Normal,
+        }
+        let opacity = opt_num(evaled.view_of(), 99, "opacity", 1.0, line, col, name)?.to_f32()
+        let z_idx = opt_num(evaled.view_of(), 99, "z", 5.0, line, col, name)?.to_i32()
+        let lname = opt_str(evaled.view_of(), 99, "name", "ellipse_$layer_counter", line, col, name)?
+        comp.layers.push(zstudio.ir.Layer {
+            name: lname,
+            layout: zlayout.Style {
+                position: .Absolute,
+                inset: zlayout.Edges { top: cy - ry, left: cx - rx },
+                width: .Px(rx * 2.0),
+                height: .Px(ry * 2.0),
+                z_index: z_idx,
+            },
+            kind: .Path(zvector.VectorPath.ellipse(rx, ry, rx, ry)),
+            fill: fill_opt,
+            stroke: stroke_opt,
+            opacity,
+            blend: blend_val,
+            tracks: [],
+            children: [],
+        })
+        layer_seq_tags.push(seq_tag)
+        return true
+    }
+
+    if name == "tone" {
+        let freq = opt_num(evaled.view_of(), 0, "freq", 440.0, line, col, name)?
+        let dur_sec = match get_arg(evaled.view_of(), 1, "dur") {
+            .Some(.DurationSec(s)) => s,
+            .Some(.DurationFrames(f)) => f / comp.fps.to_f64(),
+            .Some(.Num(s)) => s,
+            .Some(_) => fail make_error(.TypeMismatch, line, col, "tone dur must be a duration or number"),
+            .None => 0.5,
+        }
+        let rel_at_sec = match find_kw(evaled.view_of(), "at") {
+            .Some(.DurationSec(s)) => s,
+            .Some(.DurationFrames(f)) => f / comp.fps.to_f64(),
+            .Some(.Num(s)) => s,
+            .Some(_) => fail make_error(.TypeMismatch, line, col, "tone at must be a duration or number"),
+            .None => 0.0,
+        }
+        let wave = opt_str(evaled.view_of(), 99, "wave", "sine", line, col, name)?
+        let gain = opt_num(evaled.view_of(), 99, "gain", 0.25, line, col, name)?.to_f32()
+        let attack = opt_num(evaled.view_of(), 99, "attack", 0.01, line, col, name)?
+        let decay = opt_num(evaled.view_of(), 99, "decay", 0.06, line, col, name)?
+        let sustain = opt_num(evaled.view_of(), 99, "sustain", 0.65, line, col, name)?
+        let release = opt_num(evaled.view_of(), 99, "release", 0.12, line, col, name)?
+        let buf = synth_tone_stereo(wave, freq, dur_sec, attack, decay, sustain, release, line, col)?
+        pending_tones.push(PendingTone {
+            seq_name: seq_tag,
+            rel_at_sec,
+            buffer: buf,
+            gain,
+        })
         return true
     }
 
@@ -1923,6 +2228,7 @@ priv fn eval_comp_body_stmt(
     seq_name: str,
     mut layer_counter: u64,
     mut layer_seq_tags: Vec<Option<str>>,
+    mut pending_tones: Vec<PendingTone>,
 ) fails { Error } {
     let idx = sid.index.to_u64()
     if idx >= prog.stmts.len() {
@@ -1940,7 +2246,7 @@ priv fn eval_comp_body_stmt(
                 duration_ticks: dur_ticks,
             })
             for i in 0..body.len() {
-                eval_comp_body_stmt(prog, mut env, mut comp, body[i], name, mut layer_counter, mut layer_seq_tags)?
+                eval_comp_body_stmt(prog, mut env, mut comp, body[i], name, mut layer_counter, mut layer_seq_tags, mut pending_tones)?
             }
         }
         .Assign { name, value } => {
@@ -1969,6 +2275,7 @@ priv fn eval_comp_body_stmt(
                         enode.line,
                         enode.col,
                         mut layer_seq_tags,
+                        mut pending_tones,
                     )?
                     if handled {
                         layer_counter += 1
@@ -2059,21 +2366,26 @@ priv fn eval_root_stmt(prog: Program, mut env: Env, sid: StmtId) fails { Error }
             }
             let layer_counter: u64 = 0
             let layer_seq_tags: Vec<Option<str>> = []
+            let pending_tones: Vec<PendingTone> = []
             for i in 0..body.len() {
-                eval_comp_body_stmt(prog, mut env, mut comp, body[i], "", mut layer_counter, mut layer_seq_tags)?
+                eval_comp_body_stmt(prog, mut env, mut comp, body[i], "", mut layer_counter, mut layer_seq_tags, mut pending_tones)?
             }
-            // Attach sequence-scoped Hold opacity tracks so frames reflect active sequences.
-            if !comp.sequences.is_empty() {
-                let resolved = zmotion.resolve_timeline(comp.sequences.view_of(), env.bpm) catch {
+            // Attach sequence-scoped Hold opacity tracks and resolve pending audio tone cues.
+            let resolved_spans: Vec<zmotion.ResolvedSpan> = if !comp.sequences.is_empty() {
+                zmotion.resolve_timeline(comp.sequences.view_of(), env.bpm) catch {
                     zmotion.Error { detail, .. } => fail make_error(.EvalError, snode.line, snode.col, "timeline error: $detail"),
                 }
+            } else {
+                []
+            }
+            if !resolved_spans.is_empty() {
                 for li in 0..comp.layers.len() {
                     if layer_seq_tags[li] is .Some(sname) {
-                        for si in 0..resolved.len() {
-                            if resolved[si].name == sname {
+                        for si in 0..resolved_spans.len() {
+                            if resolved_spans[si].name == sname {
                                 comp.layers[li].tracks.push(make_seq_visibility_track(
-                                    resolved[si].start.value,
-                                    resolved[si].end.value,
+                                    resolved_spans[si].start.value,
+                                    resolved_spans[si].end.value,
                                     comp.layers[li].opacity,
                                 ))
                                 break
@@ -2081,6 +2393,37 @@ priv fn eval_root_stmt(prog: Program, mut env: Env, sid: StmtId) fails { Error }
                         }
                     }
                 }
+            }
+            let rev_tones: Vec<PendingTone> = Vec.with_capacity(pending_tones.len())
+            while !pending_tones.is_empty() {
+                let cue = pending_tones.pop() catch { NotFound => break }
+                rev_tones.push(cue)
+            }
+            while !rev_tones.is_empty() {
+                let cue = rev_tones.pop() catch { NotFound => break }
+                let seq_start_sec: f64 = match cue.seq_name {
+                    .Some(sname) => {
+                        let found: f64 = 0.0
+                        for si in 0..resolved_spans.len() {
+                            if resolved_spans[si].name == sname {
+                                found = zmotion.Tick { value: resolved_spans[si].start.value }.to_seconds()
+                                break
+                            }
+                        }
+                        found
+                    }
+                    .None => 0.0,
+                }
+                let start_sec = std.f64.max(0.0, seq_start_sec + cue.rel_at_sec)
+                let start_sample = std.f64.round(start_sec * 48000.0).to_u64()
+                comp.audio_tracks.push(zmedia.AudioTrack {
+                    start_sample,
+                    gain: cue.gain,
+                    pan: 0.0,
+                    fade_in_samples: 0,
+                    fade_out_samples: 0,
+                    buffer: cue.buffer,
+                })
             }
             env.commands.push(.UpsertComp(comp))
         }
@@ -2097,6 +2440,7 @@ priv fn compile_to_commands_impl(
     bpm: f64,
     seed_materials: [zcad.Material],
     seed_units: str,
+    seed_solids: [(str, zcad.PolySolid)],
 ) -> Vec<zstudio.ir.Command> fails { Error } {
     let prog = parse(source)?
     let vars: std.OrderedMap<str, Value> = std.OrderedMap.new()
@@ -2108,6 +2452,9 @@ priv fn compile_to_commands_impl(
         if ko is .Some(k) && vo is .Some(v) {
             vars.insert(k.to_owned(), param_to_value(v))
         }
+    }
+    for i in 0..seed_solids.len() {
+        vars.insert(seed_solids[i].0.clone(), .Solid(clone_solid(seed_solids[i].1)))
     }
     let locked_params: std.OrderedMap<str, Value> = std.OrderedMap.new()
     for i in 0..param_overrides.len() {
@@ -2141,6 +2488,19 @@ priv fn compile_to_commands_impl(
     env.commands
 }
 
+/// Compile a `.zs` source script with active `param(<k>)` overrides, BPM, materials, units, and existing session solids.
+pub fn compile_to_commands_with_session(
+    source: str,
+    base_params: std.OrderedMap<str, zstudio.ir.ParamValue>,
+    param_overrides: std.OrderedMap<str, zstudio.ir.ParamValue>,
+    bpm: f64,
+    seed_materials: [zcad.Material],
+    seed_units: str,
+    seed_solids: [(str, zcad.PolySolid)],
+) -> Vec<zstudio.ir.Command> fails { Error } {
+    compile_to_commands_impl(source, base_params, param_overrides, bpm, seed_materials, seed_units, seed_solids)?
+}
+
 /// Compile a `.zs` source script with seeded BPM, materials, and units.
 pub fn compile_to_commands_with_context(
     source: str,
@@ -2150,7 +2510,7 @@ pub fn compile_to_commands_with_context(
     seed_units: str,
 ) -> Vec<zstudio.ir.Command> fails { Error } {
     let empty_ov: std.OrderedMap<str, zstudio.ir.ParamValue> = std.OrderedMap.new()
-    compile_to_commands_impl(source, base_params, empty_ov, bpm, seed_materials, seed_units)?
+    compile_to_commands_impl(source, base_params, empty_ov, bpm, seed_materials, seed_units, [])?
 }
 
 /// Compile a `.zs` source script with active `param(<k>)` overrides, BPM, materials, and units.
@@ -2162,7 +2522,7 @@ pub fn compile_to_commands_with_overrides(
     seed_materials: [zcad.Material],
     seed_units: str,
 ) -> Vec<zstudio.ir.Command> fails { Error } {
-    compile_to_commands_impl(source, base_params, param_overrides, bpm, seed_materials, seed_units)?
+    compile_to_commands_impl(source, base_params, param_overrides, bpm, seed_materials, seed_units, [])?
 }
 
 /// Compile a `.zs` source script into a list of typed `zstudio.ir.Command`s.
@@ -2184,13 +2544,14 @@ pub fn eval_into_session(
     let eff_params = zstudio.ir.resolve_effective_params(doc_v)
     let param_ov = zstudio.ir.resolve_param_overrides(doc_v)
     let eff_bpm = zstudio.ir.resolve_effective_brand(doc_v).bpm
-    let cmds = compile_to_commands_with_overrides(
+    let cmds = compile_to_commands_with_session(
         source,
         eff_params,
         param_ov,
         eff_bpm,
         doc_v.solids.materials.view_of(),
         doc_v.solids.units,
+        doc_v.solids.parts.view_of(),
     )?
     session.apply_batch(cmds.view_of(), strict)?
 }

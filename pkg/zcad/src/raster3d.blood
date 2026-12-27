@@ -49,8 +49,9 @@ priv fn sample_shadow(
     wp: Vec3,
     n: Vec3,
     light_dir: Vec3,
+    rad: f64,
 ) -> f32 {
-    let bias_p = v3_add(wp, v3_scale(n, 0.015))
+    let bias_p = v3_add(wp, v3_scale(n, rad * 0.005))
     let (cx, cy, cz, cw) = mat4_mul_h(light_vp, bias_p)
     if std.f64.abs(cw) <= 1e-12 {
         return 1.0
@@ -61,27 +62,70 @@ priv fn sample_shadow(
     if ndc_x < -1.0 || ndc_x > 1.0 || ndc_y < -1.0 || ndc_y > 1.0 || ndc_z < 0.0 || ndc_z > 1.0 {
         return 1.0
     }
-    let u = ((ndc_x * 0.5 + 0.5) * (sw - 1).to_f64()).to_i32()
-    let v = ((0.5 - ndc_y * 0.5) * (sh - 1).to_f64()).to_i32()
+    let sw_i = sw.to_i32()
+    let sh_i = sh.to_i32()
+    let sw_u = sw.to_u64()
+    let fu = (ndc_x * 0.5 + 0.5) * sw.to_f64() - 0.5
+    let fv = (0.5 - ndc_y * 0.5) * sh.to_f64() - 0.5
+    let u0_f = std.f64.floor(fu)
+    let v0_f = std.f64.floor(fv)
+    let u0 = u0_f.to_i32()
+    let v0 = v0_f.to_i32()
+    let tx = (fu - u0_f).to_f32()
+    let ty = (fv - v0_f).to_f32()
+    let wx: [f32; 4] = [1.0 - tx, 1.0, 1.0, tx]
+    let wy: [f32; 4] = [1.0 - ty, 1.0, 1.0, ty]
     let n_dot_l = std.f64.max(v3_dot(n, light_dir), 0.0)
-    let depth_bias = (0.004 + 0.012 * (1.0 - n_dot_l)).to_f32()
-    let z = ndc_z.to_f32()
+    let depth_bias = (0.0018 + 0.0045 * (1.0 - n_dot_l)).to_f32()
+    let z_cmp = ndc_z.to_f32() - depth_bias
     let lit: f32 = 0.0
-    let count: f32 = 0.0
-    for dy in -1i32..=1i32 {
-        for dx in -1i32..=1i32 {
-            let sx = u + dx
-            let sy = v + dy
-            if sx >= 0 && sy >= 0 && sx < sw.to_i32() && sy < sh.to_i32() {
-                let sd = shadow_buf[sy.to_u64() * sw.to_u64() + sx.to_u64()]
-                if z - depth_bias <= sd {
-                    lit += 1.0
-                }
-                count += 1.0
+    let wsum: f32 = 0.0
+    for iy in 0i32..4i32 {
+        let sy = v0 + iy - 1
+        if sy < 0 || sy >= sh_i {
+            continue
+        }
+        let row = sy.to_u64() * sw_u
+        let w_y = wy[iy.to_u64()]
+        for ix in 0i32..4i32 {
+            let sx = u0 + ix - 1
+            if sx < 0 || sx >= sw_i {
+                continue
             }
+            let w = wx[ix.to_u64()] * w_y
+            if w <= 0.0 {
+                continue
+            }
+            if z_cmp <= shadow_buf[row + sx.to_u64()] {
+                lit += w
+            }
+            wsum += w
         }
     }
-    if count <= 0.0 { 1.0 } else { lit / count }
+    if wsum <= 0.0 { 1.0 } else { lit / wsum }
+}
+
+priv fn smooth_corner_normal(
+    vi: u32,
+    fi_n: Vec3,
+    cos_thresh: f64,
+    v_faces: [Vec<u64>],
+    face_n: [Vec3],
+    face_raw: [Vec3],
+) -> Vec3 {
+    let adj = v_faces[vi.to_u64()].view_of()
+    let sum = Vec3.zero()
+    for i in 0..adj.len() {
+        let fj = adj[i]
+        if v3_dot(fi_n, face_n[fj]) >= cos_thresh {
+            sum = v3_add(sum, face_raw[fj])
+        }
+    }
+    if v3_len_sq(sum) > 1e-18 {
+        v3_norm(sum)
+    } else {
+        fi_n
+    }
 }
 
 priv fn rasterize_shadow_map(scene: Scene3D, light_vp: Mat4, sw: u32, sh: u32) -> Vec<f32> {
@@ -161,26 +205,45 @@ priv fn render_into_rect(
     if rw == 0 || rh == 0 {
         return ()
     }
-    // Studio gradient background fill.
+    let ss_w = rw * 2
+    let ss_h = rh * 2
+    let ss_w_u64 = ss_w.to_u64()
+    let ss_total = ss_w_u64 * ss_h.to_u64()
+    let ss_rgba: Vec<u8> = Vec.filled(ss_total * 4, 0)
+    let ss_depth: Vec<f32> = Vec.filled(ss_total, 1.0)
+    let full_w_u64 = full_w.to_u64()
+
+    // Reset native-resolution MRT targets inside rect.
     for ly in 0..rh {
-        let t = ly.to_f32() / std.f32.max(1.0, (rh - 1).to_f32())
+        let gy = (ry + ly).to_u64() * full_w_u64
+        for lx in 0..rw {
+            let pidx = gy + (rx + lx).to_u64()
+            depth[pidx] = 1.0
+            object_id[pidx] = 0
+            let nidx = pidx * 3
+            normals[nidx] = 0.0
+            normals[nidx + 1] = 0.0
+            normals[nidx + 2] = 0.0
+        }
+    }
+
+    // Studio gradient background fill into 2x2 supersampled beauty buffer.
+    let ss_h_denom = std.f32.max(1.0, (ss_h - 1).to_f32())
+    for sy in 0..ss_h {
+        let t = sy.to_f32() / ss_h_denom
         let bg_r = (0.14 * (1.0 - t) + 0.07 * t)
         let bg_g = (0.16 * (1.0 - t) + 0.08 * t)
         let bg_b = (0.20 * (1.0 - t) + 0.11 * t)
         let r_u8 = std.f32.clamp(bg_r * 255.0, 0.0, 255.0).to_u8()
         let g_u8 = std.f32.clamp(bg_g * 255.0, 0.0, 255.0).to_u8()
         let b_u8 = std.f32.clamp(bg_b * 255.0, 0.0, 255.0).to_u8()
-        let gy = (ry + ly).to_u64()
-        for lx in 0..rw {
-            let gx = (rx + lx).to_u64()
-            let pidx = gy * full_w.to_u64() + gx
-            let cidx = pidx * 4
-            rgba[cidx] = r_u8
-            rgba[cidx + 1] = g_u8
-            rgba[cidx + 2] = b_u8
-            rgba[cidx + 3] = 255
-            depth[pidx] = 1.0
-            object_id[pidx] = 0
+        let row = sy.to_u64() * ss_w_u64
+        for sx in 0..ss_w {
+            let cidx = (row + sx.to_u64()) * 4
+            ss_rgba[cidx] = r_u8
+            ss_rgba[cidx + 1] = g_u8
+            ss_rgba[cidx + 2] = b_u8
+            ss_rgba[cidx + 3] = 255
         }
     }
 
@@ -197,33 +260,62 @@ priv fn render_into_rect(
     let fill_dir = v3_norm(Vec3 { x: -0.7, y: -0.4, z: 0.35 })
     let rim_dir = v3_norm(Vec3 { x: -0.25, y: 0.85, z: 0.55 })
 
-    // Shadow map pass from key light.
+    // High-resolution shadow map pass from key light.
     let c = bb.center()
     let light_eye = v3_add(c, v3_scale(key_dir, rad * 3.0))
     let light_view = Mat4.look_at(light_eye, c, Vec3 { x: 0.0, y: 0.0, z: 1.0 })
     let ortho_r = rad * 1.4
     let light_proj = Mat4.ortho(-ortho_r, ortho_r, -ortho_r, ortho_r, 0.05, rad * 7.0)
     let light_vp = Mat4.mul(light_proj, light_view)
-    let sw: u32 = 128
-    let sh: u32 = 128
+    let sw: u32 = 384
+    let sh: u32 = 384
     let shadow_buf = rasterize_shadow_map(scene, light_vp, sw, sh)
 
-    let fw = rw.to_f64()
-    let fh = rh.to_f64()
+    let fw = ss_w.to_f64()
+    let fh = ss_h.to_f64()
     let default_mat = Material.default_metal()
+    let cos_crease = std.f64.cos(deg_to_rad(42.0))
 
     for pi in 0..scene.parts.len() {
         let s = scene.parts[pi].1
-        let obj_tag = (pi + 1).to_u32()
-        for fi in 0..s.fa.len() {
+        let nv = s.vx.len()
+        let nf = s.fa.len()
+        if nv == 0 || nf == 0 {
+            continue
+        }
+        let face_raw: Vec<Vec3> = Vec.with_capacity(nf)
+        let face_n: Vec<Vec3> = Vec.with_capacity(nf)
+        let v_faces: Vec<Vec<u64>> = Vec.filled(nv, [])
+        for fi in 0..nf {
             let p0 = solid_v(s, s.fa[fi])
             let p1 = solid_v(s, s.fb[fi])
             let p2 = solid_v(s, s.fc[fi])
             let fn_raw = v3_cross(v3_sub(p1, p0), v3_sub(p2, p0))
             if v3_len_sq(fn_raw) <= 1e-18 {
+                face_raw.push(Vec3.zero())
+                face_n.push(Vec3.zero())
+            } else {
+                face_raw.push(fn_raw)
+                face_n.push(v3_norm(fn_raw))
+                v_faces[s.fa[fi].to_u64()].push(fi)
+                v_faces[s.fb[fi].to_u64()].push(fi)
+                v_faces[s.fc[fi].to_u64()].push(fi)
+            }
+        }
+
+        let obj_tag = (pi + 1).to_u32()
+        for fi in 0..nf {
+            let fn_raw = face_raw[fi]
+            if v3_len_sq(fn_raw) <= 1e-18 {
                 continue
             }
-            let n = v3_norm(fn_raw)
+            let ia = s.fa[fi]
+            let ib = s.fb[fi]
+            let ic = s.fc[fi]
+            let p0 = solid_v(s, ia)
+            let p1 = solid_v(s, ib)
+            let p2 = solid_v(s, ic)
+            let n = face_n[fi]
             let mid = v3_scale(v3_add(v3_add(p0, p1), p2), 1.0 / 3.0)
             let view_dir = v3_norm(v3_sub(eye, mid))
 
@@ -239,7 +331,7 @@ priv fn render_into_rect(
             if !mat.double_sided && v3_dot(n, view_dir) <= 0.0 {
                 continue
             }
-            let shade_n = if v3_dot(n, view_dir) < 0.0 { v3_neg(n) } else { n }
+            let flip_n = v3_dot(n, view_dir) < 0.0
 
             let (cx0, cy0, cz0, cw0) = mat4_mul_h(vp, p0)
             let (cx1, cy1, cz1, cw1) = mat4_mul_h(vp, p1)
@@ -261,16 +353,28 @@ priv fn render_into_rect(
                 continue
             }
 
-            let min_x = std.f64.max(0.0, std.f64.floor(std.f64.min(sx0, std.f64.min(sx1, sx2)))).to_u32()
-            let max_x = std.f64.min(fw - 1.0, std.f64.ceil(std.f64.max(sx0, std.f64.max(sx1, sx2)))).to_u32()
-            let min_y = std.f64.max(0.0, std.f64.floor(std.f64.min(sy0, std.f64.min(sy1, sy2)))).to_u32()
-            let max_y = std.f64.min(fh - 1.0, std.f64.ceil(std.f64.max(sy0, std.f64.max(sy1, sy2)))).to_u32()
+            let min_x_f = std.f64.min(sx0, std.f64.min(sx1, sx2))
+            let max_x_f = std.f64.max(sx0, std.f64.max(sx1, sx2))
+            let min_y_f = std.f64.min(sy0, std.f64.min(sy1, sy2))
+            let max_y_f = std.f64.max(sy0, std.f64.max(sy1, sy2))
+            if max_x_f < 0.0 || min_x_f > fw - 1.0 || max_y_f < 0.0 || min_y_f > fh - 1.0 {
+                continue
+            }
+            let min_x = std.f64.max(0.0, std.f64.floor(min_x_f)).to_u32()
+            let max_x = std.f64.min(fw - 1.0, std.f64.ceil(max_x_f)).to_u32()
+            let min_y = std.f64.max(0.0, std.f64.floor(min_y_f)).to_u32()
+            let max_y = std.f64.min(fh - 1.0, std.f64.ceil(max_y_f)).to_u32()
+
+            let cn0 = smooth_corner_normal(ia, n, cos_crease, v_faces.view_of(), face_n.view_of(), face_raw.view_of())
+            let cn1 = smooth_corner_normal(ib, n, cos_crease, v_faces.view_of(), face_n.view_of(), face_raw.view_of())
+            let cn2 = smooth_corner_normal(ic, n, cos_crease, v_faces.view_of(), face_n.view_of(), face_raw.view_of())
 
             let base_rgb = (
                 srgb_to_linear_f32(mat.color[0]),
                 srgb_to_linear_f32(mat.color[1]),
                 srgb_to_linear_f32(mat.color[2]),
             )
+            let alpha = std.f32.clamp(mat.color[3] * (1.0 - mat.transmission * 0.55), 0.15, 1.0)
             let inv_w0 = 1.0 / cw0
             let inv_w1 = 1.0 / cw1
             let inv_w2 = 1.0 / cw2
@@ -278,7 +382,8 @@ priv fn render_into_rect(
 
             for py in min_y..=max_y {
                 let fy = py.to_f64() + 0.5
-                let gy = (ry + py).to_u64()
+                let srow = py.to_u64() * ss_w_u64
+                let ny = (ry + (py / 2)).to_u64() * full_w_u64
                 for px in min_x..=max_x {
                     let fx = px.to_f64() + 0.5
                     let b0 = edge_fn(sx1, sy1, sx2, sy2, fx, fy) * inv_area
@@ -291,11 +396,18 @@ priv fn render_into_rect(
                     if z < 0.0 || z >= 1.0 || !std.f32.is_finite(z) {
                         continue
                     }
-                    let gx = (rx + px).to_u64()
-                    let pidx = gy * full_w.to_u64() + gx
-                    if z >= depth[pidx] {
+                    let sidx = srow + px.to_u64()
+                    if z >= ss_depth[sidx] {
                         continue
                     }
+
+                    let raw_in = Vec3 {
+                        x: b0 * cn0.x + b1 * cn1.x + b2 * cn2.x,
+                        y: b0 * cn0.y + b1 * cn1.y + b2 * cn2.y,
+                        z: b0 * cn0.z + b1 * cn1.z + b2 * cn2.z,
+                    }
+                    let interp_n = if v3_len_sq(raw_in) > 1e-18 { v3_norm(raw_in) } else { n }
+                    let shade_n = if flip_n { v3_neg(interp_n) } else { interp_n }
 
                     // Perspective-correct world position for shadow map lookup and view vector.
                     let w_interp = b0 * inv_w0 + b1 * inv_w1 + b2 * inv_w2
@@ -308,7 +420,7 @@ priv fn render_into_rect(
                         inv_wi,
                     )
                     let vdir = v3_norm(v3_sub(eye, wp))
-                    let sh_vis = sample_shadow(shadow_buf.view_of(), sw, sh, light_vp, wp, shade_n, key_dir)
+                    let sh_vis = sample_shadow(shadow_buf.view_of(), sw, sh, light_vp, wp, shade_n, key_dir, rad)
 
                     let k_rgb = eval_pbr_ggx(shade_n, vdir, key_dir, (3.2 * sh_vis, 3.05 * sh_vis, 2.85 * sh_vis), base_rgb, mat.metallic, mat.roughness)
                     let f_rgb = eval_pbr_ggx(shade_n, vdir, fill_dir, (0.85, 1.0, 1.25), base_rgb, mat.metallic, mat.roughness)
@@ -323,30 +435,56 @@ priv fn render_into_rect(
                     let lin_g = k_rgb.1 + f_rgb.1 + r_rgb.1 + amb_g + mat.emissive[1] * mat.emissive_strength
                     let lin_b = k_rgb.2 + f_rgb.2 + r_rgb.2 + amb_b + mat.emissive[2] * mat.emissive_strength
 
-                    depth[pidx] = z
-                    object_id[pidx] = obj_tag
-                    let nidx = pidx * 3
-                    normals[nidx] = shade_n.x.to_f32()
-                    normals[nidx + 1] = shade_n.y.to_f32()
-                    normals[nidx + 2] = shade_n.z.to_f32()
-                    let cidx = pidx * 4
-                    let alpha = std.f32.clamp(mat.color[3] * (1.0 - mat.transmission * 0.55), 0.15, 1.0)
-                    if alpha < 0.99 {
-                        let ia = 1.0 - alpha
-                        let dr = rgba[cidx].to_f32() / 255.0
-                        let dg = rgba[cidx + 1].to_f32() / 255.0
-                        let db = rgba[cidx + 2].to_f32() / 255.0
-                        rgba[cidx] = std.f32.clamp((linear_to_srgb_f32(aces_tonemap(lin_r)) * alpha + dr * ia) * 255.0, 0.0, 255.0).to_u8()
-                        rgba[cidx + 1] = std.f32.clamp((linear_to_srgb_f32(aces_tonemap(lin_g)) * alpha + dg * ia) * 255.0, 0.0, 255.0).to_u8()
-                        rgba[cidx + 2] = std.f32.clamp((linear_to_srgb_f32(aces_tonemap(lin_b)) * alpha + db * ia) * 255.0, 0.0, 255.0).to_u8()
-                    } else {
-                        rgba[cidx] = f32_to_u8_srgb(lin_r)
-                        rgba[cidx + 1] = f32_to_u8_srgb(lin_g)
-                        rgba[cidx + 2] = f32_to_u8_srgb(lin_b)
+                    ss_depth[sidx] = z
+                    let pidx = ny + (rx + (px / 2)).to_u64()
+                    if z < depth[pidx] {
+                        depth[pidx] = z
+                        object_id[pidx] = obj_tag
+                        let nidx = pidx * 3
+                        normals[nidx] = shade_n.x.to_f32()
+                        normals[nidx + 1] = shade_n.y.to_f32()
+                        normals[nidx + 2] = shade_n.z.to_f32()
                     }
-                    rgba[cidx + 3] = 255
+                    let cidx = sidx * 4
+                    if alpha < 0.99 {
+                        let inv_a = 1.0 - alpha
+                        let dr = ss_rgba[cidx].to_f32() / 255.0
+                        let dg = ss_rgba[cidx + 1].to_f32() / 255.0
+                        let db = ss_rgba[cidx + 2].to_f32() / 255.0
+                        ss_rgba[cidx] = std.f32.clamp((linear_to_srgb_f32(aces_tonemap(lin_r)) * alpha + dr * inv_a) * 255.0, 0.0, 255.0).to_u8()
+                        ss_rgba[cidx + 1] = std.f32.clamp((linear_to_srgb_f32(aces_tonemap(lin_g)) * alpha + dg * inv_a) * 255.0, 0.0, 255.0).to_u8()
+                        ss_rgba[cidx + 2] = std.f32.clamp((linear_to_srgb_f32(aces_tonemap(lin_b)) * alpha + db * inv_a) * 255.0, 0.0, 255.0).to_u8()
+                    } else {
+                        ss_rgba[cidx] = f32_to_u8_srgb(lin_r)
+                        ss_rgba[cidx + 1] = f32_to_u8_srgb(lin_g)
+                        ss_rgba[cidx + 2] = f32_to_u8_srgb(lin_b)
+                    }
+                    ss_rgba[cidx + 3] = 255
                 }
             }
+        }
+    }
+
+    // 2x2 box downsample from supersampled beauty buffer into output rgba.
+    for ly in 0..rh {
+        let sy0 = (ly.to_u64() * 2) * ss_w_u64
+        let sy1 = sy0 + ss_w_u64
+        let gy = (ry + ly).to_u64() * full_w_u64
+        for lx in 0..rw {
+            let sx0 = lx.to_u64() * 2
+            let i00 = (sy0 + sx0) * 4
+            let i10 = i00 + 4
+            let i01 = (sy1 + sx0) * 4
+            let i11 = i01 + 4
+            let dst = (gy + (rx + lx).to_u64()) * 4
+            let r = (ss_rgba[i00].to_u32() + ss_rgba[i10].to_u32() + ss_rgba[i01].to_u32() + ss_rgba[i11].to_u32() + 2) >> 2
+            let g = (ss_rgba[i00 + 1].to_u32() + ss_rgba[i10 + 1].to_u32() + ss_rgba[i01 + 1].to_u32() + ss_rgba[i11 + 1].to_u32() + 2) >> 2
+            let b = (ss_rgba[i00 + 2].to_u32() + ss_rgba[i10 + 2].to_u32() + ss_rgba[i01 + 2].to_u32() + ss_rgba[i11 + 2].to_u32() + 2) >> 2
+            let a = (ss_rgba[i00 + 3].to_u32() + ss_rgba[i10 + 3].to_u32() + ss_rgba[i01 + 3].to_u32() + ss_rgba[i11 + 3].to_u32() + 2) >> 2
+            rgba[dst] = r.to_u8()
+            rgba[dst + 1] = g.to_u8()
+            rgba[dst + 2] = b.to_u8()
+            rgba[dst + 3] = a.to_u8()
         }
     }
 }

@@ -27,6 +27,10 @@ priv fn project_ortho(p: Vec3, center: Vec3, right: Vec3, up: Vec3, to_cam: Vec3
     (v3_dot(d, right), v3_dot(d, up), v3_dot(d, to_cam))
 }
 
+priv fn quantize_px_01(v: f64) -> u64 {
+    std.f64.clamp(std.f64.round(v * 10.0), 0.0, 65535.0).to_u64()
+}
+
 // True if midpoint `m` is occluded by any solid triangle strictly closer to the camera.
 priv fn is_point_occluded(m: Vec3, scene: Scene3D, to_cam: Vec3, tol: f64) -> bool {
     let right = v3_ortho(to_cam)
@@ -60,7 +64,7 @@ priv fn is_point_occluded(m: Vec3, scene: Scene3D, to_cam: Vec3, tol: f64) -> bo
             let w0 = ((bx - mx) * (cy - my) - (by - my) * (cx - mx)) / area
             let w1 = ((cx - mx) * (ay - my) - (cy - my) * (ax - mx)) / area
             let w2 = 1.0 - w0 - w1
-            if w0 > 1e-4 && w1 > 1e-4 && w2 > 1e-4 {
+            if w0 >= -1e-4 && w1 >= -1e-4 && w2 >= -1e-4 {
                 let hit_z = w0 * az + w1 * bz + w2 * cz
                 if hit_z > mz + tol {
                     return true
@@ -108,19 +112,31 @@ priv fn emit_ortho_view(
     }
     let span_u = std.f64.max(1e-3, max_u - min_u)
     let span_v = std.f64.max(1e-3, max_v - min_v)
-    let pad = 34.0
-    let scale = std.f64.min((vw - pad * 2.0) / span_u, (vh - pad * 2.0) / span_v)
-    let ox = vx + vw * 0.5
-    let oy = vy + vh * 0.5
+    let pad_l = 30.0
+    let pad_r = if dim_h > 0.0 { 66.0 } else { 30.0 }
+    let pad_t = 32.0
+    let pad_b = if dim_w > 0.0 { 42.0 } else { 28.0 }
+    let avail_w = std.f64.max(10.0, vw - pad_l - pad_r)
+    let avail_h = std.f64.max(10.0, vh - pad_t - pad_b)
+    let scale = std.f64.min(avail_w / span_u, avail_h / span_v)
+    let ox = vx + pad_l + avail_w * 0.5
+    let oy = vy + pad_t + avail_h * 0.5
     let cu = 0.5 * (min_u + max_u)
     let cv = 0.5 * (min_v + max_v)
     let occ_tol = std.f64.max(1e-3, bb.diagonal() * 0.005)
 
     // Viewport frame and label.
-    out.push_str("<rect x=\"${fmt_num_2(vx)}\" y=\"${fmt_num_2(vy)}\" width=\"${fmt_num_2(vw)}\" height=\"${fmt_num_2(vh)}\" fill=\"#f8fafc\" stroke=\"#94a3b8\" stroke-width=\"1\"/>\n")
+    out.push_str("<rect x=\"${fmt_num_2(vx)}\" y=\"${fmt_num_2(vy)}\" width=\"${fmt_num_2(vw)}\" height=\"${fmt_num_2(vh)}\" fill=\"#f8fafc\" stroke=\"#94a3b8\" stroke-width=\"1\" stroke-opacity=\"1\"/>\n")
     out.push_str("<text x=\"${fmt_num_2(vx + 10.0)}\" y=\"${fmt_num_2(vy + 18.0)}\" font-family=\"monospace\" font-size=\"12\" font-weight=\"bold\" fill=\"#0f172a\">${label}</text>\n")
 
-    // Feature & silhouette edges.
+    // Collect and deduplicate projected feature & silhouette edges per view.
+    let seen_edges: std.OrderedMap<u64, u64> = std.OrderedMap.new()
+    let e_x1: Vec<f64> = []
+    let e_y1: Vec<f64> = []
+    let e_x2: Vec<f64> = []
+    let e_y2: Vec<f64> = []
+    let e_vis: Vec<bool> = []
+
     for pi in 0..scene.parts.len() {
         let s = scene.parts[pi].1
         let nf = s.fa.len()
@@ -159,13 +175,59 @@ priv fn emit_ortho_view(
             let y1 = oy - (va - cv) * scale
             let x2 = ox + (ub - cu) * scale
             let y2 = oy - (vb - cv) * scale
-            let mid = v3_scale(v3_add(pa, pb), 0.5)
-            let hidden = is_point_occluded(mid, scene, to_cam, occ_tol)
-            if hidden {
-                out.push_str("<line x1=\"${fmt_num_2(x1)}\" y1=\"${fmt_num_2(y1)}\" x2=\"${fmt_num_2(x2)}\" y2=\"${fmt_num_2(y2)}\" stroke=\"#94a3b8\" stroke-width=\"0.7\" stroke-dasharray=\"3,3\"/>\n")
-            } else {
-                out.push_str("<line x1=\"${fmt_num_2(x1)}\" y1=\"${fmt_num_2(y1)}\" x2=\"${fmt_num_2(x2)}\" y2=\"${fmt_num_2(y2)}\" stroke=\"#0f172a\" stroke-width=\"1.2\"/>\n")
+            let dx = x2 - x1
+            let dy = y2 - y1
+            if dx * dx + dy * dy < 0.12 {
+                continue
             }
+            let qx1 = quantize_px_01(x1)
+            let qy1 = quantize_px_01(y1)
+            let qx2 = quantize_px_01(x2)
+            let qy2 = quantize_px_01(y2)
+            let swap = qx1 > qx2 || (qx1 == qx2 && qy1 > qy2)
+            let ka = if swap { (qx2 << 16) | qy2 } else { (qx1 << 16) | qy1 }
+            let kb = if swap { (qx1 << 16) | qy1 } else { (qx2 << 16) | qy2 }
+            let ekey = (ka << 32) | kb
+            if seen_edges.get_cloned(ekey) is .Some(idx) && e_vis[idx] {
+                continue
+            }
+            let p50 = v3_lerp(pa, pb, 0.5)
+            let hidden = if is_point_occluded(p50, scene, to_cam, occ_tol) {
+                true
+            } else {
+                let occ_25 = is_point_occluded(v3_lerp(pa, pb, 0.25), scene, to_cam, occ_tol)
+                let occ_75 = is_point_occluded(v3_lerp(pa, pb, 0.75), scene, to_cam, occ_tol)
+                occ_25 && occ_75
+            }
+            let visible = !hidden
+            match seen_edges.get_cloned(ekey) {
+                .Some(idx) => {
+                    if visible {
+                        e_vis[idx] = true
+                    }
+                }
+                .None => {
+                    seen_edges.insert(ekey, e_x1.len())
+                    e_x1.push(x1)
+                    e_y1.push(y1)
+                    e_x2.push(x2)
+                    e_y2.push(y2)
+                    e_vis.push(visible)
+                }
+            }
+        }
+    }
+
+    // Pass 1: hidden dashed lines underneath.
+    for i in 0..e_x1.len() {
+        if !e_vis[i] {
+            out.push_str("<line x1=\"${fmt_num_2(e_x1[i])}\" y1=\"${fmt_num_2(e_y1[i])}\" x2=\"${fmt_num_2(e_x2[i])}\" y2=\"${fmt_num_2(e_y2[i])}\" stroke=\"#94a3b8\" stroke-width=\"0.7\" stroke-dasharray=\"3,3\" stroke-opacity=\"0.85\"/>\n")
+        }
+    }
+    // Pass 2: visible solid lines on top.
+    for i in 0..e_x1.len() {
+        if e_vis[i] {
+            out.push_str("<line x1=\"${fmt_num_2(e_x1[i])}\" y1=\"${fmt_num_2(e_y1[i])}\" x2=\"${fmt_num_2(e_x2[i])}\" y2=\"${fmt_num_2(e_y2[i])}\" stroke=\"#0f172a\" stroke-width=\"1.2\" stroke-opacity=\"1\"/>\n")
         }
     }
 
@@ -174,14 +236,14 @@ priv fn emit_ortho_view(
         let lx1 = ox - span_u * 0.5 * scale
         let lx2 = ox + span_u * 0.5 * scale
         let dy = oy + span_v * 0.5 * scale + 16.0
-        out.push_str("<line x1=\"${fmt_num_2(lx1)}\" y1=\"${fmt_num_2(dy)}\" x2=\"${fmt_num_2(lx2)}\" y2=\"${fmt_num_2(dy)}\" stroke=\"#2563eb\" stroke-width=\"0.9\"/>\n")
+        out.push_str("<line x1=\"${fmt_num_2(lx1)}\" y1=\"${fmt_num_2(dy)}\" x2=\"${fmt_num_2(lx2)}\" y2=\"${fmt_num_2(dy)}\" stroke=\"#2563eb\" stroke-width=\"0.9\" stroke-opacity=\"1\"/>\n")
         out.push_str("<text x=\"${fmt_num_2(ox)}\" y=\"${fmt_num_2(dy + 11.0)}\" text-anchor=\"middle\" font-family=\"monospace\" font-size=\"10\" fill=\"#1d4ed8\">${fmt_num_2(dim_w)} ${svg_escape(scene.units)}</text>\n")
     }
     if dim_h > 0.0 {
         let dx = ox + span_u * 0.5 * scale + 16.0
         let ly1 = oy - span_v * 0.5 * scale
         let ly2 = oy + span_v * 0.5 * scale
-        out.push_str("<line x1=\"${fmt_num_2(dx)}\" y1=\"${fmt_num_2(ly1)}\" x2=\"${fmt_num_2(dx)}\" y2=\"${fmt_num_2(ly2)}\" stroke=\"#2563eb\" stroke-width=\"0.9\"/>\n")
+        out.push_str("<line x1=\"${fmt_num_2(dx)}\" y1=\"${fmt_num_2(ly1)}\" x2=\"${fmt_num_2(dx)}\" y2=\"${fmt_num_2(ly2)}\" stroke=\"#2563eb\" stroke-width=\"0.9\" stroke-opacity=\"1\"/>\n")
         out.push_str("<text x=\"${fmt_num_2(dx + 4.0)}\" y=\"${fmt_num_2(oy + 3.0)}\" font-family=\"monospace\" font-size=\"10\" fill=\"#1d4ed8\">${fmt_num_2(dim_h)}</text>\n")
     }
 }
@@ -237,7 +299,7 @@ pub fn render_blueprint_svg(scene: Scene3D, width: f64, height: f64) -> str {
     )
 
     let ty = h - title_h
-    out.push_str("<rect x=\"${fmt_num_2(margin)}\" y=\"${fmt_num_2(ty)}\" width=\"${fmt_num_2(w - margin * 2.0)}\" height=\"${fmt_num_2(title_h - 8.0)}\" fill=\"#e2e8f0\" stroke=\"#64748b\" stroke-width=\"1\"/>\n")
+    out.push_str("<rect x=\"${fmt_num_2(margin)}\" y=\"${fmt_num_2(ty)}\" width=\"${fmt_num_2(w - margin * 2.0)}\" height=\"${fmt_num_2(title_h - 8.0)}\" fill=\"#e2e8f0\" stroke=\"#64748b\" stroke-width=\"1\" stroke-opacity=\"1\"/>\n")
     let unit_s = svg_escape(scene.units)
     out.push_str("<text x=\"${fmt_num_2(margin + 12.0)}\" y=\"${fmt_num_2(ty + 22.0)}\" font-family=\"monospace\" font-size=\"12\" fill=\"#0f172a\">ZCAD BLUEPRINT | PARTS: ${scene.parts.len()} | BBOX: ${fmt_num_2(sz.x)} x ${fmt_num_2(sz.y)} x ${fmt_num_2(sz.z)} ${unit_s}</text>\n")
     out.push_str("</svg>\n")
