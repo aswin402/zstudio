@@ -97,10 +97,12 @@ Lint and render the 4 showcase examples (`examples/*`):
 Launch the live-reloading native desktop Studio, read-only Player, or capture a headless viewport screenshot:
 
 ```bash
-./target/zstudio-ui examples/cad-gearbox/gearbox.zs
-./target/zstudio-ui --player examples/cad-gearbox/gearbox.zs
-./target/zstudio-ui examples/cad-gearbox/gearbox.zs --view iso --at 0 --screenshot out/gearbox-ui.png
+./target/zstudio-ui examples/mechanical-watch/watch.zs
+./target/zstudio-ui --player examples/product-launch-video/launch.zs
+./target/zstudio-ui examples/drone-frame-cad/drone.zs --view iso --at 0 --screenshot out/drone-ui.png
 ```
+
+> **Linux desktop window note:** Blood's `pkg/ui` links `wgpu-native` v29 from `/usr/local/{include/webgpu,lib}` (plus standard Wayland/XCB/FreeType/HarfBuzz/Fontconfig/Vulkan dev libraries). Run `./scripts/build-ui-linux.sh` to stage and install `wgpu-native` v29 and build `target/zstudio-ui` with the live Vulkan/Wayland/X11 renderer. Without `wgpu-native`, `--screenshot` still works headlessly and interactive window mode exits cleanly with code `2`.
 
 Run the stdio MCP server (5 compact tools: `eval`, `inspect`, `tx`, `lint`, `export`):
 
