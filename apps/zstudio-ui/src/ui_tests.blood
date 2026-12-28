@@ -677,3 +677,172 @@ test "phase c click-to-select picking cycle env and clearcoat override" {
     assert bytes_differ(px_before_cc.view_of(), st.viewport_rgba.pixels.view_of())
     step_headless_studio(st)
 }
+
+test "stage b coalescing smooth damping progressive hd settle and shortest arc" {
+    // 1) shortest_angle_delta wraps across the +/-180 seam via shortest arc.
+    let d_pos = shortest_angle_delta(170.0, -170.0)
+    assert std.f64.abs(d_pos - 20.0) < 0.0001
+    let d_neg = shortest_angle_delta(-170.0, 170.0)
+    assert std.f64.abs(d_neg - (-20.0)) < 0.0001
+    let d_zero = shortest_angle_delta(45.0, 45.0)
+    assert std.f64.abs(d_zero) < 0.0001
+
+    provide { std.tasks.PoolTasks } {
+        let src = """
+        units("mm")
+        base = box(24, 24, 8) | bevel(vertical, 0.6) | mat("titanium", metallic=0.88, roughness=0.25)
+        cap = cyl(5, 8, 20) | move(0, 0, 8) | mat("brass", metallic=0.95, roughness=0.18)
+        comp "reel" 320x180 @10fps 1s {
+          bg("#050811")
+          seq "main" 1s {
+            stage3d(["base", "cap"], name="hero", view="iso", x=0, y=0, w=320, h=180, z=1)
+            anim("hero", "camera_yaw", -43, 17, ease="in_out_cubic")
+            anim("cap", "rot_z", 0, 90, ease="linear")
+          }
+        }
+        """
+        let st = open_from_source_parallel(src, .None, false)
+        assert st.cached_solid_reports.len() == st.session.doc_view().solids.parts.len()
+        assert st.cached_env.is_some()
+        assert st.cached_dopesheet_tracks.len() >= 2
+        assert st.cached_eff_scene.is_some()
+
+        // Switch to 3D Iso and enter interactive_loop mode.
+        st.interactive_loop = true
+        apply_msg(mut st, .SetViewportMode(1))
+        assert flush_pending_render_parallel(mut st)
+        assert !st.showing_fast_preview
+        let hd_ms = st.last_render_ms
+        assert hd_ms >= 0.0
+
+        // Fire 10 rapid CamPointerMove events: ZERO synchronous renders inside apply_msg!
+        let base_ms = st.last_render_ms
+        st.viewport_dirty = false
+        apply_msg(mut st, .CamPointerDown(200.0, 150.0, false, 800.0, 450.0))
+        for i in 1..=10u64 {
+            apply_msg(mut st, .CamPointerMove(200.0 + i.to_f32() * 8.0, 150.0 - i.to_f32() * 3.0))
+        }
+        assert st.needs_fast_render
+        assert st.needs_hd_render
+        assert !st.viewport_dirty
+        assert st.last_render_ms == base_ms
+
+        // Single coalesced flush renders one fast preview frame!
+        assert flush_pending_render_parallel(mut st)
+        assert !st.needs_fast_render
+        assert st.showing_fast_preview
+        assert st.viewport_rgba.width == 640
+        assert st.viewport_rgba.height == 360
+        assert st.viewport_dirty
+
+        // Release pointer and settle SmoothTick until camera_animating clears.
+        apply_msg(mut st, .CamPointerUp)
+        let ticks: u64 = 0
+        while st.camera_animating && ticks < 80 {
+            apply_msg(mut st, .SmoothTick)
+            ticks += 1
+        }
+        assert !st.camera_animating
+        assert std.f64.abs(shortest_angle_delta(st.orbit_yaw, st.target_yaw)) < 0.001
+
+        // Flush final fast aligned frame, then expire HD settle deadline -> upgrades to crisp 1280x720 HD!
+        let _ = flush_pending_render_parallel(mut st)
+        assert st.needs_hd_render
+        st.hd_settle_deadline_ns = 0
+        assert flush_pending_render_parallel(mut st)
+        assert !st.needs_hd_render
+        assert !st.showing_fast_preview
+        assert st.viewport_rgba.width == 1280
+        assert st.viewport_rgba.height == 720
+
+        // Scroll-zoom smooth glide converges cleanly.
+        let z0 = st.orbit_zoom
+        apply_msg(mut st, .CamWheel(-3.0))
+        assert st.camera_animating
+        assert st.target_zoom > z0
+        assert st.orbit_zoom > z0 && st.orbit_zoom < st.target_zoom
+        let zticks: u64 = 0
+        while st.camera_animating && zticks < 80 {
+            apply_msg(mut st, .SmoothTick)
+            zticks += 1
+        }
+        assert !st.camera_animating
+        assert std.f64.abs(st.orbit_zoom - st.target_zoom) < 0.001
+
+        // Gizmo SnapAxis across +/-180 seam takes the short +20 deg arc!
+        st.orbit_yaw = 170.0
+        st.target_yaw = 170.0
+        st.orbit_pitch = 0.0
+        st.target_pitch = 0.0
+        st.camera_animating = false
+        apply_msg(mut st, .SnapAxis(-170.0, 0.0))
+        assert st.camera_animating
+        apply_msg(mut st, .SmoothTick)
+        // First step from 170 toward -170 moves positively across +180 -> wrapped negative close to -180 or > 170!
+        let step_delta = shortest_angle_delta(170.0, st.orbit_yaw)
+        assert step_delta > 0.0 && step_delta < 20.0
+        let stick: u64 = 0
+        while st.camera_animating && stick < 80 {
+            apply_msg(mut st, .SmoothTick)
+            stick += 1
+        }
+        assert !st.camera_animating
+        assert std.f64.abs(shortest_angle_delta(st.orbit_yaw, -170.0)) < 0.001
+    }
+}
+
+test "stage b o1 caches stay synced after param edit and disk reload" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("zstudio_ui_cache_")?
+        defer td.close_quiet()
+
+        let src_v1 = """
+        units("mm")
+        w = 20.0
+        body = box(w, 16, 8) | mat("titanium", metallic=0.88, roughness=0.25)
+        """
+        let zs_path = std.path.join(td.path(), "cached.zs")
+        let v1_bytes = std.bytes.Bytes.with_capacity(src_v1.len())
+        v1_bytes.push_str(src_v1)
+        std.sys.Fs.write_atomic(zs_path, v1_bytes.view_of())?
+
+        let st = open_project_from_disk(zs_path, false)
+        assert st.cached_doc_rev == st.session.doc_view().revision
+        assert st.cached_solid_reports.len() == 1
+        assert st.cached_env.is_some()
+        assert st.cached_scene_wt
+        let dim_v1 = st.cached_scene_dim_text.clone()
+
+        // Parametric edit updates cached_doc_rev and cached_scene_dim_text.
+        apply_msg(mut st, .SetParamNumber(0, 36.0))
+        assert st.cached_doc_rev == st.session.doc_view().revision
+        assert st.cached_solid_reports.len() == 1
+        assert st.cached_scene_dim_text != dim_v1
+
+        // Disk reload with two solids + animation refreshes all O(1) caches!
+        let src_v2 = """
+        units("mm")
+        base = box(20, 20, 6) | mat("steel", metallic=0.8, roughness=0.35)
+        cap = cyl(5, 8, 20) | move(0, 0, 7) | mat("brass", metallic=0.95, roughness=0.18)
+        comp "reel" 320x180 @10fps 1s {
+          bg("#050811")
+          seq "main" 1s {
+            stage3d(["base", "cap"], name="hero", view="iso", x=0, y=0, w=320, h=180, z=1)
+            anim("cap", "rot_z", 0, 90, ease="linear")
+          }
+        }
+        """
+        let v2_bytes = std.bytes.Bytes.with_capacity(src_v2.len())
+        v2_bytes.push_str(src_v2)
+        std.sys.Fs.write_atomic(zs_path, v2_bytes.view_of())?
+
+        load_project_from_disk(mut st)
+        assert st.cached_doc_rev == st.session.doc_view().revision
+        assert st.cached_solid_reports.len() == 2
+        assert st.cached_dopesheet_tracks.len() >= 1
+        assert st.cached_kf_frames.len() >= 2
+        assert st.cached_seq_frames.len() == 1
+        assert st.cached_env.is_some()
+        assert st.cached_eff_scene.is_some()
+    }
+}

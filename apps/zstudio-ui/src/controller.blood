@@ -299,6 +299,160 @@ pub fn collect_keyframe_frames(doc: zstudio.ir.Document) -> Vec<u64> {
     out
 }
 
+/// Resolve composition sequence timeline spans into `(name, start_frame, end_frame)` tuples.
+pub fn resolve_seq_frames(doc: zstudio.ir.Document) -> Vec<(str, u64, u64)> {
+    let out: Vec<(str, u64, u64)> = []
+    if doc.comps.len() == 0 || doc.comps[0].sequences.is_empty() {
+        return out
+    }
+    let comp = doc.comps[0]
+    let spans = zmotion.resolve_timeline(comp.sequences.view_of(), doc.brand.bpm) catch {
+        zmotion.Error { .. } => return out,
+    }
+    for i in 0..spans.len() {
+        let f0 = zmotion.Tick.to_frame(spans[i].start, comp.fps)
+        let f1 = zmotion.Tick.to_frame(spans[i].end, comp.fps)
+        out.push((spans[i].name.clone(), f0, f1))
+    }
+    out
+}
+
+priv fn clone_opt_env(opt: Option<zcad.EnvMap>) -> Option<zcad.EnvMap> {
+    if opt is .Some(e) {
+        .Some(zcad.clone_env_map(e))
+    } else {
+        .None
+    }
+}
+
+/// Recompute O(1) UI draw caches (manifold reports, scene bounds/face count, dopesheet tracks,
+/// keyframe indices, and sequence spans) whenever `doc.revision` changes.
+pub fn ensure_doc_caches(mut state: StudioState) {
+    let doc = state.session.doc_view()
+    if state.cached_doc_rev == doc.revision {
+        return ()
+    }
+    let reports: Vec<zcad.SolidReport> = Vec.with_capacity(doc.solids.parts.len())
+    let bb = zcad.BBox3.empty()
+    let total_faces: u64 = 0
+    let all_wt = true
+    for i in 0..doc.solids.parts.len() {
+        let rep = zcad.verify_manifold(doc.solids.parts[i].1)
+        if !rep.watertight {
+            all_wt = false
+        }
+        total_faces += rep.face_count
+        bb = bb.union(rep.bbox)
+        reports.push(rep)
+    }
+    let sz = if bb.is_valid() { bb.size() } else { zcad.Vec3 { x: 0.0, y: 0.0, z: 0.0 } }
+    state.cached_solid_reports = reports
+    state.cached_scene_wt = all_wt
+    state.cached_scene_dim_text = "${format_fixed1(sz.x)}×${format_fixed1(sz.y)}×${format_fixed1(sz.z)} ${doc.solids.units}"
+    state.cached_scene_faces = total_faces
+    let tracks = extract_dopesheet_tracks(doc)
+    let kfs: Vec<u64> = []
+    for ti in 0..tracks.len() {
+        let tkfs = tracks[ti].key_frames.view_of()
+        for ki in 0..tkfs.len() {
+            let f = tkfs[ki]
+            let exists = for oi in 0..kfs.len() {
+                if kfs[oi] == f {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !exists {
+                kfs.push(f)
+            }
+        }
+    }
+    kfs.sort()
+    state.cached_dopesheet_tracks = tracks
+    state.cached_kf_frames = kfs
+    state.cached_seq_frames = resolve_seq_frames(doc)
+    state.cached_doc_rev = doc.revision
+}
+
+priv fn ensure_render_caches(mut state: StudioState) {
+    let doc = state.session.doc_view()
+    if doc.solids.parts.is_empty() {
+        return ()
+    }
+    let env_preset = active_env_preset(state)
+    let has_custom_env: u64 = if doc.solids.custom_env.is_some() { 1u64 } else { 0u64 }
+    let env_key = 14695981039346656037u64
+    env_key = hash_mix(env_key, env_preset_id(env_preset))
+    env_key = hash_mix(env_key, quant_i64(doc.solids.env_intensity.to_f64(), 1000.0))
+    env_key = hash_mix(env_key, quant_i64(doc.solids.env_rotation_deg.to_f64(), 100.0))
+    env_key = hash_mix(env_key, has_custom_env)
+    if env_key != state.cached_env_key || state.cached_env.is_none() {
+        let built = if doc.solids.custom_env is .Some(ce) {
+            zcad.clone_env_map(ce)
+        } else {
+            zcad.build_preset_env(env_preset, doc.solids.env_intensity, doc.solids.env_rotation_deg)
+        }
+        state.cached_env = .Some(built)
+        state.cached_env_key = env_key
+    }
+
+    let iso_id: u64 = match state.isolated_solid {
+        .Some(si) => si + 1,
+        .None => 0u64,
+    }
+    let scene_key = 14695981039346656037u64
+    scene_key = hash_mix(scene_key, doc.revision)
+    scene_key = hash_mix(scene_key, env_key)
+    scene_key = hash_mix(scene_key, iso_id)
+    if scene_key != state.cached_eff_scene_key || state.cached_eff_scene.is_none() {
+        let iso_name = solid_name_opt(doc, state.isolated_solid)
+        let eff_scene = zstudio.ir.resolve_effective_scene(doc) catch {
+            zstudio.ir.Error { detail, .. } => {
+                state.status_text = "3D override error: $detail"
+                doc.solids
+            }
+        }
+        if state.env_override is .Some(ep) {
+            eff_scene.env_preset = ep
+        }
+        eff_scene = filter_scene_for_isolate(move eff_scene, iso_name)
+        eff_scene.custom_env = clone_opt_env(state.cached_env)
+        let bb = scene_bounds_of(eff_scene)
+        state.cached_scene_bb = bb
+        state.cached_eff_scene = .Some(eff_scene)
+        state.cached_eff_scene_key = scene_key
+    }
+}
+
+priv fn sync_targets_to_orbit(mut state: StudioState) {
+    state.target_yaw = state.orbit_yaw
+    state.target_pitch = state.orbit_pitch
+    state.target_zoom = state.orbit_zoom
+    state.target_pan_x = state.orbit_pan_x
+    state.target_pan_y = state.orbit_pan_y
+}
+
+priv fn schedule_interactive_render(mut state: StudioState, settle_ms: u64) {
+    if state.interactive_loop {
+        state.needs_fast_render = true
+        state.needs_hd_render = true
+        state.hd_settle_deadline_ns = std.perf.now_ns() + settle_ms * 1_000_000
+    } else {
+        render_viewport(mut state)
+    }
+}
+
+priv fn schedule_hd_render(mut state: StudioState) {
+    if state.interactive_loop {
+        state.needs_fast_render = false
+        state.needs_hd_render = true
+        state.hd_settle_deadline_ns = 0
+    } else {
+        render_viewport(mut state)
+    }
+}
+
 /// Re-run static lint diagnostics against the active document.
 pub fn refresh_lint(mut state: StudioState) {
     state.lint_findings = zstudio.ir.lint_document(state.session.doc_view())
@@ -431,10 +585,217 @@ priv fn resolve_picked_solid_index(state: StudioState, doc: zstudio.ir.Document,
     }
 }
 
+priv fn empty_bbox3() -> zcad.BBox3 {
+    zcad.BBox3 {
+        min: zcad.Vec3 { x: -1.0, y: -1.0, z: -1.0 },
+        max: zcad.Vec3 { x: 1.0, y: 1.0, z: 1.0 },
+    }
+}
+
+/// Flush any pending coalesced fast preview or debounced HD settle render on all CPU cores.
+/// Returns `true` if a render ran.
+pub fn flush_pending_render_parallel(mut state: StudioState) -> bool needs { std.tasks.Tasks } {
+    if state.needs_fast_render {
+        state.needs_fast_render = false
+        render_viewport_parallel(mut state, true)
+        return true
+    }
+    if state.needs_hd_render
+        && !state.dragging_cam
+        && !state.scrubbing_timeline
+        && !state.camera_animating
+        && !state.playing
+        && !state.turntable_playing
+    {
+        if std.perf.now_ns() >= state.hd_settle_deadline_ns {
+            state.needs_hd_render = false
+            render_viewport_parallel(mut state, false)
+            return true
+        }
+    }
+    false
+}
+
+/// Re-render `state.viewport_rgba` on all available CPU cores using pre-cached Scene3D and PMREM EnvMap.
+pub fn render_viewport_parallel(mut state: StudioState, force_fast: bool) needs { std.tasks.Tasks } {
+    let t0 = std.perf.now_ns()
+    ensure_doc_caches(mut state)
+    ensure_render_caches(mut state)
+    let sig = compute_cache_sig(state)
+    if sig != state.frame_cache_sig {
+        state.frame_cache.clear()
+        state.frame_cache_sig = sig
+    }
+
+    let doc = state.session.doc_view()
+    let fast = force_fast
+        || (state.dragging_cam && state.drag_moved)
+        || state.playing
+        || state.scrubbing_timeline
+        || state.turntable_playing
+        || state.camera_animating
+    state.showing_fast_preview = fast
+    let iso_name = solid_name_opt(doc, state.isolated_solid)
+    let foc_name = solid_name_opt(doc, state.focus_solid)
+    let rendered = false
+
+    if state.viewport_mode == .Comp2D && doc.comps.len() > 0 {
+        if state.playing {
+            if state.frame_cache.get_cloned(state.current_frame) is .Some(cached_rgba) {
+                state.viewport_rgba = cached_rgba
+                state.viewport_dirty = true
+                let dt_ns = std.perf.now_ns().saturating_sub(t0)
+                state.last_render_ms = dt_ns.to_f64() / 1_000_000.0
+                return ()
+            }
+        }
+
+        let comp = doc.comps[0]
+        let tick = zmotion.Tick.from_frame(state.current_frame, comp.fps)
+        let cam_ov: Option<zstudio.ir.OrbitCamOverride> = if state.orbit_active {
+            .Some(zstudio.ir.OrbitCamOverride {
+                yaw_deg: state.orbit_yaw,
+                pitch_deg: state.orbit_pitch,
+                zoom: state.orbit_zoom,
+                pan_x: state.orbit_pan_x,
+                pan_y: state.orbit_pan_y,
+            })
+        } else {
+            .None
+        }
+        let rm_ov: Option<zcad.RenderMode> = if state.render_mode != .Shaded {
+            .Some(state.render_mode)
+        } else {
+            .None
+        }
+        let sec_z_ov: Option<f64> = if state.render_mode == .Section && doc.solids.parts.len() > 0 {
+            let bb = state.cached_scene_bb
+            let r = std.f32.clamp(state.section_ratio, 0.05, 0.95).to_f64()
+            .Some(bb.min.z + (bb.max.z - bb.min.z) * r)
+        } else {
+            .None
+        }
+        let opts = zstudio.ir.FrameRenderOptions {
+            include_svg: false,
+            fast_preview: fast,
+            camera_override: cam_ov,
+            render_mode_override: rm_ov,
+            section_z_override: sec_z_ov,
+            env_override: state.env_override,
+            cached_env: clone_opt_env(state.cached_env),
+            isolate_part: iso_name,
+            focus_part: foc_name,
+        }
+        let res = try zstudio.ir.render_frame_parallel(doc, comp.name, tick, opts)
+        match res {
+            .Ok(r) => {
+                state.viewport_rgba = r.rgba
+                state.viewport_stage_rect = r.stage_rect
+                match r.mrt {
+                    .Some(m) => {
+                        state.viewport_mrt_w = m.rgba.width
+                        state.viewport_mrt_h = m.rgba.height
+                        state.viewport_object_id = m.object_id
+                    }
+                    .None => {
+                        state.viewport_object_id = []
+                        state.viewport_mrt_w = 0
+                        state.viewport_mrt_h = 0
+                    }
+                }
+                if state.total_frames > 1 && state.total_frames <= 180 && (state.playing || !fast) {
+                    state.frame_cache.insert(state.current_frame, clone_image_rgba(state.viewport_rgba))
+                }
+                rendered = true
+            }
+            .Err(err) => {
+                state.status_text = "Render error: ${err.detail}"
+            }
+        }
+    } else if doc.solids.parts.len() > 0 {
+        if state.cached_eff_scene is .Some(eff_scene) {
+            let preset = view_preset_for_mode(state.viewport_mode)
+            let scene_bb = state.cached_scene_bb
+            let cam_bb = match find_part_bbox_by_name(eff_scene, foc_name) {
+                .Some(fbb) => fbb,
+                .None => scene_bb,
+            }
+            let sec_z: Option<f64> = if state.render_mode == .Section {
+                let r = std.f32.clamp(state.section_ratio, 0.05, 0.95).to_f64()
+                .Some(scene_bb.min.z + (scene_bb.max.z - scene_bb.min.z) * r)
+            } else {
+                .None
+            }
+            let cfg = zcad.RenderConfig {
+                mode: state.render_mode,
+                transparent_bg: false,
+                fast_preview: fast,
+                section_z: sec_z,
+            }
+            let rw: u32 = if fast { 640 } else { 1280 }
+            let rh: u32 = if fast { 360 } else { 720 }
+            let res = if state.orbit_active && state.viewport_mode != .Quad {
+                let (eye, target, up, fov) = zcad.orbit_camera(
+                    cam_bb,
+                    state.orbit_yaw,
+                    state.orbit_pitch,
+                    state.orbit_zoom,
+                    state.orbit_pan_x,
+                    state.orbit_pan_y,
+                )
+                try zcad.render_camera_parallel(eff_scene, rw, rh, eye, target, up, fov, cfg)
+            } else if foc_name.is_some() && state.viewport_mode != .Quad {
+                let (yaw, pitch) = zcad.orbit_angles_for_preset(preset)
+                let (eye, target, up, fov) = zcad.orbit_camera(cam_bb, yaw, pitch, 1.0, 0.0, 0.0)
+                try zcad.render_camera_parallel(eff_scene, rw, rh, eye, target, up, fov, cfg)
+            } else {
+                try zcad.render_studio_parallel(eff_scene, rw, rh, preset, cfg)
+            }
+            match res {
+                .Ok(mrt) => {
+                    state.viewport_mrt_w = mrt.rgba.width
+                    state.viewport_mrt_h = mrt.rgba.height
+                    state.viewport_object_id = mrt.object_id
+                    state.viewport_stage_rect = .None
+                    state.viewport_rgba = mrt.rgba
+                    rendered = true
+                }
+                .Err(err) => {
+                    state.status_text = "3D render error: ${err.detail}"
+                }
+            }
+        }
+    } else if doc.comps.len() > 0 {
+        let comp = doc.comps[0]
+        let tick = zmotion.Tick.from_frame(state.current_frame, comp.fps)
+        let res = try zstudio.ir.render_frame_parallel(doc, comp.name, tick, zstudio.ir.FrameRenderOptions { fast_preview: fast })
+        match res {
+            .Ok(r) => {
+                state.viewport_rgba = r.rgba
+                state.viewport_stage_rect = r.stage_rect
+                state.viewport_object_id = []
+                state.viewport_mrt_w = 0
+                state.viewport_mrt_h = 0
+                rendered = true
+            }
+            .Err(err) => {
+                state.status_text = "Render error: ${err.detail}"
+            }
+        }
+    }
+    let dt_ns = std.perf.now_ns().saturating_sub(t0)
+    state.last_render_ms = dt_ns.to_f64() / 1_000_000.0
+    if rendered {
+        state.viewport_dirty = true
+    }
+}
+
 /// Re-render `state.viewport_rgba` for the active viewport mode and frame, timing with `std.perf.now_ns()`.
-/// Leverages RAM `frame_cache` for instant playback and upgrades cached frames to full HD when paused.
+/// Reuses pre-cached `Scene3D`, `EnvMap`, and RAM `frame_cache` for single-threaded callers & headless tests.
 pub fn render_viewport(mut state: StudioState) {
     let t0 = std.perf.now_ns()
+    ensure_doc_caches(mut state)
+    ensure_render_caches(mut state)
     let sig = compute_cache_sig(state)
     if sig != state.frame_cache_sig {
         state.frame_cache.clear()
@@ -446,6 +807,8 @@ pub fn render_viewport(mut state: StudioState) {
         || state.playing
         || state.scrubbing_timeline
         || state.turntable_playing
+        || state.camera_animating
+    state.showing_fast_preview = fast
     let iso_name = solid_name_opt(doc, state.isolated_solid)
     let foc_name = solid_name_opt(doc, state.focus_solid)
     let rendered = false
@@ -481,7 +844,7 @@ pub fn render_viewport(mut state: StudioState) {
             .None
         }
         let sec_z_ov: Option<f64> = if state.render_mode == .Section && doc.solids.parts.len() > 0 {
-            let bb = scene_bounds_of(doc.solids)
+            let bb = state.cached_scene_bb
             let r = std.f32.clamp(state.section_ratio, 0.05, 0.95).to_f64()
             .Some(bb.min.z + (bb.max.z - bb.min.z) * r)
         } else {
@@ -494,6 +857,7 @@ pub fn render_viewport(mut state: StudioState) {
             render_mode_override: rm_ov,
             section_z_override: sec_z_ov,
             env_override: state.env_override,
+            cached_env: clone_opt_env(state.cached_env),
             isolate_part: iso_name,
             focus_part: foc_name,
         }
@@ -524,64 +888,56 @@ pub fn render_viewport(mut state: StudioState) {
             }
         }
     } else if doc.solids.parts.len() > 0 {
-        let preset = view_preset_for_mode(state.viewport_mode)
-        let eff_scene = zstudio.ir.resolve_effective_scene(doc) catch {
-            zstudio.ir.Error { detail, .. } => {
-                state.status_text = "3D override error: $detail"
-                doc.solids
+        if state.cached_eff_scene is .Some(eff_scene) {
+            let preset = view_preset_for_mode(state.viewport_mode)
+            let scene_bb = state.cached_scene_bb
+            let cam_bb = match find_part_bbox_by_name(eff_scene, foc_name) {
+                .Some(fbb) => fbb,
+                .None => scene_bb,
             }
-        }
-        if state.env_override is .Some(ep) {
-            eff_scene.env_preset = ep
-        }
-        eff_scene = filter_scene_for_isolate(move eff_scene, iso_name)
-        let scene_bb = scene_bounds_of(eff_scene)
-        let cam_bb = match find_part_bbox_by_name(eff_scene, foc_name) {
-            .Some(fbb) => fbb,
-            .None => scene_bb,
-        }
-        let sec_z: Option<f64> = if state.render_mode == .Section {
-            let r = std.f32.clamp(state.section_ratio, 0.05, 0.95).to_f64()
-            .Some(scene_bb.min.z + (scene_bb.max.z - scene_bb.min.z) * r)
-        } else {
-            .None
-        }
-        let cfg = zcad.RenderConfig {
-            mode: state.render_mode,
-            transparent_bg: false,
-            fast_preview: fast,
-            section_z: sec_z,
-        }
-        let rw: u32 = if fast { 640 } else { 1280 }
-        let rh: u32 = if fast { 360 } else { 720 }
-        let res = if state.orbit_active && state.viewport_mode != .Quad {
-            let (eye, target, up, fov) = zcad.orbit_camera(
-                cam_bb,
-                state.orbit_yaw,
-                state.orbit_pitch,
-                state.orbit_zoom,
-                state.orbit_pan_x,
-                state.orbit_pan_y,
-            )
-            try zcad.render_camera_with(eff_scene, rw, rh, eye, target, up, fov, cfg)
-        } else if foc_name.is_some() && state.viewport_mode != .Quad {
-            let (yaw, pitch) = zcad.orbit_angles_for_preset(preset)
-            let (eye, target, up, fov) = zcad.orbit_camera(cam_bb, yaw, pitch, 1.0, 0.0, 0.0)
-            try zcad.render_camera_with(eff_scene, rw, rh, eye, target, up, fov, cfg)
-        } else {
-            try zcad.render_studio_with(eff_scene, rw, rh, preset, cfg)
-        }
-        match res {
-            .Ok(mrt) => {
-                state.viewport_mrt_w = mrt.rgba.width
-                state.viewport_mrt_h = mrt.rgba.height
-                state.viewport_object_id = mrt.object_id
-                state.viewport_stage_rect = .None
-                state.viewport_rgba = mrt.rgba
-                rendered = true
+            let sec_z: Option<f64> = if state.render_mode == .Section {
+                let r = std.f32.clamp(state.section_ratio, 0.05, 0.95).to_f64()
+                .Some(scene_bb.min.z + (scene_bb.max.z - scene_bb.min.z) * r)
+            } else {
+                .None
             }
-            .Err(err) => {
-                state.status_text = "3D render error: ${err.detail}"
+            let cfg = zcad.RenderConfig {
+                mode: state.render_mode,
+                transparent_bg: false,
+                fast_preview: fast,
+                section_z: sec_z,
+            }
+            let rw: u32 = if fast { 640 } else { 1280 }
+            let rh: u32 = if fast { 360 } else { 720 }
+            let res = if state.orbit_active && state.viewport_mode != .Quad {
+                let (eye, target, up, fov) = zcad.orbit_camera(
+                    cam_bb,
+                    state.orbit_yaw,
+                    state.orbit_pitch,
+                    state.orbit_zoom,
+                    state.orbit_pan_x,
+                    state.orbit_pan_y,
+                )
+                try zcad.render_camera_with(eff_scene, rw, rh, eye, target, up, fov, cfg)
+            } else if foc_name.is_some() && state.viewport_mode != .Quad {
+                let (yaw, pitch) = zcad.orbit_angles_for_preset(preset)
+                let (eye, target, up, fov) = zcad.orbit_camera(cam_bb, yaw, pitch, 1.0, 0.0, 0.0)
+                try zcad.render_camera_with(eff_scene, rw, rh, eye, target, up, fov, cfg)
+            } else {
+                try zcad.render_studio_with(eff_scene, rw, rh, preset, cfg)
+            }
+            match res {
+                .Ok(mrt) => {
+                    state.viewport_mrt_w = mrt.rgba.width
+                    state.viewport_mrt_h = mrt.rgba.height
+                    state.viewport_object_id = mrt.object_id
+                    state.viewport_stage_rect = .None
+                    state.viewport_rgba = mrt.rgba
+                    rendered = true
+                }
+                .Err(err) => {
+                    state.status_text = "3D render error: ${err.detail}"
+                }
             }
         }
     } else if doc.comps.len() > 0 {
@@ -685,8 +1041,7 @@ priv fn compile_into_session(mut session: zstudio.ir.TxSession, source: str) -> 
     compile_into_session_with_assets(mut session, source, empty_assets)
 }
 
-/// Compile a `.zs` source string into a fresh `StudioState` and render its initial frame.
-pub fn open_from_source(source: str, project_path: Option<str>, read_only: bool) -> StudioState {
+priv fn init_from_source(source: str, project_path: Option<str>, read_only: bool) -> StudioState {
     let session = zstudio.ir.TxSession.new(empty_document())
     let err_banner: Option<str> = compile_into_session(mut session, source)
     let status = match err_banner {
@@ -778,9 +1133,47 @@ pub fn open_from_source(source: str, project_path: Option<str>, read_only: bool)
         pending_save: false,
         pending_export: false,
         watch_tick_pending: false,
+        cached_doc_rev: std.u64.MAX,
+        cached_solid_reports: [],
+        cached_scene_wt: true,
+        cached_scene_dim_text: "0.0×0.0×0.0 mm",
+        cached_scene_faces: 0,
+        cached_dopesheet_tracks: [],
+        cached_kf_frames: [],
+        cached_seq_frames: [],
+        cached_env: .None,
+        cached_env_key: 0,
+        cached_eff_scene: .None,
+        cached_eff_scene_key: 0,
+        cached_scene_bb: empty_bbox3(),
+        target_yaw: -43.0,
+        target_pitch: 28.0,
+        target_zoom: 1.0,
+        target_pan_x: 0.0,
+        target_pan_y: 0.0,
+        camera_animating: false,
+        interactive_loop: false,
+        needs_fast_render: false,
+        needs_hd_render: false,
+        hd_settle_deadline_ns: 0,
+        showing_fast_preview: false,
     }
-    render_viewport(mut state)
+    ensure_doc_caches(mut state)
     refresh_lint(mut state)
+    state
+}
+
+/// Compile a `.zs` source string into a fresh `StudioState` and render its initial frame (single-threaded test helper).
+priv fn open_from_source(source: str, project_path: Option<str>, read_only: bool) -> StudioState {
+    let state = init_from_source(source, project_path, read_only)
+    render_viewport(mut state)
+    state
+}
+
+/// Compile a `.zs` source string into a fresh `StudioState` and render its initial frame on all cores.
+pub fn open_from_source_parallel(source: str, project_path: Option<str>, read_only: bool) -> StudioState needs { std.tasks.Tasks } {
+    let state = init_from_source(source, project_path, read_only)
+    render_viewport_parallel(mut state, false)
     state
 }
 
@@ -830,12 +1223,10 @@ priv fn seed_sibling_overrides(mut session: zstudio.ir.TxSession, opath: str) ->
     .None
 }
 
-/// Open a project file from disk once (loading sibling `BRAND.md` and `.zs.overrides.json`
-/// without double-compiling or incrementing `reload_count`).
-pub fn open_project_from_disk(zs_path: str, read_only: bool) -> StudioState needs { std.sys.Fs } {
+priv fn empty_disk_state(zs_path: str, read_only: bool) -> StudioState needs { std.sys.Fs } {
     let ov_path = "${zs_path}.overrides.json"
     let br_path = sibling_brand_path(zs_path)
-    let state = StudioState {
+    StudioState {
         project_path: .Some(zs_path.clone()),
         overrides_path: .Some(ov_path.clone()),
         brand_path: .Some(br_path),
@@ -906,34 +1297,82 @@ pub fn open_project_from_disk(zs_path: str, read_only: bool) -> StudioState need
         pending_save: false,
         pending_export: false,
         watch_tick_pending: false,
+        cached_doc_rev: std.u64.MAX,
+        cached_solid_reports: [],
+        cached_scene_wt: true,
+        cached_scene_dim_text: "0.0×0.0×0.0 mm",
+        cached_scene_faces: 0,
+        cached_dopesheet_tracks: [],
+        cached_kf_frames: [],
+        cached_seq_frames: [],
+        cached_env: .None,
+        cached_env_key: 0,
+        cached_eff_scene: .None,
+        cached_eff_scene_key: 0,
+        cached_scene_bb: empty_bbox3(),
+        target_yaw: -43.0,
+        target_pitch: 28.0,
+        target_zoom: 1.0,
+        target_pan_x: 0.0,
+        target_pan_y: 0.0,
+        camera_animating: false,
+        interactive_loop: false,
+        needs_fast_render: false,
+        needs_hd_render: false,
+        hd_settle_deadline_ns: 0,
+        showing_fast_preview: false,
     }
-    load_project_from_disk_mode(mut state, true)
+}
+
+/// Open a project file from disk once (single-threaded test helper).
+priv fn open_project_from_disk(zs_path: str, read_only: bool) -> StudioState needs { std.sys.Fs } {
+    let state = empty_disk_state(zs_path, read_only)
+    if load_project_from_disk_prepare(mut state, true) {
+        render_viewport(mut state)
+    }
     state.reload_count = 0
     state
 }
 
-/// Reload `state.project_path` + sibling `BRAND.md` + sibling `.zs.overrides.json`.
-/// On ANY parse/eval error, keeps the last valid `state.session` and `state.viewport_rgba` intact
-/// and surfaces the diagnostic in `state.error_banner`.
-pub fn load_project_from_disk(mut state: StudioState) needs { std.sys.Fs } {
-    load_project_from_disk_mode(mut state, false)
+/// Open a project file from disk once and render its initial frame on all CPU cores.
+pub fn open_project_from_disk_parallel(zs_path: str, read_only: bool) -> StudioState needs { std.sys.Fs, std.tasks.Tasks } {
+    let state = empty_disk_state(zs_path, read_only)
+    if load_project_from_disk_prepare(mut state, true) {
+        render_viewport_parallel(mut state, false)
+    }
+    state.reload_count = 0
+    state
 }
 
-priv fn load_project_from_disk_mode(mut state: StudioState, select_default_view: bool) needs { std.sys.Fs } {
+/// Reload `state.project_path` + sibling `BRAND.md` + sibling `.zs.overrides.json` (single-threaded test helper).
+priv fn load_project_from_disk(mut state: StudioState) needs { std.sys.Fs } {
+    if load_project_from_disk_prepare(mut state, false) {
+        render_viewport(mut state)
+    }
+}
+
+/// Reload `state.project_path` on disk and re-render on all CPU cores.
+pub fn load_project_from_disk_parallel(mut state: StudioState) needs { std.sys.Fs, std.tasks.Tasks } {
+    if load_project_from_disk_prepare(mut state, false) {
+        render_viewport_parallel(mut state, false)
+    }
+}
+
+priv fn load_project_from_disk_prepare(mut state: StudioState, select_default_view: bool) -> bool needs { std.sys.Fs } {
     let p_opt = clone_opt_str(state.project_path)
     let .Some(zs_path) = p_opt else {
-        return ()
+        return false
     }
     let src = std.sys.Fs.read_text(zs_path) catch {
         std.sys.IoError { .. } => {
             state.error_banner = .Some("Could not read '$zs_path' (retaining last valid frame)")
             state.status_text = "Reload error"
-            return ()
+            return false
         }
         std.Malformed { .. } => {
             state.error_banner = .Some("Invalid UTF-8 in '$zs_path' (retaining last valid frame)")
             state.status_text = "Reload error"
-            return ()
+            return false
         }
     }
 
@@ -942,14 +1381,14 @@ priv fn load_project_from_disk_mode(mut state: StudioState, select_default_view:
         if seed_sibling_brand(mut next_session, bpath) is .Some(err) {
             state.error_banner = .Some(err)
             state.status_text = "Reload error"
-            return ()
+            return false
         }
     }
     if state.overrides_path is .Some(opath) {
         if seed_sibling_overrides(mut next_session, opath) is .Some(err) {
             state.error_banner = .Some(err)
             state.status_text = "Reload error"
-            return ()
+            return false
         }
     }
 
@@ -957,7 +1396,7 @@ priv fn load_project_from_disk_mode(mut state: StudioState, select_default_view:
     if compile_into_session_with_assets(mut next_session, src, assets) is .Some(err) {
         state.error_banner = .Some(err)
         state.status_text = "Reload error (last valid frame kept)"
-        return ()
+        return false
     }
 
     state.session = next_session
@@ -966,6 +1405,9 @@ priv fn load_project_from_disk_mode(mut state: StudioState, select_default_view:
     state.reload_count += 1
     state.frame_cache.clear()
     state.frame_cache_sig = 0
+    state.cached_doc_rev = std.u64.MAX
+    state.cached_eff_scene_key = 0
+    state.cached_eff_scene = .None
 
     let new_doc = state.session.doc_view()
     let (total_frames, fps) = compute_total_frames(new_doc)
@@ -1003,9 +1445,10 @@ priv fn load_project_from_disk_mode(mut state: StudioState, select_default_view:
     state.redo_count = 0
     state.dirty_overrides = false
     state.toast_text = .None
-    render_viewport(mut state)
+    ensure_doc_caches(mut state)
     refresh_lint(mut state)
     state.status_text = "Reloaded #${state.reload_count} (rev=${new_doc.revision})"
+    true
 }
 
 /// Atomically persist `doc.overrides` to `.zs.overrides.json`.
@@ -1157,7 +1600,7 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
                 state.status_text = "Playing"
             } else {
                 state.status_text = "Paused"
-                render_viewport(mut state)
+                schedule_hd_render(mut state)
             }
         }
         .StepFrame(delta) => {
@@ -1168,7 +1611,7 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
                 let max_i = (state.total_frames - 1).to_i64()
                 let next_i = std.num.clamp<i64>(cur + delta, 0, max_i)
                 state.current_frame = next_i.to_u64()
-                render_viewport(mut state)
+                schedule_hd_render(mut state)
                 state.status_text = "Frame ${state.current_frame}/${state.total_frames}"
             }
         }
@@ -1181,7 +1624,7 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
                 } else {
                     target
                 }
-                render_viewport(mut state)
+                schedule_hd_render(mut state)
             }
         }
         .ScrubRatio(ratio) => {
@@ -1189,14 +1632,14 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
             state.scrubbing_timeline = false
             state.toast_text = .None
             state.current_frame = scrub_frame_from_ratio(state.total_frames, ratio)
-            render_viewport(mut state)
+            schedule_hd_render(mut state)
         }
         .ScrubStart(ratio) => {
             state.playing = false
             state.scrubbing_timeline = true
             state.toast_text = .None
             state.current_frame = scrub_frame_from_ratio(state.total_frames, ratio)
-            render_viewport(mut state)
+            schedule_interactive_render(mut state, 100)
         }
         .ScrubMove(ratio) => {
             if !state.scrubbing_timeline {
@@ -1205,13 +1648,13 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
             let next_f = scrub_frame_from_ratio(state.total_frames, ratio)
             if next_f != state.current_frame {
                 state.current_frame = next_f
-                render_viewport(mut state)
+                schedule_interactive_render(mut state, 100)
             }
         }
         .ScrubEnd => {
             if state.scrubbing_timeline {
                 state.scrubbing_timeline = false
-                render_viewport(mut state)
+                schedule_hd_render(mut state)
             }
         }
         .SetViewportMode(idx) => {
@@ -1220,9 +1663,11 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
             state.orbit_active = false
             state.dragging_cam = false
             state.turntable_playing = false
+            state.camera_animating = false
             let (yaw, pitch) = zcad.orbit_angles_for_preset(view_preset_for_mode(next_mode))
             state.orbit_yaw = yaw
             state.orbit_pitch = pitch
+            sync_targets_to_orbit(mut state)
             state.toast_text = .None
             let doc = state.session.doc_view()
             if next_mode == .Comp2D && doc.comps.len() > 0 {
@@ -1230,27 +1675,27 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
             } else if doc.solids.parts.len() > 0 {
                 state.outliner_kind = .Solids
             }
-            render_viewport(mut state)
+            schedule_hd_render(mut state)
         }
         .SetRenderMode(idx) => {
             let next_rm = render_mode_from_index(idx)
             state.render_mode = next_rm
             state.toast_text = .Some("Shading: ${render_mode_label(next_rm)}")
             state.status_text = "Shading -> ${render_mode_label(next_rm)}"
-            render_viewport(mut state)
+            schedule_hd_render(mut state)
         }
         .CycleRenderMode => {
             let next_rm = next_render_mode(state.render_mode)
             state.render_mode = next_rm
             state.toast_text = .Some("Shading: ${render_mode_label(next_rm)}")
             state.status_text = "Shading -> ${render_mode_label(next_rm)}"
-            render_viewport(mut state)
+            schedule_hd_render(mut state)
         }
         .SetSectionRatio(val) => {
             let r = std.f32.clamp(if std.f32.is_finite(val) { val } else { 0.5 }, 0.05, 0.95)
             state.section_ratio = r
             if state.render_mode == .Section {
-                render_viewport(mut state)
+                schedule_interactive_render(mut state, 160)
                 state.status_text = "Section Z -> ${format_fixed2(r.to_f64())}"
             }
         }
@@ -1260,6 +1705,7 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
                 return ()
             }
             state.turntable_playing = false
+            state.camera_animating = false
             if state.viewport_mode == .Quad {
                 state.viewport_mode = .Iso
                 state.outliner_kind = .Solids
@@ -1269,6 +1715,7 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
             } else {
                 seed_orbit_from_active_mode(mut state)
             }
+            sync_targets_to_orbit(mut state)
             state.drag_prev_orbit = state.orbit_active
             state.orbit_active = true
             state.dragging_cam = true
@@ -1301,17 +1748,33 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
                 return ()
             }
             if state.drag_pan_mode {
-                let z = std.f64.max(state.orbit_zoom, 0.2)
-                state.orbit_pan_x -= dx * 0.004 / z
-                state.orbit_pan_y += dy * 0.004 / z
+                let z = std.f64.max(state.target_zoom, 0.2)
+                state.target_pan_x -= dx * 0.004 / z
+                state.target_pan_y += dy * 0.004 / z
             } else {
-                let cos_p = std.f64.cos(state.orbit_pitch * (std.f64.PI / 180.0))
+                let cos_p = std.f64.cos(state.target_pitch * (std.f64.PI / 180.0))
                 let yaw_sign = if cos_p >= 0.0 { 1.0 } else { -1.0 }
-                state.orbit_yaw = wrap_deg_180(state.orbit_yaw - dx * 0.45 * yaw_sign)
-                state.orbit_pitch = wrap_deg_180(state.orbit_pitch + dy * 0.42)
+                state.target_yaw = wrap_deg_180(state.target_yaw - dx * 0.45 * yaw_sign)
+                state.target_pitch = wrap_deg_180(state.target_pitch + dy * 0.42)
             }
             state.orbit_active = true
-            render_viewport(mut state)
+            if state.interactive_loop {
+                let k = 0.68
+                let dyaw = shortest_angle_delta(state.orbit_yaw, state.target_yaw)
+                let dpitch = shortest_angle_delta(state.orbit_pitch, state.target_pitch)
+                state.orbit_yaw = wrap_deg_180(state.orbit_yaw + dyaw * k)
+                state.orbit_pitch = wrap_deg_180(state.orbit_pitch + dpitch * k)
+                state.orbit_pan_x += (state.target_pan_x - state.orbit_pan_x) * k
+                state.orbit_pan_y += (state.target_pan_y - state.orbit_pan_y) * k
+                state.camera_animating = true
+                schedule_interactive_render(mut state, 120)
+            } else {
+                state.orbit_yaw = state.target_yaw
+                state.orbit_pitch = state.target_pitch
+                state.orbit_pan_x = state.target_pan_x
+                state.orbit_pan_y = state.target_pan_y
+                render_viewport(mut state)
+            }
         }
         .CamPointerUp => {
             let was_dragging = state.dragging_cam
@@ -1373,7 +1836,12 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
                     }
                 }
             } else if state.orbit_active {
-                render_viewport(mut state)
+                if state.interactive_loop {
+                    state.needs_hd_render = true
+                    state.hd_settle_deadline_ns = std.perf.now_ns() + 90_000_000
+                } else {
+                    render_viewport(mut state)
+                }
             }
         }
         .CamDoubleClick => {
@@ -1389,18 +1857,23 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
                 state.orbit_zoom = 1.0
                 state.orbit_pan_x = 0.0
                 state.orbit_pan_y = 0.0
+                sync_targets_to_orbit(mut state)
+                state.camera_animating = false
                 state.toast_text = .Some("Camera reset")
                 state.status_text = "Camera reset"
             } else {
                 let si = if state.selected_solid < doc.solids.parts.len() { state.selected_solid } else { 0 }
                 state.focus_solid = .Some(si)
+                state.target_pan_x = 0.0
+                state.target_pan_y = 0.0
                 state.orbit_pan_x = 0.0
                 state.orbit_pan_y = 0.0
                 state.orbit_active = true
+                sync_targets_to_orbit(mut state)
                 state.toast_text = .Some("Focused: ${doc.solids.parts[si].0}")
                 state.status_text = "Focused ${doc.solids.parts[si].0}"
             }
-            render_viewport(mut state)
+            schedule_hd_render(mut state)
         }
         .CamWheel(dy) => {
             let doc = state.session.doc_view()
@@ -1416,15 +1889,25 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
                 let (yaw, pitch) = zcad.orbit_angles_for_preset(.Iso)
                 state.orbit_yaw = yaw
                 state.orbit_pitch = pitch
-            } else {
+                sync_targets_to_orbit(mut state)
+            } else if !state.orbit_active || !state.camera_animating {
                 seed_orbit_from_active_mode(mut state)
+                sync_targets_to_orbit(mut state)
             }
             let norm_dy = if std.f32.abs(dy) > 10.0 { dy.to_f64() / 120.0 } else { dy.to_f64() }
             let clamped_dy = std.f64.clamp(norm_dy, -4.0, 4.0)
             let scale = std.f64.exp(-clamped_dy * 0.14)
-            state.orbit_zoom = std.f64.clamp(state.orbit_zoom * scale, 0.15, 12.0)
+            state.target_zoom = std.f64.clamp(state.target_zoom * scale, 0.15, 12.0)
             state.orbit_active = true
-            render_viewport(mut state)
+            if state.interactive_loop {
+                state.orbit_zoom += (state.target_zoom - state.orbit_zoom) * 0.4
+                state.camera_animating = true
+                schedule_interactive_render(mut state, 150)
+            } else {
+                state.orbit_zoom = state.target_zoom
+                state.camera_animating = false
+                render_viewport(mut state)
+            }
         }
         .SnapAxis(yaw, pitch) => {
             let doc = state.session.doc_view()
@@ -1434,15 +1917,30 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
             if state.viewport_mode == .Quad {
                 state.viewport_mode = .Iso
                 state.outliner_kind = .Solids
+                let (sy, sp) = zcad.orbit_angles_for_preset(.Iso)
+                state.orbit_yaw = sy
+                state.orbit_pitch = sp
+                sync_targets_to_orbit(mut state)
+            } else if !state.orbit_active {
+                seed_orbit_from_active_mode(mut state)
+                sync_targets_to_orbit(mut state)
             }
             state.turntable_playing = false
-            state.orbit_yaw = wrap_deg_180(yaw)
-            state.orbit_pitch = wrap_deg_180(pitch)
+            state.target_yaw = wrap_deg_180(yaw)
+            state.target_pitch = wrap_deg_180(pitch)
             state.orbit_active = true
             state.dragging_cam = false
             state.drag_moved = false
-            state.status_text = "Axis (${format_fixed1(state.orbit_yaw)}°, ${format_fixed1(state.orbit_pitch)}°)"
-            render_viewport(mut state)
+            state.status_text = "Axis (${format_fixed1(state.target_yaw)}°, ${format_fixed1(state.target_pitch)}°)"
+            if state.interactive_loop {
+                state.camera_animating = true
+                schedule_interactive_render(mut state, 120)
+            } else {
+                state.orbit_yaw = state.target_yaw
+                state.orbit_pitch = state.target_pitch
+                state.camera_animating = false
+                render_viewport(mut state)
+            }
         }
         .FocusSelected => {
             let doc = state.session.doc_view()
@@ -1456,14 +1954,21 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
                 state.status_text = "Focus cleared"
             } else {
                 state.focus_solid = .Some(si)
-                state.orbit_pan_x = 0.0
-                state.orbit_pan_y = 0.0
                 seed_orbit_from_active_mode(mut state)
+                state.target_pan_x = 0.0
+                state.target_pan_y = 0.0
                 state.orbit_active = true
                 state.toast_text = .Some("Focused: ${doc.solids.parts[si].0}")
                 state.status_text = "Focused ${doc.solids.parts[si].0}"
             }
-            render_viewport(mut state)
+            if state.interactive_loop {
+                state.camera_animating = true
+                schedule_interactive_render(mut state, 120)
+            } else {
+                state.orbit_pan_x = state.target_pan_x
+                state.orbit_pan_y = state.target_pan_y
+                render_viewport(mut state)
+            }
         }
         .ToggleIsolate => {
             let doc = state.session.doc_view()
@@ -1481,11 +1986,14 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
                 state.focus_solid = .Some(si)
                 state.orbit_pan_x = 0.0
                 state.orbit_pan_y = 0.0
+                state.target_pan_x = 0.0
+                state.target_pan_y = 0.0
                 seed_orbit_from_active_mode(mut state)
+                sync_targets_to_orbit(mut state)
                 state.toast_text = .Some("Isolated: ${doc.solids.parts[si].0}")
                 state.status_text = "Isolated ${doc.solids.parts[si].0}"
             }
-            render_viewport(mut state)
+            schedule_hd_render(mut state)
         }
         .ToggleTurntable => {
             let doc = state.session.doc_view()
@@ -1503,20 +2011,62 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
                 } else {
                     seed_orbit_from_active_mode(mut state)
                 }
+                sync_targets_to_orbit(mut state)
+                state.camera_animating = false
                 state.orbit_active = true
                 state.toast_text = .Some("Turntable ON")
                 state.status_text = "Turntable spinning"
             } else {
                 state.toast_text = .Some("Turntable OFF")
                 state.status_text = "Turntable stopped"
-                render_viewport(mut state)
+                schedule_hd_render(mut state)
             }
         }
         .TurntableTick => {
             if state.turntable_playing {
-                state.orbit_yaw = wrap_deg_180(state.orbit_yaw + 2.4)
+                state.target_yaw = wrap_deg_180(state.orbit_yaw + 2.4)
+                state.orbit_yaw = state.target_yaw
                 state.orbit_active = true
-                render_viewport(mut state)
+                schedule_interactive_render(mut state, 100)
+            }
+        }
+        .SmoothTick => {
+            if state.turntable_playing {
+                state.target_yaw = wrap_deg_180(state.target_yaw + 1.2)
+                state.orbit_yaw = state.target_yaw
+                state.orbit_active = true
+                state.needs_fast_render = true
+                state.needs_hd_render = true
+                state.hd_settle_deadline_ns = std.perf.now_ns() + 100_000_000
+            }
+            if state.camera_animating {
+                let k = if state.dragging_cam { 0.55 } else { 0.28 }
+                let dyaw = shortest_angle_delta(state.orbit_yaw, state.target_yaw)
+                let dpitch = shortest_angle_delta(state.orbit_pitch, state.target_pitch)
+                let dz = state.target_zoom - state.orbit_zoom
+                let dpx = state.target_pan_x - state.orbit_pan_x
+                let dpy = state.target_pan_y - state.orbit_pan_y
+                if std.f64.abs(dyaw) < 0.08
+                    && std.f64.abs(dpitch) < 0.08
+                    && std.f64.abs(dz) < 0.002
+                    && std.f64.abs(dpx) < 0.001
+                    && std.f64.abs(dpy) < 0.001
+                {
+                    state.orbit_yaw = state.target_yaw
+                    state.orbit_pitch = state.target_pitch
+                    state.orbit_zoom = state.target_zoom
+                    state.orbit_pan_x = state.target_pan_x
+                    state.orbit_pan_y = state.target_pan_y
+                    state.camera_animating = false
+                    state.needs_fast_render = true
+                } else {
+                    state.orbit_yaw = wrap_deg_180(state.orbit_yaw + dyaw * k)
+                    state.orbit_pitch = wrap_deg_180(state.orbit_pitch + dpitch * k)
+                    state.orbit_zoom += dz * k
+                    state.orbit_pan_x += dpx * k
+                    state.orbit_pan_y += dpy * k
+                    state.needs_fast_render = true
+                }
             }
         }
         .ToggleHud => {
@@ -1541,7 +2091,8 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
             state.status_text = "Speed -> ${play_speed_label(state.play_speed_idx)}"
         }
         .JumpPrevKeyframe => {
-            let kfs = collect_keyframe_frames(state.session.doc_view())
+            ensure_doc_caches(mut state)
+            let kfs = state.cached_kf_frames.view_of()
             let target: u64 = for i in 0..kfs.len() {
                 let idx = kfs.len() - 1 - i
                 if kfs[idx] < state.current_frame {
@@ -1552,11 +2103,12 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
             }
             state.playing = false
             state.current_frame = target
-            render_viewport(mut state)
+            schedule_hd_render(mut state)
             state.status_text = "Keyframe f${target}"
         }
         .JumpNextKeyframe => {
-            let kfs = collect_keyframe_frames(state.session.doc_view())
+            ensure_doc_caches(mut state)
+            let kfs = state.cached_kf_frames.view_of()
             let max_f = if state.total_frames > 0 { state.total_frames - 1 } else { 0 }
             let target: u64 = for i in 0..kfs.len() {
                 if kfs[i] > state.current_frame {
@@ -1567,22 +2119,33 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
             }
             state.playing = false
             state.current_frame = target
-            render_viewport(mut state)
+            schedule_hd_render(mut state)
             state.status_text = "Keyframe f${target}"
         }
         .ResetCamera => {
-            state.orbit_active = false
-            state.orbit_yaw = -43.0
-            state.orbit_pitch = 28.0
-            state.orbit_zoom = 1.0
-            state.orbit_pan_x = 0.0
-            state.orbit_pan_y = 0.0
+            state.target_yaw = -43.0
+            state.target_pitch = 28.0
+            state.target_zoom = 1.0
+            state.target_pan_x = 0.0
+            state.target_pan_y = 0.0
             state.focus_solid = .None
             state.turntable_playing = false
             state.dragging_cam = false
             state.drag_pan_mode = false
             state.drag_moved = false
-            render_viewport(mut state)
+            if state.interactive_loop && state.orbit_active {
+                state.camera_animating = true
+                schedule_interactive_render(mut state, 120)
+            } else {
+                state.orbit_active = false
+                state.orbit_yaw = -43.0
+                state.orbit_pitch = 28.0
+                state.orbit_zoom = 1.0
+                state.orbit_pan_x = 0.0
+                state.orbit_pan_y = 0.0
+                state.camera_animating = false
+                schedule_hd_render(mut state)
+            }
             state.status_text = "Camera reset"
         }
         .CycleEnv => {
@@ -1591,7 +2154,7 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
             state.env_override = .Some(next)
             state.toast_text = .Some("Env: ${env_preset_short_label(next)}")
             state.status_text = "Environment -> ${env_preset_short_label(next)}"
-            render_viewport(mut state)
+            schedule_hd_render(mut state)
         }
         .SetTab(idx) => {
             state.active_tab = tab_from_index(idx)
@@ -1636,7 +2199,8 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
             state.redo_count = 0
             state.dirty_overrides = true
             state.toast_text = .None
-            render_viewport(mut state)
+            ensure_doc_caches(mut state)
+            schedule_interactive_render(mut state, 160)
             state.status_text = "Opacity -> ${format_fixed2(clamped.to_f64())}"
         }
         .SetSolidMetallic(val) => {
@@ -1660,7 +2224,8 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
             state.redo_count = 0
             state.dirty_overrides = true
             state.toast_text = .None
-            render_viewport(mut state)
+            ensure_doc_caches(mut state)
+            schedule_interactive_render(mut state, 160)
             state.status_text = "Metallic -> ${format_fixed2(clamped.to_f64())}"
         }
         .SetSolidRoughness(val) => {
@@ -1684,7 +2249,8 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
             state.redo_count = 0
             state.dirty_overrides = true
             state.toast_text = .None
-            render_viewport(mut state)
+            ensure_doc_caches(mut state)
+            schedule_interactive_render(mut state, 160)
             state.status_text = "Roughness -> ${format_fixed2(clamped.to_f64())}"
         }
         .SetSolidClearcoat(val) => {
@@ -1708,7 +2274,8 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
             state.redo_count = 0
             state.dirty_overrides = true
             state.toast_text = .None
-            render_viewport(mut state)
+            ensure_doc_caches(mut state)
+            schedule_interactive_render(mut state, 160)
             state.status_text = "Clearcoat -> ${format_fixed2(clamped.to_f64())}"
         }
         .SetParamNumber(param_idx, val) => {
@@ -1741,7 +2308,8 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
             state.redo_count = 0
             state.dirty_overrides = true
             state.toast_text = .None
-            render_viewport(mut state)
+            ensure_doc_caches(mut state)
+            schedule_interactive_render(mut state, 160)
             refresh_lint(mut state)
             state.status_text = "${pname} -> ${format_fixed2(num_v)}"
         }
@@ -1767,7 +2335,8 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
             state.redo_count += 1
             state.dirty_overrides = true
             state.toast_text = .None
-            render_viewport(mut state)
+            ensure_doc_caches(mut state)
+            schedule_hd_render(mut state)
             refresh_lint(mut state)
             state.status_text = "Undo (rev=${state.session.doc_view().revision})"
         }
@@ -1787,7 +2356,8 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
             state.undo_count += 1
             state.dirty_overrides = true
             state.toast_text = .None
-            render_viewport(mut state)
+            ensure_doc_caches(mut state)
+            schedule_hd_render(mut state)
             refresh_lint(mut state)
             state.status_text = "Redo (rev=${state.session.doc_view().revision})"
         }
@@ -1820,7 +2390,11 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
                 match state.loop_mode {
                     .Loop => {
                         state.current_frame = (state.current_frame + 1) % state.total_frames
-                        render_viewport(mut state)
+                        if state.interactive_loop {
+                            state.needs_fast_render = true
+                        } else {
+                            render_viewport(mut state)
+                        }
                     }
                     .PingPong => {
                         if state.play_forward {
@@ -1838,16 +2412,24 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
                                 state.current_frame -= 1
                             }
                         }
-                        render_viewport(mut state)
+                        if state.interactive_loop {
+                            state.needs_fast_render = true
+                        } else {
+                            render_viewport(mut state)
+                        }
                     }
                     .Once => {
                         if state.current_frame >= last {
                             state.playing = false
                             state.status_text = "Playback complete"
-                            render_viewport(mut state)
+                            schedule_hd_render(mut state)
                         } else {
                             state.current_frame += 1
-                            render_viewport(mut state)
+                            if state.interactive_loop {
+                                state.needs_fast_render = true
+                            } else {
+                                render_viewport(mut state)
+                            }
                         }
                     }
                 }

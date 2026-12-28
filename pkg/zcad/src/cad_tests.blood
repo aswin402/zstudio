@@ -1963,3 +1963,208 @@ test "phase d zsl emissive voronoi shader produces bright cyan hdr bloom pixels"
     assert (m_zsl.1 + m_zsl.2) > (m_plain.1 + m_plain.2) + 80.0
     assert m_zsl.2 > m_zsl.0 + 30.0
 }
+
+priv fn max_rgba_diff(a: [u8], b: [u8]) -> u32 {
+    let md: u32 = 0
+    for i in 0..a.len() {
+        let ai = a[i].to_i32()
+        let bi = b[i].to_i32()
+        let d = (if ai > bi { ai - bi } else { bi - ai }).to_u32()
+        if d > md { md = d }
+    }
+    md
+}
+
+test "stage a parallel matches single threaded full and fast preview" {
+    let orb = sphere(6.0, 20, 14)?
+    let base = align_z0(cyl(7.0, 2.0, 24)?, -8.5)
+    let dome = translate(sphere(3.8, 16, 12)?, Vec3 { x: 5.5, y: -3.5, z: -2.0 })
+    let zsl_mat = Material {
+        name: "obsidian_voronoi",
+        color: [0.04, 0.06, 0.12, 1.0],
+        metallic: 0.78,
+        roughness: 0.24,
+        shader: .Some(ShaderGraph {
+            nodes: [
+                ZslNode { kind: .Voronoi3D, a: 0.45, b: 1.0 },
+                ZslNode { kind: .Voronoi3D, a: 0.45, b: 0.0 },
+                ZslNode { kind: .Fresnel, a: 2.2 },
+                ZslNode { kind: .Add, in0: 0, in1: 2 },
+                ZslNode { kind: .ConstColor, a: 0.0, b: 0.95, c: 1.0 },
+                ZslNode { kind: .Mul, in0: 3, in1: 4 },
+            ],
+            emissive_out: .Some(5),
+            emissive_strength: 3.5,
+            bump_out: .Some(1),
+            bump_strength: 0.20,
+        }),
+    }
+    let metal_mat = Material {
+        name: "brushed_steel",
+        color: [0.78, 0.80, 0.84, 1.0],
+        metallic: 0.92,
+        roughness: 0.26,
+        texture: .Brushed,
+        texture_strength: 0.35,
+    }
+    let glass_mat = Material {
+        name: "sapphire",
+        color: [0.90, 0.96, 1.0, 0.25],
+        metallic: 0.0,
+        roughness: 0.06,
+        transmission: 0.92,
+        ior: 1.77,
+        thickness: 2.5,
+        attenuation_color: [0.78, 0.90, 1.0],
+        dispersion: 0.04,
+    }
+    for fi in 0..base.fmat.len() { base.fmat[fi] = 1 }
+    for fi in 0..dome.fmat.len() { dome.fmat[fi] = 2 }
+    let env_baked = build_preset_env(.Showroom, 1.0, 0.0)
+    let scene = Scene3D {
+        units: "mm",
+        parts: [("orb", orb), ("base", base), ("dome", dome)],
+        materials: [zsl_mat, metal_mat, glass_mat],
+        env_preset: .Showroom,
+        env_show_bg: true,
+        env_bg_blur: 0.35,
+        custom_env: .Some(env_baked),
+    }
+
+    let eye = Vec3 { x: 18.0, y: -20.0, z: 12.0 }
+    let tgt = Vec3 { x: 1.0, y: -0.5, z: -1.5 }
+    let up = Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+
+    let cfg_full = RenderConfig { fast_preview: false, bloom_strength: 0.22 }
+    let cfg_fast = RenderConfig { fast_preview: true, bloom_strength: 0.0 }
+
+    let seq_full = render_camera_with(scene, 128, 96, eye, tgt, up, 38.0, cfg_full)?
+    let seq_fast = render_camera_with(scene, 128, 96, eye, tgt, up, 38.0, cfg_fast)?
+
+    provide { std.tasks.PoolTasks } {
+        let par_full = render_camera_parallel(scene, 128, 96, eye, tgt, up, 38.0, cfg_full)?
+        let par_fast = render_camera_parallel(scene, 128, 96, eye, tgt, up, 38.0, cfg_fast)?
+
+        let diff_full = max_rgba_diff(seq_full.rgba.pixels.view_of(), par_full.rgba.pixels.view_of())
+        let diff_fast = max_rgba_diff(seq_fast.rgba.pixels.view_of(), par_fast.rgba.pixels.view_of())
+        assert diff_full <= 1
+        assert diff_fast <= 1
+
+        for i in 0..seq_full.object_id.len() {
+            assert seq_full.object_id[i] == par_full.object_id[i]
+            assert seq_fast.object_id[i] == par_fast.object_id[i]
+        }
+
+        // Studio parallel .Iso and .Quad parity
+        let st_iso_seq = render_studio_with(scene, 128, 96, .Iso, cfg_full)?
+        let st_iso_par = render_studio_parallel(scene, 128, 96, .Iso, cfg_full)?
+        assert max_rgba_diff(st_iso_seq.rgba.pixels.view_of(), st_iso_par.rgba.pixels.view_of()) <= 1
+
+        let st_quad_seq = render_studio_with(scene, 160, 120, .Quad, cfg_fast)?
+        let st_quad_par = render_studio_parallel(scene, 160, 120, .Quad, cfg_fast)?
+        assert max_rgba_diff(st_quad_seq.rgba.pixels.view_of(), st_quad_par.rgba.pixels.view_of()) <= 1
+    }
+}
+
+test "stage a benchmark zsl skip_bump speedup" {
+    let g = ShaderGraph {
+        nodes: [
+            ZslNode { kind: .Voronoi3D, a: 0.45, b: 1.0 },
+            ZslNode { kind: .Voronoi3D, a: 0.45, b: 0.0 },
+            ZslNode { kind: .Fresnel, a: 2.2 },
+            ZslNode { kind: .Add, in0: 0, in1: 2 },
+            ZslNode { kind: .ConstColor, a: 0.0, b: 0.95, c: 1.0 },
+            ZslNode { kind: .Mul, in0: 3, in1: 4 },
+        ],
+        emissive_out: .Some(5),
+        emissive_strength: 3.5,
+        bump_out: .Some(1),
+        bump_strength: 0.20,
+    }
+    let wp = Vec3 { x: 1.2, y: -2.4, z: 3.7 }
+    let n = Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+    let v = v3_norm(Vec3 { x: 0.4, y: -0.3, z: 0.85 })
+    let ev_full = eval_zsl_graph_with(g, wp, n, v, 0.0, false)
+    let ev_fast = eval_zsl_graph_with(g, wp, n, v, 0.0, true)
+    assert ev_fast.has_emissive == ev_full.has_emissive
+    assert std.f32.abs(ev_fast.emissive[2] - ev_full.emissive[2]) < 1e-5
+    // skip_bump leaves normal unperturbed
+    assert std.f64.abs(ev_fast.perturbed_n.z - 1.0) < 1e-9
+}
+
+test "stage a benchmark timings 640x360 fast vs 1280x720 studio hd" {
+    let orb = sphere(6.0, 28, 20)?
+    let base = align_z0(cyl(7.0, 2.0, 32)?, -8.5)
+    let dome = translate(sphere(3.8, 20, 14)?, Vec3 { x: 5.5, y: -3.5, z: -2.0 })
+    let zsl_mat = Material {
+        name: "obsidian_voronoi",
+        color: [0.04, 0.06, 0.12, 1.0],
+        metallic: 0.78,
+        roughness: 0.24,
+        shader: .Some(ShaderGraph {
+            nodes: [
+                ZslNode { kind: .Voronoi3D, a: 0.45, b: 1.0 },
+                ZslNode { kind: .Voronoi3D, a: 0.45, b: 0.0 },
+                ZslNode { kind: .Fresnel, a: 2.2 },
+                ZslNode { kind: .Add, in0: 0, in1: 2 },
+                ZslNode { kind: .ConstColor, a: 0.0, b: 0.95, c: 1.0 },
+                ZslNode { kind: .Mul, in0: 3, in1: 4 },
+            ],
+            emissive_out: .Some(5),
+            emissive_strength: 3.5,
+            bump_out: .Some(1),
+            bump_strength: 0.20,
+        }),
+    }
+    let metal_mat = Material {
+        name: "brushed_steel",
+        color: [0.78, 0.80, 0.84, 1.0],
+        metallic: 0.92,
+        roughness: 0.26,
+        texture: .Brushed,
+        texture_strength: 0.35,
+    }
+    let glass_mat = Material {
+        name: "sapphire",
+        color: [0.90, 0.96, 1.0, 0.25],
+        metallic: 0.0,
+        roughness: 0.06,
+        transmission: 0.92,
+        ior: 1.77,
+        thickness: 2.5,
+        attenuation_color: [0.78, 0.90, 1.0],
+        dispersion: 0.04,
+    }
+    for fi in 0..base.fmat.len() { base.fmat[fi] = 1 }
+    for fi in 0..dome.fmat.len() { dome.fmat[fi] = 2 }
+
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let t_env0 = std.sys.Clock.now()
+        let env_baked = build_preset_env(.Showroom, 1.0, 0.0)
+        let _env_ms = (std.sys.Clock.now() - t_env0) / 1000000
+        let scene = Scene3D {
+            units: "mm",
+            parts: [("orb", orb), ("base", base), ("dome", dome)],
+            materials: [zsl_mat, metal_mat, glass_mat],
+            env_preset: .Showroom,
+            env_show_bg: true,
+            env_bg_blur: 0.35,
+            custom_env: .Some(env_baked),
+        }
+        let eye = Vec3 { x: 18.0, y: -20.0, z: 12.0 }
+        let tgt = Vec3 { x: 1.0, y: -0.5, z: -1.5 }
+        let up = Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+        let _workers = std.tasks.Tasks.width()
+
+        let cfg_fast = RenderConfig { fast_preview: true, bloom_strength: 0.0 }
+        let cfg_full = RenderConfig { fast_preview: false, bloom_strength: 0.22 }
+
+        let _f_seq = render_camera_with(scene, 640, 360, eye, tgt, up, 38.0, cfg_fast)?
+        let _f_par = render_camera_parallel(scene, 640, 360, eye, tgt, up, 38.0, cfg_fast)?
+        let _hd_par = render_camera_parallel(scene, 1280, 720, eye, tgt, up, 38.0, cfg_full)?
+        let _hd_seq = render_camera_with(scene, 1280, 720, eye, tgt, up, 38.0, cfg_full)?
+
+        assert _hd_par.rgba.width == 1280
+        assert _f_par.rgba.width == 640
+    }
+}
