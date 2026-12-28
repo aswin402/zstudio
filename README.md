@@ -1,122 +1,370 @@
-# ZStudio
+<a id="readme-top"></a>
 
-A **100% pure-Blood**, zero-external-binary, deterministic creative studio engine for both **AI agents** and **humans** — unifying 2D graphics, SVG/Lottie animation, kinetic typography, watertight 3D/CAD modeling, audio/beat-sync, and lossless video export in a single engine.
+<!-- PROJECT SHIELDS -->
+[![Contributors][contributors-shield]][contributors-url]
+[![Forks][forks-shield]][forks-url]
+[![Stargazers][stars-shield]][stars-url]
+[![Issues][issues-shield]][issues-url]
+[![MIT License][license-shield]][license-url]
+[![Release v0.0.1][release-shield]][release-url]
+[![Blood 0.0.24][blood-shield]][blood-url]
 
-## Workspace Architecture (16 Members)
+<!-- PROJECT LOGO & HERO -->
+<br />
+<div align="center">
+  <a href="https://github.com/aswin402/zstudio">
+    <img src="docs/images/logo.svg" alt="ZStudio Logo" width="84" height="84">
+  </a>
 
-ZStudio is organized as a single MIT-licensed Blood `0.0.24` workspace (`workspace.blood`) with **16 members**: 6 standalone community packages, 3 ZStudio engine crates, 3 native host applications, and 4 showcase examples.
+  <h3 align="center">ZStudio</h3>
 
-### Standalone Pure-Blood Community Packages (`caps: []`)
+  <p align="center">
+    A <strong>100% pure-Blood</strong>, zero-external-binary creative studio engine for both <strong>AI agents</strong> and <strong>humans</strong> — unifying 2D vector graphics, SVG/Lottie animation, kinetic typography, watertight 3D/CAD modeling, audio synthesis, lossless video export, a live native Vulkan desktop UI, and a 5-tool MCP server.
+    <br />
+    <a href="CHANGELOG.md"><strong>Release Notes (v0.0.1) »</strong></a>
+    <br />
+    <br />
+    <a href="#usage">View Showcases</a>
+    &middot;
+    <a href="https://github.com/aswin402/zstudio/issues/new?labels=bug">Report Bug</a>
+    &middot;
+    <a href="https://github.com/aswin402/zstudio/issues/new?labels=enhancement">Request Feature</a>
+  </p>
+</div>
 
-Every foundational package under `pkg/` declares `caps: []` (zero host I/O, zero C FFI, zero `dbg()`) and can be installed independently in any Blood `0.0.24` project via:
+<!-- TABLE OF CONTENTS -->
+<details>
+  <summary>Table of Contents</summary>
+  <ol>
+    <li>
+      <a href="#about-the-project">About The Project</a>
+      <ul>
+        <li><a href="#why-zstudio">Why ZStudio</a></li>
+        <li><a href="#workspace-architecture">Workspace Architecture</a></li>
+        <li><a href="#built-with">Built With</a></li>
+      </ul>
+    </li>
+    <li>
+      <a href="#getting-started">Getting Started</a>
+      <ul>
+        <li><a href="#prerequisites">Prerequisites</a></li>
+        <li><a href="#installation">Installation</a></li>
+      </ul>
+    </li>
+    <li>
+      <a href="#usage">Usage</a>
+      <ul>
+        <li><a href="#zs-dsl-at-a-glance"><code>.zs</code> DSL at a Glance</a></li>
+        <li><a href="#cli-workflows">CLI Workflows</a></li>
+        <li><a href="#native-desktop-studio-ui">Native Desktop Studio UI</a></li>
+        <li><a href="#mcp-server-for-ai-agents">MCP Server for AI Agents</a></li>
+        <li><a href="#standalone-community-packages">Standalone Community Packages</a></li>
+        <li><a href="#supported-export-formats">Supported Export Formats (16 Pure-Blood Formats)</a></li>
+      </ul>
+    </li>
+    <li><a href="#roadmap">Roadmap</a></li>
+    <li><a href="#contributing">Contributing</a></li>
+    <li><a href="#license">License</a></li>
+    <li><a href="#contact">Contact</a></li>
+    <li><a href="#acknowledgments">Acknowledgments</a></li>
+  </ol>
+</details>
 
-```bash
-blood pkg add github:<owner>/zstudio@v0.1.0 --path pkg/<name>
-```
+<!-- ABOUT THE PROJECT -->
+## About The Project
 
-| Package | Install Path | Description |
-|---|---|---|
-| `zlayout` | `--path pkg/zlayout` | Flexbox & CSS Grid layout engine with overflow tracking and dirty-subtree invalidation |
-| `zfont` | `--path pkg/zfont` | TrueType (`glyf`/`loca`) parser, outlines, kinetic `split_text`, embedded fallback font, AA/SDF/MSDF |
-| `zmedia` | `--path pkg/zmedia` | PNG, APNG, GIF89a, Linear EXR, WAV, FLAC, FFV1 v3, Matroska `.mkv` (FFV1 v3 + PCM16), JPEG, ISOBMFF MJPEG-MP4, FFT beat detection, BS.1770-4 loudness |
-| `zvector` | `--path pkg/zvector` | 2D analytical AA rasterizer, gradients, blend modes, masks, SVG draw/morph/motion-path, SVG & Lottie I/O |
-| `zcad` | `--path pkg/zcad` | Watertight polyhedral 3D/CAD kernel, exact-predicate CSG, semantic selectors, CPU PBR MRT renderer, SVG blueprints, GLB/STL/OBJ/3MF/STEP |
-| `zmotion` | `--path pkg/zmotion` | Rational-tick anchored timeline DAG, springs, stagger grids, additive tracks, `BRAND.md`, `SHOTBOOK` recipes |
+[![ZStudio Native Vulkan Studio — Mechanical Watch Movement][watch-ui-screenshot]](examples/mechanical-watch/watch.zs)
 
-### ZStudio Engine Crates (`caps: []`)
+<div align="center">
+  <table>
+    <tr>
+      <td align="center" width="50%">
+        <img src="docs/images/studio-drone-ui.png" alt="ZStudio Quad CAD Viewport — Parametric Drone Frame" /><br />
+        <sub><strong>4-View Parametric CAD</strong> — 2D sketch-boolean unibody drone frame (<a href="examples/drone-frame-cad/drone.zs"><code>drone.zs</code></a>)</sub>
+      </td>
+      <td align="center" width="50%">
+        <img src="docs/images/showcase-poster.png" alt="ZStudio Hybrid 2D+3D Poster — 3-Axis PBR Gyroscope" /><br />
+        <sub><strong>Hybrid 2D + Transparent 3D</strong> — Editorial poster with alpha-composited IBL gimbal (<a href="examples/audio-visualizer-poster/poster.zs"><code>poster.zs</code></a>)</sub>
+      </td>
+    </tr>
+    <tr>
+      <td align="center" colspan="2">
+        <img src="docs/images/showcase-sculpt.png" alt="ZStudio C2 Smooth SDF Booleans and 3D Bezier Sweep" width="68%" /><br />
+        <sub><strong>C² Smooth SDF + Bezier Sweep + Curved Polyhedral Bevel</strong> — Linear HDR 2×2 SSAA, SSAO, and 768px PCF studio shadows (<a href="examples/organic-sculpt-studio/sculpt.zs"><code>sculpt.zs</code></a>)</sub>
+      </td>
+    </tr>
+  </table>
+</div>
 
-| Package | Path | Description |
-|---|---|---|
-| `zstudio.ir` | `pkg/zstudio/ir` | Unified 2D+3D Scene/Timeline IR, non-destructive `.zs.overrides.json` patch layer, Command Bus, CoW `tx` journal, static linter, deterministic frame evaluator |
-| `zstudio.dsl` | `pkg/zstudio/dsl` | Compact `.zs` pipe & block DSL parser, formatter, `<= 600`-token spec emitter, and GBNF constrained decoding grammar |
-| `zstudio.gpu` | `pkg/zstudio/gpu` | Pure-Blood GPU render-graph backend over official `pkg/gpu` with WGSL shaders, LRU cache, device-loss recovery, and deterministic CPU fallback |
+### Why ZStudio
 
-### Native Host Binaries
+Most creative pipelines split across incompatible stacks — headless Chromium + FFmpeg for motion graphics, heavy C++ kernels for CAD, separate tools for SVG/Lottie, and fragile scripts for AI agents. **ZStudio** builds the entire studio natively from scratch in **Blood `0.0.24`**:
 
-| Binary | Package | Size | Description |
+- **Zero External Runtime Binaries:** No FFmpeg, no Chromium, no Node, no Python required at runtime. Every codec, rasterizer, TrueType parser, CAD kernel, STEP exporter, and audio synthesizer is pure native Blood.
+- **Dual-Audience Design (Humans + AI Agents):** Humans get a fast, minimal native Vulkan desktop Studio UI (`zstudio-ui`) with interactive 3D orbit, diagnostic Wireframe/Section views, and non-destructive `.zs.overrides.json` sliders. AI agents get a compact `.zs` pipe DSL (`<= 2,400` chars core spec + GBNF grammar), a 5-tool transactional MCP server (`<= 4,400` chars schema) with automatic rollback and delta-first spatial diffs, and exact 4-state contact verification.
+- **Studio-Grade 3D & CAD:** General polyhedral curved bevels, $C^2$ smooth SDF booleans with Newton `f(p)=0` surface projection, shared 2D parametric sketch booleans, 3D Bezier/NURBS parallel-transport sweeps, post-boolean analytic B-Rep STEP AP214 surface lifting, linear HDR `2×2` SSAA, bilateral-blurred SSAO, high-contrast softbox IBL, and `768×768` Vogel-disk PCF soft shadows.
+- **Reusable Pure-Blood Community Packages:** All 9 engine packages under `pkg/` declare `caps: []` (zero host I/O, zero FFI) and can be consumed directly in any Blood project.
+
+### Workspace Architecture
+
+| Layer | Package | Path | Description |
 |---|---|---|---|
-| `target/zstudio` | `apps/zstudio-cli` | ~2.7 MB | CLI: `eval`, `render`, `inspect`, `lint`, `tx`, `spec`, `recipes`, `studio` |
-| `target/zstudio-mcp` | `apps/zstudio-mcp` | ~2.4 MB | 5-tool stdio MCP server (`eval`, `inspect`, `tx`, `lint`, `export`; schema `<= 4,400` chars) |
-| `target/zstudio-ui` | `apps/zstudio-ui` | ~3.2 MB | Live-reloading native desktop Studio & `--player` read-only viewer over official Blood `pkg/ui`, `pkg/ui.app`, and `pkg/watch`, writing non-destructively to `.zs.overrides.json` |
+| **Community (`caps: []`)** | `zlayout` | [`pkg/zlayout`](pkg/zlayout) | Flexbox & CSS Grid layout engine with overflow tracking and dirty-subtree invalidation |
+| **Community (`caps: []`)** | `zfont` | [`pkg/zfont`](pkg/zfont) | TrueType (`glyf`/`loca`/`cmap`) parser, outlines, kinetic `split_text`, fallback glyphs, AA/SDF/MSDF |
+| **Community (`caps: []`)** | `zmedia` | [`pkg/zmedia`](pkg/zmedia) | PNG, APNG, GIF89a, Linear EXR, WAV, FLAC, RFC 9043 FFV1 v3, Matroska `.mkv`, JPEG, MJPEG-MP4, FFT beat detection, BS.1770-4 loudness |
+| **Community (`caps: []`)** | `zvector` | [`pkg/zvector`](pkg/zvector) | 2D analytical AA rasterizer, gradients, blend modes, masks, SVG draw/morph, SVG & Lottie I/O |
+| **Community (`caps: []`)** | `zcad` | [`pkg/zcad`](pkg/zcad) | Watertight polyhedral 3D/CAD kernel, 2D sketch booleans, curves/sweep, smooth SDF, HDR PBR/SSAO studio renderer, STL/OBJ/GLB import & GLB/STL/OBJ/3MF/analytic STEP export |
+| **Community (`caps: []`)** | `zmotion` | [`pkg/zmotion`](pkg/zmotion) | Rational-tick anchored timeline DAG, springs, stagger grids, additive tracks, `BRAND.md`, 16 `SHOTBOOK` recipes |
+| **Engine (`caps: []`)** | `zstudio.ir` | [`pkg/zstudio/ir`](pkg/zstudio/ir) | Unified 2D+3D Scene/Timeline IR, `.zs.overrides.json`, CoW `tx` journal, 4-state static linter, deterministic evaluator |
+| **Engine (`caps: []`)** | `zstudio.dsl` | [`pkg/zstudio/dsl`](pkg/zstudio/dsl) | Compact `.zs` pipe & block DSL parser, formatter, `<= 2,400`-char spec emitter, GBNF grammar |
+| **Engine (`caps: []`)** | `zstudio.gpu` | [`pkg/zstudio/gpu`](pkg/zstudio/gpu) | Pure-Blood GPU render-graph backend over official `pkg/gpu` with WGSL shaders and deterministic CPU fallback |
+| **Host Binaries** | `zstudio`, `zstudio-mcp`, `zstudio-ui` | [`apps/`](apps) | Native CLI (~3.1 MB), 5-tool stdio MCP server (~2.8 MB), and live Vulkan desktop Studio UI (~3.7 MB) |
 
-### Showcase Examples
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
 
-| Example | Path | Demonstrates |
-|---|---|---|
-| `kinetic-promo` | `examples/kinetic-promo` | 2D typography, `BRAND.md` tokens, layout, and beat-synced promo video |
-| `svg-morph-diagram` | `examples/svg-morph-diagram` | Animated SVG vector diagram and Lottie JSON export |
-| `cad-gearbox` | `examples/cad-gearbox` | Parametric 3D gears, CSG booleans, multi-view studio render, GLB/STL/STEP export |
-| `hybrid-product-film` | `examples/hybrid-product-film` | Watertight 3D CAD composited with 2D motion graphics and synthesized audio |
+### Built With
 
-## Supported Export Formats
+* [![Blood][blood-shield]][blood-url]
+* [![Vulkan / wgpu-native][wgpu-shield]][wgpu-url]
+* [![Model Context Protocol][mcp-shield]][mcp-url]
+* [![ISO 10303 STEP AP214][step-shield]][step-url]
+* [![glTF 2.0][gltf-shield]][gltf-url]
 
-All 16 export formats are encoded and muxed in **100% pure Blood** (no FFmpeg, no Chromium, no Node):
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
 
-- **2D Raster:** `.png`, `.apng`, `.gif`, `.exr`
-- **Vector & Motion:** `.svg`, `.lottie.json`
-- **Audio:** `.wav`, `.flac`
-- **Video:** `.mkv` (**lossless FFV1 v3 + PCM16 audio**), `.ffv1`, `.mp4` (ISOBMFF MJPEG-in-MP4)
-- **3D & CAD:** `.glb`, `.stl`, `.obj`, `.3mf`, `.step` (`.stp`)
+<!-- GETTING STARTED -->
+## Getting Started
 
-## `.zs` 2D, Audio & Incremental Session Ergonomics
+### Prerequisites
 
-- **Rounded rects, gradients & blends:** `rect(name="card", x=20, y=20, w=160, h=80, rx=8, fill="#1e293b", fill_to="#334155", grad_dir="h", blend="screen")` (`rx`/`ry` corner radii, `grad_dir="h"|"v"|"d"`, `blend="normal"|"multiply"|"screen"|"overlay"|"add"`).
-- **Geometric primitives:** `circle(cx=..., cy=..., r=..., fill=..., stroke=..., stroke_w=..., blend=...)` and `ellipse(cx=..., cy=..., rx=..., ry=..., fill=..., stroke=..., stroke_w=..., blend=...)`.
-- **Aligned typography:** `text("CENTER", size=18, x=20, y=50, w=160, h=24, align="center", color="#f8fafc")` (`align="left"|"center"|"right"`).
-- **Synthesized audio tracks:** `tone(freq=440, dur=0.4s, wave="triangle", gain=0.25)` (`wave="sine"|"triangle"|"saw"|"square"`, optional `at=`, `attack=`, `decay=`, `sustain=`, `release=`) mixed deterministically into exported `.wav`/`.flac`/`.mp4`/`.mkv`.
-- **Incremental session solid references:** Multi-turn MCP `eval` calls (and persistent CLI sessions) retain named solids across turns, so later turns can compose against earlier parts directly:
-  - Turn 1: `a = box(10, 10, 4)`
-  - Turn 2: `b = cyl(3, 4, 16) | on(a)`
+* **Blood `0.0.24`** toolchain installed and on your `PATH`:
+  ```sh
+  blood --version
+  ```
+* **Optional (Linux live desktop window for `zstudio-ui`):** `wgpu-native` v29 headers & library in `/usr/local/{include/webgpu,lib}` plus standard Linux Wayland/XCB/FreeType/HarfBuzz/Fontconfig/Vulkan dev packages. The bundled helper script [`scripts/build-ui-linux.sh`](scripts/build-ui-linux.sh) downloads and checks this automatically. (Headless CLI, MCP, and `zstudio-ui --screenshot` work without `wgpu-native`.)
 
-## Quickstart
+### Installation
 
-Build the CLI, MCP server, and native desktop Studio UI:
+1. Clone the repository:
+   ```sh
+   git clone https://github.com/aswin402/zstudio.git
+   cd zstudio
+   ```
+2. Verify checks, lints, and the full 133-test suite:
+   ```sh
+   blood check && blood lint && blood test
+   ```
+3. Build the native CLI, MCP server, and desktop Studio UI:
+   ```sh
+   blood build apps/zstudio-cli -o target/zstudio
+   blood build apps/zstudio-mcp -o target/zstudio-mcp
+   ./scripts/build-ui-linux.sh    # or: blood build apps/zstudio-ui -o target/zstudio-ui
+   ```
 
-```bash
-blood build apps/zstudio-cli -o target/zstudio
-blood build apps/zstudio-mcp -o target/zstudio-mcp
-blood build apps/zstudio-ui -o target/zstudio-ui
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
+
+<!-- USAGE EXAMPLES -->
+## Usage
+
+### `.zs` DSL at a Glance
+
+One compact script models watertight 3D CAD, 2D parametric sketches, vector graphics, motion sequences, and synthesized audio:
+
+```zs
+units("mm")
+
+// Shared 2D parametric sketch booleans -> watertight extruded CAD with curved bevel & per-face materials
+_base = circle2d(18.0, 36)
+  | cut2d(slot2d(10.0, 3.2, 12) | move2d(0, 12.5))
+  | cut2d(slot2d(10.0, 3.2, 12) | move2d(0, -12.5))
+
+pedestal = _base
+  | extrude2d(4.0, z0=0)
+  | bevel(top_rim, 0.9, 3)
+  | mat("titanium", metallic=0.90, roughness=0.24)
+  | mat("gold", metallic=0.96, roughness=0.16, faces=top)
+
+// C2 smooth SDF boolean centerpiece + 3D Bezier parallel-transport sweep
+_orb = sphere(9.2, 24, 16) | mat("gold", metallic=0.96, roughness=0.16)
+_spoke = cyl(3.4, 21.0, 20, rot=[0, 90, 0]) | mat("copper", metallic=0.94, roughness=0.20)
+core = _orb | smooth_add(_spoke, k=3.0, res=44) | align_z0(5.2)
+
+// Unified 2D + alpha-transparent 3D composition + audio
+comp "hero_card" 1280x720 @30fps 2s {
+  bg("#070b14")
+  seq "intro" 2s {
+    rect(name="card", x=44, y=44, w=1192, h=632, rx=28, fill="#0d1526", fill_to="#16233b", grad_dir="d", z=1)
+    text("ZSTUDIO 0.0.1", name="title", size=44, x=80, y=76, w=640, h=60, color="#f8fafc", z=6)
+    stage3d(["pedestal", "core"], view="iso", transparent=true, x=280, y=84, w=920, h=580, z=4)
+    tone(freq=440.0, dur=0.5s, wave="triangle", gain=0.18)
+  }
+}
 ```
 
-Lint and render the 4 showcase examples (`examples/*`):
+### CLI Workflows
 
-```bash
-./target/zstudio lint --strict examples/kinetic-promo/promo.zs
-./target/zstudio eval --strict --out out/promo.png --out out/promo.mp4 --out out/promo.mkv examples/kinetic-promo/promo.zs
+```sh
+# Strict static lint across solids, 4-state contacts, layout, text, timeline, and audio loudness
+./target/zstudio lint --strict examples/mechanical-watch/watch.zs
 
-./target/zstudio lint --strict examples/svg-morph-diagram/diagram.zs
-./target/zstudio eval --strict --out out/diagram.svg --out out/diagram.lottie.json examples/svg-morph-diagram/diagram.zs
+# Inspect manifold metrics, exact volumes, and 4-state contact pairs (CONTACT / NEAR_GAP / INTERSECTING)
+./target/zstudio inspect examples/mechanical-watch/watch.zs
 
-./target/zstudio lint --strict examples/cad-gearbox/gearbox.zs
-./target/zstudio eval --strict --view quad --out out/gearbox.png --out out/gearbox.glb --out out/gearbox.stl --out out/gearbox.step examples/cad-gearbox/gearbox.zs
+# Render HD 1280x720 studio PNG, Wireframe, Section cutaway, or custom resolution
+./target/zstudio render examples/drone-frame-cad/drone.zs --view iso --mode shaded --out out/drone.png
+./target/zstudio render examples/drone-frame-cad/drone.zs --view iso --mode section --size 1920x1080 --out out/drone_cut.png
 
-./target/zstudio lint --strict examples/hybrid-product-film/film.zs
-./target/zstudio eval --strict --out out/film.png --out out/film.mp4 --out out/film.mkv examples/hybrid-product-film/film.zs
+# Export CAD (GLB, binary STL, OBJ, 3MF, post-boolean analytic STEP AP214) & 4-view blueprint SVG in one turn
+./target/zstudio eval --strict \
+  --out out/watch.png --out out/watch.glb --out out/watch.step --out out/watch_blueprint.svg \
+  examples/mechanical-watch/watch.zs
+
+# Render pure-Blood lossless FFV1-in-MKV or MJPEG-in-MP4 motion video with mixed audio
+./target/zstudio eval --strict --out out/launch.mkv --out out/launch.mp4 examples/product-launch-video/launch.zs
 ```
 
-Launch the live-reloading native desktop Studio, read-only Player, or capture a headless viewport screenshot:
+### Native Desktop Studio UI
 
-```bash
-./target/zstudio-ui examples/mechanical-watch/watch.zs
+```sh
+./target/zstudio-ui examples/mechanical-watch/watch.zs --view iso
+./target/zstudio-ui examples/drone-frame-cad/drone.zs
+./target/zstudio-ui examples/organic-sculpt-studio/sculpt.zs
 ./target/zstudio-ui --player examples/product-launch-video/launch.zs
-./target/zstudio-ui examples/drone-frame-cad/drone.zs --view iso --at 0 --screenshot out/drone-ui.png
 ```
 
-> **Linux desktop window note:** Blood's `pkg/ui` links `wgpu-native` v29 from `/usr/local/{include/webgpu,lib}` (plus standard Wayland/XCB/FreeType/HarfBuzz/Fontconfig/Vulkan dev libraries). Run `./scripts/build-ui-linux.sh` to stage and install `wgpu-native` v29 and build `target/zstudio-ui` with the live Vulkan/Wayland/X11 renderer. Without `wgpu-native`, `--screenshot` still works headlessly and interactive window mode exits cleanly with code `2`.
+- **3D Viewport Controls:** Left-drag to orbit · Shift-drag / right-drag to pan · Scroll to zoom · `W` Wireframe · `X` Section cutaway (with live `Section Z` slider) · `R` Reset view · `1`–`6` Camera presets.
+- **Studio Controls:** `Space` Play/Pause · `←`/`→` Frame step · `I` Toggle Inspector · `Ctrl+Z` / `Ctrl+Shift+Z` Undo/Redo · `Ctrl+S` Save non-destructive `.zs.overrides.json` · `Ctrl+E` Export.
 
-Run the stdio MCP server (5 compact tools: `eval`, `inspect`, `tx`, `lint`, `export`):
+### MCP Server for AI Agents
 
-```bash
+Run the pure-Blood stdio MCP server (5 compact tools: `eval`, `inspect`, `tx`, `lint`, `export` — schema `<= 4,400` chars):
+
+```sh
 ./target/zstudio-mcp --journal .zstudio/tx.journal
 ```
 
-## Architecture & Docs
+See the bundled agent skill at [`skills/zstudio/SKILL.md`](skills/zstudio/SKILL.md) and pull compact `.zs` docs on demand via `./target/zstudio spec --topic 3d` or `inspect(topic="core")`.
 
-- Design Spec: [docs/superpowers/specs/2026-12-27-zstudio-design.md](docs/superpowers/specs/2026-12-27-zstudio-design.md)
-- Headless Implementation Plan: [docs/superpowers/plans/2026-12-27-zstudio-v01-headless.md](docs/superpowers/plans/2026-12-27-zstudio-v01-headless.md)
-- Wave 4 Studio & GPU Plan: [docs/superpowers/plans/2026-12-27-zstudio-v01-wave4-studio-gpu.md](docs/superpowers/plans/2026-12-27-zstudio-v01-wave4-studio-gpu.md)
-- Agent Skill: [skills/zstudio/SKILL.md](skills/zstudio/SKILL.md)
+### Standalone Community Packages
 
+Install any of the 6 foundational pure-Blood (`caps: []`) libraries into your own Blood `0.0.24` project:
+
+```sh
+blood pkg add github:aswin402/zstudio@v0.0.1 --path pkg/zcad
+blood pkg add github:aswin402/zstudio@v0.0.1 --path pkg/zvector
+blood pkg add github:aswin402/zstudio@v0.0.1 --path pkg/zmedia
+blood pkg add github:aswin402/zstudio@v0.0.1 --path pkg/zfont
+blood pkg add github:aswin402/zstudio@v0.0.1 --path pkg/zlayout
+blood pkg add github:aswin402/zstudio@v0.0.1 --path pkg/zmotion
+```
+
+### Supported Export Formats
+
+All **16 export formats** are encoded and muxed in 100% pure native Blood:
+
+| Category | Formats |
+|---|---|
+| **2D Raster** | `.png`, `.apng`, `.gif`, `.exr` (linear HDR) |
+| **Vector & Motion** | `.svg` (2D & 4-view dimensioned 3D blueprints), `.lottie.json` |
+| **Audio** | `.wav` (PCM16), `.flac` (lossless) |
+| **Video** | `.mkv` (RFC 9043 lossless **FFV1 v3** + PCM16 audio), `.ffv1`, `.mp4` (ISOBMFF MJPEG + audio) |
+| **3D & CAD** | `.glb` (glTF 2.0 PBR + UVs + vcolors), `.stl` (binary), `.obj`, `.3mf` (pure-Blood ZIP), `.step` / `.stp` (analytic B-Rep AP214/AP242) |
+
+_For deeper architecture and specifications, see [`docs/`](docs), [`CHANGELOG.md`](CHANGELOG.md), and [`skills/zstudio/SKILL.md`](skills/zstudio/SKILL.md)._
+
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
+
+<!-- ROADMAP -->
+## Roadmap
+
+- [x] **v0.0.1** — Complete pure-Blood creative studio foundation
+    - [x] 6 standalone `caps: []` community packages (`zlayout`, `zfont`, `zmedia`, `zvector`, `zcad`, `zmotion`)
+    - [x] Unified Scene/Timeline IR, `.zs` DSL, CoW transactions, static linter, and 16 pure-Blood export formats
+    - [x] Watertight polyhedral CAD kernel: general curved `bevel`, `repair`, batch CSG, $C^2$ smooth SDF booleans, 2D sketch booleans, Bezier/NURBS `sweep`, STL/OBJ/GLB import, post-boolean analytic STEP AP214 lifting, and 4-state contact graph
+    - [x] Studio PBR 3D renderer: linear HDR `2×2` SSAA, bilateral SSAO, `768×768` Vogel-disk PCF soft shadows, split softbox IBL, diagnostic Wireframe/Section modes, and tight bbox framing
+    - [x] Native CLI (`zstudio`), 5-tool delta-first MCP server (`zstudio-mcp`), and shadcn Zinc Dark Vulkan desktop Studio (`zstudio-ui`)
+- [ ] **v0.1.0** — Hardware-accelerated GPU path & interactive editing
+    - [ ] Live Vulkan compute/fragment PBR + SSAO pass inside `zstudio.gpu` for 60fps 4K interactive orbiting
+    - [ ] Keyframe curve editor & visual timeline track scrubbing in `zstudio-ui`
+    - [ ] Image/HDRI environment map loader & procedural PBR texture synthesis (brushed metal, carbon weave, knurling)
+    - [ ] macOS & Windows prebuilt release artifacts alongside Linux
+
+See the [open issues](https://github.com/aswin402/zstudio/issues) for a full list of proposed features and known issues.
+
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
+
+<!-- CONTRIBUTING -->
+## Contributing
+
+Contributions make the open-source Blood ecosystem stronger. Any contributions you make are **greatly appreciated**.
+
+1. Fork the Project
+2. Create your Feature Branch (`git checkout -b feat/amazing-feature`)
+3. Run checks and tests (`blood check && blood lint && blood test`)
+4. Commit your Changes (`git commit -m 'feat: add amazing feature'`)
+5. Push to the Branch (`git push origin feat/amazing-feature`)
+6. Open a Pull Request
+
+### Top Contributors
+
+<a href="https://github.com/aswin402/zstudio/graphs/contributors">
+  <img src="https://contrib.rocks/image?repo=aswin402/zstudio" alt="ZStudio contributors" />
+</a>
+
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
+
+<!-- LICENSE -->
 ## License
 
-MIT — see [LICENSE](LICENSE).
+Distributed under the **MIT License**. See [`LICENSE`](LICENSE) for more information.
+
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
+
+<!-- CONTACT -->
+## Contact
+
+Aswin — [@aswin402](https://github.com/aswin402)
+
+Project Link: [https://github.com/aswin402/zstudio](https://github.com/aswin402/zstudio)
+
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
+
+<!-- ACKNOWLEDGMENTS -->
+## Acknowledgments
+
+ZStudio was inspired by and designed in conversation with great open-source creative & engineering tools:
+
+* [Blood Programming Language](https://github.com/blood-lang) — native systems language powering 100% of ZStudio
+* [Sculta](https://github.com/wrong-nebula/sculta) — headless watertight CAD, semantic selectors, analytic STEP lifting, and delta-first MCP ergonomics
+* [Remotion](https://github.com/remotion-dev/remotion) & [HyperFrames](https://github.com/heygen-com/hyperframes) — programmatic video compositions & timeline workflows
+* [Anime.js](https://github.com/juliangarnier/anime) & [Three.js](https://github.com/mrdoob/three.js) — expressive motion choreography & 3D studio scene design
+* [OpenMotion](https://github.com/nexu-io/openmotion), [EffectCraft](https://github.com/storytold/effectcraft) & [Video-ShotCraft](https://github.com/Vincentwei1021/video-shotcraft) — motion grammar and shotbook choreography ideas
+* [wgpu-native](https://github.com/gfx-rs/wgpu-native) — Vulkan/WebGPU desktop rendering backend via Blood `pkg/ui`
+* [Best-README-Template](https://github.com/othneildrew/Best-README-Template) — README structure and layout
+
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
+
+<!-- MARKDOWN LINKS & IMAGES -->
+[contributors-shield]: https://img.shields.io/github/contributors/aswin402/zstudio.svg?style=for-the-badge
+[contributors-url]: https://github.com/aswin402/zstudio/graphs/contributors
+[forks-shield]: https://img.shields.io/github/forks/aswin402/zstudio.svg?style=for-the-badge
+[forks-url]: https://github.com/aswin402/zstudio/network/members
+[stars-shield]: https://img.shields.io/github/stars/aswin402/zstudio.svg?style=for-the-badge
+[stars-url]: https://github.com/aswin402/zstudio/stargazers
+[issues-shield]: https://img.shields.io/github/issues/aswin402/zstudio.svg?style=for-the-badge
+[issues-url]: https://github.com/aswin402/zstudio/issues
+[license-shield]: https://img.shields.io/github/license/aswin402/zstudio.svg?style=for-the-badge
+[license-url]: https://github.com/aswin402/zstudio/blob/main/LICENSE
+[release-shield]: https://img.shields.io/badge/version-0.0.1-f59e0b?style=for-the-badge
+[release-url]: https://github.com/aswin402/zstudio/blob/main/CHANGELOG.md
+[blood-shield]: https://img.shields.io/badge/Blood-0.0.24-dc2626?style=for-the-badge
+[blood-url]: https://github.com/blood-lang
+[wgpu-shield]: https://img.shields.io/badge/Vulkan%20%2F%20wgpu--native-v29-18181b?style=for-the-badge&logo=vulkan&logoColor=white
+[wgpu-url]: https://github.com/gfx-rs/wgpu-native
+[mcp-shield]: https://img.shields.io/badge/MCP-5--Tool%20Stdio-0284c7?style=for-the-badge
+[mcp-url]: https://modelcontextprotocol.io/
+[step-shield]: https://img.shields.io/badge/CAD-STEP%20AP214%2F242-059669?style=for-the-badge
+[step-url]: https://www.iso.org/standard/63141.html
+[gltf-shield]: https://img.shields.io/badge/3D-glTF%202.0%20GLB-7c3aed?style=for-the-badge
+[gltf-url]: https://www.khronos.org/gltf/
+[watch-ui-screenshot]: docs/images/studio-watch-ui.png
