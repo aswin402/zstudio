@@ -6,6 +6,39 @@ The format follows user-facing release notes organized by capability, highlighti
 
 ---
 
+## [0.0.6] — 2026-12-28
+
+**FilmCraft + EffectCraft Pro Compositing, Broadcast NLE, Pure-Blood Video Import, Captions, Scopes & Live Agent Bridge** — still **100% pure native Blood (`0.0.24`)** with zero external runtime binaries and `caps: []` across all 9 engine & community library packages.
+
+### ✨ New Features
+
+#### EffectCraft Pro Compositing, Safe Motion Expressions, Shutter Blur & 16-Core VFX (`zmotion`, `zvector`, `zstudio.ir`, `zstudio.dsl`)
+- **254,016,000,000 Ticks/Sec Broadcast Timebase (`pkg/zmotion/src/time.blood`):** Upgraded `TICKS_PER_SEC` to FilmCraft's exact integer timebase — dividing evenly with zero drift across `24`, `25`, `30`, `48`, `50`, `60`, `120`, NTSC drop-frame (`23.976` / `29.97` / `59.94` via `1001`), and `44.1k` / `48k` / `96k` Hz audio, plus `Tick.from_sample` / `Tick.to_sample`.
+- **Pure-Blood Safe Motion Expression Engine (`pkg/zmotion/src/expr.blood`, `expr(...)`):** Fast deterministic expression parser & evaluator supporting `wiggle(freq, amp[, octaves])`, `loop_cycle(period)`, `loop_pingpong(period)`, `sin`/`cos`/`tan`/`noise`/`pulse`/`step`/`clamp`/`lerp`/`smoothstep`/`remap`, live audio bands (`bass`/`mid`/`high`/`energy`/`beat`), and **`@layer.prop` pick-whip property links** — targeting 2D layers, `"vfx"`, `"grade"`, `"stage3d"`, and 3D solids.
+- **True Shutter-Angle Motion Blur & Temporal Echo (`motion_blur(...)`, `echo(...)`):** Multi-sample linear-light temporal supersampling (`accumulate_linear_frames`) across shutter angle (`shutter=180, samples=5`) and exponential ghost trails (`composite_echo_frames` in `Normal`/`Screen`/`Add`), automatically bypassed during interactive `fast_preview` so scrubbing stays silky-smooth.
+- **Nested Precomps, Adjustment Layers & Track Mattes:** Added `precomp("comp", offset=, speed=, loop=)` (recursion-guarded nested timelines), `adjust(...)` non-destructive grading/VFX adjustment layers, and `matte="layer", matte_mode="alpha"|"alpha_inv"|"luma"|"luma_inv"` track mattes.
+- **6 New 16-Core Parallel VFX & Generators (`pkg/zvector/src/compositing.blood`):** Rec.709 YCbCr **`chroma_key`** (with dominant-axis green/blue spill suppression), **`turbulent_displace`** (3D fBm warp), **`fractal_noise`** (`fbm` / `ridged` / `turbulent` procedural generator), exact 3×3 projective **`corner_pin`** (4-point perspective warp with analytical Jacobian 1px AA edge feathering for angled screen mockups), and stateless deterministic **`particles`** (`sparks`, `confetti`, `bokeh`, `snow`, `smoke`, `embers` with beat-reactive `burst="beat"`).
+
+#### FilmCraft NLE Video Import, Captions (`.srt`/`.vtt`), Broadcast Audio Channel Strip & Interchange (`zmedia`, `zmotion`, `zstudio.ir`, `zstudio.dsl`, `zstudio-cli`, `zstudio-mcp`)
+- **Pure-Blood Native Video Decoders (`pkg/zmedia/src/decode_video.blood`, `ffv1.blood`, `video(...)`):** Clean-room decoders with zero FFmpeg for **MJPEG-in-MP4**, **bit-exact RFC 9043 FFV1 v3-in-MKV**, **animated GIF89a** (full LZW + disposal + interlace), and **APNG** — wired into `video("clip.mp4|mkv|gif|apng", trim_in=, trim_out=, speed=, loop=, chroma_key=, corner_pin=)` with `Clamp`/`Loop`/`PingPong` sampling.
+- **Native Captions, Karaoke Highlighting & SMPTE Timecode (`pkg/zmedia/src/captions.blood`, `captions(...)`, `timecode(...)`):** Pure-Blood **`.srt` (SubRip)** and **`.vtt` (WebVTT)** parser & exporter, styled subtitle burn-in (`pill`, **`karaoke`** active-word accent highlight pill, `cinema`, `minimal`), and SMPTE `HH:MM:SS:FF` / drop-frame `HH:MM:SS;FF` / frame counter `timecode(...)` HUD.
+- **Broadcast Audio Channel Strip (`pkg/zmedia/src/channel_strip.blood`):** Added **Sidechain Ducking** (`duck_by="voice", duck_db=-9, duck_thresh=-24` smooth attack/release envelope follower), soft-knee stereo **Dynamics Compressor** (`comp_db`, `comp_ratio`, `comp_knee`, `comp_makeup`), and **3-Band Parametric EQ** (`eq_low`, `eq_mid`, `eq_high`) alongside BS.1770-4 `-14 LUFS`, reverb, and brickwall limiting.
+- **OpenTimelineIO (`.otio`) & CMX 3600 (`.edl`) Interchange (`pkg/zmotion/src/interchange.blood`):** Export and import industry-standard `.otio` JSON (`Timeline.1` / `Stack.1` / `Track.1` / `Clip.1` / `Transition.1` / `RationalTime`) and CMX 3600 `.edl` (with exact dissolve durations and SMPTE timecodes) directly from CLI, MCP, and Studio UI — bringing ZStudio to **22 pure-Blood export formats**.
+
+#### Broadcast Video Scopes, J/K/L Shuttle, Proxy ½× & Live Agent Co-Edit Bridge (`apps/zstudio-ui`, `apps/zstudio-mcp`)
+- **Broadcast Video Scopes (`pkg/zvector/src/scopes.blood`, `--scope` / `V`):** `<1 ms` linear-light **RGB Parade**, **Luma Waveform** (with `Avg / Peak / Clip%` telemetry), and **YUV Vectorscope** (Rec.709 graticule, skin-tone I-line, and `R/M/B/C/G/Y` targets) switchable right inside the Color Lab panel alongside the RGB+Luma Histogram.
+- **FilmCraft NLE Ergonomics:** **`J` / `K` / `L` shuttle playback** (`±1× / ±2× / ±4×` forward & reverse with live shuttle badge), **`B` / `N` work-area In/Out loop** (`Shift+B` reset) highlighted on the timeline ruler, **`P` / `--proxy` ½× fast preview toggle** (full 100% res always used on export), and direct `.otio`/`.edl`/`.srt` export from `Ctrl+E`.
+- **Live Hot-Reload & Agent Co-Edit Bridge (`--watch` / `--bridge`):** Throttled disk watcher automatically reloads `.zs` and `.zs.overrides.json` edits made by external editors or AI agents via `zstudio-mcp` while preserving camera orbit, playhead, active tab, scope mode, and work-area bounds, plus optional `--bridge [state.json]` atomic UI telemetry snapshots.
+- **Showcase 10 (`examples/broadcast-commercial/commercial.zs` + `subs.srt`):** Broadcast commercial composite uniting a 3D carbon/gold/Voronoi/glass hero, 4-point `corner_pin` holographic nested `precomp`, `motion_blur(shutter=180)`, `wiggle` + `@title_card.y` pick-whip expressions, beat-reactive sparks + bokeh particles, `fractal_noise`, `adjust` grade, sidechain-ducked 3-band EQ/compressed audio, SMPTE timecode, and karaoke `.srt` captions.
+
+### 🐛 Bug Fixes & 🔧 Improvements
+
+- **CLI `zstudio lint` Asset Preloading:** Fixed `zstudio lint` to load external assets collected via `collect_load_paths` (`.srt`, `.vtt`, `.mp4`, `.mkv`, `.gif`, `.png`, `.jpg`, `.wav`, `.cube`, `.stl`) identically to `zstudio eval` and `zstudio render`.
+- **Static Linter Expansion:** Added `EXPR_INVALID`, `PRECOMP_CYCLE`, `UNKNOWN_PRECOMP_REF`, `UNKNOWN_MATTE_TARGET`, and `UNKNOWN_DUCK_TARGET` validation checks in `zstudio.ir.lint_document`.
+- Expanded the pure-Blood automated test suite from 196 to **220 passing tests** (`0 failed`, 0 warnings, 0 new lint advice) while preserving `core_spec().len() <= 2,400` and `zstudio-mcp` schema `<= 4,400` chars.
+
+---
+
 ## [0.0.5] — 2026-12-28
 
 **Video, Motion VFX, Audio DSP & Visual Graph Studio (`Remotion+` / `EffectCraft+` / `Blender Graph Editor`-class Motion Graphics, Synthesized Audio Mastering & Interactive Graph Studio)** — still **100% pure native Blood (`0.0.24`)** with zero external runtime binaries and `caps: []` across all library packages.
