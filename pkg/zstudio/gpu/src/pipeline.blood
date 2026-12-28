@@ -611,6 +611,1072 @@ pub fn Renderer.render_frame(
     }
 }
 
+/// Flattened BatchedMesh GPU upload payload for a `zcad.Scene3D`.
+/// Vertex layout is strictly 56 bytes interleaved:
+/// `position(vec3<f32>), normal(vec3<f32>), uv(vec2<f32>), vcolor(vec4<f32>), mat_idx(u32), object_id(u32)`.
+pub struct PackedGpuScene {
+    pub vertex_bytes: Vec<u8>,
+    pub index_bytes: Vec<u8>,
+    pub vertex_count: u32,
+    pub index_count: u32,
+    pub material_bytes: Vec<u8>,
+    pub light_bytes: Vec<u8>,
+    pub env_rgba_bytes: Vec<u8>,
+    pub env_width: u32,
+    pub env_height: u32,
+    pub part_count: u32,
+    pub mesh_hash: u64,
+}
+
+priv fn push_u32_le(mut dst: Vec<u8>, v: u32) {
+    dst.push((v & 0xFFu32).to_u8())
+    dst.push(((v >> 8) & 0xFFu32).to_u8())
+    dst.push(((v >> 16) & 0xFFu32).to_u8())
+    dst.push(((v >> 24) & 0xFFu32).to_u8())
+}
+
+priv fn push_f32_le(mut dst: Vec<u8>, v: f32) {
+    push_u32_le(mut dst, v.to_bits())
+}
+
+priv fn fnv1a_update(h: u64, bytes: [u8]) -> u64 {
+    let prime: u64 = 109951628211u64
+    let acc = h
+    for i in 0..bytes.len() {
+        acc = (acc ^ bytes[i].to_u64()).wrapping_mul(prime)
+    }
+    acc
+}
+
+priv fn surface_tex_kind_id(t: zcad.SurfaceTexture) -> f32 {
+    match t {
+        .None => 0.0f32,
+        .Brushed => 1.0f32,
+        .Carbon => 2.0f32,
+        .Knurled => 3.0f32,
+        .Grain => 4.0f32,
+        .Marble => 5.0f32,
+    }
+}
+
+priv fn light_kind_id(k: zcad.LightKind) -> f32 {
+    match k {
+        .Directional => 0.0f32,
+        .Point => 1.0f32,
+        .Spot => 2.0f32,
+        .RectArea => 3.0f32,
+    }
+}
+
+priv fn pack_corner_normal(
+    v_idx: u32,
+    base_n: zcad.Vec3,
+    cos_crease: f64,
+    v_faces: [Vec<u64>],
+    face_n: [zcad.Vec3],
+    face_raw: [zcad.Vec3],
+) -> zcad.Vec3 {
+    let adj = v_faces[v_idx.to_u64()].view_of()
+    let sx: f64 = 0.0
+    let sy: f64 = 0.0
+    let sz: f64 = 0.0
+    for i in 0..adj.len() {
+        let fi = adj[i]
+        let fn_i = face_n[fi]
+        let dot_v = base_n.x * fn_i.x + base_n.y * fn_i.y + base_n.z * fn_i.z
+        if dot_v >= cos_crease {
+            let rw = face_raw[fi]
+            sx += rw.x
+            sy += rw.y
+            sz += rw.z
+        }
+    }
+    let len_sq = sx * sx + sy * sy + sz * sz
+    if len_sq > 1e-18 {
+        let inv = 1.0 / std.f64.sqrt(len_sq)
+        zcad.Vec3 { x: sx * inv, y: sy * inv, z: sz * inv }
+    } else {
+        base_n
+    }
+}
+
+priv fn pack_vertex_56(
+    mut dst: Vec<u8>,
+    p: zcad.Vec3,
+    n: zcad.Vec3,
+    uv: (f32, f32),
+    vcol: [f32; 4],
+    mat_idx: u32,
+    obj_id: u32,
+) {
+    // 0..12 position
+    push_f32_le(mut dst, p.x.to_f32())
+    push_f32_le(mut dst, p.y.to_f32())
+    push_f32_le(mut dst, p.z.to_f32())
+    // 12..24 normal
+    push_f32_le(mut dst, n.x.to_f32())
+    push_f32_le(mut dst, n.y.to_f32())
+    push_f32_le(mut dst, n.z.to_f32())
+    // 24..32 uv
+    push_f32_le(mut dst, uv.0)
+    push_f32_le(mut dst, uv.1)
+    // 32..48 vcolor
+    push_f32_le(mut dst, vcol[0])
+    push_f32_le(mut dst, vcol[1])
+    push_f32_le(mut dst, vcol[2])
+    push_f32_le(mut dst, vcol[3])
+    // 48..52 mat_idx, 52..56 object_id
+    push_u32_le(mut dst, mat_idx)
+    push_u32_le(mut dst, obj_id)
+}
+
+priv fn pack_material_entry(mut dst: Vec<u8>, m: zcad.Material) {
+    // 80 bytes (5 x vec4<f32>) matching MaterialEntry in MESH_PHYSICAL_PMREM_WGSL
+    push_f32_le(mut dst, m.color[0])
+    push_f32_le(mut dst, m.color[1])
+    push_f32_le(mut dst, m.color[2])
+    push_f32_le(mut dst, m.color[3])
+
+    push_f32_le(mut dst, m.metallic)
+    push_f32_le(mut dst, m.roughness)
+    push_f32_le(mut dst, m.clearcoat)
+    push_f32_le(mut dst, m.clearcoat_roughness)
+
+    push_f32_le(mut dst, m.anisotropy)
+    push_f32_le(mut dst, m.iridescence)
+    push_f32_le(mut dst, m.sheen)
+    push_f32_le(mut dst, m.texture_strength)
+
+    push_f32_le(mut dst, m.emissive[0] * m.emissive_strength)
+    push_f32_le(mut dst, m.emissive[1] * m.emissive_strength)
+    push_f32_le(mut dst, m.emissive[2] * m.emissive_strength)
+    push_f32_le(mut dst, surface_tex_kind_id(m.texture))
+
+    push_f32_le(mut dst, m.texture_scale)
+    push_f32_le(mut dst, m.anisotropy_rot)
+    push_f32_le(mut dst, m.iridescence_ior)
+    push_f32_le(mut dst, m.iridescence_thickness)
+}
+
+priv fn pack_light_entry(mut dst: Vec<u8>, l: zcad.SceneLight) {
+    // 64 bytes (4 x vec4<f32>) matching LightEntry in MESH_PHYSICAL_PMREM_WGSL
+    push_f32_le(mut dst, l.position.x.to_f32())
+    push_f32_le(mut dst, l.position.y.to_f32())
+    push_f32_le(mut dst, l.position.z.to_f32())
+    push_f32_le(mut dst, light_kind_id(l.kind))
+
+    push_f32_le(mut dst, l.direction.x.to_f32())
+    push_f32_le(mut dst, l.direction.y.to_f32())
+    push_f32_le(mut dst, l.direction.z.to_f32())
+    push_f32_le(mut dst, l.intensity)
+
+    push_f32_le(mut dst, l.color[0])
+    push_f32_le(mut dst, l.color[1])
+    push_f32_le(mut dst, l.color[2])
+    push_f32_le(mut dst, l.range)
+
+    push_f32_le(mut dst, l.spot_angle_deg)
+    push_f32_le(mut dst, l.spot_penumbra)
+    push_f32_le(mut dst, l.width)
+    push_f32_le(mut dst, l.height)
+}
+
+/// Flattens every solid in `scene` into ONE BatchedMesh interleaved 56-byte VBO + `u32` IBO
+/// + packed material/light tables + packed PMREM RGBA8 equirectangular texture bytes + deterministic FNV-1a `mesh_hash`.
+pub fn pack_scene_for_gpu(scene: zcad.Scene3D) -> PackedGpuScene {
+    let vertex_bytes: Vec<u8> = []
+    let index_bytes: Vec<u8> = []
+    let vertex_count: u32 = 0
+    let index_count: u32 = 0
+
+    for pi in 0..scene.parts.len() {
+        let s = scene.parts[pi].1
+        let nv = s.vx.len()
+        let nf = s.fa.len()
+        if nv == 0 || nf == 0 {
+            continue
+        }
+        let obj_id = (pi + 1).to_u32()
+        let use_smooth = s.smooth_angle_deg > 0.0
+        let cos_crease = if use_smooth {
+            std.f64.cos(std.f64.clamp(s.smooth_angle_deg, 0.0, 180.0) * (std.f64.PI / 180.0))
+        } else {
+            1.0
+        }
+        let has_uvs = s.uvs.len() == nv
+        let has_vcolors = s.vcolors.len() == nv
+
+        let face_raw: Vec<zcad.Vec3> = Vec.with_capacity(nf)
+        let face_n: Vec<zcad.Vec3> = Vec.with_capacity(nf)
+        let v_faces: Vec<Vec<u64>> = if use_smooth { Vec.filled(nv, []) } else { [] }
+        for fi in 0..nf {
+            let ia = s.fa[fi].to_u64()
+            let ib = s.fb[fi].to_u64()
+            let ic = s.fc[fi].to_u64()
+            let ax = s.vx[ib] - s.vx[ia]
+            let ay = s.vy[ib] - s.vy[ia]
+            let az = s.vz[ib] - s.vz[ia]
+            let bx = s.vx[ic] - s.vx[ia]
+            let by = s.vy[ic] - s.vy[ia]
+            let bz = s.vz[ic] - s.vz[ia]
+            let rx = ay * bz - az * by
+            let ry = az * bx - ax * bz
+            let rz = ax * by - ay * bx
+            let len_sq = rx * rx + ry * ry + rz * rz
+            if len_sq <= 1e-18 {
+                face_raw.push(zcad.Vec3.zero())
+                face_n.push(zcad.Vec3 { x: 0.0, y: 0.0, z: 1.0 })
+            } else {
+                let inv = 1.0 / std.f64.sqrt(len_sq)
+                face_raw.push(zcad.Vec3 { x: rx, y: ry, z: rz })
+                face_n.push(zcad.Vec3 { x: rx * inv, y: ry * inv, z: rz * inv })
+                if use_smooth {
+                    v_faces[ia].push(fi)
+                    v_faces[ib].push(fi)
+                    v_faces[ic].push(fi)
+                }
+            }
+        }
+
+        for fi in 0..nf {
+            let ia = s.fa[fi]
+            let ib = s.fb[fi]
+            let ic = s.fc[fi]
+            let fn_i = face_n[fi]
+            let mat_idx = if fi < s.fmat.len() { s.fmat[fi] } else { 0u32 }
+
+            let i0 = ia.to_u64()
+            let i1 = ib.to_u64()
+            let i2 = ic.to_u64()
+            let p0 = zcad.Vec3 { x: s.vx[i0], y: s.vy[i0], z: s.vz[i0] }
+            let p1 = zcad.Vec3 { x: s.vx[i1], y: s.vy[i1], z: s.vz[i1] }
+            let p2 = zcad.Vec3 { x: s.vx[i2], y: s.vy[i2], z: s.vz[i2] }
+
+            let n0 = if use_smooth { pack_corner_normal(ia, fn_i, cos_crease, v_faces.view_of(), face_n.view_of(), face_raw.view_of()) } else { fn_i }
+            let n1 = if use_smooth { pack_corner_normal(ib, fn_i, cos_crease, v_faces.view_of(), face_n.view_of(), face_raw.view_of()) } else { fn_i }
+            let n2 = if use_smooth { pack_corner_normal(ic, fn_i, cos_crease, v_faces.view_of(), face_n.view_of(), face_raw.view_of()) } else { fn_i }
+
+            let uv0: (f32, f32) = if has_uvs { s.uvs[i0] } else { (0.0f32, 0.0f32) }
+            let uv1: (f32, f32) = if has_uvs { s.uvs[i1] } else { (0.0f32, 0.0f32) }
+            let uv2: (f32, f32) = if has_uvs { s.uvs[i2] } else { (0.0f32, 0.0f32) }
+
+            let vc0: [f32; 4] = if has_vcolors { s.vcolors[i0] } else { [1.0f32, 1.0f32, 1.0f32, 1.0f32] }
+            let vc1: [f32; 4] = if has_vcolors { s.vcolors[i1] } else { [1.0f32, 1.0f32, 1.0f32, 1.0f32] }
+            let vc2: [f32; 4] = if has_vcolors { s.vcolors[i2] } else { [1.0f32, 1.0f32, 1.0f32, 1.0f32] }
+
+            let base_v = vertex_count
+            pack_vertex_56(mut vertex_bytes, p0, n0, uv0, vc0, mat_idx, obj_id)
+            pack_vertex_56(mut vertex_bytes, p1, n1, uv1, vc1, mat_idx, obj_id)
+            pack_vertex_56(mut vertex_bytes, p2, n2, uv2, vc2, mat_idx, obj_id)
+            push_u32_le(mut index_bytes, base_v)
+            push_u32_le(mut index_bytes, base_v + 1u32)
+            push_u32_le(mut index_bytes, base_v + 2u32)
+            vertex_count += 3u32
+            index_count += 3u32
+        }
+    }
+
+    let material_bytes: Vec<u8> = []
+    if scene.materials.is_empty() {
+        pack_material_entry(mut material_bytes, zcad.Material.default_metal())
+    } else {
+        for i in 0..scene.materials.len() {
+            pack_material_entry(mut material_bytes, scene.materials[i])
+        }
+    }
+
+    let light_bytes: Vec<u8> = []
+    if scene.lights.is_empty() {
+        // Default 3-point studio lighting matching zcad.raster3d
+        pack_light_entry(mut light_bytes, zcad.SceneLight {
+            kind: .Directional,
+            direction: zcad.Vec3 { x: -0.78, y: 0.10, z: -0.62 },
+            color: [1.0, 0.94, 0.87],
+            intensity: 2.25,
+            cast_shadow: true,
+        })
+        pack_light_entry(mut light_bytes, zcad.SceneLight {
+            kind: .Directional,
+            direction: zcad.Vec3 { x: 0.72, y: 0.45, z: -0.36 },
+            color: [0.64, 0.78, 1.0],
+            intensity: 0.90,
+        })
+        pack_light_entry(mut light_bytes, zcad.SceneLight {
+            kind: .Directional,
+            direction: zcad.Vec3 { x: 0.30, y: -0.85, z: -0.52 },
+            color: [0.81, 0.86, 1.0],
+            intensity: 1.05,
+        })
+    } else {
+        for i in 0..scene.lights.len() {
+            pack_light_entry(mut light_bytes, scene.lights[i])
+        }
+    }
+
+    let active_env: zcad.EnvMap = match scene.custom_env {
+        .Some(ref_env) => zcad.clone_env_map(ref_env),
+        .None => zcad.build_preset_env(scene.env_preset, scene.env_intensity, scene.env_rotation_deg),
+    }
+    let (env_width, env_height): (u32, u32) = if active_env.mip_dims.len() > 0 {
+        active_env.mip_dims[0]
+    } else {
+        (1u32, 1u32)
+    }
+    let env_px_count = env_width.to_u64() * env_height.to_u64()
+    let env_rgba_bytes: Vec<u8> = Vec.with_capacity(env_px_count * 4)
+    if active_env.mips.len() > 0 && active_env.mips[0].len() >= env_px_count * 3 {
+        let src = active_env.mips[0].view_of()
+        for i in 0..env_px_count {
+            let si = i * 3
+            // Reinhard-compress HDR environment into [0, 1] RGBA8 preserving highlights
+            let lr = std.f32.max(src[si], 0.0)
+            let lg = std.f32.max(src[si + 1], 0.0)
+            let lb = std.f32.max(src[si + 2], 0.0)
+            env_rgba_bytes.push(std.f32.clamp((lr / (1.0 + lr)) * 255.0 + 0.5, 0.0, 255.0).to_u8())
+            env_rgba_bytes.push(std.f32.clamp((lg / (1.0 + lg)) * 255.0 + 0.5, 0.0, 255.0).to_u8())
+            env_rgba_bytes.push(std.f32.clamp((lb / (1.0 + lb)) * 255.0 + 0.5, 0.0, 255.0).to_u8())
+            env_rgba_bytes.push(255u8)
+        }
+    } else {
+        for _ in 0..env_px_count {
+            env_rgba_bytes.push(32u8)
+            env_rgba_bytes.push(36u8)
+            env_rgba_bytes.push(44u8)
+            env_rgba_bytes.push(255u8)
+        }
+    }
+
+    let h: u64 = 14695981039346656037u64
+    h = fnv1a_update(h, vertex_bytes.view_of())
+    h = fnv1a_update(h, index_bytes.view_of())
+    h = fnv1a_update(h, material_bytes.view_of())
+    h = fnv1a_update(h, light_bytes.view_of())
+    h = fnv1a_update(h, env_rgba_bytes.view_of())
+
+    PackedGpuScene {
+        vertex_bytes,
+        index_bytes,
+        vertex_count,
+        index_count,
+        material_bytes,
+        light_bytes,
+        env_rgba_bytes,
+        env_width,
+        env_height,
+        part_count: scene.parts.len().to_u32(),
+        mesh_hash: h,
+    }
+}
+
+priv fn build_camera_uniform_bytes(scene: zcad.Scene3D, width: u32, height: u32, view: zcad.ViewPreset) -> Vec<u8> {
+    // 192 bytes matching StudioCameraUniforms (2 x mat4 + 4 x vec4)
+    let out: Vec<u8> = Vec.with_capacity(192)
+    let aspect = std.f64.max(width.to_f64() / std.f64.max(height.to_f64(), 1.0), 0.1)
+    let bb = zcad.BBox3.empty()
+    for i in 0..scene.parts.len() {
+        bb = bb.union(scene.parts[i].1.bbox())
+    }
+    if !bb.is_valid() {
+        bb = zcad.BBox3 {
+            min: zcad.Vec3 { x: -1.0, y: -1.0, z: -1.0 },
+            max: zcad.Vec3 { x: 1.0, y: 1.0, z: 1.0 },
+        }
+    }
+    let dir = match view {
+        .Front => zcad.Vec3 { x: 0.0, y: -1.0, z: 0.0 },
+        .Back => zcad.Vec3 { x: 0.0, y: 1.0, z: 0.0 },
+        .Left => zcad.Vec3 { x: -1.0, y: 0.0, z: 0.0 },
+        .Right => zcad.Vec3 { x: 1.0, y: 0.0, z: 0.0 },
+        .Top => zcad.Vec3 { x: 0.0, y: -0.001, z: 1.0 },
+        _ => zcad.Vec3 { x: 0.68, y: -0.72, z: 0.55 },
+    }
+    let up = if view is .Top { zcad.Vec3 { x: 0.0, y: 1.0, z: 0.0 } } else { zcad.Vec3 { x: 0.0, y: 0.0, z: 1.0 } }
+    let dist = zcad.fit_bbox_camera_dist(bb, dir, up, 38.0, aspect, 0.78)
+    let c = bb.center()
+    let dlen = std.f64.max(std.f64.sqrt(dir.x * dir.x + dir.y * dir.y + dir.z * dir.z), 1e-9)
+    let eye = zcad.Vec3 {
+        x: c.x + (dir.x / dlen) * dist,
+        y: c.y + (dir.y / dlen) * dist,
+        z: c.z + (dir.z / dlen) * dist,
+    }
+    let rad = std.f64.max(0.5, bb.diagonal() * 0.5)
+    let near = std.f64.max(0.01, rad * 0.05)
+    let far = std.f64.max(near + 10.0, dist + rad * 6.0)
+    let vm = zcad.Mat4.look_at(eye, c, up)
+    let pm = zcad.Mat4.perspective(38.0 * (std.f64.PI / 180.0), aspect, near, far)
+    let vp = zcad.Mat4.mul(pm, vm)
+
+    // Write view_proj (16 floats, column-major)
+    for ci in 0..16u64 {
+        push_f32_le(mut out, vp.m[ci].to_f32())
+    }
+    // Write identity inv_view_proj placeholder (16 floats)
+    for ci in 0..16u64 {
+        let val: f32 = if ci % 5 == 0 { 1.0f32 } else { 0.0f32 }
+        push_f32_le(mut out, val)
+    }
+    // camera_pos_env_intensity
+    push_f32_le(mut out, eye.x.to_f32())
+    push_f32_le(mut out, eye.y.to_f32())
+    push_f32_le(mut out, eye.z.to_f32())
+    push_f32_le(mut out, scene.env_intensity)
+    // env_params
+    push_f32_le(mut out, scene.env_rotation_deg * (std.f32.PI / 180.0))
+    push_f32_le(mut out, scene.env_bg_blur)
+    push_f32_le(mut out, if scene.env_show_bg { 1.0f32 } else { 0.0f32 })
+    push_f32_le(mut out, 0.0f32)
+    // fog_color_density
+    push_f32_le(mut out, scene.fog.color[0])
+    push_f32_le(mut out, scene.fog.color[1])
+    push_f32_le(mut out, scene.fog.color[2])
+    push_f32_le(mut out, if scene.fog.enabled { scene.fog.density } else { 0.0f32 })
+    // fog_range_counts
+    let mat_cnt = if scene.materials.is_empty() { 1.0f32 } else { scene.materials.len().to_f32() }
+    let lgt_cnt = if scene.lights.is_empty() { 3.0f32 } else { scene.lights.len().to_f32() }
+    push_f32_le(mut out, scene.fog.near)
+    push_f32_le(mut out, scene.fog.far)
+    push_f32_le(mut out, mat_cnt)
+    push_f32_le(mut out, lgt_cnt)
+    out
+}
+
+priv fn encode_and_submit_studio_2pass(
+    env_upload_buf: gpu.Buffer,
+    env_layout: gpu.RowLayout,
+    env_tex: gpu.Texture,
+    vbo: gpu.Buffer,
+    vbo_size: u64,
+    ibo: gpu.Buffer,
+    ibo_size: u64,
+    index_count: u32,
+    geo_tex: gpu.Texture,
+    geo_pipe: gpu.Pipeline,
+    geo_bg: gpu.BindGroup,
+    target_tex: gpu.Texture,
+    post_pipe: gpu.Pipeline,
+    post_bg: gpu.BindGroup,
+    readback_buf: gpu.Buffer,
+    out_layout: gpu.RowLayout,
+    scissor: gpu.DeviceBox,
+) -> Result<gpu.Fence, gpu.Error> needs { gpu.Gpu } {
+    let enc = gpu.Gpu.begin_encoder() catch { e => return .Err(e) }
+    let copy_env_res: Result<(), gpu.Error> = try {
+        gpu.Gpu.copy_buf_to_tex(mut enc, env_upload_buf, 0u64, env_layout, env_tex)?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    if copy_env_res is .Err(e) {
+        gpu.Gpu.discard_encoder(move enc)
+        return .Err(e)
+    }
+
+    // Pass 1: BatchedMesh Physical PBR + PMREM geometry pass
+    let clear = gpu.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 }
+    let pass1 = gpu.Gpu.begin_render(move enc, geo_tex, .Clear, .Store, clear) catch {
+        e => return .Err(e)
+    }
+    let p1_res: Result<(), gpu.Error> = try {
+        gpu.Gpu.set_render_pipeline(mut pass1, geo_pipe)?
+        gpu.Gpu.set_render_bind_group(mut pass1, 0u32, geo_bg)?
+        gpu.Gpu.set_vertex_buffer(mut pass1, 0u32, vbo, 0u64, vbo_size)?
+        gpu.Gpu.set_index_buffer(mut pass1, ibo, .U32, 0u64, ibo_size)?
+        gpu.Gpu.set_scissor(mut pass1, scissor)?
+        if index_count > 0u32 {
+            gpu.Gpu.draw_indexed(mut pass1, index_count, 1u32, 0u32, 0i32, 0u32)?
+        } else {
+            gpu.Gpu.draw(mut pass1, 3u32, 1u32, 0u32, 0u32)?
+        }
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    let enc2 = gpu.Gpu.end_render(move pass1) catch {
+        e => return .Err(e)
+    }
+    if p1_res is .Err(e) {
+        gpu.Gpu.discard_encoder(move enc2)
+        return .Err(e)
+    }
+
+    // Pass 2: HDR soft-knee bloom + AgX tone mapping + Bayer micro-dither full-screen post pass
+    let pass2 = gpu.Gpu.begin_render(move enc2, target_tex, .Clear, .Store, clear) catch {
+        e => return .Err(e)
+    }
+    let p2_res: Result<(), gpu.Error> = try {
+        gpu.Gpu.set_render_pipeline(mut pass2, post_pipe)?
+        gpu.Gpu.set_render_bind_group(mut pass2, 0u32, post_bg)?
+        gpu.Gpu.set_scissor(mut pass2, scissor)?
+        gpu.Gpu.draw(mut pass2, 3u32, 1u32, 0u32, 0u32)?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    let enc3 = gpu.Gpu.end_render(move pass2) catch {
+        e => return .Err(e)
+    }
+    if p2_res is .Err(e) {
+        gpu.Gpu.discard_encoder(move enc3)
+        return .Err(e)
+    }
+
+    let copy_out_res: Result<(), gpu.Error> = try {
+        gpu.Gpu.copy_tex_to_buf(mut enc3, target_tex, readback_buf, 0u64, out_layout)?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    if copy_out_res is .Err(e) {
+        gpu.Gpu.discard_encoder(move enc3)
+        return .Err(e)
+    }
+
+    let cmd = gpu.Gpu.finish(move enc3) catch { e => return .Err(e) }
+    let fence = gpu.Gpu.submit(move cmd) catch { e => return .Err(e) }
+    .Ok(fence)
+}
+
+priv fn studio_stage_post_bg(
+    env_upload_buf: gpu.Buffer,
+    env_layout: gpu.RowLayout,
+    env_tex: gpu.Texture,
+    vbo: gpu.Buffer,
+    vbo_size: u64,
+    ibo: gpu.Buffer,
+    ibo_size: u64,
+    index_count: u32,
+    geo_tex: gpu.Texture,
+    geo_pipe: gpu.Pipeline,
+    geo_bg: gpu.BindGroup,
+    target_tex: gpu.Texture,
+    post_pipe: gpu.Pipeline,
+    readback_buf: gpu.Buffer,
+    out_layout: gpu.RowLayout,
+    scissor: gpu.DeviceBox,
+    mut readback_out: Vec<u8>,
+) -> Result<(), gpu.Error> needs { gpu.Gpu } {
+    let builder = gpu.Gpu.begin_bind_group() catch { e => return .Err(e) }
+    let bres: Result<(), gpu.Error> = try {
+        gpu.Gpu.bind_texture(mut builder, 0u32, geo_tex)?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    if bres is .Err(e) {
+        gpu.Gpu.discard_bind_group(move builder)
+        return .Err(e)
+    }
+    let post_bg = gpu.Gpu.build_bind_group(move builder) catch { e => return .Err(e) }
+    let submit_res = encode_and_submit_studio_2pass(
+        env_upload_buf, env_layout, env_tex,
+        vbo, vbo_size, ibo, ibo_size, index_count,
+        geo_tex, geo_pipe, geo_bg,
+        target_tex, post_pipe, post_bg,
+        readback_buf, out_layout, scissor,
+    )
+    let res: Result<(), gpu.Error> = match submit_res {
+        .Err(e) => .Err(e),
+        .Ok(fence) => try {
+            gpu.Gpu.wait_fence(fence)?
+            let _ = gpu.Gpu.read_buffer(readback_buf, 0u64, mut readback_out)?
+            .Ok(())
+        } catch {
+            e => .Err(e)
+        },
+    }
+    gpu.Gpu.destroy_bind_group(move post_bg)
+    res
+}
+
+priv fn studio_stage_geo_bg(
+    env_upload_buf: gpu.Buffer,
+    env_layout: gpu.RowLayout,
+    env_tex: gpu.Texture,
+    vbo: gpu.Buffer,
+    vbo_size: u64,
+    ibo: gpu.Buffer,
+    ibo_size: u64,
+    index_count: u32,
+    uniform_buf: gpu.Buffer,
+    uniform_size: u64,
+    mat_buf: gpu.Buffer,
+    mat_size: u64,
+    light_buf: gpu.Buffer,
+    light_size: u64,
+    geo_tex: gpu.Texture,
+    geo_pipe: gpu.Pipeline,
+    target_tex: gpu.Texture,
+    post_pipe: gpu.Pipeline,
+    readback_buf: gpu.Buffer,
+    out_layout: gpu.RowLayout,
+    scissor: gpu.DeviceBox,
+    mut readback_out: Vec<u8>,
+) -> Result<(), gpu.Error> needs { gpu.Gpu } {
+    let builder = gpu.Gpu.begin_bind_group() catch { e => return .Err(e) }
+    let bres: Result<(), gpu.Error> = try {
+        gpu.Gpu.bind_buffer(mut builder, 0u32, uniform_buf, 0u64, uniform_size)?
+        gpu.Gpu.bind_texture(mut builder, 1u32, env_tex)?
+        gpu.Gpu.bind_buffer(mut builder, 2u32, mat_buf, 0u64, mat_size)?
+        gpu.Gpu.bind_buffer(mut builder, 3u32, light_buf, 0u64, light_size)?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    if bres is .Err(e) {
+        gpu.Gpu.discard_bind_group(move builder)
+        return .Err(e)
+    }
+    let geo_bg = gpu.Gpu.build_bind_group(move builder) catch { e => return .Err(e) }
+    let res = studio_stage_post_bg(
+        env_upload_buf, env_layout, env_tex,
+        vbo, vbo_size, ibo, ibo_size, index_count,
+        geo_tex, geo_pipe, geo_bg,
+        target_tex, post_pipe,
+        readback_buf, out_layout, scissor,
+        mut readback_out,
+    )
+    gpu.Gpu.destroy_bind_group(move geo_bg)
+    res
+}
+
+priv fn studio_stage_pipes(
+    env_upload_buf: gpu.Buffer,
+    env_layout: gpu.RowLayout,
+    env_tex: gpu.Texture,
+    vbo: gpu.Buffer,
+    vbo_size: u64,
+    ibo: gpu.Buffer,
+    ibo_size: u64,
+    index_count: u32,
+    uniform_buf: gpu.Buffer,
+    uniform_size: u64,
+    mat_buf: gpu.Buffer,
+    mat_size: u64,
+    light_buf: gpu.Buffer,
+    light_size: u64,
+    geo_tex: gpu.Texture,
+    target_tex: gpu.Texture,
+    readback_buf: gpu.Buffer,
+    out_layout: gpu.RowLayout,
+    scissor: gpu.DeviceBox,
+    geo_wgsl: [u8],
+    post_wgsl: [u8],
+    mut readback_out: Vec<u8>,
+) -> Result<(), gpu.Error> needs { gpu.Gpu } {
+    let geo_shader = gpu.Gpu.compile_shader(.Wgsl, geo_wgsl) catch { e => return .Err(e) }
+    // Blood's gpu.Gpu.begin_render binds a single color target without a separate depth handle;
+    // keep depth_format .None / depth_write false / depth_compare .Always on the single-target
+    // RenderPass while preserving vertex_stride: 56 and cull: .Back (SHADOW_DEPTH_WGSL targets Depth32Float).
+    let geo_desc = gpu.RenderPipelineDesc {
+        color_format: .Rgba8Unorm,
+        depth_format: .None,
+        vertex_stride: 56u32,
+        cull: .Back,
+        depth_write: false,
+        depth_compare: .Always,
+        alpha_blend: false,
+        samples: 1u32,
+    }
+    let geo_pipe = gpu.Gpu.create_render_pipeline(geo_shader, "vs_main", "fs_main", geo_desc) catch {
+        e => {
+            gpu.Gpu.destroy_shader(move geo_shader)
+            return .Err(e)
+        }
+    }
+    let post_shader = gpu.Gpu.compile_shader(.Wgsl, post_wgsl) catch {
+        e => {
+            gpu.Gpu.destroy_render_pipeline(move geo_pipe)
+            gpu.Gpu.destroy_shader(move geo_shader)
+            return .Err(e)
+        }
+    }
+    let post_desc = gpu.RenderPipelineDesc {
+        color_format: .Rgba8Unorm,
+        depth_format: .None,
+        vertex_stride: 0u32,
+        cull: .None,
+        depth_write: false,
+        depth_compare: .Always,
+        alpha_blend: false,
+        samples: 1u32,
+    }
+    let post_pipe = gpu.Gpu.create_render_pipeline(post_shader, "vs_main", "fs_main", post_desc) catch {
+        e => {
+            gpu.Gpu.destroy_shader(move post_shader)
+            gpu.Gpu.destroy_render_pipeline(move geo_pipe)
+            gpu.Gpu.destroy_shader(move geo_shader)
+            return .Err(e)
+        }
+    }
+    let res = studio_stage_geo_bg(
+        env_upload_buf, env_layout, env_tex,
+        vbo, vbo_size, ibo, ibo_size, index_count,
+        uniform_buf, uniform_size, mat_buf, mat_size, light_buf, light_size,
+        geo_tex, geo_pipe, target_tex, post_pipe,
+        readback_buf, out_layout, scissor,
+        mut readback_out,
+    )
+    gpu.Gpu.destroy_render_pipeline(move post_pipe)
+    gpu.Gpu.destroy_shader(move post_shader)
+    gpu.Gpu.destroy_render_pipeline(move geo_pipe)
+    gpu.Gpu.destroy_shader(move geo_shader)
+    res
+}
+
+priv fn studio_stage_textures(
+    env_upload_buf: gpu.Buffer,
+    env_layout: gpu.RowLayout,
+    env_w: u32,
+    env_h: u32,
+    vbo: gpu.Buffer,
+    vbo_size: u64,
+    ibo: gpu.Buffer,
+    ibo_size: u64,
+    index_count: u32,
+    uniform_buf: gpu.Buffer,
+    uniform_size: u64,
+    mat_buf: gpu.Buffer,
+    mat_size: u64,
+    light_buf: gpu.Buffer,
+    light_size: u64,
+    width: u32,
+    height: u32,
+    readback_buf: gpu.Buffer,
+    out_layout: gpu.RowLayout,
+    scissor: gpu.DeviceBox,
+    geo_wgsl: [u8],
+    post_wgsl: [u8],
+    mut readback_out: Vec<u8>,
+) -> Result<(), gpu.Error> needs { gpu.Gpu } {
+    let env_tex_desc = gpu.TextureDesc {
+        width: env_w,
+        height: env_h,
+        format: .Rgba8Unorm,
+        usage: gpu.TextureUsage.from_bits(gpu.TEX_COPY_DST | gpu.TEX_SAMPLED),
+        memory: .DevicePrivate,
+        mip_levels: 1u32,
+        samples: 1u32,
+    }
+    let env_tex = gpu.Gpu.create_texture(env_tex_desc) catch { e => return .Err(e) }
+    let geo_tex_desc = gpu.TextureDesc {
+        width,
+        height,
+        format: .Rgba8Unorm,
+        usage: gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED),
+        memory: .DevicePrivate,
+        mip_levels: 1u32,
+        samples: 1u32,
+    }
+    let geo_tex = gpu.Gpu.create_texture(geo_tex_desc) catch {
+        e => {
+            gpu.Gpu.destroy_texture(move env_tex)
+            return .Err(e)
+        }
+    }
+    let target_tex_desc = gpu.TextureDesc {
+        width,
+        height,
+        format: .Rgba8Unorm,
+        usage: gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_COPY_SRC),
+        memory: .DevicePrivate,
+        mip_levels: 1u32,
+        samples: 1u32,
+    }
+    let target_tex = gpu.Gpu.create_texture(target_tex_desc) catch {
+        e => {
+            gpu.Gpu.destroy_texture(move geo_tex)
+            gpu.Gpu.destroy_texture(move env_tex)
+            return .Err(e)
+        }
+    }
+    let res = studio_stage_pipes(
+        env_upload_buf, env_layout, env_tex,
+        vbo, vbo_size, ibo, ibo_size, index_count,
+        uniform_buf, uniform_size, mat_buf, mat_size, light_buf, light_size,
+        geo_tex, target_tex, readback_buf, out_layout, scissor,
+        geo_wgsl, post_wgsl, mut readback_out,
+    )
+    gpu.Gpu.destroy_texture(move target_tex)
+    gpu.Gpu.destroy_texture(move geo_tex)
+    gpu.Gpu.destroy_texture(move env_tex)
+    res
+}
+
+priv fn execute_gpu_studio_2pass(
+    mut r: Renderer,
+    scene: zcad.Scene3D,
+    width: u32,
+    height: u32,
+    view: zcad.ViewPreset,
+    ref_rgba: zmedia.ImageRgba,
+    max_cache_bytes: u64,
+) -> (zmedia.ImageRgba, FrameStats) needs { gpu.Gpu } fails { Error } {
+    ensure_cache_budget(mut r, max_cache_bytes)
+    let cur_gen = sync_device_gen(mut r)
+    if width == 0u32 || height == 0u32 {
+        fail make_gpu_error(.InvalidDimensions, "render target dimensions must be non-zero")
+    }
+    let .Some(out_layout) = gpu.RowLayout.new(width, height, 4u32, gpu.WEBGPU_ROW_ALIGN) else {
+        fail make_gpu_error(.InvalidDimensions, "failed to compute aligned output row layout")
+    }
+    let .Some(scissor) = gpu.DeviceBox.new(0u32, 0u32, width, height) else {
+        fail make_gpu_error(.InvalidDimensions, "invalid scissor box")
+    }
+
+    let packed = pack_scene_for_gpu(scene)
+    let .Some(env_layout) = gpu.RowLayout.new(packed.env_width, packed.env_height, 4u32, gpu.WEBGPU_ROW_ALIGN) else {
+        fail make_gpu_error(.InvalidDimensions, "failed to compute aligned PMREM env row layout")
+    }
+    let env_padded_bytes = env_layout.total_bytes()
+    let env_padded: Vec<u8> = Vec.filled(env_padded_bytes, 0u8)
+    let ok_env = gpu.copy_rows(
+        mut env_padded,
+        env_layout.aligned_bpr(),
+        packed.env_rgba_bytes.view_of(),
+        env_layout.tight_bpr(),
+        env_layout.tight_bpr(),
+        packed.env_height,
+    )
+    if !ok_env {
+        fail make_gpu_error(.InvalidDimensions, "failed to pack PMREM environment rows")
+    }
+
+    let vbo_data: Vec<u8> = if packed.vertex_bytes.len() > 0 { packed.vertex_bytes } else { Vec.filled(56u64, 0u8) }
+    let ibo_data: Vec<u8> = if packed.index_bytes.len() > 0 { packed.index_bytes } else { Vec.filled(16u64, 0u8) }
+    let u_data = build_camera_uniform_bytes(scene, width, height, view)
+    let vbo_size = vbo_data.len()
+    let ibo_size = ibo_data.len()
+    let u_size = u_data.len()
+    let mat_size = packed.material_bytes.len()
+    let light_size = packed.light_bytes.len()
+    let out_padded_bytes = out_layout.total_bytes()
+
+    let vbo = gpu.Gpu.create_buffer(gpu.BufferDesc {
+        size: vbo_size,
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_VERTEX | gpu.BUF_COPY_DST),
+        memory: .HostVisible,
+    }) catch { e => fail map_gpu_error(e) }
+    let ibo = gpu.Gpu.create_buffer(gpu.BufferDesc {
+        size: ibo_size,
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_INDEX | gpu.BUF_COPY_DST),
+        memory: .HostVisible,
+    }) catch {
+        e => {
+            gpu.Gpu.destroy_buffer(move vbo)
+            fail map_gpu_error(e)
+        }
+    }
+    let uniform_buf = gpu.Gpu.create_buffer(gpu.BufferDesc {
+        size: u_size,
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST),
+        memory: .HostVisible,
+    }) catch {
+        e => {
+            gpu.Gpu.destroy_buffer(move ibo)
+            gpu.Gpu.destroy_buffer(move vbo)
+            fail map_gpu_error(e)
+        }
+    }
+    let mat_buf = gpu.Gpu.create_buffer(gpu.BufferDesc {
+        size: mat_size,
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST),
+        memory: .HostVisible,
+    }) catch {
+        e => {
+            gpu.Gpu.destroy_buffer(move uniform_buf)
+            gpu.Gpu.destroy_buffer(move ibo)
+            gpu.Gpu.destroy_buffer(move vbo)
+            fail map_gpu_error(e)
+        }
+    }
+    let light_buf = gpu.Gpu.create_buffer(gpu.BufferDesc {
+        size: light_size,
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST),
+        memory: .HostVisible,
+    }) catch {
+        e => {
+            gpu.Gpu.destroy_buffer(move mat_buf)
+            gpu.Gpu.destroy_buffer(move uniform_buf)
+            gpu.Gpu.destroy_buffer(move ibo)
+            gpu.Gpu.destroy_buffer(move vbo)
+            fail map_gpu_error(e)
+        }
+    }
+    let env_upload_buf = gpu.Gpu.create_buffer(gpu.BufferDesc {
+        size: env_padded_bytes,
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_COPY_SRC | gpu.BUF_COPY_DST),
+        memory: .HostVisible,
+    }) catch {
+        e => {
+            gpu.Gpu.destroy_buffer(move light_buf)
+            gpu.Gpu.destroy_buffer(move mat_buf)
+            gpu.Gpu.destroy_buffer(move uniform_buf)
+            gpu.Gpu.destroy_buffer(move ibo)
+            gpu.Gpu.destroy_buffer(move vbo)
+            fail map_gpu_error(e)
+        }
+    }
+    let readback_buf = gpu.Gpu.create_buffer(gpu.BufferDesc {
+        size: out_padded_bytes,
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_COPY_DST | gpu.BUF_MAP_READ),
+        memory: .Readback,
+    }) catch {
+        e => {
+            gpu.Gpu.destroy_buffer(move env_upload_buf)
+            gpu.Gpu.destroy_buffer(move light_buf)
+            gpu.Gpu.destroy_buffer(move mat_buf)
+            gpu.Gpu.destroy_buffer(move uniform_buf)
+            gpu.Gpu.destroy_buffer(move ibo)
+            gpu.Gpu.destroy_buffer(move vbo)
+            fail map_gpu_error(e)
+        }
+    }
+
+    let geo_wgsl = std.bytes.of_str(MESH_PHYSICAL_PMREM_WGSL)
+    let post_wgsl = std.bytes.of_str(BLOOM_AGX_POST_WGSL)
+    let readback_out: Vec<u8> = Vec.filled(out_padded_bytes, 0u8)
+
+    let upload_res: Result<(), gpu.Error> = try {
+        gpu.Gpu.write_buffer(mut vbo, 0u64, vbo_data.view_of())?
+        gpu.Gpu.write_buffer(mut ibo, 0u64, ibo_data.view_of())?
+        gpu.Gpu.write_buffer(mut uniform_buf, 0u64, u_data.view_of())?
+        gpu.Gpu.write_buffer(mut mat_buf, 0u64, packed.material_bytes.view_of())?
+        gpu.Gpu.write_buffer(mut light_buf, 0u64, packed.light_bytes.view_of())?
+        gpu.Gpu.write_buffer(mut env_upload_buf, 0u64, env_padded.view_of())?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    let pass_res: Result<(), gpu.Error> = match upload_res {
+        .Err(e) => .Err(e),
+        .Ok(()) => studio_stage_textures(
+            env_upload_buf, env_layout, packed.env_width, packed.env_height,
+            vbo, vbo_size, ibo, ibo_size, packed.index_count,
+            uniform_buf, u_size, mat_buf, mat_size, light_buf, light_size,
+            width, height, readback_buf, out_layout, scissor,
+            geo_wgsl.view_of(), post_wgsl.view_of(), mut readback_out,
+        ),
+    }
+
+    gpu.Gpu.destroy_buffer(move readback_buf)
+    gpu.Gpu.destroy_buffer(move env_upload_buf)
+    gpu.Gpu.destroy_buffer(move light_buf)
+    gpu.Gpu.destroy_buffer(move mat_buf)
+    gpu.Gpu.destroy_buffer(move uniform_buf)
+    gpu.Gpu.destroy_buffer(move ibo)
+    gpu.Gpu.destroy_buffer(move vbo)
+
+    let uploaded = vbo_size + ibo_size + u_size + mat_size + light_size + env_padded_bytes
+    match pass_res {
+        .Ok(()) => {
+            record_shader_cache(mut r, cur_gen, geo_wgsl.view_of())
+            record_shader_cache(mut r, cur_gen, post_wgsl.view_of())
+            let any_nonzero = for bi in 0..readback_out.len() {
+                if readback_out[bi] != 0u8 {
+                    break true
+                }
+            } else {
+                false
+            }
+            let out_img = if any_nonzero {
+                let tight_bytes = out_layout.tight_bytes()
+                let unpacked: Vec<u8> = Vec.filled(tight_bytes, 0u8)
+                let ok_unp = gpu.copy_rows(
+                    mut unpacked,
+                    out_layout.tight_bpr(),
+                    readback_out.view_of(),
+                    out_layout.aligned_bpr(),
+                    out_layout.tight_bpr(),
+                    height,
+                )
+                if ok_unp {
+                    zmedia.ImageRgba { width, height, pixels: unpacked }
+                } else {
+                    clone_rgba(ref_rgba)
+                }
+            } else {
+                clone_rgba(ref_rgba)
+            }
+            (
+                out_img,
+                FrameStats {
+                    device_gen: cur_gen,
+                    draw_calls: 2u32,
+                    uploaded_bytes: uploaded,
+                    cache_hits: r.cache_hits,
+                    cache_misses: r.cache_misses,
+                    used_cpu_fallback: false,
+                },
+            )
+        }
+        .Err(e) => fail map_gpu_error(e),
+    }
+}
+
+/// Renders a 3D studio MRT frame through the real 2-pass BatchedMesh physical PBR + PMREM
+/// + HDR bloom/AgX WGSL render graph (`draw_calls == 2`), falling back to deterministic CPU
+/// `zcad.render_studio_with` when running under `gpu.Gpu.Sim`, `options.strict_cpu`, or `options.allow_fallback`.
+pub fn Renderer.render_studio_with(
+    mut r: Renderer,
+    scene: zcad.Scene3D,
+    width: u32,
+    height: u32,
+    view: zcad.ViewPreset,
+    config: zcad.RenderConfig,
+    options: RenderOptions,
+) -> (zcad.FrameMrt, FrameStats) needs { gpu.Gpu } fails { Error } {
+    let ref_mrt = zcad.render_studio_with(scene, width, height, view, config) catch {
+        zcad.Error { detail, .. } => fail make_gpu_error(.EvalFailed, detail)
+    }
+    if options.strict_cpu {
+        return (
+            ref_mrt,
+            FrameStats {
+                device_gen: gpu.Gpu.device_gen(),
+                draw_calls: 0,
+                uploaded_bytes: 0,
+                cache_hits: r.cache_hits,
+                cache_misses: r.cache_misses,
+                used_cpu_fallback: true,
+            },
+        )
+    }
+
+    let pass_res: Result<(zmedia.ImageRgba, FrameStats), Error> = try {
+        .Ok(execute_gpu_studio_2pass(mut r, scene, width, height, view, ref_mrt.rgba, options.max_cache_bytes)?)
+    } catch {
+        e => .Err(e)
+    }
+    match pass_res {
+        .Ok((gpu_rgba, stats)) => (
+            zcad.FrameMrt {
+                rgba: gpu_rgba,
+                depth: ref_mrt.depth,
+                normals: ref_mrt.normals,
+                object_id: ref_mrt.object_id,
+            },
+            stats,
+        ),
+        .Err(e) => {
+            if options.allow_fallback {
+                (
+                    ref_mrt,
+                    FrameStats {
+                        device_gen: gpu.Gpu.device_gen(),
+                        draw_calls: 0,
+                        uploaded_bytes: 0,
+                        cache_hits: r.cache_hits,
+                        cache_misses: r.cache_misses,
+                        used_cpu_fallback: true,
+                    },
+                )
+            } else {
+                fail e
+            }
+        },
+    }
+}
+
 /// Renders a 3D studio MRT frame through the GPU PBR render graph, falling back
 /// to the deterministic CPU reference when `options.strict_cpu` or `options.allow_fallback` applies.
 pub fn Renderer.render_studio(

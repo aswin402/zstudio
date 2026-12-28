@@ -220,6 +220,43 @@ priv const VOGEL12_Y: [f64; 12] = [
     0.7264067, -0.6350171, 0.1979297, 0.5368196, -0.9105074, 0.7992147,
 ]
 
+/// 1-tap shadow lookup for fast interactive orbit/slider previews.
+priv fn sample_shadow_1tap(
+    shadow_buf: [f32],
+    sw: u32,
+    sh: u32,
+    light_vp: Mat4,
+    wp: Vec3,
+    n: Vec3,
+    light_dir: Vec3,
+    rad: f64,
+) -> f32 {
+    let bias_p = v3_add(wp, v3_scale(n, rad * 0.0045))
+    let (cx, cy, cz, cw) = mat4_mul_h(light_vp, bias_p)
+    if std.f64.abs(cw) <= 1e-12 {
+        return 1.0
+    }
+    let ndc_x = cx / cw
+    let ndc_y = cy / cw
+    let ndc_z = cz / cw
+    if ndc_x < -1.0 || ndc_x > 1.0 || ndc_y < -1.0 || ndc_y > 1.0 || ndc_z < 0.0 || ndc_z > 1.0 {
+        return 1.0
+    }
+    let sx = ((ndc_x * 0.5 + 0.5) * sw.to_f64()).to_i32()
+    let sy = ((0.5 - ndc_y * 0.5) * sh.to_f64()).to_i32()
+    if sx < 0 || sx >= sw.to_i32() || sy < 0 || sy >= sh.to_i32() {
+        return 1.0
+    }
+    let n_dot_l = std.f64.max(v3_dot(n, light_dir), 0.0)
+    let depth_bias = (0.003 + 0.006 * (1.0 - n_dot_l)).to_f32()
+    let z_cmp = ndc_z.to_f32() - depth_bias
+    if z_cmp <= shadow_buf[sy.to_u64() * sw.to_u64() + sx.to_u64()] {
+        1.0
+    } else {
+        0.0
+    }
+}
+
 /// 16-tap rotated Vogel-disk PCF shadow sampling (1 `cos`/`sin` per pixel, zero per-tap trig).
 priv fn sample_shadow(
     shadow_buf: [f32],
@@ -567,14 +604,17 @@ priv fn rasterize_shadow_map(
     sbuf
 }
 
-/// Build a 192x192 height-attenuated ground contact shadow map with 3-pass separable box blur.
+/// Build a height-attenuated ground contact shadow map with separable box blur
+/// (`96x96`, 1 pass when `fast_preview` is true; `192x192`, 3 passes for full studio quality).
 priv fn build_ground_contact_shadow(
     scene: Scene3D,
     bb: BBox3,
     rad: f64,
     cut_z_opt: Option<f64>,
+    fast_preview: bool,
 ) -> (Vec<f32>, u32, f64, f64, f64, f64) {
-    let gsz: u32 = 192
+    let gsz: u32 = if fast_preview { 96 } else { 192 }
+    let blur_passes: u32 = if fast_preview { 1 } else { 3 }
     let gsz_u = gsz.to_u64()
     let total = gsz_u * gsz_u
     let pad = rad * 0.55
@@ -651,11 +691,11 @@ priv fn build_ground_contact_shadow(
         }
     }
 
-    // 3-pass separable horizontal + vertical box blur (radius 3 => tight grounded Gaussian AO).
+    // Separable horizontal + vertical box blur (radius 3 => tight grounded Gaussian AO).
     let tmp: Vec<f32> = Vec.filled(total, 0.0)
     let radius: i32 = 3
     let gsz_i = gsz.to_i32()
-    for _pass in 0..3u32 {
+    for _pass in 0..blur_passes {
         for y in 0..gsz_i {
             let row = y.to_u64() * gsz_u
             let acc: f32 = 0.0
@@ -1371,8 +1411,10 @@ priv fn render_into_rect(
     if rw == 0 || rh == 0 {
         return ()
     }
-    let ss_w = rw * 2
-    let ss_h = rh * 2
+    let is_fast = config.fast_preview
+    let ss_scale: u32 = if is_fast { 1 } else { 2 }
+    let ss_w = rw * ss_scale
+    let ss_h = rh * ss_scale
     let ss_w_u64 = ss_w.to_u64()
     let ss_total = ss_w_u64 * ss_h.to_u64()
     let ss_hdr: Vec<f32> = Vec.filled(ss_total * 4, 0.0)
@@ -1428,34 +1470,42 @@ priv fn render_into_rect(
             for ly in 0..rh {
                 let ndc_y = 1.0 - ((ly.to_f64() + 0.5) / rh_f_bg) * 2.0
                 let ry_v = ndc_y * tan_y
-                let srow0 = (ly.to_u64() * 2) * ss_w_u64
+                let srow0 = (ly.to_u64() * ss_scale.to_u64()) * ss_w_u64
                 let srow1 = srow0 + ss_w_u64
                 for lx in 0..rw {
                     let ndc_x = ((lx.to_f64() + 0.5) / rw_f_bg) * 2.0 - 1.0
                     let rx_v = ndc_x * tan_x
                     let rdir = v3_norm(v3_add(fwd, v3_add(v3_scale(cam_right, rx_v), v3_scale(cam_up, ry_v))))
                     let ec = sample_env_pmrem(active_env, rdir, bg_blur)
-                    let sx0 = lx.to_u64() * 2
-                    let i00 = (srow0 + sx0) * 4
-                    let i10 = i00 + 4
-                    let i01 = (srow1 + sx0) * 4
-                    let i11 = i01 + 4
-                    ss_hdr[i00] = ec.0
-                    ss_hdr[i00 + 1] = ec.1
-                    ss_hdr[i00 + 2] = ec.2
-                    ss_hdr[i00 + 3] = 1.0
-                    ss_hdr[i10] = ec.0
-                    ss_hdr[i10 + 1] = ec.1
-                    ss_hdr[i10 + 2] = ec.2
-                    ss_hdr[i10 + 3] = 1.0
-                    ss_hdr[i01] = ec.0
-                    ss_hdr[i01 + 1] = ec.1
-                    ss_hdr[i01 + 2] = ec.2
-                    ss_hdr[i01 + 3] = 1.0
-                    ss_hdr[i11] = ec.0
-                    ss_hdr[i11 + 1] = ec.1
-                    ss_hdr[i11 + 2] = ec.2
-                    ss_hdr[i11 + 3] = 1.0
+                    if is_fast {
+                        let i00 = (srow0 + lx.to_u64()) * 4
+                        ss_hdr[i00] = ec.0
+                        ss_hdr[i00 + 1] = ec.1
+                        ss_hdr[i00 + 2] = ec.2
+                        ss_hdr[i00 + 3] = 1.0
+                    } else {
+                        let sx0 = lx.to_u64() * 2
+                        let i00 = (srow0 + sx0) * 4
+                        let i10 = i00 + 4
+                        let i01 = (srow1 + sx0) * 4
+                        let i11 = i01 + 4
+                        ss_hdr[i00] = ec.0
+                        ss_hdr[i00 + 1] = ec.1
+                        ss_hdr[i00 + 2] = ec.2
+                        ss_hdr[i00 + 3] = 1.0
+                        ss_hdr[i10] = ec.0
+                        ss_hdr[i10 + 1] = ec.1
+                        ss_hdr[i10 + 2] = ec.2
+                        ss_hdr[i10 + 3] = 1.0
+                        ss_hdr[i01] = ec.0
+                        ss_hdr[i01 + 1] = ec.1
+                        ss_hdr[i01 + 2] = ec.2
+                        ss_hdr[i01 + 3] = 1.0
+                        ss_hdr[i11] = ec.0
+                        ss_hdr[i11 + 1] = ec.1
+                        ss_hdr[i11 + 2] = ec.2
+                        ss_hdr[i11 + 3] = 1.0
+                    }
                 }
             }
         } else {
@@ -1549,7 +1599,7 @@ priv fn render_into_rect(
     let far_l = std.f64.max(near_l + 1.0, ls_max_z + rad * 1.6)
     let light_proj = Mat4.ortho(ls_min_x - pad_l, ls_max_x + pad_l, ls_min_y - pad_l, ls_max_y + pad_l, near_l, far_l)
     let light_vp = Mat4.mul(light_proj, light_view)
-    let sw: u32 = if rw >= 256 || rh >= 256 { 768 } else { 384 }
+    let sw: u32 = if is_fast { 192 } else if rw >= 256 || rh >= 256 { 768 } else { 384 }
     let sh: u32 = sw
     let shadow_buf = rasterize_shadow_map(scene, light_vp, sw, sh, cut_z_opt)
 
@@ -1723,7 +1773,7 @@ priv fn render_into_rect(
             for py in min_y..=max_y {
                 let fy = py.to_f64() + 0.5
                 let srow = py.to_u64() * ss_w_u64
-                let ny = (ry + (py / 2)).to_u64() * full_w_u64
+                let ny = (ry + (py / ss_scale)).to_u64() * full_w_u64
                 for px in min_x..=max_x {
                     let fx = px.to_f64() + 0.5
                     let b0 = edge_fn(sx1, sy1, sx2, sy2, fx, fy) * inv_area
@@ -1800,7 +1850,11 @@ priv fn render_into_rect(
                         }
                         let eff_rough = std.f32.clamp(mat.roughness + tex_rough, 0.04, 1.0)
                         let sh_vis: f32 = if v3_dot(shade_n, key_dir) > 0.0 {
-                            sample_shadow(shadow_buf.view_of(), sw, sh, light_vp, wp, shade_n, key_dir, rad, px, py)
+                            if is_fast {
+                                sample_shadow_1tap(shadow_buf.view_of(), sw, sh, light_vp, wp, shade_n, key_dir, rad)
+                            } else {
+                                sample_shadow(shadow_buf.view_of(), sw, sh, light_vp, wp, shade_n, key_dir, rad, px, py)
+                            }
                         } else {
                             0.0
                         }
@@ -1864,7 +1918,7 @@ priv fn render_into_rect(
                     }
 
                     ss_depth[sidx] = z
-                    let pidx = ny + (rx + (px / 2)).to_u64()
+                    let pidx = ny + (rx + (px / ss_scale)).to_u64()
                     if z < depth[pidx] {
                         depth[pidx] = z
                         object_id[pidx] = obj_tag
@@ -1910,12 +1964,12 @@ priv fn render_into_rect(
     let cam_dist = std.f64.max(v3_dist(eye, target), 1e-9)
     let dir_z = (eye.z - target.z) / cam_dist
     if !config.transparent_bg && eye.z > bb.min.z + 1e-4 && dir_z >= 0.08 && dir_z <= 0.96 {
-        let (occ_map, gsz, gx_min, gx_max, gy_min, gy_max) = build_ground_contact_shadow(scene, bb, rad, cut_z_opt)
+        let (occ_map, gsz, gx_min, gx_max, gy_min, gy_max) = build_ground_contact_shadow(scene, bb, rad, cut_z_opt, is_fast)
         let span_x = std.f64.max(gx_max - gx_min, 1e-6)
         let span_y = std.f64.max(gy_max - gy_min, 1e-6)
         let floor_z = bb.min.z
         let floor_n = Vec3 { x: 0.0, y: 0.0, z: 1.0 }
-        let use_floor_refl = config.mode == .Shaded && config.floor_reflectivity > 0.005 && rw >= 64 && dir_z <= 0.94
+        let use_floor_refl = !is_fast && config.mode == .Shaded && config.floor_reflectivity > 0.005 && rw >= 64 && dir_z <= 0.94
         let raw_ref_w = std.num.max(rw / 2, 1)
         let ref_w = if raw_ref_w > 320 { 320 } else { raw_ref_w }
         let ref_h = std.num.max((rh * ref_w) / std.num.max(rw, 1), 1)
@@ -1937,6 +1991,64 @@ priv fn render_into_rect(
         let max_pool_sq = (max_pool_r * 1.25) * (max_pool_r * 1.25)
 
         for ly in 0..rh {
+            if is_fast {
+                let srow0 = ly.to_u64() * ss_w_u64
+                let ndc_y_n = 1.0 - ((ly.to_f64() + 0.5) / rh_f) * 2.0
+                let ry_v_n = ndc_y_n * tan_y
+                for lx in 0..rw {
+                    let sidx = srow0 + lx.to_u64()
+                    if ss_depth[sidx] < 1.0 {
+                        continue
+                    }
+                    let ndc_x = ((lx.to_f64() + 0.5) / rw_f) * 2.0 - 1.0
+                    let rx_v = ndc_x * tan_x
+                    let rdz = fwd.z + cam_right.z * rx_v + cam_up.z * ry_v_n
+                    if rdz >= -1e-6 {
+                        continue
+                    }
+                    let t_hit = (floor_z - eye.z) / rdz
+                    if t_hit <= 0.0 {
+                        continue
+                    }
+                    let rdx = fwd.x + cam_right.x * rx_v + cam_up.x * ry_v_n
+                    let rdy = fwd.y + cam_right.y * rx_v + cam_up.y * ry_v_n
+                    let hx = eye.x + rdx * t_hit
+                    let hy = eye.y + rdy * t_hit
+                    let dcx = hx - c.x
+                    let dcy = hy - c.y
+                    let d2 = dcx * dcx + dcy * dcy
+                    if d2 >= max_pool_sq {
+                        continue
+                    }
+                    let dist_n = std.f64.sqrt(d2) * max_pool_r_inv
+                    let pool = 1.0 - smoothstep_f32(0.0, 1.0, std.f32.clamp(dist_n.to_f32(), 0.0, 1.0))
+                    let contact_occ: f32 = 0.0
+                    if hx >= gx_min && hx <= gx_max && hy >= gy_min && hy <= gy_max {
+                        let un = (hx - gx_min) / span_x
+                        let vn = (hy - gy_min) / span_y
+                        let sh_raw = sample_contact_bilinear(occ_map.view_of(), gsz, un, vn)
+                        let edge_m = std.f32.min(std.f32.min(un.to_f32(), (1.0 - un).to_f32()), std.f32.min(vn.to_f32(), (1.0 - vn).to_f32()))
+                        contact_occ = sh_raw * smoothstep_f32(0.0, 0.14, edge_m)
+                    }
+                    let floor_wp = Vec3 { x: hx, y: hy, z: floor_z }
+                    let cast_vis = sample_shadow_1tap(shadow_buf.view_of(), sw, sh, light_vp, floor_wp, floor_n, key_dir, rad)
+                    let amb_darken = (1.0 - 0.80 * contact_occ) * (0.45 + 0.55 * cast_vis)
+                    let pool_lit = pool * cast_vis * (1.0 - 0.84 * contact_occ)
+                    let c00 = sidx * 4
+                    let base_r = ss_hdr[c00]
+                    let base_g = ss_hdr[c00 + 1]
+                    let base_b = ss_hdr[c00 + 2]
+                    let floor_blend = std.f32.max(pool, std.f32.max(contact_occ, 1.0 - cast_vis))
+                    let fl_r = base_r * amb_darken + pool_lit * 0.022
+                    let fl_g = base_g * amb_darken + pool_lit * 0.026
+                    let fl_b = base_b * amb_darken + pool_lit * 0.036
+                    ss_hdr[c00] = base_r * (1.0 - floor_blend) + fl_r * floor_blend
+                    ss_hdr[c00 + 1] = base_g * (1.0 - floor_blend) + fl_g * floor_blend
+                    ss_hdr[c00 + 2] = base_b * (1.0 - floor_blend) + fl_b * floor_blend
+                    ss_hdr[c00 + 3] = 1.0
+                }
+                continue
+            }
             let sy0_u = ly.to_u64() * 2
             let srow0 = sy0_u * ss_w_u64
             let srow1 = (sy0_u + 1) * ss_w_u64
@@ -2137,7 +2249,7 @@ priv fn render_into_rect(
 
     // Screen-space ambient occlusion (SSAO) + edge-aware bilateral blur on opaque geometry
     // BEFORE Pass 2 so recessed details (e.g. watch gears under sapphire crystal) retain full crevice AO.
-    let use_ssao = !is_wire && rw >= 48 && rh >= 48
+    let use_ssao = !is_fast && !is_wire && rw >= 48 && rh >= 48
     let ao_buf: Vec<f32> = if use_ssao {
         compute_ssao_rect(
             depth.view_of(), normals.view_of(), object_id.view_of(),
@@ -2284,7 +2396,7 @@ priv fn render_into_rect(
                 for py in min_y..=max_y {
                     let fy = py.to_f64() + 0.5
                     let srow = py.to_u64() * ss_w_u64
-                    let ny = (ry + (py / 2)).to_u64() * full_w_u64
+                    let ny = (ry + (py / ss_scale)).to_u64() * full_w_u64
                     let su_y = (py.to_f32() + 0.5) * inv_ss_h
                     for px in min_x..=max_x {
                         let fx = px.to_f64() + 0.5
@@ -2377,8 +2489,8 @@ priv fn render_into_rect(
                         let gl_b = tr_b * tr * (1.0 - fres * 0.55) + base_rgb.2 * (1.0 - tr) * 0.12 + env_r.2 * fres * env_scale + sp_k * 1.88 + sp_r * 1.02 + mat.emissive[2] * mat.emissive_strength
 
                         ss_depth[sidx] = z
-                        let nlx = px / 2
-                        let nly = py / 2
+                        let nlx = px / ss_scale
+                        let nly = py / ss_scale
                         glass_mask[nly.to_u64() * rw_u64 + nlx.to_u64()] = true
                         let pidx = ny + (rx + nlx).to_u64()
                         if z < depth[pidx] {
@@ -2414,7 +2526,30 @@ priv fn render_into_rect(
     let nat_alpha: Vec<f32> = Vec.filled(nat_count, 1.0)
     let has_glass_mask = glass_mask.len() == nat_count
 
-    if config.transparent_bg {
+    if is_fast {
+        for ly in 0..rh {
+            let srow = ly.to_u64() * ss_w_u64
+            let lrow = ly.to_u64() * rw_u64
+            for lx in 0..rw {
+                let lidx = lrow + lx.to_u64()
+                let s0 = (srow + lx.to_u64()) * 4
+                let ci = lidx * 3
+                if config.transparent_bg {
+                    let sa = ss_hdr[s0 + 3]
+                    nat_alpha[lidx] = std.f32.clamp(sa, 0.0, 1.0)
+                    if sa > 1e-6 {
+                        nat_hdr[ci] = ss_hdr[s0]
+                        nat_hdr[ci + 1] = ss_hdr[s0 + 1]
+                        nat_hdr[ci + 2] = ss_hdr[s0 + 2]
+                    }
+                } else {
+                    nat_hdr[ci] = ss_hdr[s0]
+                    nat_hdr[ci + 1] = ss_hdr[s0 + 1]
+                    nat_hdr[ci + 2] = ss_hdr[s0 + 2]
+                }
+            }
+        }
+    } else if config.transparent_bg {
         for ly in 0..rh {
             let sy0 = (ly.to_u64() * 2) * ss_w_u64
             let sy1 = sy0 + ss_w_u64
@@ -2485,7 +2620,7 @@ priv fn render_into_rect(
         }
     }
 
-    if config.dof_strength > 0.001 && rw >= 64 && !is_wire {
+    if !is_fast && config.dof_strength > 0.001 && rw >= 64 && !is_wire {
         let focus_d = if config.dof_focus_dist > 0.001 {
             config.dof_focus_dist
         } else {
@@ -2542,7 +2677,7 @@ priv fn render_into_rect(
         }
     }
 
-    if config.bloom_strength > 0.001 && !is_wire && rw >= 48 {
+    if !is_fast && config.bloom_strength > 0.001 && !is_wire && rw >= 48 {
         apply_hdr_bloom(mut nat_hdr, nat_alpha.view_of(), rw, rh, config.bloom_threshold, config.bloom_strength, config.transparent_bg)
     }
 

@@ -242,3 +242,117 @@ test "gpu renderer studio 3d pass and strict_cpu bit-exact parity" {
         assert_zero_gpu_leaks()
     }
 }
+
+test "phase c pack_scene_for_gpu packs 56-byte batched vbo ibo materials lights pmrem and hash" {
+    let base = zcad.box_solid(10.0, 10.0, 4.0) catch { zcad.Error { .. } => zcad.PolySolid.new() }
+    let dome = zcad.sphere(3.0, 12, 8) catch { zcad.Error { .. } => zcad.PolySolid.new() }
+    let m0 = zcad.Material {
+        name: "brushed_steel",
+        color: [0.8, 0.82, 0.86, 1.0],
+        metallic: 0.9,
+        roughness: 0.25,
+        clearcoat: 0.5,
+        texture: .Brushed,
+    }
+    let m1 = zcad.Material {
+        name: "carbon",
+        color: [0.15, 0.16, 0.18, 1.0],
+        metallic: 0.2,
+        roughness: 0.35,
+        texture: .Carbon,
+    }
+    let l0 = zcad.SceneLight {
+        kind: .RectArea,
+        position: zcad.Vec3 { x: 10.0, y: -12.0, z: 14.0 },
+        direction: zcad.Vec3 { x: -0.5, y: 0.6, z: -0.6 },
+        color: [1.0, 0.96, 0.92],
+        intensity: 8.0,
+        width: 10.0,
+        height: 6.0,
+    }
+    let scene = zcad.Scene3D {
+        units: "mm",
+        parts: [("base", base), ("dome", dome)],
+        materials: [m0, m1],
+        env_preset: .Showroom,
+        lights: [l0],
+    }
+
+    let p1 = pack_scene_for_gpu(scene)
+    let p2 = pack_scene_for_gpu(scene)
+    assert p1.part_count == 2u32
+    assert p1.vertex_count > 0u32
+    assert p1.index_count == p1.vertex_count
+    assert p1.vertex_bytes.len() == p1.vertex_count.to_u64() * 56u64
+    assert p1.index_bytes.len() == p1.index_count.to_u64() * 4u64
+    assert p1.material_bytes.len() == 2u64 * 80u64
+    assert p1.light_bytes.len() == 64u64
+    assert p1.env_width > 0u32 && p1.env_height > 0u32
+    assert p1.env_rgba_bytes.len() == p1.env_width.to_u64() * p1.env_height.to_u64() * 4u64
+    assert p1.mesh_hash != 0u64
+    assert p1.mesh_hash == p2.mesh_hash
+
+    // Verify all new WGSL shaders are non-empty and carry expected entry points
+    assert SHADOW_DEPTH_WGSL.contains("fn vs_main")
+    assert MESH_PHYSICAL_PMREM_WGSL.contains("env_brdf_approx")
+    assert MESH_PHYSICAL_PMREM_WGSL.contains("pmrem_tex")
+    assert MESH_PHYSICAL_PMREM_WGSL.contains("eval_rect_area_karis")
+    assert GTAO_POST_WGSL.contains("fn fs_main")
+    assert BLOOM_AGX_POST_WGSL.contains("agx_tonemap")
+    assert BLOOM_AGX_POST_WGSL.contains("bayer4x4")
+}
+
+test "phase c gpu 2-pass batched mesh and agx post graph zero leaks and fault safety" {
+    provide { gpu.Gpu.Sim } {
+        let scene = make_test_scene()
+        let cfg = zcad.RenderConfig { mode: .Shaded, fast_preview: true }
+        let cpu_mrt = zcad.render_studio_with(scene, 32u32, 24u32, .Iso, cfg)?
+        let r = Renderer.new()
+
+        // Frame 1: 2 shader misses (MESH_PHYSICAL_PMREM_WGSL + BLOOM_AGX_POST_WGSL), 2 draw calls
+        let (mrt1, st1) = r.render_studio_with(scene, 32u32, 24u32, .Iso, cfg, RenderOptions {})?
+        assert st1.draw_calls == 2u32
+        assert st1.used_cpu_fallback == false
+        assert st1.uploaded_bytes > 0u64
+        assert st1.cache_misses == 2u32
+        assert st1.cache_hits == 0u32
+        assert r.cache_len() == 2u32
+        assert max_channel_diff_u8(mrt1.rgba, cpu_mrt.rgba) == 0u8
+        assert_zero_gpu_leaks()
+
+        // Frame 2: both shaders hit cache
+        let (_mrt2, st2) = r.render_studio_with(scene, 32u32, 24u32, .Iso, cfg, RenderOptions {})?
+        assert st2.draw_calls == 2u32
+        assert st2.cache_hits == 2u32
+        assert st2.cache_misses == 2u32
+        assert_zero_gpu_leaks()
+
+        // Injected CreateBuffer fault -> 0 leaks, clean fallback
+        gpu.SimGpuTape.inject_fault(.CreateBuffer, 2u32, 1u32)
+        let (fb_mrt, fb_st) = r.render_studio_with(scene, 32u32, 24u32, .Iso, cfg, RenderOptions { allow_fallback: true })?
+        assert fb_st.used_cpu_fallback == true
+        assert fb_st.draw_calls == 0u32
+        assert max_channel_diff_u8(fb_mrt.rgba, cpu_mrt.rgba) == 0u8
+        assert_zero_gpu_leaks()
+
+        // Injected CreatePipeline fault -> 0 leaks, strict error
+        gpu.SimGpuTape.inject_fault(.CreatePipeline, 1u32, 1u32)
+        let pipe_res: Result<(zcad.FrameMrt, FrameStats), Error> = try {
+            .Ok(r.render_studio_with(scene, 32u32, 24u32, .Iso, cfg, RenderOptions { allow_fallback: false })?)
+        } catch {
+            e => .Err(e)
+        }
+        assert pipe_res.is_err()
+        assert_zero_gpu_leaks()
+
+        // Injected Submit fault -> 0 leaks, strict error
+        gpu.SimGpuTape.inject_fault(.Submit, 0u32, 1u32)
+        let sub_res: Result<(zcad.FrameMrt, FrameStats), Error> = try {
+            .Ok(r.render_studio_with(scene, 32u32, 24u32, .Iso, cfg, RenderOptions { allow_fallback: false })?)
+        } catch {
+            e => .Err(e)
+        }
+        assert sub_res.is_err()
+        assert_zero_gpu_leaks()
+    }
+}
