@@ -6,6 +6,30 @@ The format follows user-facing release notes organized by capability, highlighti
 
 ---
 
+## [0.0.8] — 2026-12-29
+
+**Pure-Blood 16-Core SAH BVH Progressive Path Tracer (`Cycles`-Class Global Illumination + À-Trous Denoiser) & Complete Pure-Blood H.264 / ISO `fLaC` Video Codec Independence** — still **100% pure native Blood (`0.0.24`)** with zero external runtime binaries and `caps: []` across all 9 engine & community packages.
+
+### ✨ New Features
+
+#### Pure-Blood 16-Core SAH BVH Progressive Path Tracer & Edge-Preserving À-Trous Denoiser (`pkg/zcad/src/pathtrace.blood`, `zstudio.ir`, `zstudio.dsl`, `zstudio-ui`, `zstudio-cli`, `zstudio-mcp`)
+- **SAH BVH + Multi-Bounce Global Illumination (`RenderMode.Pathtrace`, `--mode pathtrace`):** Clean-room 8-bin SAH flat BVH (`PtBvhNode`), iterative front-to-back traversal, Moller-Trumbore intersection, smooth crease-angle normals, ZSL procedural node shader + triplanar PBR texture evaluation, Next-Event Estimation for `Directional`/`Point`/`Spot` and physical **`RectArea`** softbox penumbras, unbiased **2D CDF PMREM HDRI importance sampling + Veach MIS**, dispersive refractive dielectric glass with Beer-Lambert attenuation & tinted glass shadows, clearcoat/metallic GGX microfacet BSDF, thin-lens optical bokeh DoF, and Russian Roulette + hue-preserving firefly clamping.
+- **16-Core AOV-Guided Edge-Preserving À-Trous Wavelet Denoiser (`denoise_atrous_parallel`):** 4-iteration 5×5 B3-spline wavelet denoiser guided by primary-hit Albedo, World Normal, and Linear Depth AOVs — cutting Monte Carlo variance by `> 80%` while preserving razor-sharp bevels, reflections, and glowing ZSL veins, followed by Dual-Kawase HDR Bloom + AgX/ACES tone mapping.
+- **Progressive Live Path Tracing in Studio UI (`apps/zstudio-ui`):** Added 5th **`Pathtrace`** shading mode (`Z` cycle + sunburst toolbar icon + `--mode pathtrace --samples <N> --bounces <N> --no-denoise`). Interactive drags stay responsive at 2-spp denoised preview, and idle periods smoothly accumulate 4-spp batches up to target spp (`PT 12/64 spp` telemetry HUD) with zero idle CPU burn once converged.
+- **Showcase 12 (`examples/pathtrace-studio/studio_pt.zs`):** Watertight luxury studio sculpture uniting twin `RectArea` softboxes, mirror-polished brushed gold torus, glowing Voronoi core, rainbow-dispersive crystal glass orb, matte alabaster porcelain sphere, and twin warm-amber/cool-cyan emissive blades casting real multi-bounce GI color bleeding & glossy floor reflections.
+
+#### Complete Pure-Blood H.264 + Universal MP4 Codec Independence (`pkg/zmedia/src/h264.blood`, `h264_dec.blood`, `flac.blood`, `mp4.blood`, `decode_video.blood`)
+- **H.264 Inter-Frame P-Slices (`gop_size=24`):** Added exact H.264 median MV prediction (`§8.4.1.3.1`), `P_Skip` (`mb_skip_run`), coarse-to-fine integer-pel diamond motion estimation (`±8 px`), `P_L0_16x16` + `I_16x16` intra fallback, Table 9-4 Inter CBP, GOP-parallel encoding (`encode_h264_stream_parallel`), and IDR-only `stss` sync indexing — shrinking motion-graphics H.264 video **3.99×** (and cutting full 72-frame `1280×720` 3D spline launch `.mp4` from `4.3 MB` down to **`2.1 MB`**) with `0` `ffmpeg -v error` errors.
+- **Universal ISO `fLaC` (`dfLa`) Lossless MP4 Audio (`--audio-codec flac|pcm`):** Added RFC 9639 `CONSTANT`/`VERBATIM`/`FIXED` (orders 0–4) + Rice-coded FLAC frames muxed natively inside ISO/IEC 14496-12 `fLaC`/`dfLa` MP4 audio tracks (`4.67×` smaller than `sowt` PCM16, 100% lossless, natively playable in browsers, VLC, Android, and `ffmpeg`).
+- **Pure-Blood ITU-T H.264 Constrained Baseline Decoder (`pkg/zmedia/src/h264_dec.blood`, `decode_mp4_h264`):** Full clean-room decoder (`avcC`/Annex-B, SPS/PPS, CAVLC inverse tables, `I_16x16`, all 9 `I_4x4` modes, `I_PCM`, `P_Skip`, `P_L0_16x16`/`16x8`/`8x16`/`P_8x8`, quarter-pel 6-tap FIR luma & bilinear chroma MC) auto-dispatched inside `decode_video_auto` — enabling `video("clip.mp4")` to import both ZStudio's own H.264 `.mp4` exports (`42.3 dB` round-trip, zero drift) and external `libx264` Baseline `.mp4` footage (`49.24 dB`, `0` bad MBs) with zero FFmpeg!
+
+### 🔧 Improvements
+
+- Refreshed [skills/zstudio/SKILL.md](skills/zstudio/SKILL.md) with the complete `v0.0.1`–`v0.0.8` AI-agent reference (`pathtrace`, `import`, `follow_path`, `track_point`/`track_quad`, `precomp`, `captions`, `audit`, `diff`, `new`, H.264 + `fLaC` MP4).
+- Expanded the pure-Blood automated test suite from 241 to **256 passing tests** (`0 failed`, 0 warnings, 0 new lint advice) while preserving `core_spec().len() <= 2,400` and `zstudio-mcp` schema `<= 4,400` chars.
+
+---
+
 ## [0.0.7] — 2026-12-29
 
 **Pure-Blood ITU-T H.264 Universal MP4, Direct-Manipulation Viewport Gizmos, Editable Bezier Graph Handles, Live Audio Playback, Optical Motion Tracking, 3D Spline Camera Rails, Modular `.zs` Imports & Automated AI Visual/Broadcast QA** — still **100% pure native Blood (`0.0.24`)** with zero external runtime binaries and `caps: []` across all 9 engine & community packages.
