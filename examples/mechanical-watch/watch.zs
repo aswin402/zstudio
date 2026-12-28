@@ -20,7 +20,7 @@ watch_case = cyl(18.5, 8.2, 48)
   | cut(_case_cavity)
   | cut(_crystal_step)
   | cut(_crown_tube_hole)
-  | mat("titanium", metallic=0.90, roughness=0.24)
+  | mat("titanium", metallic=0.90, roughness=0.24, texture="brushed", anisotropy=0.55)
 
 // Chamfered 18K gold bezel ring seated flush on top of watch_case (z = 8.2..10.2mm)
 bezel = revolve([[15.7, 0.0], [18.5, 0.0], [18.5, 0.9], [17.4, 2.0], [16.2, 2.0], [15.7, 1.5]], 48)
@@ -38,7 +38,7 @@ crown = gear(18, 0.17, 2.8)
   | rot(y, 90)
   | align(x, min, 20.3)
   | move(0, 0, 4.1)
-  | mat("gold", metallic=0.96, roughness=0.16)
+  | mat("gold", metallic=0.96, roughness=0.16, texture="knurled")
 
 // Mechanical movement gear train inside the case cavity (above z = 2.0mm caseback)
 // Mainspring barrel (16T, m=0.65 => r_pitch=5.20) + Center pinion (10T, m=0.65 => r_pitch=3.25)
@@ -78,10 +78,14 @@ center_cap = cyl(1.15, 1.4, 20) | align_z0(5.6) | mat("gold", metallic=0.96, rou
 hour_hand = box(1.1, 7.6, 0.45) | align_z0(5.85) | move(0.0, 5.05, 0) | rot(z, -42) | mat("steel", metallic=0.95, roughness=0.15)
 minute_hand = box(0.85, 11.2, 0.45) | align_z0(6.45) | move(0.0, 6.85, 0) | rot(z, 28) | mat("gold", metallic=0.96, roughness=0.14)
 
+// Watertight domed sapphire crystal seated cleanly inside the bezel bore (r=15.5 < 15.7)
+crystal = cyl(15.5, 0.75, 48, z0=8.25)
+  | mat("sapphire", transmission=0.92, ior=1.77, roughness=0.03, thickness=1.2, clearcoat=1.0, attenuation="#eef7ff")
+
 comp "watch_showcase" 640x360 @24fps 3s {
   bg("#090d16")
   seq "hero" 1.6s {
-    stage3d(["watch_case", "bezel", "crown_stem", "crown", "mainspring_gear", "center_pinion", "balance_ring", "balance_hub", "jewel_main", "jewel_pinion", "center_cap", "hour_hand", "minute_hand"], view="iso", z=0)
+    stage3d(["watch_case", "bezel", "crown_stem", "crown", "mainspring_gear", "center_pinion", "balance_ring", "balance_hub", "jewel_main", "jewel_pinion", "center_cap", "hour_hand", "minute_hand", "crystal"], view="iso", z=0)
     rect(name="title_card", x=20, y=266, w=276, h=72, rx=10, fill="#0b1120", fill_to="#152238", stroke="#f59e0b", stroke_w=1.5, opacity=0.92, z=8)
     text("CALIBRE Z-01", name="watch_title", size=22, x=34, y=278, w=248, h=30, color="#f8fafc", z=10)
     text("TITANIUM + 18K GOLD MOVEMENT", name="watch_sub", size=11, x=34, y=312, w=248, h=18, color="#fbbf24", z=10)
@@ -93,7 +97,7 @@ comp "watch_showcase" 640x360 @24fps 3s {
     tone(freq=980, dur=0.04s, at=1.25s, wave="triangle", gain=0.15, attack=0.002, release=0.02)
   }
   seq "engineering" after("hero", -0.1s) 1.5s {
-    stage3d(["watch_case", "bezel", "crown_stem", "crown", "mainspring_gear", "center_pinion", "balance_ring", "balance_hub", "jewel_main", "jewel_pinion", "center_cap", "hour_hand", "minute_hand"], view="quad", z=0)
+    stage3d(["watch_case", "bezel", "crown_stem", "crown", "mainspring_gear", "center_pinion", "balance_ring", "balance_hub", "jewel_main", "jewel_pinion", "center_cap", "hour_hand", "minute_hand", "crystal"], view="quad", z=0)
     rect(name="spec_pill", x=180, y=320, w=280, h=28, rx=8, fill="#0f172a", stroke="#38bdf8", stroke_w=1.5, opacity=0.94, z=8)
     text("37MM CASE  ·  16T + 10T GEAR TRAIN", name="spec_txt", size=11, x=180, y=327, w=280, h=16, align="center", color="#38bdf8", z=10)
     tone(freq=523.25, dur=0.35s, at=0.0s, wave="sine", gain=0.18)

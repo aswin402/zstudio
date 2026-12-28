@@ -22,7 +22,7 @@ _frame_sketch = rect2d(30.0, 24.0, r=5.0)
 
 frame_deck = _frame_sketch
   | extrude2d(3.6, z0=0)
-  | mat("titanium", metallic=0.88, roughness=0.30)
+  | mat("carbon", tex_scale=0.65)
 
 // 4 hollow brass M3 FC standoffs seated flush on top of frame_deck (z = 3.6..8.2mm)
 standoff_fl = pipe(2.1, 1.2, 4.6, 16, z0=3.6, at=[-10, 8, 0]) | mat("brass", metallic=0.92, roughness=0.22)
@@ -59,10 +59,10 @@ nut_2 = prop_nut(135) | mat("gold", metallic=0.96, roughness=0.14)
 nut_3 = prop_nut(225) | mat("gold", metallic=0.96, roughness=0.14)
 nut_4 = prop_nut(315) | mat("gold", metallic=0.96, roughness=0.14)
 
-guard_1 = prop_guard(45) | mat("anodized", metallic=0.82, roughness=0.30)
-guard_2 = prop_guard(135) | mat("anodized", metallic=0.82, roughness=0.30)
-guard_3 = prop_guard(225) | mat("anodized", metallic=0.82, roughness=0.30)
-guard_4 = prop_guard(315) | mat("anodized", metallic=0.82, roughness=0.30)
+guard_1 = prop_guard(45) | mat("anodized", metallic=0.85, roughness=0.22, clearcoat=0.65, iridescence=0.40)
+guard_2 = prop_guard(135) | mat("anodized", metallic=0.85, roughness=0.22, clearcoat=0.65, iridescence=0.40)
+guard_3 = prop_guard(225) | mat("anodized", metallic=0.85, roughness=0.22, clearcoat=0.65, iridescence=0.40)
+guard_4 = prop_guard(315) | mat("anodized", metallic=0.85, roughness=0.22, clearcoat=0.65, iridescence=0.40)
 
 // Under-slung curved tubular landing skids seated flush under frame_deck (z <= 0)
 skid_left = arc_tube(16, 1.15, 90, 20, 12)

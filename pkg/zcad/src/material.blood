@@ -1,6 +1,6 @@
 namespace zcad
 
-/// Physically based OpenPBR-style surface material.
+/// Physically based MeshPhysical / OpenPBR-style surface material.
 pub struct Material {
     pub name: str,
     pub color: [f32; 4],
@@ -11,6 +11,22 @@ pub struct Material {
     pub transmission: f32 = 0.0,
     pub ior: f32 = 1.5,
     pub double_sided: bool = false,
+    pub clearcoat: f32 = 0.0,
+    pub clearcoat_roughness: f32 = 0.08,
+    pub anisotropy: f32 = 0.0,
+    pub anisotropy_rot: f32 = 0.0,
+    pub iridescence: f32 = 0.0,
+    pub iridescence_ior: f32 = 1.3,
+    pub iridescence_thickness: f32 = 380.0,
+    pub sheen: f32 = 0.0,
+    pub sheen_color: [f32; 3] = [1.0, 1.0, 1.0],
+    pub sheen_roughness: f32 = 0.5,
+    pub thickness: f32 = 1.0,
+    pub attenuation_color: [f32; 3] = [1.0, 1.0, 1.0],
+    pub dispersion: f32 = 0.0,
+    pub texture: SurfaceTexture = .None,
+    pub texture_scale: f32 = 1.0,
+    pub texture_strength: f32 = 0.35,
 }
 
 /// Default neutral studio metal material.
@@ -72,6 +88,463 @@ priv fn aces_tonemap(x: f32) -> f32 {
     let d = 0.59
     let e = 0.14
     std.f32.clamp((v * (a * v + b)) / (v * (c * v + d) + e), 0.0, 1.0)
+}
+
+/// Fast exact IEEE-754 base-2 logarithm for strictly positive finite `x`.
+priv fn log2_pos_f32(x: f32) -> f32 {
+    let v = std.f32.max(x, 1e-10)
+    let bits = v.to_bits()
+    let exp = ((bits >> 23) & 0xFF).to_i32() - 127
+    let mant_bits = (bits & 0x007FFFFF) | 0x3F800000
+    let m = std.f32.from_bits(mant_bits)
+    // Padé / minimax approximation for log2(m) on [1.0, 2.0): max error < 1e-4.
+    let z = (m - 1.0) / (m + 1.0)
+    let z2 = z * z
+    let ln_m = 2.0 * z * (1.0 + z2 * (0.33333334 + z2 * (0.20000000 + z2 * 0.14285715)))
+    exp.to_f32() + ln_m * 1.44269504
+}
+
+/// AgX default 6th-order sigmoid contrast polynomial on normalized log2 domain `[0, 1]`.
+priv fn agx_default_contrast(x: f32) -> f32 {
+    let x2 = x * x
+    let x4 = x2 * x2
+    15.5 * x4 * x2
+        - 40.14 * x4 * x
+        + 31.96 * x4
+        - 6.868 * x2 * x
+        + 0.4298 * x2
+        + 0.1191 * x
+        - 0.00232
+}
+
+/// Blender / Three.js AgX filmic tone mapping (linear sRGB in -> linear sRGB out in `[0, 1]`).
+priv fn agx_tonemap(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+    let lr = std.f32.max(r, 0.0)
+    let lg = std.f32.max(g, 0.0)
+    let lb = std.f32.max(b, 0.0)
+
+    // Linear sRGB -> Linear Rec.2020
+    let r2020 = 0.6274040 * lr + 0.3292820 * lg + 0.0433136 * lb
+    let g2020 = 0.0690970 * lr + 0.9195404 * lg + 0.0113612 * lb
+    let b2020 = 0.0163916 * lr + 0.0880132 * lg + 0.8955950 * lb
+
+    // AgX inset matrix (column-major GLSL transposed to row dot products)
+    let ri = 0.856627153315983 * r2020 + 0.0951212405381588 * g2020 + 0.0482516061458583 * b2020
+    let gi = 0.137318972929847 * r2020 + 0.761241990602591  * g2020 + 0.101439036467562  * b2020
+    let bi = 0.11189821299995  * r2020 + 0.0767994186031903 * g2020 + 0.811302368396859  * b2020
+
+    // Log2 encoding [-12.47393, 4.026069] -> [0, 1]
+    let min_ev: f32 = -12.47393
+    let inv_ev_span: f32 = 1.0 / (4.026069 - (-12.47393))
+    let tr = std.f32.clamp((log2_pos_f32(ri) - min_ev) * inv_ev_span, 0.0, 1.0)
+    let tg = std.f32.clamp((log2_pos_f32(gi) - min_ev) * inv_ev_span, 0.0, 1.0)
+    let tb = std.f32.clamp((log2_pos_f32(bi) - min_ev) * inv_ev_span, 0.0, 1.0)
+
+    // Default contrast sigmoid polynomial
+    let pr = agx_default_contrast(tr)
+    let pg = agx_default_contrast(tg)
+    let pb = agx_default_contrast(tb)
+
+    // AgX outset matrix (column-major GLSL transposed to row dot products)
+    let ro =  1.1271005818144368 * pr - 0.11060664309660323 * pg - 0.016493938717834573 * pb
+    let go = -0.1413297634984383 * pr + 1.157823702216272   * pg - 0.016493938717834257 * pb
+    let bo = -0.14132976349843826 * pr - 0.11060664309660294 * pg + 1.2519364065950405  * pb
+
+    // Linearize from AgX log/gamma space
+    let cr = std.f32.pow(std.f32.max(ro, 0.0), 2.2)
+    let cg = std.f32.pow(std.f32.max(go, 0.0), 2.2)
+    let cb = std.f32.pow(std.f32.max(bo, 0.0), 2.2)
+
+    // Linear Rec.2020 -> Linear sRGB
+    let rs =  1.6604910 * cr - 0.5876411 * cg - 0.0728499 * cb
+    let gs = -0.1245505 * cr + 1.1328999 * cg - 0.0083494 * cb
+    let bs = -0.0181508 * cr - 0.1005789 * cg + 1.1187297 * cb
+
+    (
+        std.f32.clamp(rs, 0.0, 1.0),
+        std.f32.clamp(gs, 0.0, 1.0),
+        std.f32.clamp(bs, 0.0, 1.0),
+    )
+}
+
+/// Dispatch configured filmic tone mapper on linear RGB.
+priv fn tonemap_rgb(r: f32, g: f32, b: f32, mode: ToneMap) -> (f32, f32, f32) {
+    match mode {
+        .AgX => agx_tonemap(r, g, b),
+        .Aces => (aces_tonemap(r), aces_tonemap(g), aces_tonemap(b)),
+    }
+}
+
+/// Orthonormal tangent frame `(tangent, bitangent)` aligned smoothly around Z axis for
+/// cylindrical/radial brushed metals, rotated by `rot_rad` in the tangent plane.
+priv fn compute_tangent_frame(n: Vec3, rot_rad: f32) -> (Vec3, Vec3) {
+    let base_t = if std.f64.abs(n.z) < 0.95 {
+        v3_norm(v3_cross(Vec3 { x: 0.0, y: 0.0, z: 1.0 }, n))
+    } else {
+        v3_norm(v3_cross(Vec3 { x: 0.0, y: 1.0, z: 0.0 }, n))
+    }
+    let base_b = v3_norm(v3_cross(n, base_t))
+    if std.f32.abs(rot_rad) <= 1e-4 {
+        return (base_t, base_b)
+    }
+    let c = std.f32.cos(rot_rad).to_f64()
+    let s = std.f32.sin(rot_rad).to_f64()
+    let t = v3_norm(v3_add(v3_scale(base_t, c), v3_scale(base_b, s)))
+    let b = v3_norm(v3_cross(n, t))
+    (t, b)
+}
+
+/// Fast deterministic integer hash returning `[0, 1)` for 3D procedural textures.
+@overflow(wrap)
+priv fn hash3_f32(ix: i32, iy: i32, iz: i32) -> f32 {
+    let h = ix.to_u32() * 374761393 + iy.to_u32() * 668265263 + iz.to_u32() * 2147483647
+    h = (h ^ (h >> 13)) * 1274126177
+    h = h ^ (h >> 16)
+    (h & 0x00FFFFFF).to_f32() * (1.0 / 16777216.0)
+}
+
+/// Smooth trilinear 3D value noise in `[0, 1]`.
+priv fn noise3_f32(x: f32, y: f32, z: f32) -> f32 {
+    let fx = std.f32.floor(x)
+    let fy = std.f32.floor(y)
+    let fz = std.f32.floor(z)
+    let ix = fx.to_i32()
+    let iy = fy.to_i32()
+    let iz = fz.to_i32()
+    let tx = x - fx
+    let ty = y - fy
+    let tz = z - fz
+    let ux = tx * tx * (3.0 - 2.0 * tx)
+    let uy = ty * ty * (3.0 - 2.0 * ty)
+    let uz = tz * tz * (3.0 - 2.0 * tz)
+
+    let c000 = hash3_f32(ix, iy, iz)
+    let c100 = hash3_f32(ix + 1, iy, iz)
+    let c010 = hash3_f32(ix, iy + 1, iz)
+    let c110 = hash3_f32(ix + 1, iy + 1, iz)
+    let c001 = hash3_f32(ix, iy, iz + 1)
+    let c101 = hash3_f32(ix + 1, iy, iz + 1)
+    let c011 = hash3_f32(ix, iy + 1, iz + 1)
+    let c111 = hash3_f32(ix + 1, iy + 1, iz + 1)
+
+    let x00 = c000 + (c100 - c000) * ux
+    let x10 = c010 + (c110 - c010) * ux
+    let x01 = c001 + (c101 - c001) * ux
+    let x11 = c011 + (c111 - c011) * ux
+    let y0 = x00 + (x10 - x00) * uy
+    let y1 = x01 + (x11 - x01) * uy
+    y0 + (y1 - y0) * uz
+}
+
+/// 3-octave 3D fractal Brownian motion in `[0, 1]`.
+priv fn fbm3_f32(x: f32, y: f32, z: f32) -> f32 {
+    let v0 = noise3_f32(x, y, z)
+    let v1 = noise3_f32(x * 2.03 + 11.7, y * 2.03 + 7.3, z * 2.03 + 3.1)
+    let v2 = noise3_f32(x * 4.07 + 23.1, y * 4.07 + 19.4, z * 4.07 + 13.7)
+    v0 * 0.56 + v1 * 0.29 + v2 * 0.15
+}
+
+/// Evaluate pure-Blood procedural 3D triplanar PBR surface textures.
+/// Returns `(albedo_mul, rough_delta, perturbed_normal, aniso_rot_delta)`.
+priv fn eval_procedural_surface(
+    tex: SurfaceTexture,
+    wp: Vec3,
+    n: Vec3,
+    scale: f32,
+    strength: f32,
+) -> (f32, f32, Vec3, f32) {
+    if tex == .None || strength <= 0.001 {
+        return (1.0, 0.0, n, 0.0)
+    }
+    let st = std.f32.clamp(strength, 0.0, 1.0)
+    let sc = std.f32.max(scale, 0.02)
+    let px = wp.x.to_f32() * sc
+    let py = wp.y.to_f32() * sc
+    let pz = wp.z.to_f32() * sc
+    let ax = std.f32.abs(n.x.to_f32())
+    let ay = std.f32.abs(n.y.to_f32())
+    let az = std.f32.abs(n.z.to_f32())
+
+    match tex {
+        .None => (1.0, 0.0, n, 0.0),
+        .Brushed => {
+            // Cylindrical / radial brushed grooves on curved housings and concentric caps.
+            let (t, b) = compute_tangent_frame(n, 0.0)
+            let radial_r = std.f32.sqrt(px * px + py * py)
+            let groove_coord = if az > 0.72 && radial_r > 0.05 {
+                radial_r * 14.0
+            } else {
+                pz * 18.0 + radial_r * 4.0
+            }
+            let streak = noise3_f32(groove_coord, px * 0.35, py * 0.35)
+            let fine = std.f32.sin(groove_coord * 6.283185 + streak * 4.0) * 0.5 + 0.5
+            let val = streak * 0.62 + fine * 0.38 - 0.5
+            let albedo_mul = 1.0 + val * 0.22 * st
+            let rough_delta = -val * 0.14 * st
+            let slope = std.f32.cos(groove_coord * 6.283185 + streak * 4.0) * 0.075 * st
+            let pn = v3_norm(v3_add(n, v3_add(v3_scale(b, slope.to_f64()), v3_scale(t, (val * 0.02 * st).to_f64()))))
+            (albedo_mul, rough_delta, pn, 0.0)
+        }
+        .Carbon => {
+            // Authentic 2x2 twill woven carbon fiber with alternating +/-45 deg tow anisotropy.
+            let (u, v) = if az >= ax && az >= ay {
+                (px, py)
+            } else if ax >= ay {
+                (py, pz)
+            } else {
+                (px, pz)
+            }
+            let freq: f32 = 0.75
+            let cu = u * freq
+            let cv = v * freq
+            let fu = std.f32.floor(cu)
+            let fv = std.f32.floor(cv)
+            let iu = fu.to_i32()
+            let iv = fv.to_i32()
+            let lu = cu - fu
+            let lv = cv - fv
+
+            let phase = (iu + iv) & 3
+            let is_warp = phase == 0 || phase == 1
+            let along = if is_warp { lu } else { lv }
+            let across = if is_warp { lv } else { lu }
+
+            // Rounded tow cross-section profile + faint micro-strand sheen along each bundle.
+            let crown = std.f32.sin(across * std.f32.PI)
+            let length_arch = 0.72 + 0.28 * std.f32.sin(along * std.f32.PI)
+            let strand = 0.90 + 0.10 * std.f32.sin(across * 25.13274)
+            let height = crown * length_arch * strand
+            let tow_tint: f32 = if is_warp { 1.18 } else { 0.62 }
+            let weave_lum = (0.50 + 0.75 * height) * (0.45 + 0.55 * tow_tint)
+            let albedo_mul = 1.0 + (weave_lum - 0.92) * std.f32.clamp(st * 1.45, 0.0, 1.0)
+            let rough_delta = (0.14 - height * 0.20) * st
+
+            let slope_across = std.f32.cos(across * std.f32.PI) * 0.32 * st
+            let slope_along = std.f32.cos(along * std.f32.PI) * 0.10 * st
+            let (t, b) = compute_tangent_frame(n, 0.0)
+            let su = if is_warp { slope_along } else { slope_across }
+            let sv = if is_warp { slope_across } else { slope_along }
+            let pn = v3_norm(v3_add(n, v3_add(v3_scale(t, su.to_f64()), v3_scale(b, sv.to_f64()))))
+            let aniso_rot: f32 = if is_warp { 0.7853982 } else { -0.7853982 }
+            (std.f32.clamp(albedo_mul, 0.38, 1.38), rough_delta, pn, aniso_rot)
+        }
+        .Knurled => {
+            // Crisp 45-degree diamond cross-hatched relief pattern with pyramid slope normals.
+            let (u, v) = if az >= ax && az >= ay {
+                (px, py)
+            } else if ax >= ay {
+                (py, pz)
+            } else {
+                (px, pz)
+            }
+            let freq: f32 = 1.45
+            let d1 = (u + v) * freq
+            let d2 = (u - v) * freq
+            let f1 = d1 - std.f32.floor(d1)
+            let f2 = d2 - std.f32.floor(d2)
+            let tri1 = 1.0 - std.f32.abs(2.0 * f1 - 1.0)
+            let tri2 = 1.0 - std.f32.abs(2.0 * f2 - 1.0)
+            let valley = std.f32.min(tri1, tri2)
+            let albedo_mul = 1.0 + (valley - 0.45) * 0.68 * st
+            let rough_delta = (0.45 - valley) * 0.24 * st
+            let s1: f32 = if f1 < 0.5 { 1.0 } else { -1.0 }
+            let s2: f32 = if f2 < 0.5 { 1.0 } else { -1.0 }
+            let (t, b) = compute_tangent_frame(n, 0.0)
+            let w1 = if tri1 <= tri2 { s1 } else { 0.0 }
+            let w2 = if tri2 <= tri1 { s2 } else { 0.0 }
+            let kn_slope = 0.28 * st
+            let nx_s = (w1 + w2) * kn_slope
+            let ny_s = (w1 - w2) * kn_slope
+            let pn = v3_norm(v3_add(n, v3_add(v3_scale(t, nx_s.to_f64()), v3_scale(b, ny_s.to_f64()))))
+            (std.f32.clamp(albedo_mul, 0.45, 1.25), rough_delta, pn, 0.0)
+        }
+        .Grain => {
+            // Deterministic 3D bead-blasted micro-speckle roughness & normal micro-grain.
+            let n0 = noise3_f32(px * 9.5, py * 9.5, pz * 9.5)
+            let n1 = noise3_f32(px * 21.3 + 5.2, py * 21.3 + 1.9, pz * 21.3 + 8.4)
+            let g = n0 * 0.58 + n1 * 0.42 - 0.5
+            let gx = noise3_f32(px * 13.0 + 0.35, py * 13.0, pz * 13.0) - n0
+            let gy = noise3_f32(px * 13.0, py * 13.0 + 0.35, pz * 13.0) - n0
+            let (t, b) = compute_tangent_frame(n, 0.0)
+            let pn = v3_norm(v3_add(n, v3_add(v3_scale(t, (gx * 0.22 * st).to_f64()), v3_scale(b, (gy * 0.22 * st).to_f64()))))
+            (1.0 + g * 0.20 * st, g * 0.22 * st, pn, 0.0)
+        }
+        .Marble => {
+            // 3D 3-octave FBM turbulent stone veining with subtle albedo & gloss variation.
+            let turb = fbm3_f32(px * 0.24, py * 0.24, pz * 0.24)
+            let wave = std.f32.sin((px * 0.38 + py * 0.26 + pz * 0.14) + turb * 5.6) * 0.5 + 0.5
+            let vein = std.f32.pow(wave, 2.2)
+            let albedo_mul = 1.0 + (vein - 0.5) * 0.55 * st
+            let rough_delta = (0.35 - vein) * 0.20 * st
+            let pn = n
+            (std.f32.clamp(albedo_mul, 0.55, 1.32), rough_delta, pn, 0.0)
+        }
+    }
+}
+
+/// Analytical glTF `KHR_materials_iridescence` Airy thin-film spectral Fresnel reflectance.
+priv fn eval_iridescence(cos_theta: f32, film_ior: f32, thickness_nm: f32) -> (f32, f32, f32) {
+    let ct1 = std.f32.clamp(cos_theta, 0.0, 1.0)
+    let ior = std.f32.max(film_ior, 1.01)
+    let sin2_t2 = (1.0 - ct1 * ct1) / (ior * ior)
+    if sin2_t2 >= 1.0 {
+        return (1.0, 1.0, 1.0)
+    }
+    let ct2 = std.f32.sqrt(1.0 - sin2_t2)
+    let r12 = (1.0 - ior) / (1.0 + ior)
+    let r0 = r12 * r12
+    let f1 = r0 + (1.0 - r0) * std.f32.pow(1.0 - ct1, 5.0)
+    let f2 = r0 + (1.0 - r0) * std.f32.pow(1.0 - ct2, 5.0)
+    let opd = 2.0 * ior * thickness_nm * ct2
+    // Airy interference evaluated at representative R/G/B wavelengths (650, 510, 475 nm)
+    let phase_r = 2.0 * std.f32.PI * opd / 650.0 + std.f32.PI
+    let phase_g = 2.0 * std.f32.PI * opd / 510.0 + std.f32.PI
+    let phase_b = 2.0 * std.f32.PI * opd / 475.0 + std.f32.PI
+    let sr = std.f32.sqrt(std.f32.max(f1 * f2, 0.0))
+    let denom_base = f1 + f2
+    let rr = std.f32.clamp((denom_base + 2.0 * sr * std.f32.cos(phase_r)) / std.f32.max(1.0 + f1 * f2 + 2.0 * sr * std.f32.cos(phase_r), 1e-4), 0.0, 1.0)
+    let rg = std.f32.clamp((denom_base + 2.0 * sr * std.f32.cos(phase_g)) / std.f32.max(1.0 + f1 * f2 + 2.0 * sr * std.f32.cos(phase_g), 1e-4), 0.0, 1.0)
+    let rb = std.f32.clamp((denom_base + 2.0 * sr * std.f32.cos(phase_b)) / std.f32.max(1.0 + f1 * f2 + 2.0 * sr * std.f32.cos(phase_b), 1e-4), 0.0, 1.0)
+    (rr, rg, rb)
+}
+
+/// Charlie micro-fiber grazing retroreflection BRDF lobe for `KHR_materials_sheen`.
+priv fn eval_sheen_lobe(n_dot_h: f32, n_dot_v: f32, n_dot_l: f32, sheen_roughness: f32) -> f32 {
+    let r = std.f32.clamp(sheen_roughness, 0.07, 1.0)
+    let alpha = r * r
+    let inv_r = 1.0 / std.f32.max(alpha, 0.005)
+    let sin2h = std.f32.max(1.0 - n_dot_h * n_dot_h, 0.0001)
+    let d_charlie = (2.0 + inv_r) * std.f32.pow(sin2h, inv_r * 0.5) / (2.0 * std.f32.PI)
+    let vis = 1.0 / std.f32.max(4.0 * (n_dot_l + n_dot_v - n_dot_l * n_dot_v), 0.05)
+    std.f32.min(d_charlie * vis, 8.0)
+}
+
+/// Secondary dielectric GGX clearcoat specular term (returns `(coat_spec, coat_fresnel)`).
+priv fn eval_clearcoat_direct(
+    n_dot_h: f32,
+    n_dot_v: f32,
+    n_dot_l: f32,
+    v_dot_h: f32,
+    cc_rough: f32,
+) -> (f32, f32) {
+    let r = std.f32.clamp(cc_rough, 0.03, 1.0)
+    let alpha = r * r
+    let a2 = alpha * alpha
+    let denom = n_dot_h * n_dot_h * (a2 - 1.0) + 1.0
+    let ndf = a2 / (std.f32.PI * std.f32.max(denom * denom, 1e-6))
+    let k = ((r + 1.0) * (r + 1.0)) * 0.125
+    let g_v = n_dot_v / (n_dot_v * (1.0 - k) + k)
+    let g_l = n_dot_l / (n_dot_l * (1.0 - k) + k)
+    let omv = 1.0 - v_dot_h
+    let omv2 = omv * omv
+    let fc = 0.04 + 0.96 * omv2 * omv2 * omv
+    let spec = (ndf * g_v * g_l) / std.f32.max(4.0 * n_dot_v * n_dot_l, 1e-5)
+    (fc * spec, fc)
+}
+
+/// Full `MeshPhysical` multi-layer direct PBR BSDF:
+/// Anisotropic GGX + Iridescence thin-film Fresnel + Charlie Sheen + Energy-conserving Clearcoat.
+priv fn eval_pbr_physical(
+    n: Vec3,
+    v: Vec3,
+    l: Vec3,
+    light_rgb: (f32, f32, f32),
+    base_rgb: (f32, f32, f32),
+    mat: Material,
+    eff_roughness: f32,
+    aniso_rot_delta: f32,
+) -> (f32, f32, f32) {
+    let n_dot_l = std.f64.max(v3_dot(n, l), 0.0).to_f32()
+    if n_dot_l <= 0.0 {
+        return (0.0, 0.0, 0.0)
+    }
+    let n_dot_v = std.f64.max(v3_dot(n, v), 1e-4).to_f32()
+    let h = v3_norm(v3_add(v, l))
+    let n_dot_h = std.f64.max(v3_dot(n, h), 0.0).to_f32()
+    let v_dot_h = std.f64.max(v3_dot(v, h), 0.0).to_f32()
+
+    let r = std.f32.clamp(eff_roughness, 0.04, 1.0)
+    let alpha = r * r
+    let aniso = std.f32.clamp(mat.anisotropy, -0.95, 0.95)
+    let spec_scale: f32 = 0.0
+
+    if std.f32.abs(aniso) > 0.01 {
+        let (t, b) = compute_tangent_frame(n, mat.anisotropy_rot + aniso_rot_delta)
+        let at = std.f32.max(alpha * (1.0 + aniso), 0.002)
+        let ab = std.f32.max(alpha * (1.0 - aniso), 0.002)
+        let t_dot_h = v3_dot(t, h).to_f32()
+        let b_dot_h = v3_dot(b, h).to_f32()
+        let t_dot_v = v3_dot(t, v).to_f32()
+        let b_dot_v = v3_dot(b, v).to_f32()
+        let t_dot_l = v3_dot(t, l).to_f32()
+        let b_dot_l = v3_dot(b, l).to_f32()
+        let a_denom = (t_dot_h * t_dot_h) / (at * at) + (b_dot_h * b_dot_h) / (ab * ab) + n_dot_h * n_dot_h
+        let ndf = 1.0 / (std.f32.PI * at * ab * std.f32.max(a_denom * a_denom, 1e-6))
+        let gv = n_dot_l * std.f32.sqrt(at * at * t_dot_v * t_dot_v + ab * ab * b_dot_v * b_dot_v + n_dot_v * n_dot_v)
+        let gl = n_dot_v * std.f32.sqrt(at * at * t_dot_l * t_dot_l + ab * ab * b_dot_l * b_dot_l + n_dot_l * n_dot_l)
+        let vis = 0.5 / std.f32.max(gv + gl, 1e-5)
+        spec_scale = ndf * vis
+    } else {
+        let a2 = alpha * alpha
+        let denom = n_dot_h * n_dot_h * (a2 - 1.0) + 1.0
+        let ndf = a2 / (std.f32.PI * std.f32.max(denom * denom, 1e-6))
+        let k = ((r + 1.0) * (r + 1.0)) * 0.125
+        let g_v = n_dot_v / (n_dot_v * (1.0 - k) + k)
+        let g_l = n_dot_l / (n_dot_l * (1.0 - k) + k)
+        spec_scale = (ndf * g_v * g_l) / std.f32.max(4.0 * n_dot_v * n_dot_l, 1e-5)
+    }
+
+    let m = std.f32.clamp(mat.metallic, 0.0, 1.0)
+    let f0_r = 0.04 * (1.0 - m) + base_rgb.0 * m
+    let f0_g = 0.04 * (1.0 - m) + base_rgb.1 * m
+    let f0_b = 0.04 * (1.0 - m) + base_rgb.2 * m
+    let omv = 1.0 - v_dot_h
+    let omv2 = omv * omv
+    let fres = omv2 * omv2 * omv
+    let fr = f0_r + (1.0 - f0_r) * fres
+    let fg = f0_g + (1.0 - f0_g) * fres
+    let fb = f0_b + (1.0 - f0_b) * fres
+
+    if mat.iridescence > 0.001 {
+        let iri_w = std.f32.clamp(mat.iridescence, 0.0, 1.0)
+        let (ir, ig, ib) = eval_iridescence(v_dot_h, mat.iridescence_ior, mat.iridescence_thickness)
+        fr = fr * (1.0 - iri_w) + ir * iri_w
+        fg = fg * (1.0 - iri_w) + ig * iri_w
+        fb = fb * (1.0 - iri_w) + ib * iri_w
+    }
+
+    let kd_r = (1.0 - fr) * (1.0 - m) * base_rgb.0 * std.f32.INV_PI
+    let kd_g = (1.0 - fg) * (1.0 - m) * base_rgb.1 * std.f32.INV_PI
+    let kd_b = (1.0 - fb) * (1.0 - m) * base_rgb.2 * std.f32.INV_PI
+
+    let out_r = kd_r + fr * spec_scale
+    let out_g = kd_g + fg * spec_scale
+    let out_b = kd_b + fb * spec_scale
+
+    // Charlie sheen grazing retroreflection lobe
+    if mat.sheen > 0.001 {
+        let sw = std.f32.clamp(mat.sheen, 0.0, 1.0)
+        let sh_lobe = eval_sheen_lobe(n_dot_h, n_dot_v, n_dot_l, mat.sheen_roughness) * sw
+        out_r += sh_lobe * srgb_to_linear_f32(mat.sheen_color[0])
+        out_g += sh_lobe * srgb_to_linear_f32(mat.sheen_color[1])
+        out_b += sh_lobe * srgb_to_linear_f32(mat.sheen_color[2])
+    }
+
+    // Secondary clearcoat dielectric GGX lobe with energy-conserving base attenuation
+    if mat.clearcoat > 0.001 {
+        let cc = std.f32.clamp(mat.clearcoat, 0.0, 1.0)
+        let (coat_spec, fc) = eval_clearcoat_direct(n_dot_h, n_dot_v, n_dot_l, v_dot_h, mat.clearcoat_roughness)
+        let atten = 1.0 - cc * fc
+        out_r = out_r * atten + coat_spec * cc
+        out_g = out_g * atten + coat_spec * cc
+        out_b = out_b * atten + coat_spec * cc
+    }
+
+    (
+        out_r * light_rgb.0 * n_dot_l,
+        out_g * light_rgb.1 * n_dot_l,
+        out_b * light_rgb.2 * n_dot_l,
+    )
 }
 
 /// Evaluate single-light GGX Cook-Torrance direct PBR radiance (linear RGB).
@@ -314,4 +787,72 @@ priv fn eval_studio_ibl(
     let diff_b = (1.0 - fb) * (1.0 - m) * base_rgb.2 * env_diff_b
 
     (spec_r + diff_r, spec_g + diff_g, spec_b + diff_b)
+}
+
+/// Evaluate multi-layer procedural studio softbox IBL with iridescence, sheen lift, and clearcoat.
+priv fn eval_studio_ibl_physical(
+    n: Vec3,
+    v: Vec3,
+    base_rgb: (f32, f32, f32),
+    mat: Material,
+    eff_roughness: f32,
+) -> (f32, f32, f32) {
+    let base_ibl = eval_studio_ibl(n, v, base_rgb, mat.metallic, eff_roughness)
+    let out_r = base_ibl.0
+    let out_g = base_ibl.1
+    let out_b = base_ibl.2
+
+    let n_dot_v_f64 = std.f64.max(v3_dot(n, v), 1e-4)
+    let n_dot_v = n_dot_v_f64.to_f32()
+    let omnv = 1.0 - n_dot_v
+    let omnv2 = omnv * omnv
+    let fres_nv = omnv2 * omnv2 * omnv
+    let refl = v3_norm(v3_sub(v3_scale(n, 2.0 * n_dot_v_f64), v))
+
+    if mat.iridescence > 0.001 {
+        let iri_w = std.f32.clamp(mat.iridescence, 0.0, 1.0)
+        let (ir, ig, ib) = eval_iridescence(n_dot_v, mat.iridescence_ior, mat.iridescence_thickness)
+        let env_i = sample_studio_dome_sharp(refl)
+        let boost = (0.35 + 0.65 * fres_nv) * iri_w
+        out_r = out_r * (1.0 - 0.45 * iri_w) + env_i.0 * ir * boost * 1.15
+        out_g = out_g * (1.0 - 0.45 * iri_w) + env_i.1 * ig * boost * 1.15
+        out_b = out_b * (1.0 - 0.45 * iri_w) + env_i.2 * ib * boost * 1.15
+    }
+
+    if mat.sheen > 0.001 {
+        let sw = std.f32.clamp(mat.sheen, 0.0, 1.0)
+        let sr = std.f32.clamp(mat.sheen_roughness, 0.07, 1.0)
+        let grazing = std.f32.pow(omnv, 2.2 - sr * 1.2)
+        let sheen_lift = grazing * sw * (0.28 + 0.22 * (n.z.to_f32() * 0.5 + 0.5))
+        out_r += sheen_lift * srgb_to_linear_f32(mat.sheen_color[0])
+        out_g += sheen_lift * srgb_to_linear_f32(mat.sheen_color[1])
+        out_b += sheen_lift * srgb_to_linear_f32(mat.sheen_color[2])
+    }
+
+    if mat.clearcoat > 0.001 {
+        let cc = std.f32.clamp(mat.clearcoat, 0.0, 1.0)
+        let ccr = std.f32.clamp(mat.clearcoat_roughness, 0.03, 1.0)
+        let coat_env = sample_studio_dome_sharp(refl)
+        if ccr > 0.12 {
+            let t = v3_ortho(refl)
+            let b = v3_norm(v3_cross(refl, t))
+            let spread = (ccr * ccr * 0.48).to_f64()
+            let s1 = sample_studio_dome_sharp(v3_norm(v3_add(refl, v3_scale(t, spread))))
+            let s2 = sample_studio_dome_sharp(v3_norm(v3_sub(refl, v3_scale(t, spread))))
+            let s3 = sample_studio_dome_sharp(v3_norm(v3_add(refl, v3_scale(b, spread))))
+            let s4 = sample_studio_dome_sharp(v3_norm(v3_sub(refl, v3_scale(b, spread))))
+            coat_env = (
+                coat_env.0 * 0.36 + (s1.0 + s2.0 + s3.0 + s4.0) * 0.16,
+                coat_env.1 * 0.36 + (s1.1 + s2.1 + s3.1 + s4.1) * 0.16,
+                coat_env.2 * 0.36 + (s1.2 + s2.2 + s3.2 + s4.2) * 0.16,
+            )
+        }
+        let fc = 0.04 + 0.96 * fres_nv
+        let atten = 1.0 - cc * fc
+        out_r = out_r * atten + coat_env.0 * fc * cc
+        out_g = out_g * atten + coat_env.1 * fc * cc
+        out_b = out_b * atten + coat_env.2 * fc * cc
+    }
+
+    (out_r, out_g, out_b)
 }

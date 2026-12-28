@@ -11,8 +11,8 @@ _base_sk = circle2d(18.0, 36)
 pedestal = _base_sk
   | extrude2d(4.0, z0=0)
   | bevel(top_rim, 0.9, 3)
-  | mat("titanium", metallic=0.90, roughness=0.24)
-  | mat("gold", metallic=0.96, roughness=0.16, faces=top)
+  | mat("titanium", metallic=0.90, roughness=0.24, texture="brushed", anisotropy=0.55)
+  | mat("gold", metallic=0.96, roughness=0.22, texture="brushed", anisotropy=0.45, faces=top)
 
 // 2. C2 Smooth SDF organic blended centerpiece seated cleanly above the pedestal
 _orb = sphere(9.2, 24, 16) | mat("gold", metallic=0.96, roughness=0.16)
@@ -32,7 +32,7 @@ _arc_a = bezier([[15.0, 0.0, 6.0], [16.0, 15.0, 14.0], [-4.0, 17.0, 21.0], [-14.
 _arc_b = bezier([[-15.0, 0.0, 6.0], [-16.0, -15.0, 14.0], [4.0, -17.0, 21.0], [14.0, -5.0, 25.0]], 28)
 
 ribbon_a = sweep(regpoly2d(6, 1.35), _arc_a, scale_end=0.55, twist=140)
-  | mat("steel", metallic=0.94, roughness=0.18)
+  | mat("steel", metallic=0.94, roughness=0.18, iridescence=0.65, clearcoat=0.7)
 
 ribbon_b = sweep(regpoly2d(6, 1.35), _arc_b, scale_end=0.55, twist=-140)
   | mat("copper", metallic=0.94, roughness=0.20)
