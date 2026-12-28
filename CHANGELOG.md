@@ -6,6 +6,48 @@ The format follows user-facing release notes organized by capability, highlighti
 
 ---
 
+## [0.0.2] — 2026-12-28
+
+Major **Three.js+-class 3D graphics, lighting, procedural shader, and interactive Studio UI** upgrade — still **100% pure native Blood (`0.0.24`)** with zero external runtime binaries and `caps: []` across all engine packages.
+
+### ✨ New Features
+
+#### Next-Generation PBR Materials, Optical Glass & Post-Processing (`zcad`)
+- **AgX Filmic Tone Mapping:** Upgraded studio tone mapping to modern **AgX** (with punchy highlight desaturation and crisp midtone separation), preserving rich saturation in specular highlights and emissive blooms.
+- **`MeshPhysical` Multi-Layer BSDF:** Added physically based **Clearcoat** (`clearcoat`, `clearcoat_roughness`), **Anisotropy** (`anisotropy`, `anisotropy_rot`), thin-film **Iridescence** (`iridescence`, `iridescence_ior`), **Sheen** (`sheen`, `sheen_roughness`), and optical **Transmission** (`transmission`, `ior`, `thickness`, `attenuation_color`, `dispersion`).
+- **2-Pass Screen-Space Refractive Glass & Smooth Normals:** Closed transmissive solids refract the opaque studio scene with **Beer-Lambert volumetric absorption**, **chromatic RGB dispersion**, AR-coated dielectric Fresnel reflections, opaque-first SSAO separation (eliminating lens haze), and **smooth interpolated crease-angle corner normals** for liquid-smooth curved glass and lenses.
+- **Procedural Triplanar PBR Textures:** Built-in seamless 3D triplanar materials in pure Blood — `brushed` metal, `carbon` twill fiber weave, `knurled` diamond grip, wood `grain`, and veined `marble` — driving per-pixel albedo, roughness, and bump normals without UV seams.
+- **Dual-Kawase HDR Bloom, Glossy Floor Reflections & Macro DoF:** Multi-level downsample/upsample HDR bloom around emissive veins and hot specular glints, planar glossy studio floor reflections with roughness-softened falloff, and optional depth-of-field blur.
+
+#### PMREM HDRI Environments, Scene Lights & Atmospheric Fog (`zcad`, `zstudio.ir`, `zstudio.dsl`)
+- **5-Level Mipmapped PMREM HDRI System:** Pre-filtered studio environment maps with 5 built-in presets (`studio`, `lighttent`, `showroom`, `sunset`, `cyber`) plus pure-Blood **`.hdr` (Radiance RGBE)** and **`.exr` (OpenEXR)** equirectangular decoders, rotatable skybox backgrounds, and skybox blur (`env(...)` in `.zs` and `--env` in CLI).
+- **Physical Scene Lights & Atmospheric Fog:** Added explicit `Directional`, `Point`, `Spot`, and Karis-area **`RectAreaLight`** sources (`light(...)`), plus linear-HDR distance & height atmospheric **`fog(...)`**.
+
+#### ZSL Composable Procedural Node Shaders & Animated 3D Flythroughs (`zcad`, `zstudio.ir`, `zstudio.dsl`)
+- **ZSL Procedural Shader Graphs (`pkg/zcad/src/shader_node.blood`):** Node-based procedural shader DAG (19 node kinds) supporting 3D Worley **`voronoi`** (F1 + crisp cell edges), multi-octave FBM **`noise3d`**, view-dependent **`fresnel`**, **`wave`**, **`grad`**, **`stripes`**, **`checker`**, **`shader_time`**, **`mix`**, **`smoothstep`**, **`invert`**, tangent-projected 3D bump perturbation, and a **`zsl_to_wgsl`** WGSL code generator. Attach directly in `.zs` via `| shader(...)`.
+- **Animated 3D Camera & Scene Flythroughs (`anim(...)`):** Keyframe animation tracks inside `comp`/`seq` blocks for `camera_yaw`, `camera_pitch`, `camera_zoom`, `camera_pan_x`, `camera_pan_y`, `env_rot`, `section_z`, `bloom`, and `shader_time`.
+- **New Flagship Showcase (`examples/cyber-shader-studio/cyber.zs`):** Cyber HDRI studio scene featuring a glowing animated Voronoi/Fresnel ZSL shader orb, liquid-smooth dispersive glass outer ring, brushed gold halo, chamfered carbon-fiber plinth, cyan `RectArea` + magenta `Point` lighting, fog, and animated 3D camera orbit.
+
+#### Batched WGSL GPU Render Graph & Interactive Studio UI (`zstudio.gpu`, `zstudio-ui`)
+- **2-Pass BatchedMesh WGSL PBR/PMREM/AgX Render Graph:** Full WGSL shader pipeline (`pkg/zstudio/gpu`) with batched mesh draws, PMREM IBL, AgX + Dual-Kawase Bloom post-pass, and verified zero-leak linear handle management.
+- **Interactive 3D Viewport & Studio Controls (`zstudio-ui`):**
+  - **`fast_preview` Orbit Mode:** Fast 1× HDR interactive rendering during mouse drag, snapping automatically to full `2×2` SSAA + SSAO + Bloom on release.
+  - **Click-to-Select 3D Part Picking:** Click directly on any 3D solid in the viewport to select and inspect its material & parameters.
+  - **Live HDRI Switcher & Clearcoat Inspector:** Press `E` (or click the topbar environment pill) to cycle HDRI studio environments live, and tune material `Clearcoat` non-destructively in the inspector.
+
+### 🔧 Improvements
+
+- Upgraded existing showcases (`watch.zs`, `drone.zs`, `sculpt.zs`) with brushed titanium, crystal-clear sapphire glass, woven carbon fiber, knurled gold, and procedural marble materials.
+- Expanded the pure-Blood automated test suite from 133 to **147 passing tests** covering `MeshPhysical`, AgX, HDRI/PMREM `.hdr`/`.exr` decoding, WGSL GPU pipelines, ZSL node graphs, `zsl_to_wgsl`, and animated 3D camera tracks.
+- Preserved strict agent token budgets (`core_spec() <= 2,400` chars, 5-tool MCP schema `<= 4,400` chars) and zero-FFI `caps: []` purity across every library package.
+
+### 🐛 Fixes
+
+- Fixed sapphire watch crystal haze and missing under-glass gear SSAO by running opaque SSAO before Pass 2 glass refraction and skipping back-faces on closed transmissive solids.
+- Fixed discrete facet banding on curved refractive glass rings by interpolating smooth crease-angle corner normals in Pass 2 glass shading.
+
+---
+
 ## [0.0.1] — 2026-12-28
 
 Initial public release of **ZStudio** — a **100% pure-Blood (`0.0.24`)**, zero-external-binary creative studio engine uniting 2D vector graphics, typography, motion timelines, audio synthesis, lossless video export, watertight 3D/CAD modeling, a live native Vulkan desktop Studio UI, a unified CLI, and a compact 5-tool MCP server for AI agents.
