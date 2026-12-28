@@ -923,6 +923,642 @@ priv fn eval_grade_track_prop(comp: Composition, names: [str], tick: zmotion.Tic
     .None
 }
 
+priv fn remap_comp_tick(comp: Composition, tick: zmotion.Tick) -> zmotion.Tick {
+    match comp.time_remap {
+        .Some(tr) => {
+            if tr.keyframes.is_empty() {
+                return tick
+            }
+            let matched: Vec<zmotion.Track> = [clone_track(tr)]
+            let mapped = zmotion.evaluate_tracks(matched.view_of(), tick, tick.value.to_f64())
+            let clamped = if mapped < 0.0 {
+                0.0
+            } else if comp.duration_ticks > 0 && mapped > comp.duration_ticks.to_f64() {
+                comp.duration_ticks.to_f64()
+            } else {
+                mapped
+            }
+            zmotion.Tick { value: std.f64.round(clamped).to_u64() }
+        }
+        .None => tick,
+    }
+}
+
+priv fn resolve_effective_comp_vfx(comp: Composition, tick: zmotion.Tick) -> Option<zvector.VfxStack> {
+    let has_base = comp.vfx.is_some()
+    let t_shake = eval_grade_track_prop(comp, ["vfx_shake", "vfx.shake"], tick)
+    let t_rb = eval_grade_track_prop(comp, ["vfx_radial_blur", "vfx.radial_blur"], tick)
+    let t_gl = eval_grade_track_prop(comp, ["vfx_glitch", "vfx.glitch"], tick)
+    let t_fx = eval_grade_track_prop(comp, ["vfx_flare_x", "vfx.flare_x"], tick)
+    let t_fy = eval_grade_track_prop(comp, ["vfx_flare_y", "vfx.flare_y"], tick)
+    let t_fi = eval_grade_track_prop(comp, ["vfx_flare_intensity", "vfx.flare_intensity", "vfx_flare", "vfx.flare"], tick)
+    let has_any = t_shake.is_some() || t_rb.is_some() || t_gl.is_some() || t_fx.is_some() || t_fy.is_some() || t_fi.is_some()
+    if !has_base && !has_any {
+        return .None
+    }
+    let eff = match comp.vfx {
+        .Some(vs) => zvector.clone_vfx_stack(vs),
+        .None => zvector.VfxStack {},
+    }
+    if t_shake is .Some(v) {
+        let base_s = eff.shake ?? zvector.CameraShakeVfx {}
+        eff.shake = .Some(zvector.CameraShakeVfx { amp_px: v, rot_deg: base_s.rot_deg, freq: base_s.freq, seed: base_s.seed })
+    }
+    if t_rb is .Some(v) {
+        let base_r = eff.radial_blur ?? zvector.RadialBlurVfx {}
+        eff.radial_blur = .Some(zvector.RadialBlurVfx { strength: v, cx: base_r.cx, cy: base_r.cy, samples: base_r.samples })
+    }
+    if t_gl is .Some(v) {
+        let base_g = eff.glitch ?? zvector.GlitchVfx {}
+        eff.glitch = .Some(zvector.GlitchVfx { amount: v, slices: base_g.slices, rgb_shift_px: base_g.rgb_shift_px, scanlines: base_g.scanlines, seed: base_g.seed })
+    }
+    if t_fx.is_some() || t_fy.is_some() || t_fi.is_some() {
+        let base_f = eff.flare ?? zvector.LensFlareVfx {}
+        eff.flare = .Some(zvector.LensFlareVfx {
+            x: t_fx ?? base_f.x,
+            y: t_fy ?? base_f.y,
+            intensity: t_fi ?? base_f.intensity,
+            color: base_f.color,
+            streak_len: base_f.streak_len,
+        })
+    }
+    if eff.is_empty() { .None } else { .Some(eff) }
+}
+
+priv fn eval_stagger_ease_out_cubic(p: f32) -> f32 {
+    let inv = 1.0 - clamp_f32(p, 0.0, 1.0)
+    1.0 - inv * inv * inv
+}
+
+priv fn eval_stagger_ease_out_back(p: f32) -> f32 {
+    let c1: f32 = 1.70158
+    let c3: f32 = c1 + 1.0
+    let x = clamp_f32(p, 0.0, 1.0) - 1.0
+    1.0 + c3 * x * x * x + c1 * x * x
+}
+
+priv fn find_active_transition(
+    comp: Composition,
+    spans: [zmotion.ResolvedSpan],
+    tick: zmotion.Tick,
+) -> Option<(SeqTransition, (u64, u64), Option<(u64, u64)>, f32)> {
+    if comp.transitions.is_empty() || spans.is_empty() {
+        return .None
+    }
+    for ti in 0..comp.transitions.len() {
+        let tr = comp.transitions[ti]
+        if tr.duration_ticks == 0 {
+            continue
+        }
+        let in_idx: Option<u64> = .None
+        for si in 0..spans.len() {
+            if spans[si].name == tr.seq_name {
+                in_idx = .Some(si)
+                break
+            }
+        }
+        let .Some(ii) = in_idx else { continue }
+        let ws = spans[ii].start.value
+        let we = spans[ii].end.value
+        if tick.value >= ws && tick.value < ws + tr.duration_ticks {
+            // Find the preceding sequence P (closest span starting strictly before ws, or earlier index).
+            let prev_idx: Option<u64> = .None
+            let best_start: u64 = 0
+            for si in 0..spans.len() {
+                if si == ii {
+                    continue
+                }
+                let ps = spans[si].start.value
+                let pe = spans[si].end.value
+                if ps < ws && pe >= ps {
+                    if prev_idx is .None || ps > best_start || (ps == best_start && pe >= ws) {
+                        prev_idx = .Some(si)
+                        best_start = ps
+                    }
+                }
+            }
+            if prev_idx is .None && ii > 0 {
+                prev_idx = .Some(ii - 1)
+            }
+            let prev_win: Option<(u64, u64)> = match prev_idx {
+                .Some(pi) => .Some((spans[pi].start.value, spans[pi].end.value)),
+                .None => .None,
+            }
+            let prog = clamp_f32((tick.value - ws).to_f32() / tr.duration_ticks.to_f32(), 0.0, 1.0)
+            return .Some((clone_seq_transition(tr), (ws, we), prev_win, prog))
+        }
+    }
+    .None
+}
+
+priv fn eval_apply_text_layer(
+    mut canvas: zvector.Canvas2D,
+    font: zfont.Font,
+    font_map: std.OrderedMap<str, u32>,
+    layer: Layer,
+    content: str,
+    font_size: f32,
+    split: Option<zfont.SplitMode>,
+    align: zfont.TextAlign,
+    font_name: Option<str>,
+    stagger_ticks: u64,
+    enter_kind: str,
+    enter_dur_ticks: u64,
+    px: f32,
+    py: f32,
+    pw: f32,
+    preview_scale: f32,
+    layer_xf: zvector.Transform2D,
+    eff_opacity: f32,
+    eval_tick: zmotion.Tick,
+) fails { Error } {
+    let col = solid_paint_color(layer.fill, zvector.Color.rgb(1.0, 1.0, 1.0))
+    let s_font = font_size * preview_scale
+    let fidx: Option<u32> = match font_name {
+        .Some(fn_s) => font_map.get_cloned(fn_s),
+        .None => .None,
+    }
+    let max_w: Option<f32> = if pw > 0.0 { .Some(pw) } else { .None }
+    let text_opts = zfont.TextOptions { size_px: s_font, max_width: max_w, align }
+    let anchor_x = match align {
+        .Left => px,
+        .Center => if pw > 0.0 { px + pw * 0.5 } else { px },
+        .Right => if pw > 0.0 { px + pw } else { px },
+    }
+    match split {
+        .Some(mode) => {
+            let spans = font.split_text(content, mode, text_opts)
+            let use_enter = !enter_kind.is_empty() && enter_dur_ticks > 0
+            let seq_start: u64 = match extract_seq_window(layer) {
+                .Some((ws, _)) => ws,
+                .None => 0u64,
+            }
+            let local_tick: u64 = if eval_tick.value >= seq_start {
+                eval_tick.value - seq_start
+            } else {
+                0u64
+            }
+            for si in 0..spans.len() {
+                let sp = spans[si]
+                let sp_op = eff_opacity
+                let sp_xf = layer_xf
+                let sp_y_off: f32 = 0.0
+                if use_enter {
+                    let st_start = si * stagger_ticks
+                    let raw_p: f32 = if local_tick <= st_start {
+                        0.0
+                    } else {
+                        clamp_f32((local_tick - st_start).to_f32() / enter_dur_ticks.to_f32(), 0.0, 1.0)
+                    }
+                    let e_cubic = eval_stagger_ease_out_cubic(raw_p)
+                    sp_op = eff_opacity * e_cubic
+                    if sp_op <= 0.001 {
+                        continue
+                    }
+                    if enter_kind == "slide_up" {
+                        sp_y_off = (1.0 - e_cubic) * s_font * 0.55
+                    } else if enter_kind == "slide_down" {
+                        sp_y_off = -(1.0 - e_cubic) * s_font * 0.55
+                    } else if enter_kind == "scale_pop" {
+                        let e_back = eval_stagger_ease_out_back(raw_p)
+                        let sc = 0.6 + 0.4 * e_back
+                        let sx_c = px + sp.x
+                        let sy_c = py + sp.y + s_font * 0.4
+                        sp_xf = layer_xf
+                            .mul(zvector.Transform2D.translate(sx_c, sy_c))
+                            .mul(zvector.Transform2D.scale(sc, sc))
+                            .mul(zvector.Transform2D.translate(-sx_c, -sy_c))
+                    }
+                }
+                let tid = canvas.add_text(
+                    sp.text,
+                    px + sp.x,
+                    py + sp.y + sp_y_off,
+                    s_font,
+                    col,
+                    .Left,
+                )
+                if fidx is .Some(fi) {
+                    if canvas.nodes[tid.to_u64()].kind is .Text { text, font_size: fs, color, x, y, align: al, .. } {
+                        canvas.nodes[tid.to_u64()].kind = .Text { text: text.clone(), font_size: fs, color, x, y, align: al, font_idx: .Some(fi) }
+                    }
+                }
+                apply_canvas_node_style(mut canvas, tid, sp_xf, sp_op, layer.blend)?
+                attach_layer_effects_and_clip(mut canvas, tid, layer, preview_scale)?
+            }
+        }
+        .None => {
+            let tid = canvas.add_text(content, anchor_x, py, s_font, col, align)
+            if fidx is .Some(fi) {
+                if canvas.nodes[tid.to_u64()].kind is .Text { text, font_size: fs, color, x, y, align: al, .. } {
+                    canvas.nodes[tid.to_u64()].kind = .Text { text: text.clone(), font_size: fs, color, x, y, align: al, font_idx: .Some(fi) }
+                }
+            }
+            apply_canvas_node_style(mut canvas, tid, layer_xf, eff_opacity, layer.blend)?
+            attach_layer_effects_and_clip(mut canvas, tid, layer, preview_scale)?
+        }
+    }
+}
+
+priv fn eval_apply_path_layer(
+    mut canvas: zvector.Canvas2D,
+    layer: Layer,
+    vp: zvector.VectorPath,
+    tracks: [zmotion.Track],
+    eval_tick: zmotion.Tick,
+    px: f32,
+    py: f32,
+    preview_scale: f32,
+    layer_xf: zvector.Transform2D,
+    eff_opacity: f32,
+) fails { Error } {
+    let draw_start = clamp_f32(eval_prop(tracks, "draw_start", eval_tick, 0.0).to_f32(), 0.0, 1.0)
+    let draw_end = clamp_f32(eval_prop(tracks, "draw_end", eval_tick, 1.0).to_f32(), 0.0, 1.0)
+    let src_path = if draw_start > 1e-4 || draw_end < 0.9999 {
+        zvector.drawable(vp, draw_start, draw_end)
+    } else {
+        vp
+    }
+    let xf = zvector.Transform2D.translate(px, py).mul(zvector.Transform2D.scale(preview_scale, preview_scale))
+    let moved = src_path.transform(xf)
+    let sid = canvas.add_shape_styled(
+        layer.name,
+        moved,
+        scale_opt_paint(layer.fill, preview_scale),
+        layer.fill_rule,
+        scale_opt_stroke(layer.stroke, preview_scale),
+        layer_xf,
+        eff_opacity,
+        layer.blend,
+    )
+    attach_layer_effects_and_clip(mut canvas, sid, layer, preview_scale)?
+}
+
+priv fn layer_matches_win(layer: Layer, win: (u64, u64)) -> bool {
+    match extract_seq_window(layer) {
+        .Some((ls, le)) => ls == win.0 && le == win.1,
+        .None => false,
+    }
+}
+
+priv fn render_scene_pass_scalar(
+    doc: Document,
+    comp: Composition,
+    visible: [bool],
+    entries: [PaintEntry],
+    parent_of: [Option<u64>],
+    tick: zmotion.Tick,
+    options: FrameRenderOptions,
+    preview_scale: f32,
+    cw_p: u32,
+    ch_p: u32,
+    exclude_win: Option<(u64, u64)>,
+    force_win: Option<(u64, u64)>,
+) -> (zvector.Canvas2D, zmedia.ImageRgba, Option<zcad.FrameMrt>, Option<(f32, f32, f32, f32)>) fails { Error } {
+    let canvas = zvector.Canvas2D.new(cw_p, ch_p, comp.background) catch {
+        zvector.Error { detail, .. } => fail make_error(.EvalFailed, detail)
+    }
+    let last_mrt: Option<zcad.FrameMrt> = .None
+    let last_stage_rect: Option<(f32, f32, f32, f32)> = .None
+    let font = zfont.Font.builtin_sans()
+    let font_map = load_doc_fonts(doc, mut canvas)
+
+    for ei in 0..entries.len() {
+        let entry = entries[ei]
+        let li = entry.layer_idx
+        if !visible[li] {
+            continue
+        }
+        let layer = comp.layers[li]
+        if layer.layout.display == .None {
+            continue
+        }
+        if comp.background.a >= 0.999 && entry.z_index < 0 {
+            continue
+        }
+        if exclude_win is .Some(ew) {
+            if layer_matches_win(layer, ew) {
+                continue
+            }
+        }
+        let eval_tick = tick
+        if extract_seq_window(layer) is .Some((ws, we)) {
+            let is_forced = match force_win {
+                .Some(fw) => ws == fw.0 && we == fw.1,
+                .None => false,
+            }
+            if is_forced {
+                if ws < we {
+                    if eval_tick.value >= we {
+                        eval_tick = zmotion.Tick { value: we - 1 }
+                    } else if eval_tick.value < ws {
+                        eval_tick = zmotion.Tick { value: ws }
+                    }
+                }
+            } else {
+                let at_comp_end = comp.duration_ticks > 0
+                    && tick.value == comp.duration_ticks
+                    && we == comp.duration_ticks
+                    && ws < we
+                if at_comp_end {
+                    eval_tick = zmotion.Tick { value: we - 1 }
+                } else if tick.value < ws || tick.value >= we {
+                    continue
+                }
+            }
+        }
+
+        let tracks = collect_eval_tracks(comp, visible, parent_of, li, layer)
+        let eff_opacity = clamp_f32(
+            eval_prop(tracks.view_of(), "opacity", eval_tick, layer.opacity.to_f64()).to_f32(),
+            0.0,
+            1.0,
+        )
+        let tx = eval_prop_any(tracks.view_of(), ["x", "tx", "translate_x"], eval_tick, 0.0).to_f32() * preview_scale
+        let ty = eval_prop_any(tracks.view_of(), ["y", "ty", "translate_y"], eval_tick, 0.0).to_f32() * preview_scale
+        let sx = eval_prop(tracks.view_of(), "scale_x", eval_tick, eval_prop(tracks.view_of(), "scale", eval_tick, 1.0)).to_f32()
+        let sy = eval_prop(tracks.view_of(), "scale_y", eval_tick, eval_prop(tracks.view_of(), "scale", eval_tick, 1.0)).to_f32()
+        let rot_deg = eval_prop_any(tracks.view_of(), ["rotation_deg", "rotation", "rotate"], eval_tick, 0.0).to_f32()
+        let rot_rad = rot_deg * (std.f32.PI / 180.0)
+        let layer_xf = zvector.Transform2D.translate(tx, ty)
+            .mul(zvector.Transform2D.rotate(rot_rad))
+            .mul(zvector.Transform2D.scale(sx, sy))
+
+        let px = entry.abs_x * preview_scale
+        let py = entry.abs_y * preview_scale
+        let pw = entry.width * preview_scale
+        let ph = entry.height * preview_scale
+
+        match layer.kind {
+            .Group => {}
+            .RecipeRef { .. } => {}
+            .Image(_) => {}
+            .Raster { image, fit, rx, .. } => {
+                if pw <= 0.0 || ph <= 0.0 {
+                    continue
+                }
+                let plate = apply_opt_layer_grade(move clone_image_rgba(image), layer.grade, (eval_tick.value & 0xFFFFFFFFu64).to_u32())
+                let rid = canvas.add_raster_fit(plate, px, py, pw, ph, fit, rx * preview_scale)
+                apply_canvas_node_style(mut canvas, rid, layer_xf, eff_opacity, layer.blend)?
+                attach_layer_effects_and_clip(mut canvas, rid, layer, preview_scale)?
+            }
+            .Svg { svg_text, .. } => {
+                if add_svg_layer_to_canvas(mut canvas, svg_text, layer.name, px, py, pw, ph, layer_xf, eff_opacity, layer.blend)? is .Some(gid) {
+                    attach_layer_effects_and_clip(mut canvas, gid, layer, preview_scale)?
+                }
+            }
+            .Box => {
+                if pw <= 0.0 || ph <= 0.0 {
+                    continue
+                }
+                let path = zvector.VectorPath.rect(px, py, pw, ph)
+                let sid = canvas.add_shape_styled(
+                    layer.name,
+                    path,
+                    scale_opt_paint(layer.fill, preview_scale),
+                    layer.fill_rule,
+                    scale_opt_stroke(layer.stroke, preview_scale),
+                    layer_xf,
+                    eff_opacity,
+                    layer.blend,
+                )
+                attach_layer_effects_and_clip(mut canvas, sid, layer, preview_scale)?
+            }
+            .Path(vp) => {
+                eval_apply_path_layer(mut canvas, layer, vp, tracks.view_of(), eval_tick, px, py, preview_scale, layer_xf, eff_opacity)?
+            }
+            .Text { content, font_size, split, align, font_name, stagger_ticks, enter_kind, enter_dur_ticks } => {
+                eval_apply_text_layer(
+                    mut canvas, font, font_map, layer, content, font_size, split, align, font_name,
+                    stagger_ticks, enter_kind, enter_dur_ticks,
+                    px, py, pw, preview_scale, layer_xf, eff_opacity, eval_tick,
+                )?
+            }
+            .TextOnPath { content, path, font_size, offset, letter_spacing, font_name } => {
+                let col = solid_paint_color(layer.fill, zvector.Color.rgb(1.0, 1.0, 1.0))
+                let s_font = font_size * preview_scale
+                let fidx: Option<u32> = match font_name {
+                    .Some(fn_s) => font_map.get_cloned(fn_s),
+                    .None => .None,
+                }
+                let xf = zvector.Transform2D.translate(px, py).mul(zvector.Transform2D.scale(preview_scale, preview_scale))
+                let moved = path.transform(xf)
+                let tid = canvas.add_text_on_path(content, moved, s_font, col, offset, letter_spacing * preview_scale, fidx)
+                apply_canvas_node_style(mut canvas, tid, layer_xf, eff_opacity, layer.blend)?
+                attach_layer_effects_and_clip(mut canvas, tid, layer, preview_scale)?
+            }
+            .Stage3D { solid_names, camera_eye, camera_target, fov_deg, view, transparent, mode } => {
+                if pw <= 0.0 || ph <= 0.0 {
+                    continue
+                }
+                let ps = prepare_stage_render(
+                    doc, solid_names.view_of(), camera_eye, camera_target, fov_deg,
+                    view, transparent, mode, tracks.view_of(), eval_tick,
+                    pw, ph, preview_scale, options,
+                )?
+                let mrt = match ps.studio_view {
+                    .Some(vp) => zcad.render_studio_with(ps.scene, ps.rw, ps.rh, vp, ps.rcfg) catch {
+                        zcad.Error { detail, .. } => fail make_error(.EvalFailed, detail)
+                    },
+                    .None => zcad.render_camera_with(ps.scene, ps.rw, ps.rh, ps.eye, ps.target, ps.up, ps.fov_deg, ps.rcfg) catch {
+                        zcad.Error { detail, .. } => fail make_error(.EvalFailed, detail)
+                    },
+                }
+                let plate = apply_opt_layer_grade(move clone_image_rgba(mrt.rgba), layer.grade, (eval_tick.value & 0xFFFFFFFFu64).to_u32())
+                let rid = canvas.add_raster(plate, px, py, pw, ph)
+                apply_canvas_node_style(mut canvas, rid, layer_xf, eff_opacity, layer.blend)?
+                attach_layer_effects_and_clip(mut canvas, rid, layer, preview_scale)?
+                last_mrt = .Some(mrt)
+                last_stage_rect = .Some((px, py, pw, ph))
+            }
+        }
+    }
+
+    let raw_rgba = zvector.render_rgba(canvas) catch {
+        zvector.Error { detail, .. } => fail make_error(.EvalFailed, detail)
+    }
+    (canvas, raw_rgba, last_mrt, last_stage_rect)
+}
+
+priv fn render_scene_pass_parallel(
+    doc: Document,
+    comp: Composition,
+    visible: [bool],
+    entries: [PaintEntry],
+    parent_of: [Option<u64>],
+    tick: zmotion.Tick,
+    options: FrameRenderOptions,
+    preview_scale: f32,
+    cw_p: u32,
+    ch_p: u32,
+    exclude_win: Option<(u64, u64)>,
+    force_win: Option<(u64, u64)>,
+) -> (zvector.Canvas2D, zmedia.ImageRgba, Option<zcad.FrameMrt>, Option<(f32, f32, f32, f32)>) needs { std.tasks.Tasks } fails { Error } {
+    let canvas = zvector.Canvas2D.new(cw_p, ch_p, comp.background) catch {
+        zvector.Error { detail, .. } => fail make_error(.EvalFailed, detail)
+    }
+    let last_mrt: Option<zcad.FrameMrt> = .None
+    let last_stage_rect: Option<(f32, f32, f32, f32)> = .None
+    let font = zfont.Font.builtin_sans()
+    let font_map = load_doc_fonts(doc, mut canvas)
+
+    for ei in 0..entries.len() {
+        let entry = entries[ei]
+        let li = entry.layer_idx
+        if !visible[li] {
+            continue
+        }
+        let layer = comp.layers[li]
+        if layer.layout.display == .None {
+            continue
+        }
+        if comp.background.a >= 0.999 && entry.z_index < 0 {
+            continue
+        }
+        if exclude_win is .Some(ew) {
+            if layer_matches_win(layer, ew) {
+                continue
+            }
+        }
+        let eval_tick = tick
+        if extract_seq_window(layer) is .Some((ws, we)) {
+            let is_forced = match force_win {
+                .Some(fw) => ws == fw.0 && we == fw.1,
+                .None => false,
+            }
+            if is_forced {
+                if ws < we {
+                    if eval_tick.value >= we {
+                        eval_tick = zmotion.Tick { value: we - 1 }
+                    } else if eval_tick.value < ws {
+                        eval_tick = zmotion.Tick { value: ws }
+                    }
+                }
+            } else {
+                let at_comp_end = comp.duration_ticks > 0
+                    && tick.value == comp.duration_ticks
+                    && we == comp.duration_ticks
+                    && ws < we
+                if at_comp_end {
+                    eval_tick = zmotion.Tick { value: we - 1 }
+                } else if tick.value < ws || tick.value >= we {
+                    continue
+                }
+            }
+        }
+
+        let tracks = collect_eval_tracks(comp, visible, parent_of, li, layer)
+        let eff_opacity = clamp_f32(
+            eval_prop(tracks.view_of(), "opacity", eval_tick, layer.opacity.to_f64()).to_f32(),
+            0.0,
+            1.0,
+        )
+        let tx = eval_prop_any(tracks.view_of(), ["x", "tx", "translate_x"], eval_tick, 0.0).to_f32() * preview_scale
+        let ty = eval_prop_any(tracks.view_of(), ["y", "ty", "translate_y"], eval_tick, 0.0).to_f32() * preview_scale
+        let sx = eval_prop(tracks.view_of(), "scale_x", eval_tick, eval_prop(tracks.view_of(), "scale", eval_tick, 1.0)).to_f32()
+        let sy = eval_prop(tracks.view_of(), "scale_y", eval_tick, eval_prop(tracks.view_of(), "scale", eval_tick, 1.0)).to_f32()
+        let rot_deg = eval_prop_any(tracks.view_of(), ["rotation_deg", "rotation", "rotate"], eval_tick, 0.0).to_f32()
+        let rot_rad = rot_deg * (std.f32.PI / 180.0)
+        let layer_xf = zvector.Transform2D.translate(tx, ty)
+            .mul(zvector.Transform2D.rotate(rot_rad))
+            .mul(zvector.Transform2D.scale(sx, sy))
+
+        let px = entry.abs_x * preview_scale
+        let py = entry.abs_y * preview_scale
+        let pw = entry.width * preview_scale
+        let ph = entry.height * preview_scale
+
+        match layer.kind {
+            .Group => {}
+            .RecipeRef { .. } => {}
+            .Image(_) => {}
+            .Raster { image, fit, rx, .. } => {
+                if pw <= 0.0 || ph <= 0.0 {
+                    continue
+                }
+                let plate = apply_opt_layer_grade_parallel(move clone_image_rgba(image), layer.grade, (eval_tick.value & 0xFFFFFFFFu64).to_u32())
+                let rid = canvas.add_raster_fit(plate, px, py, pw, ph, fit, rx * preview_scale)
+                apply_canvas_node_style(mut canvas, rid, layer_xf, eff_opacity, layer.blend)?
+                attach_layer_effects_and_clip(mut canvas, rid, layer, preview_scale)?
+            }
+            .Svg { svg_text, .. } => {
+                if add_svg_layer_to_canvas(mut canvas, svg_text, layer.name, px, py, pw, ph, layer_xf, eff_opacity, layer.blend)? is .Some(gid) {
+                    attach_layer_effects_and_clip(mut canvas, gid, layer, preview_scale)?
+                }
+            }
+            .Box => {
+                if pw <= 0.0 || ph <= 0.0 {
+                    continue
+                }
+                let path = zvector.VectorPath.rect(px, py, pw, ph)
+                let sid = canvas.add_shape_styled(
+                    layer.name,
+                    path,
+                    scale_opt_paint(layer.fill, preview_scale),
+                    layer.fill_rule,
+                    scale_opt_stroke(layer.stroke, preview_scale),
+                    layer_xf,
+                    eff_opacity,
+                    layer.blend,
+                )
+                attach_layer_effects_and_clip(mut canvas, sid, layer, preview_scale)?
+            }
+            .Path(vp) => {
+                eval_apply_path_layer(mut canvas, layer, vp, tracks.view_of(), eval_tick, px, py, preview_scale, layer_xf, eff_opacity)?
+            }
+            .Text { content, font_size, split, align, font_name, stagger_ticks, enter_kind, enter_dur_ticks } => {
+                eval_apply_text_layer(
+                    mut canvas, font, font_map, layer, content, font_size, split, align, font_name,
+                    stagger_ticks, enter_kind, enter_dur_ticks,
+                    px, py, pw, preview_scale, layer_xf, eff_opacity, eval_tick,
+                )?
+            }
+            .TextOnPath { content, path, font_size, offset, letter_spacing, font_name } => {
+                let col = solid_paint_color(layer.fill, zvector.Color.rgb(1.0, 1.0, 1.0))
+                let s_font = font_size * preview_scale
+                let fidx: Option<u32> = match font_name {
+                    .Some(fn_s) => font_map.get_cloned(fn_s),
+                    .None => .None,
+                }
+                let xf = zvector.Transform2D.translate(px, py).mul(zvector.Transform2D.scale(preview_scale, preview_scale))
+                let moved = path.transform(xf)
+                let tid = canvas.add_text_on_path(content, moved, s_font, col, offset, letter_spacing * preview_scale, fidx)
+                apply_canvas_node_style(mut canvas, tid, layer_xf, eff_opacity, layer.blend)?
+                attach_layer_effects_and_clip(mut canvas, tid, layer, preview_scale)?
+            }
+            .Stage3D { solid_names, camera_eye, camera_target, fov_deg, view, transparent, mode } => {
+                if pw <= 0.0 || ph <= 0.0 {
+                    continue
+                }
+                let ps = prepare_stage_render(
+                    doc, solid_names.view_of(), camera_eye, camera_target, fov_deg,
+                    view, transparent, mode, tracks.view_of(), eval_tick,
+                    pw, ph, preview_scale, options,
+                )?
+                let mrt = match ps.studio_view {
+                    .Some(vp) => zcad.render_studio_parallel(ps.scene, ps.rw, ps.rh, vp, ps.rcfg) catch {
+                        zcad.Error { detail, .. } => fail make_error(.EvalFailed, detail)
+                    },
+                    .None => zcad.render_camera_parallel(ps.scene, ps.rw, ps.rh, ps.eye, ps.target, ps.up, ps.fov_deg, ps.rcfg) catch {
+                        zcad.Error { detail, .. } => fail make_error(.EvalFailed, detail)
+                    },
+                }
+                let plate = apply_opt_layer_grade_parallel(move clone_image_rgba(mrt.rgba), layer.grade, (eval_tick.value & 0xFFFFFFFFu64).to_u32())
+                let rid = canvas.add_raster(plate, px, py, pw, ph)
+                apply_canvas_node_style(mut canvas, rid, layer_xf, eff_opacity, layer.blend)?
+                attach_layer_effects_and_clip(mut canvas, rid, layer, preview_scale)?
+                last_mrt = .Some(mrt)
+                last_stage_rect = .Some((px, py, pw, ph))
+            }
+        }
+    }
+
+    let raw_rgba = zvector.render_rgba_parallel(canvas) catch {
+        zvector.Error { detail, .. } => fail make_error(.EvalFailed, detail)
+    }
+    (canvas, raw_rgba, last_mrt, last_stage_rect)
+}
+
 priv fn apply_opt_layer_grade(move img: zmedia.ImageRgba, grade: Option<zvector.ColorGrade>, seed: u32) -> zmedia.ImageRgba {
     match grade {
         .Some(lg) => zvector.apply_color_grade(img, lg, seed),
@@ -1030,219 +1666,59 @@ pub fn render_frame_with(
     if comp.width == 0 || comp.height == 0 {
         fail make_error(.EvalFailed, "composition '$comp_name' has zero dimensions")
     }
-    if !comp.sequences.is_empty() {
-        let _resolved_spans = try zmotion.resolve_timeline(comp.sequences.view_of(), eff_brand.bpm)
+    let resolved_spans: Vec<zmotion.ResolvedSpan> = if !comp.sequences.is_empty() {
+        zmotion.resolve_timeline(comp.sequences.view_of(), eff_brand.bpm) catch {
+            zmotion.Error { .. } => []
+        }
+    } else {
+        []
     }
 
+    let eff_tick = remap_comp_tick(comp, tick)
     let preview_scale: f32 = if options.fast_preview && comp.width >= 640 { 0.5 } else { 1.0 }
     let cw_p = std.num.max(std.f32.round(comp.width.to_f32() * preview_scale).to_u32(), 1)
     let ch_p = std.num.max(std.f32.round(comp.height.to_f32() * preview_scale).to_u32(), 1)
-    let canvas = zvector.Canvas2D.new(cw_p, ch_p, comp.background) catch {
-        zvector.Error { detail, .. } => fail make_error(.EvalFailed, detail)
-    }
     let (entries, parent_of) = compute_frame_layout_entries(comp)?
 
-    let last_mrt: Option<zcad.FrameMrt> = .None
-    let last_stage_rect: Option<(f32, f32, f32, f32)> = .None
-    let font = zfont.Font.builtin_sans()
-    let font_map = load_doc_fonts(doc, mut canvas)
-
-    for ei in 0..entries.len() {
-        let entry = entries[ei]
-        let li = entry.layer_idx
-        if !visible[li] {
-            continue
+    let active_tr = find_active_transition(comp, resolved_spans.view_of(), eff_tick)
+    let (canvas, post_tr_rgba, last_mrt, last_stage_rect, used_transition) = match active_tr {
+        .Some((tr, in_win, prev_win, progress)) => {
+            let (_, from_rgba, _, _) = render_scene_pass_scalar(
+                doc, comp, visible.view_of(), entries.view_of(), parent_of.view_of(),
+                eff_tick, options, preview_scale, cw_p, ch_p, .Some(in_win), prev_win,
+            )?
+            let (to_canvas, to_rgba, mrt_to, rect_to) = render_scene_pass_scalar(
+                doc, comp, visible.view_of(), entries.view_of(), parent_of.view_of(),
+                eff_tick, options, preview_scale, cw_p, ch_p, prev_win, .Some(in_win),
+            )?
+            let seed = (eff_tick.value & 0xFFFFFFFFu64).to_u32()
+            let blended = zvector.apply_transition(from_rgba, to_rgba, tr.kind, progress, tr.feather, seed)
+            (to_canvas, blended, mrt_to, rect_to, true)
         }
-        let layer = comp.layers[li]
-        if layer.layout.display == .None {
-            continue
-        }
-        if comp.background.a >= 0.999 && entry.z_index < 0 {
-            continue
-        }
-        let eval_tick = tick
-        if extract_seq_window(layer) is .Some((ws, we)) {
-            let at_comp_end = comp.duration_ticks > 0
-                && tick.value == comp.duration_ticks
-                && we == comp.duration_ticks
-                && ws < we
-            if at_comp_end {
-                eval_tick = zmotion.Tick { value: we - 1 }
-            } else if tick.value < ws || tick.value >= we {
-                continue
-            }
-        }
-
-        let tracks = collect_eval_tracks(comp, visible.view_of(), parent_of.view_of(), li, layer)
-        let eff_opacity = clamp_f32(
-            eval_prop(tracks.view_of(), "opacity", eval_tick, layer.opacity.to_f64()).to_f32(),
-            0.0,
-            1.0,
-        )
-        let tx = eval_prop_any(tracks.view_of(), ["x", "tx", "translate_x"], eval_tick, 0.0).to_f32() * preview_scale
-        let ty = eval_prop_any(tracks.view_of(), ["y", "ty", "translate_y"], eval_tick, 0.0).to_f32() * preview_scale
-        let sx = eval_prop(tracks.view_of(), "scale_x", eval_tick, eval_prop(tracks.view_of(), "scale", eval_tick, 1.0)).to_f32()
-        let sy = eval_prop(tracks.view_of(), "scale_y", eval_tick, eval_prop(tracks.view_of(), "scale", eval_tick, 1.0)).to_f32()
-        let rot_deg = eval_prop_any(tracks.view_of(), ["rotation_deg", "rotation", "rotate"], eval_tick, 0.0).to_f32()
-        let rot_rad = rot_deg * (std.f32.PI / 180.0)
-        let layer_xf = zvector.Transform2D.translate(tx, ty)
-            .mul(zvector.Transform2D.rotate(rot_rad))
-            .mul(zvector.Transform2D.scale(sx, sy))
-
-        let px = entry.abs_x * preview_scale
-        let py = entry.abs_y * preview_scale
-        let pw = entry.width * preview_scale
-        let ph = entry.height * preview_scale
-
-        match layer.kind {
-            .Group => {}
-            .RecipeRef { .. } => {}
-            .Image(_) => {}
-            .Raster { image, fit, rx, .. } => {
-                if pw <= 0.0 || ph <= 0.0 {
-                    continue
-                }
-                let plate = apply_opt_layer_grade(move clone_image_rgba(image), layer.grade, (eval_tick.value & 0xFFFFFFFFu64).to_u32())
-                let rid = canvas.add_raster_fit(plate, px, py, pw, ph, fit, rx * preview_scale)
-                apply_canvas_node_style(mut canvas, rid, layer_xf, eff_opacity, layer.blend)?
-                attach_layer_effects_and_clip(mut canvas, rid, layer, preview_scale)?
-            }
-            .Svg { svg_text, .. } => {
-                if add_svg_layer_to_canvas(mut canvas, svg_text, layer.name, px, py, pw, ph, layer_xf, eff_opacity, layer.blend)? is .Some(gid) {
-                    attach_layer_effects_and_clip(mut canvas, gid, layer, preview_scale)?
-                }
-            }
-            .Box => {
-                if pw <= 0.0 || ph <= 0.0 {
-                    continue
-                }
-                let path = zvector.VectorPath.rect(px, py, pw, ph)
-                let sid = canvas.add_shape_styled(
-                    layer.name,
-                    path,
-                    scale_opt_paint(layer.fill, preview_scale),
-                    layer.fill_rule,
-                    scale_opt_stroke(layer.stroke, preview_scale),
-                    layer_xf,
-                    eff_opacity,
-                    layer.blend,
-                )
-                attach_layer_effects_and_clip(mut canvas, sid, layer, preview_scale)?
-            }
-            .Path(vp) => {
-                let xf = zvector.Transform2D.translate(px, py).mul(zvector.Transform2D.scale(preview_scale, preview_scale))
-                let moved = vp.transform(xf)
-                let sid = canvas.add_shape_styled(
-                    layer.name,
-                    moved,
-                    scale_opt_paint(layer.fill, preview_scale),
-                    layer.fill_rule,
-                    scale_opt_stroke(layer.stroke, preview_scale),
-                    layer_xf,
-                    eff_opacity,
-                    layer.blend,
-                )
-                attach_layer_effects_and_clip(mut canvas, sid, layer, preview_scale)?
-            }
-            .Text { content, font_size, split, align, font_name } => {
-                let col = solid_paint_color(layer.fill, zvector.Color.rgb(1.0, 1.0, 1.0))
-                let s_font = font_size * preview_scale
-                let fidx: Option<u32> = match font_name {
-                    .Some(fn_s) => font_map.get_cloned(fn_s),
-                    .None => .None,
-                }
-                let max_w: Option<f32> = if pw > 0.0 { .Some(pw) } else { .None }
-                let text_opts = zfont.TextOptions { size_px: s_font, max_width: max_w, align }
-                let anchor_x = match align {
-                    .Left => px,
-                    .Center => if pw > 0.0 { px + pw * 0.5 } else { px },
-                    .Right => if pw > 0.0 { px + pw } else { px },
-                }
-                match split {
-                    .Some(mode) => {
-                        let spans = font.split_text(content, mode, text_opts)
-                        for si in 0..spans.len() {
-                            let sp = spans[si]
-                            let tid = canvas.add_text(
-                                sp.text,
-                                px + sp.x,
-                                py + sp.y,
-                                s_font,
-                                col,
-                                .Left,
-                            )
-                            if fidx is .Some(fi) {
-                                if canvas.nodes[tid.to_u64()].kind is .Text { text, font_size: fs, color, x, y, align: al, .. } {
-                                    canvas.nodes[tid.to_u64()].kind = .Text { text: text.clone(), font_size: fs, color, x, y, align: al, font_idx: .Some(fi) }
-                                }
-                            }
-                            apply_canvas_node_style(mut canvas, tid, layer_xf, eff_opacity, layer.blend)?
-                            attach_layer_effects_and_clip(mut canvas, tid, layer, preview_scale)?
-                        }
-                    }
-                    .None => {
-                        let tid = canvas.add_text(content, anchor_x, py, s_font, col, align)
-                        if fidx is .Some(fi) {
-                            if canvas.nodes[tid.to_u64()].kind is .Text { text, font_size: fs, color, x, y, align: al, .. } {
-                                canvas.nodes[tid.to_u64()].kind = .Text { text: text.clone(), font_size: fs, color, x, y, align: al, font_idx: .Some(fi) }
-                            }
-                        }
-                        apply_canvas_node_style(mut canvas, tid, layer_xf, eff_opacity, layer.blend)?
-                        attach_layer_effects_and_clip(mut canvas, tid, layer, preview_scale)?
-                    }
-                }
-            }
-            .TextOnPath { content, path, font_size, offset, letter_spacing, font_name } => {
-                let col = solid_paint_color(layer.fill, zvector.Color.rgb(1.0, 1.0, 1.0))
-                let s_font = font_size * preview_scale
-                let fidx: Option<u32> = match font_name {
-                    .Some(fn_s) => font_map.get_cloned(fn_s),
-                    .None => .None,
-                }
-                let xf = zvector.Transform2D.translate(px, py).mul(zvector.Transform2D.scale(preview_scale, preview_scale))
-                let moved = path.transform(xf)
-                let tid = canvas.add_text_on_path(content, moved, s_font, col, offset, letter_spacing * preview_scale, fidx)
-                apply_canvas_node_style(mut canvas, tid, layer_xf, eff_opacity, layer.blend)?
-                attach_layer_effects_and_clip(mut canvas, tid, layer, preview_scale)?
-            }
-            .Stage3D { solid_names, camera_eye, camera_target, fov_deg, view, transparent, mode } => {
-                if pw <= 0.0 || ph <= 0.0 {
-                    continue
-                }
-                let ps = prepare_stage_render(
-                    doc, solid_names.view_of(), camera_eye, camera_target, fov_deg,
-                    view, transparent, mode, tracks.view_of(), eval_tick,
-                    pw, ph, preview_scale, options,
-                )?
-                let mrt = match ps.studio_view {
-                    .Some(vp) => zcad.render_studio_with(ps.scene, ps.rw, ps.rh, vp, ps.rcfg) catch {
-                        zcad.Error { detail, .. } => fail make_error(.EvalFailed, detail)
-                    },
-                    .None => zcad.render_camera_with(ps.scene, ps.rw, ps.rh, ps.eye, ps.target, ps.up, ps.fov_deg, ps.rcfg) catch {
-                        zcad.Error { detail, .. } => fail make_error(.EvalFailed, detail)
-                    },
-                }
-                let plate = apply_opt_layer_grade(move clone_image_rgba(mrt.rgba), layer.grade, (eval_tick.value & 0xFFFFFFFFu64).to_u32())
-                let rid = canvas.add_raster(plate, px, py, pw, ph)
-                apply_canvas_node_style(mut canvas, rid, layer_xf, eff_opacity, layer.blend)?
-                attach_layer_effects_and_clip(mut canvas, rid, layer, preview_scale)?
-                last_mrt = .Some(mrt)
-                last_stage_rect = .Some((px, py, pw, ph))
-            }
+        .None => {
+            let (cv, raw, mrt, rect) = render_scene_pass_scalar(
+                doc, comp, visible.view_of(), entries.view_of(), parent_of.view_of(),
+                eff_tick, options, preview_scale, cw_p, ch_p, .None, .None,
+            )?
+            (cv, raw, mrt, rect, false)
         }
     }
 
-    let raw_rgba = zvector.render_rgba(canvas) catch {
-        zvector.Error { detail, .. } => fail make_error(.EvalFailed, detail)
+    let time_sec = eff_tick.to_seconds().to_f32()
+    let (vfx_rgba, used_vfx) = match resolve_effective_comp_vfx(comp, eff_tick) {
+        .Some(vs) => (zvector.apply_vfx(post_tr_rgba, vs, time_sec), true),
+        .None => (post_tr_rgba, false),
     }
-    let (rgba, graded) = apply_comp_grade_and_tracks(comp, move raw_rgba, tick, options.skip_comp_grade)
+
+    let (rgba, graded) = apply_comp_grade_and_tracks(comp, move vfx_rgba, eff_tick, options.skip_comp_grade)
+    let raster_modified = used_transition || used_vfx || graded
     let svg: Option<str> = if options.include_svg {
         .Some(zvector.export_svg(canvas))
     } else {
         .None
     }
     let pdf: Option<Vec<u8>> = if options.include_pdf {
-        let bytes = if graded {
+        let bytes = if raster_modified {
             zvector.export_pdf_rgba(rgba) catch {
                 zvector.Error { detail, .. } => fail make_error(.EvalFailed, detail)
             }
@@ -1275,219 +1751,59 @@ pub fn render_frame_parallel(
     if comp.width == 0 || comp.height == 0 {
         fail make_error(.EvalFailed, "composition '$comp_name' has zero dimensions")
     }
-    if !comp.sequences.is_empty() {
-        let _resolved_spans = try zmotion.resolve_timeline(comp.sequences.view_of(), eff_brand.bpm)
+    let resolved_spans: Vec<zmotion.ResolvedSpan> = if !comp.sequences.is_empty() {
+        zmotion.resolve_timeline(comp.sequences.view_of(), eff_brand.bpm) catch {
+            zmotion.Error { .. } => []
+        }
+    } else {
+        []
     }
 
+    let eff_tick = remap_comp_tick(comp, tick)
     let preview_scale: f32 = if options.fast_preview && comp.width >= 640 { 0.5 } else { 1.0 }
     let cw_p = std.num.max(std.f32.round(comp.width.to_f32() * preview_scale).to_u32(), 1)
     let ch_p = std.num.max(std.f32.round(comp.height.to_f32() * preview_scale).to_u32(), 1)
-    let canvas = zvector.Canvas2D.new(cw_p, ch_p, comp.background) catch {
-        zvector.Error { detail, .. } => fail make_error(.EvalFailed, detail)
-    }
     let (entries, parent_of) = compute_frame_layout_entries(comp)?
 
-    let last_mrt: Option<zcad.FrameMrt> = .None
-    let last_stage_rect: Option<(f32, f32, f32, f32)> = .None
-    let font = zfont.Font.builtin_sans()
-    let font_map = load_doc_fonts(doc, mut canvas)
-
-    for ei in 0..entries.len() {
-        let entry = entries[ei]
-        let li = entry.layer_idx
-        if !visible[li] {
-            continue
+    let active_tr = find_active_transition(comp, resolved_spans.view_of(), eff_tick)
+    let (canvas, post_tr_rgba, last_mrt, last_stage_rect, used_transition) = match active_tr {
+        .Some((tr, in_win, prev_win, progress)) => {
+            let (_, from_rgba, _, _) = render_scene_pass_parallel(
+                doc, comp, visible.view_of(), entries.view_of(), parent_of.view_of(),
+                eff_tick, options, preview_scale, cw_p, ch_p, .Some(in_win), prev_win,
+            )?
+            let (to_canvas, to_rgba, mrt_to, rect_to) = render_scene_pass_parallel(
+                doc, comp, visible.view_of(), entries.view_of(), parent_of.view_of(),
+                eff_tick, options, preview_scale, cw_p, ch_p, prev_win, .Some(in_win),
+            )?
+            let seed = (eff_tick.value & 0xFFFFFFFFu64).to_u32()
+            let blended = zvector.apply_transition_parallel(from_rgba, to_rgba, tr.kind, progress, tr.feather, seed)
+            (to_canvas, blended, mrt_to, rect_to, true)
         }
-        let layer = comp.layers[li]
-        if layer.layout.display == .None {
-            continue
-        }
-        if comp.background.a >= 0.999 && entry.z_index < 0 {
-            continue
-        }
-        let eval_tick = tick
-        if extract_seq_window(layer) is .Some((ws, we)) {
-            let at_comp_end = comp.duration_ticks > 0
-                && tick.value == comp.duration_ticks
-                && we == comp.duration_ticks
-                && ws < we
-            if at_comp_end {
-                eval_tick = zmotion.Tick { value: we - 1 }
-            } else if tick.value < ws || tick.value >= we {
-                continue
-            }
-        }
-
-        let tracks = collect_eval_tracks(comp, visible.view_of(), parent_of.view_of(), li, layer)
-        let eff_opacity = clamp_f32(
-            eval_prop(tracks.view_of(), "opacity", eval_tick, layer.opacity.to_f64()).to_f32(),
-            0.0,
-            1.0,
-        )
-        let tx = eval_prop_any(tracks.view_of(), ["x", "tx", "translate_x"], eval_tick, 0.0).to_f32() * preview_scale
-        let ty = eval_prop_any(tracks.view_of(), ["y", "ty", "translate_y"], eval_tick, 0.0).to_f32() * preview_scale
-        let sx = eval_prop(tracks.view_of(), "scale_x", eval_tick, eval_prop(tracks.view_of(), "scale", eval_tick, 1.0)).to_f32()
-        let sy = eval_prop(tracks.view_of(), "scale_y", eval_tick, eval_prop(tracks.view_of(), "scale", eval_tick, 1.0)).to_f32()
-        let rot_deg = eval_prop_any(tracks.view_of(), ["rotation_deg", "rotation", "rotate"], eval_tick, 0.0).to_f32()
-        let rot_rad = rot_deg * (std.f32.PI / 180.0)
-        let layer_xf = zvector.Transform2D.translate(tx, ty)
-            .mul(zvector.Transform2D.rotate(rot_rad))
-            .mul(zvector.Transform2D.scale(sx, sy))
-
-        let px = entry.abs_x * preview_scale
-        let py = entry.abs_y * preview_scale
-        let pw = entry.width * preview_scale
-        let ph = entry.height * preview_scale
-
-        match layer.kind {
-            .Group => {}
-            .RecipeRef { .. } => {}
-            .Image(_) => {}
-            .Raster { image, fit, rx, .. } => {
-                if pw <= 0.0 || ph <= 0.0 {
-                    continue
-                }
-                let plate = apply_opt_layer_grade_parallel(move clone_image_rgba(image), layer.grade, (eval_tick.value & 0xFFFFFFFFu64).to_u32())
-                let rid = canvas.add_raster_fit(plate, px, py, pw, ph, fit, rx * preview_scale)
-                apply_canvas_node_style(mut canvas, rid, layer_xf, eff_opacity, layer.blend)?
-                attach_layer_effects_and_clip(mut canvas, rid, layer, preview_scale)?
-            }
-            .Svg { svg_text, .. } => {
-                if add_svg_layer_to_canvas(mut canvas, svg_text, layer.name, px, py, pw, ph, layer_xf, eff_opacity, layer.blend)? is .Some(gid) {
-                    attach_layer_effects_and_clip(mut canvas, gid, layer, preview_scale)?
-                }
-            }
-            .Box => {
-                if pw <= 0.0 || ph <= 0.0 {
-                    continue
-                }
-                let path = zvector.VectorPath.rect(px, py, pw, ph)
-                let sid = canvas.add_shape_styled(
-                    layer.name,
-                    path,
-                    scale_opt_paint(layer.fill, preview_scale),
-                    layer.fill_rule,
-                    scale_opt_stroke(layer.stroke, preview_scale),
-                    layer_xf,
-                    eff_opacity,
-                    layer.blend,
-                )
-                attach_layer_effects_and_clip(mut canvas, sid, layer, preview_scale)?
-            }
-            .Path(vp) => {
-                let xf = zvector.Transform2D.translate(px, py).mul(zvector.Transform2D.scale(preview_scale, preview_scale))
-                let moved = vp.transform(xf)
-                let sid = canvas.add_shape_styled(
-                    layer.name,
-                    moved,
-                    scale_opt_paint(layer.fill, preview_scale),
-                    layer.fill_rule,
-                    scale_opt_stroke(layer.stroke, preview_scale),
-                    layer_xf,
-                    eff_opacity,
-                    layer.blend,
-                )
-                attach_layer_effects_and_clip(mut canvas, sid, layer, preview_scale)?
-            }
-            .Text { content, font_size, split, align, font_name } => {
-                let col = solid_paint_color(layer.fill, zvector.Color.rgb(1.0, 1.0, 1.0))
-                let s_font = font_size * preview_scale
-                let fidx: Option<u32> = match font_name {
-                    .Some(fn_s) => font_map.get_cloned(fn_s),
-                    .None => .None,
-                }
-                let max_w: Option<f32> = if pw > 0.0 { .Some(pw) } else { .None }
-                let text_opts = zfont.TextOptions { size_px: s_font, max_width: max_w, align }
-                let anchor_x = match align {
-                    .Left => px,
-                    .Center => if pw > 0.0 { px + pw * 0.5 } else { px },
-                    .Right => if pw > 0.0 { px + pw } else { px },
-                }
-                match split {
-                    .Some(mode) => {
-                        let spans = font.split_text(content, mode, text_opts)
-                        for si in 0..spans.len() {
-                            let sp = spans[si]
-                            let tid = canvas.add_text(
-                                sp.text,
-                                px + sp.x,
-                                py + sp.y,
-                                s_font,
-                                col,
-                                .Left,
-                            )
-                            if fidx is .Some(fi) {
-                                if canvas.nodes[tid.to_u64()].kind is .Text { text, font_size: fs, color, x, y, align: al, .. } {
-                                    canvas.nodes[tid.to_u64()].kind = .Text { text: text.clone(), font_size: fs, color, x, y, align: al, font_idx: .Some(fi) }
-                                }
-                            }
-                            apply_canvas_node_style(mut canvas, tid, layer_xf, eff_opacity, layer.blend)?
-                            attach_layer_effects_and_clip(mut canvas, tid, layer, preview_scale)?
-                        }
-                    }
-                    .None => {
-                        let tid = canvas.add_text(content, anchor_x, py, s_font, col, align)
-                        if fidx is .Some(fi) {
-                            if canvas.nodes[tid.to_u64()].kind is .Text { text, font_size: fs, color, x, y, align: al, .. } {
-                                canvas.nodes[tid.to_u64()].kind = .Text { text: text.clone(), font_size: fs, color, x, y, align: al, font_idx: .Some(fi) }
-                            }
-                        }
-                        apply_canvas_node_style(mut canvas, tid, layer_xf, eff_opacity, layer.blend)?
-                        attach_layer_effects_and_clip(mut canvas, tid, layer, preview_scale)?
-                    }
-                }
-            }
-            .TextOnPath { content, path, font_size, offset, letter_spacing, font_name } => {
-                let col = solid_paint_color(layer.fill, zvector.Color.rgb(1.0, 1.0, 1.0))
-                let s_font = font_size * preview_scale
-                let fidx: Option<u32> = match font_name {
-                    .Some(fn_s) => font_map.get_cloned(fn_s),
-                    .None => .None,
-                }
-                let xf = zvector.Transform2D.translate(px, py).mul(zvector.Transform2D.scale(preview_scale, preview_scale))
-                let moved = path.transform(xf)
-                let tid = canvas.add_text_on_path(content, moved, s_font, col, offset, letter_spacing * preview_scale, fidx)
-                apply_canvas_node_style(mut canvas, tid, layer_xf, eff_opacity, layer.blend)?
-                attach_layer_effects_and_clip(mut canvas, tid, layer, preview_scale)?
-            }
-            .Stage3D { solid_names, camera_eye, camera_target, fov_deg, view, transparent, mode } => {
-                if pw <= 0.0 || ph <= 0.0 {
-                    continue
-                }
-                let ps = prepare_stage_render(
-                    doc, solid_names.view_of(), camera_eye, camera_target, fov_deg,
-                    view, transparent, mode, tracks.view_of(), eval_tick,
-                    pw, ph, preview_scale, options,
-                )?
-                let mrt = match ps.studio_view {
-                    .Some(vp) => zcad.render_studio_parallel(ps.scene, ps.rw, ps.rh, vp, ps.rcfg) catch {
-                        zcad.Error { detail, .. } => fail make_error(.EvalFailed, detail)
-                    },
-                    .None => zcad.render_camera_parallel(ps.scene, ps.rw, ps.rh, ps.eye, ps.target, ps.up, ps.fov_deg, ps.rcfg) catch {
-                        zcad.Error { detail, .. } => fail make_error(.EvalFailed, detail)
-                    },
-                }
-                let plate = apply_opt_layer_grade_parallel(move clone_image_rgba(mrt.rgba), layer.grade, (eval_tick.value & 0xFFFFFFFFu64).to_u32())
-                let rid = canvas.add_raster(plate, px, py, pw, ph)
-                apply_canvas_node_style(mut canvas, rid, layer_xf, eff_opacity, layer.blend)?
-                attach_layer_effects_and_clip(mut canvas, rid, layer, preview_scale)?
-                last_mrt = .Some(mrt)
-                last_stage_rect = .Some((px, py, pw, ph))
-            }
+        .None => {
+            let (cv, raw, mrt, rect) = render_scene_pass_parallel(
+                doc, comp, visible.view_of(), entries.view_of(), parent_of.view_of(),
+                eff_tick, options, preview_scale, cw_p, ch_p, .None, .None,
+            )?
+            (cv, raw, mrt, rect, false)
         }
     }
 
-    let raw_rgba = zvector.render_rgba_parallel(canvas) catch {
-        zvector.Error { detail, .. } => fail make_error(.EvalFailed, detail)
+    let time_sec = eff_tick.to_seconds().to_f32()
+    let (vfx_rgba, used_vfx) = match resolve_effective_comp_vfx(comp, eff_tick) {
+        .Some(vs) => (zvector.apply_vfx_parallel(post_tr_rgba, vs, time_sec), true),
+        .None => (post_tr_rgba, false),
     }
-    let (rgba, graded) = apply_comp_grade_and_tracks_parallel(comp, move raw_rgba, tick, options.skip_comp_grade)
+
+    let (rgba, graded) = apply_comp_grade_and_tracks_parallel(comp, move vfx_rgba, eff_tick, options.skip_comp_grade)
+    let raster_modified = used_transition || used_vfx || graded
     let svg: Option<str> = if options.include_svg {
         .Some(zvector.export_svg(canvas))
     } else {
         .None
     }
     let pdf: Option<Vec<u8>> = if options.include_pdf {
-        let bytes = if graded {
+        let bytes = if raster_modified {
             zvector.export_pdf_rgba(rgba) catch {
                 zvector.Error { detail, .. } => fail make_error(.EvalFailed, detail)
             }

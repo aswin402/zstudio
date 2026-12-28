@@ -1231,3 +1231,143 @@ test "export_pdf and export_pdf_rgba emit valid PDF 1.7 structure" {
     assert bytes_contains_ascii(rv, "/Subtype /Image")
     assert bytes_contains_ascii(rv, "%%EOF")
 }
+
+priv fn make_test_scene_img(w: u32, h: u32, variant: u32) -> zmedia.ImageRgba {
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let px: Vec<u8> = Vec.filled(wu * hu * 4, 255)
+    for y in 0..hu {
+        for x in 0..wu {
+            let idx = (y * wu + x) * 4
+            if variant == 0 {
+                // High-contrast vertical stripe + dark/bright gradient scene A (warm orange/dark blue)
+                let band = if ((x / 8) % 2) == 0 { 220u8 } else { 30u8 }
+                px[idx] = band
+                px[idx + 1] = ((y * 180) / hu).to_u8()
+                px[idx + 2] = 45u8
+                px[idx + 3] = 255u8
+            } else {
+                // Scene B (cool cyan/magenta checkerboard)
+                let chk = (((x / 8) + (y / 8)) % 2) == 0
+                px[idx] = if chk { 35u8 } else { 210u8 }
+                px[idx + 1] = if chk { 210u8 } else { 60u8 }
+                px[idx + 2] = 235u8
+                px[idx + 3] = 255u8
+            }
+        }
+    }
+    zmedia.ImageRgba { width: w, height: h, pixels: px }
+}
+
+priv fn imgs_equal_exact(a: zmedia.ImageRgba, b: zmedia.ImageRgba) -> bool {
+    if a.width != b.width || a.height != b.height || a.pixels.len() != b.pixels.len() {
+        return false
+    }
+    for i in 0..a.pixels.len() {
+        if a.pixels[i] != b.pixels[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn imgs_diff_count(a: zmedia.ImageRgba, b: zmedia.ImageRgba) -> u64 {
+    let diffs: u64 = 0
+    for i in 0..a.pixels.len() {
+        if a.pixels[i] != b.pixels[i] {
+            diffs += 1
+        }
+    }
+    diffs
+}
+
+test "vfx transitions cover all kinds with exact parallel parity" {
+    let from_img = make_test_scene_img(48, 32, 0)
+    let to_img = make_test_scene_img(48, 32, 1)
+    let kinds: Vec<TransitionKind> = [
+        .Crossfade, .WipeLeft, .WipeRight, .WipeUp, .WipeDown, .WipeDiag,
+        .Iris, .SlideLeft, .SlideRight, .ZoomBlur, .Glitch, .LumaWipe,
+    ]
+    for ki in 0..kinds.len() {
+        let k = kinds[ki]
+        let name = transition_kind_name(k)
+        assert parse_transition_kind(name) == .Some(k)
+
+        let t0 = apply_transition(from_img, to_img, k, 0.0, 0.08, 7)
+        assert imgs_equal_exact(t0, from_img)
+
+        let t1 = apply_transition(from_img, to_img, k, 1.0, 0.08, 7)
+        assert imgs_equal_exact(t1, to_img)
+
+        let mid_s = apply_transition(from_img, to_img, k, 0.5, 0.08, 7)
+        assert imgs_diff_count(mid_s, from_img) > 0
+        assert imgs_diff_count(mid_s, to_img) > 0
+
+        provide { std.tasks.PoolTasks } {
+            let mid_p = apply_transition_parallel(from_img, to_img, k, 0.5, 0.08, 7)
+            assert imgs_equal_exact(mid_s, mid_p)
+        }
+    }
+}
+
+test "vfx stack passes execute cleanly with exact parallel parity" {
+    let base = make_test_scene_img(64, 48, 0)
+    let empty = VfxStack {}
+    assert empty.is_empty()
+    assert imgs_equal_exact(apply_vfx(base, empty, 0.5), base)
+
+    let shake_s = VfxStack {
+        shake: .Some(CameraShakeVfx { amp_px: 4.0, rot_deg: 2.5, freq: 10.0, seed: 3 }),
+    }
+    assert !shake_s.is_empty()
+    let o_shake = apply_vfx(base, shake_s, 0.25)
+    assert imgs_diff_count(o_shake, base) > 0
+    // Edges must remain opaque (zoom-in margin + clamp prevent black borders).
+    let (_, _, _, ca) = px_rgba(o_shake, 0, 0)
+    assert ca == 255
+
+    let rb_s = VfxStack {
+        radial_blur: .Some(RadialBlurVfx { strength: 0.25, cx: 0.5, cy: 0.5, samples: 8 }),
+    }
+    let o_rb = apply_vfx(base, rb_s, 0.0)
+    assert imgs_diff_count(o_rb, base) > 0
+
+    let db_s = VfxStack {
+        dir_blur: .Some(DirectionalBlurVfx { angle_deg: 15.0, distance_px: 8.0, samples: 7 }),
+    }
+    let o_db = apply_vfx(base, db_s, 0.0)
+    assert imgs_diff_count(o_db, base) > 0
+
+    let gl_s = VfxStack {
+        glitch: .Some(GlitchVfx { amount: 0.6, slices: 12, rgb_shift_px: 5.0, scanlines: 0.5, seed: 9 }),
+    }
+    let o_gl = apply_vfx(base, gl_s, 0.4)
+    assert imgs_diff_count(o_gl, base) > 0
+
+    let fl_s = VfxStack {
+        flare: .Some(LensFlareVfx { x: 0.35, y: 0.45, intensity: 0.85, streak_len: 0.65 }),
+    }
+    let o_fl = apply_vfx(base, fl_s, 0.0)
+    // Flare center must brighten significantly compared to source.
+    let (br, bg, bb, _) = px_rgba(base, 22, 21)
+    let (fr, fg, fb, _) = px_rgba(o_fl, 22, 21)
+    assert fr.to_u32() + fg.to_u32() + fb.to_u32() > br.to_u32() + bg.to_u32() + bb.to_u32()
+
+    let full = VfxStack {
+        shake: .Some(CameraShakeVfx { amp_px: 3.0, rot_deg: 1.5, freq: 12.0, seed: 5 }),
+        radial_blur: .Some(RadialBlurVfx { strength: 0.18, cx: 0.5, cy: 0.5, samples: 6 }),
+        dir_blur: .Some(DirectionalBlurVfx { angle_deg: 0.0, distance_px: 5.0, samples: 5 }),
+        glitch: .Some(GlitchVfx { amount: 0.35, slices: 10, rgb_shift_px: 4.0, scanlines: 0.3, seed: 2 }),
+        flare: .Some(LensFlareVfx { x: 0.6, y: 0.4, intensity: 0.6, streak_len: 0.5 }),
+    }
+    let full_s = apply_vfx(base, full, 0.33)
+    provide { std.tasks.PoolTasks } {
+        let full_p = apply_vfx_parallel(base, full, 0.33)
+        assert imgs_equal_exact(full_s, full_p)
+        assert imgs_equal_exact(apply_vfx_parallel(base, shake_s, 0.25), o_shake)
+        assert imgs_equal_exact(apply_vfx_parallel(base, rb_s, 0.0), o_rb)
+        assert imgs_equal_exact(apply_vfx_parallel(base, db_s, 0.0), o_db)
+        assert imgs_equal_exact(apply_vfx_parallel(base, gl_s, 0.4), o_gl)
+        assert imgs_equal_exact(apply_vfx_parallel(base, fl_s, 0.0), o_fl)
+    }
+}

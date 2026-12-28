@@ -1,0 +1,1007 @@
+namespace zvector
+
+// Pure-Blood cinematic compositing transitions and temporal/spatial motion VFX.
+// Supports both single-threaded and 16-core parallel (`std.tasks.par_for_chunks_mut`) execution.
+
+/// Built-in cinematic transition kinds between outgoing and incoming frames.
+@derive(Copy, Eq)
+pub enum TransitionKind {
+    Crossfade,
+    WipeLeft,
+    WipeRight,
+    WipeUp,
+    WipeDown,
+    WipeDiag,
+    Iris,
+    SlideLeft,
+    SlideRight,
+    ZoomBlur,
+    Glitch,
+    LumaWipe,
+}
+
+/// Parse a transition name (case-insensitive, accepts snake_case/kebab-case/compact).
+pub fn parse_transition_kind(name: str) -> Option<TransitionKind> {
+    let t = name.trim()
+    let b = std.text.Builder.new()
+    for i in 0..t.len() {
+        let ch = t.byte(i)
+        if ch >= 65 && ch <= 90 {
+            b.push_byte(ch + 32)
+        } else if ch == 45 || ch == 32 {
+            b.push_byte(95)
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    let k = b.finish()
+    if k == "crossfade" || k == "dissolve" || k == "fade" {
+        .Some(.Crossfade)
+    } else if k == "wipe_left" || k == "wipeleft" {
+        .Some(.WipeLeft)
+    } else if k == "wipe_right" || k == "wiperight" {
+        .Some(.WipeRight)
+    } else if k == "wipe_up" || k == "wipeup" {
+        .Some(.WipeUp)
+    } else if k == "wipe_down" || k == "wipedown" {
+        .Some(.WipeDown)
+    } else if k == "wipe_diag" || k == "wipediag" || k == "diag" || k == "diagonal" {
+        .Some(.WipeDiag)
+    } else if k == "iris" || k == "circle" || k == "radial" {
+        .Some(.Iris)
+    } else if k == "slide_left" || k == "slideleft" || k == "push_left" {
+        .Some(.SlideLeft)
+    } else if k == "slide_right" || k == "slideright" || k == "push_right" {
+        .Some(.SlideRight)
+    } else if k == "zoom_blur" || k == "zoomblur" || k == "whip_zoom" || k == "zoom" {
+        .Some(.ZoomBlur)
+    } else if k == "glitch" || k == "datamosh" {
+        .Some(.Glitch)
+    } else if k == "luma_wipe" || k == "lumawipe" || k == "luma" {
+        .Some(.LumaWipe)
+    } else {
+        .None
+    }
+}
+
+/// Canonical snake_case name of a `TransitionKind`.
+pub fn transition_kind_name(k: TransitionKind) -> str {
+    match k {
+        .Crossfade => "crossfade",
+        .WipeLeft => "wipe_left",
+        .WipeRight => "wipe_right",
+        .WipeUp => "wipe_up",
+        .WipeDown => "wipe_down",
+        .WipeDiag => "wipe_diag",
+        .Iris => "iris",
+        .SlideLeft => "slide_left",
+        .SlideRight => "slide_right",
+        .ZoomBlur => "zoom_blur",
+        .Glitch => "glitch",
+        .LumaWipe => "luma_wipe",
+    }
+}
+
+// --- Motion VFX stack definitions ---
+
+/// Smooth deterministic camera shake with slight zoom-in margin to avoid black edges.
+@derive(Copy)
+pub struct CameraShakeVfx {
+    pub amp_px: f32 = 0.0,
+    pub rot_deg: f32 = 0.0,
+    pub freq: f32 = 12.0,
+    pub seed: u64 = 1,
+}
+
+/// Speed-zoom radial blur emanating from normalized center `(cx, cy)`.
+@derive(Copy)
+pub struct RadialBlurVfx {
+    pub strength: f32 = 0.0,
+    pub cx: f32 = 0.5,
+    pub cy: f32 = 0.5,
+    pub samples: u32 = 8,
+}
+
+/// Whip-pan directional motion blur along `angle_deg`.
+@derive(Copy)
+pub struct DirectionalBlurVfx {
+    pub angle_deg: f32 = 0.0,
+    pub distance_px: f32 = 0.0,
+    pub samples: u32 = 7,
+}
+
+/// Deterministic horizontal slice displacement, RGB channel split, and CRT scanlines.
+@derive(Copy)
+pub struct GlitchVfx {
+    pub amount: f32 = 0.0,
+    pub slices: u32 = 12,
+    pub rgb_shift_px: f32 = 6.0,
+    pub scanlines: f32 = 0.0,
+    pub seed: u32 = 1,
+}
+
+/// Cinema anamorphic horizontal streak, central soft glow, and 3 opposing iris ghosts.
+@derive(Copy)
+pub struct LensFlareVfx {
+    pub x: f32 = 0.5,
+    pub y: f32 = 0.5,
+    pub intensity: f32 = 0.0,
+    pub color: Color = Color { r: 0.22, g: 0.78, b: 1.0, a: 1.0 },
+    pub streak_len: f32 = 0.65,
+}
+
+/// Composable motion VFX stack evaluated in deterministic order.
+pub struct VfxStack {
+    pub shake: Option<CameraShakeVfx> = .None,
+    pub radial_blur: Option<RadialBlurVfx> = .None,
+    pub dir_blur: Option<DirectionalBlurVfx> = .None,
+    pub glitch: Option<GlitchVfx> = .None,
+    pub flare: Option<LensFlareVfx> = .None,
+}
+
+/// Returns `true` when no VFX pass in the stack has non-zero effect.
+pub fn VfxStack.is_empty(v: VfxStack) -> bool {
+    let has_shake = match v.shake {
+        .Some(s) => abs_f32(s.amp_px) > 1e-4 || abs_f32(s.rot_deg) > 1e-4,
+        .None => false,
+    }
+    let has_rb = match v.radial_blur {
+        .Some(r) => abs_f32(r.strength) > 1e-4 && r.samples > 1,
+        .None => false,
+    }
+    let has_db = match v.dir_blur {
+        .Some(d) => abs_f32(d.distance_px) > 1e-4 && d.samples > 1,
+        .None => false,
+    }
+    let has_gl = match v.glitch {
+        .Some(g) => g.amount > 1e-4 || g.scanlines > 1e-4,
+        .None => false,
+    }
+    let has_fl = match v.flare {
+        .Some(f) => f.intensity > 1e-4,
+        .None => false,
+    }
+    !(has_shake || has_rb || has_db || has_gl || has_fl)
+}
+
+/// Deep-copy a `VfxStack`.
+pub fn clone_vfx_stack(v: VfxStack) -> VfxStack {
+    VfxStack {
+        shake: v.shake,
+        radial_blur: v.radial_blur,
+        dir_blur: v.dir_blur,
+        glitch: v.glitch,
+        flare: v.flare,
+    }
+}
+
+// --- Deterministic hashing & bilinear sampling helpers ---
+
+@overflow(wrap)
+priv fn vfx_hash_u32(x: u32) -> u32 {
+    let h = x
+    h = h ^ (h >> 16)
+    h = h * 0x7FEB352Du32
+    h = h ^ (h >> 15)
+    h = h * 0x846CA68Bu32
+    h ^ (h >> 16)
+}
+
+priv fn vfx_hash_01(x: u32) -> f32 {
+    (vfx_hash_u32(x) & 0x00FFFFFFu32).to_f32() / 16777215.0
+}
+
+priv fn vfx_hash_signed(x: u32) -> f32 {
+    vfx_hash_01(x) * 2.0 - 1.0
+}
+
+priv fn vfx_clone_img(img: zmedia.ImageRgba) -> zmedia.ImageRgba {
+    let out: Vec<u8> = Vec.with_capacity(img.pixels.len())
+    for i in 0..img.pixels.len() {
+        out.push(img.pixels[i])
+    }
+    zmedia.ImageRgba { width: img.width, height: img.height, pixels: out }
+}
+
+priv fn vfx_chunk_rows(h: u32) -> u64 {
+    let hu = h.to_u64()
+    if hu <= 1 {
+        return 1
+    }
+    let target = (hu + 15) / 16
+    if target < 1 { 1 } else { target }
+}
+
+// Bilinearly sample an RGBA pixel slice `(w, h)` at continuous pixel coords `(fx, fy)`.
+// Clamps to edge so camera shake and blurs never pull black borders.
+priv fn vfx_sample_bilinear(px: [u8], w: u32, h: u32, fx: f32, fy: f32) -> (f32, f32, f32, f32) {
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    if wu == 0 || hu == 0 {
+        return (0.0, 0.0, 0.0, 0.0)
+    }
+    let max_x = (w - 1).to_f32()
+    let max_y = (h - 1).to_f32()
+    let cx = clamp_f32(fx, 0.0, max_x)
+    let cy = clamp_f32(fy, 0.0, max_y)
+    let x0 = std.f32.floor(cx).to_u64()
+    let y0 = std.f32.floor(cy).to_u64()
+    let x1 = if x0 + 1 < wu { x0 + 1 } else { x0 }
+    let y1 = if y0 + 1 < hu { y0 + 1 } else { y0 }
+    let tx = cx - x0.to_f32()
+    let ty = cy - y0.to_f32()
+    let inv_tx = 1.0 - tx
+    let inv_ty = 1.0 - ty
+
+    let w00 = inv_tx * inv_ty
+    let w10 = tx * inv_ty
+    let w01 = inv_tx * ty
+    let w11 = tx * ty
+
+    let i00 = (y0 * wu + x0) * 4
+    let i10 = (y0 * wu + x1) * 4
+    let i01 = (y1 * wu + x0) * 4
+    let i11 = (y1 * wu + x1) * 4
+
+    let inv255: f32 = 1.0 / 255.0
+    let r = (px[i00].to_f32() * w00 + px[i10].to_f32() * w10 + px[i01].to_f32() * w01 + px[i11].to_f32() * w11) * inv255
+    let g = (px[i00 + 1].to_f32() * w00 + px[i10 + 1].to_f32() * w10 + px[i01 + 1].to_f32() * w01 + px[i11 + 1].to_f32() * w11) * inv255
+    let b = (px[i00 + 2].to_f32() * w00 + px[i10 + 2].to_f32() * w10 + px[i01 + 2].to_f32() * w01 + px[i11 + 2].to_f32() * w11) * inv255
+    let a = (px[i00 + 3].to_f32() * w00 + px[i10 + 3].to_f32() * w10 + px[i01 + 3].to_f32() * w01 + px[i11 + 3].to_f32() * w11) * inv255
+    (r, g, b, a)
+}
+
+priv fn vfx_sample_uv(px: [u8], w: u32, h: u32, u: f32, v: f32) -> (f32, f32, f32, f32) {
+    let fx = u * w.to_f32() - 0.5
+    let fy = v * h.to_f32() - 0.5
+    vfx_sample_bilinear(px, w, h, fx, fy)
+}
+
+priv fn vfx_sample_linear_rgb(px: [u8], w: u32, h: u32, u: f32, v: f32) -> (f32, f32, f32, f32) {
+    let (r, g, b, a) = vfx_sample_uv(px, w, h, u, v)
+    (srgb_to_linear(r), srgb_to_linear(g), srgb_to_linear(b), a)
+}
+
+priv fn vfx_sample_zoom_linear(
+    px: [u8],
+    w: u32,
+    h: u32,
+    u: f32,
+    v: f32,
+    cx: f32,
+    cy: f32,
+    strength: f32,
+    samples: u32,
+) -> (f32, f32, f32, f32) {
+    let n = if samples < 2 { 1u32 } else { samples }
+    if n == 1 || abs_f32(strength) < 1e-4 {
+        return vfx_sample_linear_rgb(px, w, h, u, v)
+    }
+    let du = u - cx
+    let dv = v - cy
+    let acc_r: f32 = 0.0
+    let acc_g: f32 = 0.0
+    let acc_b: f32 = 0.0
+    let acc_a: f32 = 0.0
+    let denom = (n - 1).to_f32()
+    for i in 0u32..n {
+        let f = i.to_f32() / denom
+        let s = 1.0 - strength * f
+        let (r, g, b, a) = vfx_sample_linear_rgb(px, w, h, cx + du * s, cy + dv * s)
+        acc_r += r
+        acc_g += g
+        acc_b += b
+        acc_a += a
+    }
+    let inv = 1.0 / n.to_f32()
+    (acc_r * inv, acc_g * inv, acc_b * inv, acc_a * inv)
+}
+
+priv fn vfx_linear_to_rgba8(r: f32, g: f32, b: f32, a: f32) -> (u8, u8, u8, u8) {
+    (
+        f32_to_u8(linear_to_srgb(clamp_f32(r, 0.0, 1.0))),
+        f32_to_u8(linear_to_srgb(clamp_f32(g, 0.0, 1.0))),
+        f32_to_u8(linear_to_srgb(clamp_f32(b, 0.0, 1.0))),
+        f32_to_u8(clamp_f32(a, 0.0, 1.0)),
+    )
+}
+
+// --- Per-pixel transition evaluator (shared between single-threaded & parallel) ---
+
+@overflow(wrap)
+priv fn vfx_seed_mix(a: u32, b: u32) -> u32 {
+    a * 73856093u32 + b * 19349663u32 + 0x9E3779B9u32
+}
+
+priv fn eval_transition_pixel(
+    from_px: [u8],
+    fw: u32,
+    fh: u32,
+    to_px: [u8],
+    tw: u32,
+    th: u32,
+    x: u64,
+    y: u64,
+    kind: TransitionKind,
+    t: f32,
+    feather: f32,
+    seed: u32,
+) -> (u8, u8, u8, u8) {
+    let wf = max_f32(fw.to_f32(), 1.0)
+    let hf = max_f32(fh.to_f32(), 1.0)
+    let u = (x.to_f32() + 0.5) / wf
+    let v = (y.to_f32() + 0.5) / hf
+    let fe = clamp_f32(feather, 0.002, 0.45)
+    let hf_fe = fe * 0.5
+
+    match kind {
+        .Crossfade => {
+            let (fr, fg, fb, fa) = vfx_sample_linear_rgb(from_px, fw, fh, u, v)
+            let (tr, tg, tb, ta) = vfx_sample_linear_rgb(to_px, tw, th, u, v)
+            vfx_linear_to_rgba8(
+                lerp_f32(fr, tr, t),
+                lerp_f32(fg, tg, t),
+                lerp_f32(fb, tb, t),
+                lerp_f32(fa, ta, t),
+            )
+        }
+        .WipeLeft => {
+            let edge = lerp_f32(1.0 + hf_fe, -hf_fe, t)
+            let m = smoothstep_f32(edge - hf_fe, edge + hf_fe, u)
+            let (fr, fg, fb, fa) = vfx_sample_linear_rgb(from_px, fw, fh, u, v)
+            let (tr, tg, tb, ta) = vfx_sample_linear_rgb(to_px, tw, th, u, v)
+            vfx_linear_to_rgba8(lerp_f32(fr, tr, m), lerp_f32(fg, tg, m), lerp_f32(fb, tb, m), lerp_f32(fa, ta, m))
+        }
+        .WipeRight => {
+            let edge = lerp_f32(-hf_fe, 1.0 + hf_fe, t)
+            let m = 1.0 - smoothstep_f32(edge - hf_fe, edge + hf_fe, u)
+            let (fr, fg, fb, fa) = vfx_sample_linear_rgb(from_px, fw, fh, u, v)
+            let (tr, tg, tb, ta) = vfx_sample_linear_rgb(to_px, tw, th, u, v)
+            vfx_linear_to_rgba8(lerp_f32(fr, tr, m), lerp_f32(fg, tg, m), lerp_f32(fb, tb, m), lerp_f32(fa, ta, m))
+        }
+        .WipeUp => {
+            let edge = lerp_f32(1.0 + hf_fe, -hf_fe, t)
+            let m = smoothstep_f32(edge - hf_fe, edge + hf_fe, v)
+            let (fr, fg, fb, fa) = vfx_sample_linear_rgb(from_px, fw, fh, u, v)
+            let (tr, tg, tb, ta) = vfx_sample_linear_rgb(to_px, tw, th, u, v)
+            vfx_linear_to_rgba8(lerp_f32(fr, tr, m), lerp_f32(fg, tg, m), lerp_f32(fb, tb, m), lerp_f32(fa, ta, m))
+        }
+        .WipeDown => {
+            let edge = lerp_f32(-hf_fe, 1.0 + hf_fe, t)
+            let m = 1.0 - smoothstep_f32(edge - hf_fe, edge + hf_fe, v)
+            let (fr, fg, fb, fa) = vfx_sample_linear_rgb(from_px, fw, fh, u, v)
+            let (tr, tg, tb, ta) = vfx_sample_linear_rgb(to_px, tw, th, u, v)
+            vfx_linear_to_rgba8(lerp_f32(fr, tr, m), lerp_f32(fg, tg, m), lerp_f32(fb, tb, m), lerp_f32(fa, ta, m))
+        }
+        .WipeDiag => {
+            let diag = (u + v) * 0.5
+            let edge = lerp_f32(-hf_fe, 1.0 + hf_fe, t)
+            let m = 1.0 - smoothstep_f32(edge - hf_fe, edge + hf_fe, diag)
+            let (fr, fg, fb, fa) = vfx_sample_linear_rgb(from_px, fw, fh, u, v)
+            let (tr, tg, tb, ta) = vfx_sample_linear_rgb(to_px, tw, th, u, v)
+            vfx_linear_to_rgba8(lerp_f32(fr, tr, m), lerp_f32(fg, tg, m), lerp_f32(fb, tb, m), lerp_f32(fa, ta, m))
+        }
+        .Iris => {
+            let aspect = wf / hf
+            let dx = (u - 0.5) * aspect
+            let dy = v - 0.5
+            let max_r = std.f32.sqrt(0.25 * aspect * aspect + 0.25)
+            let dist = std.f32.sqrt(dx * dx + dy * dy) / max_f32(max_r, 1e-4)
+            let radius = lerp_f32(-hf_fe, 1.0 + hf_fe, t)
+            let m = 1.0 - smoothstep_f32(radius - hf_fe, radius + hf_fe, dist)
+            let (fr, fg, fb, fa) = vfx_sample_linear_rgb(from_px, fw, fh, u, v)
+            let (tr, tg, tb, ta) = vfx_sample_linear_rgb(to_px, tw, th, u, v)
+            vfx_linear_to_rgba8(lerp_f32(fr, tr, m), lerp_f32(fg, tg, m), lerp_f32(fb, tb, m), lerp_f32(fa, ta, m))
+        }
+        .SlideLeft => {
+            let su = u + t
+            if su < 1.0 {
+                let (r, g, b, a) = vfx_sample_uv(from_px, fw, fh, su, v)
+                (f32_to_u8(r), f32_to_u8(g), f32_to_u8(b), f32_to_u8(a))
+            } else {
+                let (r, g, b, a) = vfx_sample_uv(to_px, tw, th, su - 1.0, v)
+                (f32_to_u8(r), f32_to_u8(g), f32_to_u8(b), f32_to_u8(a))
+            }
+        }
+        .SlideRight => {
+            let su = u - t
+            if su >= 0.0 {
+                let (r, g, b, a) = vfx_sample_uv(from_px, fw, fh, su, v)
+                (f32_to_u8(r), f32_to_u8(g), f32_to_u8(b), f32_to_u8(a))
+            } else {
+                let (r, g, b, a) = vfx_sample_uv(to_px, tw, th, su + 1.0, v)
+                (f32_to_u8(r), f32_to_u8(g), f32_to_u8(b), f32_to_u8(a))
+            }
+        }
+        .ZoomBlur => {
+            let pulse = std.f32.sin(std.f32.PI * t)
+            let blur_s = pulse * 0.35
+            let (fr, fg, fb, fa) = vfx_sample_zoom_linear(from_px, fw, fh, u, v, 0.5, 0.5, blur_s, 8)
+            let (tr, tg, tb, ta) = vfx_sample_zoom_linear(to_px, tw, th, u, v, 0.5, 0.5, -blur_s * 0.65, 8)
+            let m = smoothstep_f32(0.15, 0.85, t)
+            vfx_linear_to_rgba8(
+                lerp_f32(fr, tr, m),
+                lerp_f32(fg, tg, m),
+                lerp_f32(fb, tb, m),
+                lerp_f32(fa, ta, m),
+            )
+        }
+        .Glitch => {
+            let pulse = std.f32.sin(std.f32.PI * t)
+            let slices: u32 = 16
+            let slice_idx = clamp_f32(v * slices.to_f32(), 0.0, (slices - 1).to_f32()).to_u32()
+            let t_step = (t * 8.0).to_u32()
+            let h_sel = vfx_hash_01(vfx_seed_mix(slice_idx, seed + 17))
+            let use_to = t >= h_sel
+            let h_disp = vfx_hash_signed(vfx_seed_mix(slice_idx + t_step * 31, seed + 3))
+            let disp_u = h_disp * pulse * 0.09
+            let rgb_u = pulse * (10.0 / wf)
+            let su = u + disp_u
+            if use_to {
+                let (rr, _, _, ra) = vfx_sample_uv(to_px, tw, th, su + rgb_u, v)
+                let (_, gg, _, ga) = vfx_sample_uv(to_px, tw, th, su, v)
+                let (_, _, bb, ba) = vfx_sample_uv(to_px, tw, th, su - rgb_u, v)
+                (f32_to_u8(rr), f32_to_u8(gg), f32_to_u8(bb), f32_to_u8((ra + ga + ba) * (1.0 / 3.0)))
+            } else {
+                let (rr, _, _, ra) = vfx_sample_uv(from_px, fw, fh, su + rgb_u, v)
+                let (_, gg, _, ga) = vfx_sample_uv(from_px, fw, fh, su, v)
+                let (_, _, bb, ba) = vfx_sample_uv(from_px, fw, fh, su - rgb_u, v)
+                (f32_to_u8(rr), f32_to_u8(gg), f32_to_u8(bb), f32_to_u8((ra + ga + ba) * (1.0 / 3.0)))
+            }
+        }
+        .LumaWipe => {
+            let (sr, sg, sb, fa) = vfx_sample_uv(from_px, fw, fh, u, v)
+            let (tr, tg, tb, ta) = vfx_sample_linear_rgb(to_px, tw, th, u, v)
+            let luma = 0.2126 * sr + 0.7152 * sg + 0.0722 * sb
+            let thresh = lerp_f32(1.0 + hf_fe, -hf_fe, t)
+            let m = smoothstep_f32(thresh - hf_fe, thresh + hf_fe, luma)
+            vfx_linear_to_rgba8(
+                lerp_f32(srgb_to_linear(sr), tr, m),
+                lerp_f32(srgb_to_linear(sg), tg, m),
+                lerp_f32(srgb_to_linear(sb), tb, m),
+                lerp_f32(fa, ta, m),
+            )
+        }
+    }
+}
+
+/// Apply a cinematic transition between `from_img` and `to_img` at normalized `progress` (`0..=1`).
+pub fn apply_transition(
+    from_img: zmedia.ImageRgba,
+    to_img: zmedia.ImageRgba,
+    kind: TransitionKind,
+    progress: f32,
+    feather: f32 = 0.08,
+    seed: u32 = 0,
+) -> zmedia.ImageRgba {
+    let t = clamp_f32(progress, 0.0, 1.0)
+    if t <= 0.0 || from_img.width == 0 || from_img.height == 0 {
+        return vfx_clone_img(from_img)
+    }
+    if t >= 1.0 {
+        if to_img.width == from_img.width && to_img.height == from_img.height {
+            return vfx_clone_img(to_img)
+        }
+    }
+    let w = from_img.width
+    let h = from_img.height
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let out_px: Vec<u8> = Vec.filled(wu * hu * 4, 0)
+    let from_v = from_img.pixels.view_of()
+    let to_v = to_img.pixels.view_of()
+    for y in 0..hu {
+        let row = y * wu * 4
+        for x in 0..wu {
+            let (r, g, b, a) = eval_transition_pixel(
+                from_v, w, h, to_v, to_img.width, to_img.height,
+                x, y, kind, t, feather, seed,
+            )
+            let idx = row + x * 4
+            out_px[idx] = r
+            out_px[idx + 1] = g
+            out_px[idx + 2] = b
+            out_px[idx + 3] = a
+        }
+    }
+    zmedia.ImageRgba { width: w, height: h, pixels: out_px }
+}
+
+/// Multi-core parallel cinematic transition producing bit-identical output to `apply_transition`.
+pub fn apply_transition_parallel(
+    from_img: zmedia.ImageRgba,
+    to_img: zmedia.ImageRgba,
+    kind: TransitionKind,
+    progress: f32,
+    feather: f32 = 0.08,
+    seed: u32 = 0,
+) -> zmedia.ImageRgba needs { std.tasks.Tasks } {
+    let t = clamp_f32(progress, 0.0, 1.0)
+    if t <= 0.0 || from_img.width == 0 || from_img.height == 0 {
+        return vfx_clone_img(from_img)
+    }
+    if t >= 1.0 {
+        if to_img.width == from_img.width && to_img.height == from_img.height {
+            return vfx_clone_img(to_img)
+        }
+    }
+    let w = from_img.width
+    let h = from_img.height
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let stride = wu * 4
+    let total = stride * hu
+    let chunk_rows = vfx_chunk_rows(h)
+    let chunk_len = stride * chunk_rows
+    let out_px: Vec<u8> = Vec.filled(total, 0)
+    let from_v = from_img.pixels.view_of()
+    let to_v = to_img.pixels.view_of()
+
+    std.tasks.par_for_chunks_mut(mut out_px.items.slice_mut(0, total), chunk_len, { ci, mut chunk =>
+        let y0 = ci * chunk_rows
+        let nrows = chunk.len() / stride
+        for ly in 0..nrows {
+            let y = y0 + ly
+            let crow = ly * stride
+            for x in 0..wu {
+                let (r, g, b, a) = eval_transition_pixel(
+                    from_v, w, h, to_v, to_img.width, to_img.height,
+                    x, y, kind, t, feather, seed,
+                )
+                let idx = crow + x * 4
+                chunk[idx] = r
+                chunk[idx + 1] = g
+                chunk[idx + 2] = b
+                chunk[idx + 3] = a
+            }
+        }
+    })
+    zmedia.ImageRgba { width: w, height: h, pixels: out_px }
+}
+
+// --- Per-pass Motion VFX helpers (bit-exact parity between scalar and parallel) ---
+
+priv fn eval_shake_params(s: CameraShakeVfx, w: u32, h: u32, time_sec: f32) -> (f32, f32, f32, f32, f32) {
+    let f = max_f32(s.freq, 0.1)
+    let ph_x = ((s.seed & 0xFFFFu64).to_f32()) * 0.01731
+    let ph_y = (((s.seed >> 16) & 0xFFFFu64).to_f32()) * 0.02917 + 1.37
+    let ph_r = (((s.seed >> 32) & 0xFFFFu64).to_f32()) * 0.04193 + 2.81
+    let wt = time_sec * f * (2.0 * std.f32.PI)
+    let nx = 0.55 * std.f32.sin(wt + ph_x) + 0.30 * std.f32.sin(wt * 1.93 + ph_x * 1.7) + 0.15 * std.f32.cos(wt * 3.17 + ph_y)
+    let ny = 0.55 * std.f32.cos(wt * 1.07 + ph_y) + 0.30 * std.f32.sin(wt * 2.11 + ph_y * 1.3) + 0.15 * std.f32.sin(wt * 2.89 + ph_x)
+    let nr = 0.65 * std.f32.sin(wt * 0.87 + ph_r) + 0.35 * std.f32.cos(wt * 1.79 + ph_r * 1.5)
+    let dx = nx * s.amp_px
+    let dy = ny * s.amp_px
+    let rad = nr * s.rot_deg * (std.f32.PI / 180.0)
+    let min_dim = max_f32(min_f32(w.to_f32(), h.to_f32()), 1.0)
+    let margin = (abs_f32(s.amp_px) * 2.2) / min_dim + abs_f32(s.rot_deg) * 0.018
+    let zoom = 1.0 + clamp_f32(margin, 0.0, 0.45)
+    (dx, dy, std.f32.cos(-rad), std.f32.sin(-rad), 1.0 / zoom)
+}
+
+priv fn eval_shake_pixel(
+    px: [u8],
+    w: u32,
+    h: u32,
+    x: u64,
+    y: u64,
+    dx: f32,
+    dy: f32,
+    cs: f32,
+    sn: f32,
+    inv_zoom: f32,
+) -> (u8, u8, u8, u8) {
+    let cx = w.to_f32() * 0.5
+    let cy = h.to_f32() * 0.5
+    let ox = x.to_f32() + 0.5 - cx
+    let oy = y.to_f32() + 0.5 - cy
+    let rx = (ox * cs - oy * sn) * inv_zoom + cx + dx - 0.5
+    let ry = (ox * sn + oy * cs) * inv_zoom + cy + dy - 0.5
+    let (r, g, b, a) = vfx_sample_bilinear(px, w, h, rx, ry)
+    (f32_to_u8(r), f32_to_u8(g), f32_to_u8(b), f32_to_u8(a))
+}
+
+priv fn eval_radial_blur_pixel(
+    px: [u8],
+    w: u32,
+    h: u32,
+    x: u64,
+    y: u64,
+    rb: RadialBlurVfx,
+) -> (u8, u8, u8, u8) {
+    let u = (x.to_f32() + 0.5) / max_f32(w.to_f32(), 1.0)
+    let v = (y.to_f32() + 0.5) / max_f32(h.to_f32(), 1.0)
+    let (r, g, b, a) = vfx_sample_zoom_linear(px, w, h, u, v, rb.cx, rb.cy, rb.strength, rb.samples)
+    vfx_linear_to_rgba8(r, g, b, a)
+}
+
+priv fn eval_dir_blur_pixel(
+    px: [u8],
+    w: u32,
+    h: u32,
+    x: u64,
+    y: u64,
+    dir_x: f32,
+    dir_y: f32,
+    samples: u32,
+) -> (u8, u8, u8, u8) {
+    let n = if samples < 2 { 1u32 } else { samples }
+    let fx = x.to_f32()
+    let fy = y.to_f32()
+    let denom = if n > 1 { (n - 1).to_f32() } else { 1.0 }
+    let acc_r: f32 = 0.0
+    let acc_g: f32 = 0.0
+    let acc_b: f32 = 0.0
+    let acc_a: f32 = 0.0
+    for i in 0u32..n {
+        let f = i.to_f32() / denom - 0.5
+        let (r, g, b, a) = vfx_sample_bilinear(px, w, h, fx + dir_x * f, fy + dir_y * f)
+        acc_r += srgb_to_linear(r)
+        acc_g += srgb_to_linear(g)
+        acc_b += srgb_to_linear(b)
+        acc_a += a
+    }
+    let inv = 1.0 / n.to_f32()
+    vfx_linear_to_rgba8(acc_r * inv, acc_g * inv, acc_b * inv, acc_a * inv)
+}
+
+priv fn eval_glitch_pixel(
+    px: [u8],
+    w: u32,
+    h: u32,
+    x: u64,
+    y: u64,
+    gl: GlitchVfx,
+    time_step: u32,
+) -> (u8, u8, u8, u8) {
+    let wf = max_f32(w.to_f32(), 1.0)
+    let hf = max_f32(h.to_f32(), 1.0)
+    let amt = clamp_f32(gl.amount, 0.0, 1.0)
+    let slices = if gl.slices < 1 { 1u32 } else { gl.slices }
+    let v = (y.to_f32() + 0.5) / hf
+    let slice_idx = clamp_f32(v * slices.to_f32(), 0.0, (slices - 1).to_f32()).to_u32()
+    let h_gate = vfx_hash_01(vfx_seed_mix(slice_idx + time_step * 53, gl.seed + 11))
+    let active = amt > 1e-4 && h_gate < (0.28 + 0.62 * amt)
+    let shift_x = if active {
+        vfx_hash_signed(vfx_seed_mix(slice_idx + time_step * 97, gl.seed + 29)) * amt * (wf * 0.06)
+    } else {
+        0.0
+    }
+    let rgb_off = amt * gl.rgb_shift_px
+    let fx = x.to_f32() + shift_x
+    let fy = y.to_f32()
+    let (rr, _, _, ra) = vfx_sample_bilinear(px, w, h, fx + rgb_off, fy)
+    let (_, gg, _, ga) = vfx_sample_bilinear(px, w, h, fx, fy)
+    let (_, _, bb, ba) = vfx_sample_bilinear(px, w, h, fx - rgb_off, fy)
+    let scan = if gl.scanlines > 1e-4 && (y % 2) == 1 {
+        1.0 - clamp_f32(gl.scanlines, 0.0, 0.9) * 0.45
+    } else {
+        1.0
+    }
+    (
+        f32_to_u8(rr * scan),
+        f32_to_u8(gg * scan),
+        f32_to_u8(bb * scan),
+        f32_to_u8((ra + ga + ba) * (1.0 / 3.0)),
+    )
+}
+
+priv fn eval_flare_pixel(
+    px: [u8],
+    w: u32,
+    h: u32,
+    x: u64,
+    y: u64,
+    fl: LensFlareVfx,
+) -> (u8, u8, u8, u8) {
+    let wf = max_f32(w.to_f32(), 1.0)
+    let hf = max_f32(h.to_f32(), 1.0)
+    let aspect = wf / hf
+    let u = (x.to_f32() + 0.5) / wf
+    let v = (y.to_f32() + 0.5) / hf
+    let idx = (y * w.to_u64() + x) * 4
+    let inv255: f32 = 1.0 / 255.0
+    let br = srgb_to_linear(px[idx].to_f32() * inv255)
+    let bg = srgb_to_linear(px[idx + 1].to_f32() * inv255)
+    let bb = srgb_to_linear(px[idx + 2].to_f32() * inv255)
+    let ba = px[idx + 3].to_f32() * inv255
+
+    let dx = (u - fl.x) * aspect
+    let dy = v - fl.y
+    let d2 = dx * dx + dy * dy
+    // Central soft optical glow (tight core + wide halo).
+    let core = std.f32.exp(-d2 * 95.0)
+    let halo = std.f32.exp(-d2 * 12.0) * 0.35
+    // Cinema horizontal anamorphic streak.
+    let sl = max_f32(fl.streak_len, 0.05)
+    let streak_x = std.f32.exp(-(u - fl.x) * (u - fl.x) / (sl * sl * 0.22))
+    let streak_y = std.f32.exp(-(v - fl.y) * (v - fl.y) * 2600.0)
+    let streak = streak_x * streak_y * 0.95
+
+    // Three opposing iris ghosts along the axis through frame center (0.5, 0.5).
+    let ax = 0.5 - fl.x
+    let ay = 0.5 - fl.y
+    let g1x = (u - (0.5 + ax * 0.55)) * aspect
+    let g1y = v - (0.5 + ay * 0.55)
+    let g1 = std.f32.exp(-(g1x * g1x + g1y * g1y) * 420.0) * 0.28
+
+    let g2x = (u - (0.5 + ax * 1.15)) * aspect
+    let g2y = v - (0.5 + ay * 1.15)
+    let g2_r = std.f32.sqrt(g2x * g2x + g2y * g2y)
+    let g2 = (1.0 - smoothstep_f32(0.04, 0.085, g2_r)) * 0.16
+
+    let g3x = (u - (0.5 - ax * 0.35)) * aspect
+    let g3y = v - (0.5 - ay * 0.35)
+    let g3 = std.f32.exp(-(g3x * g3x + g3y * g3y) * 180.0) * 0.14
+
+    let cr = srgb_to_linear(fl.color.r)
+    let cg = srgb_to_linear(fl.color.g)
+    let cb = srgb_to_linear(fl.color.b)
+    let inten = max_f32(fl.intensity, 0.0)
+
+    let add_r = inten * (core * (0.65 + 0.35 * cr) + (halo + streak) * cr + g1 * (0.5 * cr + 0.5 * cg) + g2 * cb + g3 * (cr * 0.8 + 0.2))
+    let add_g = inten * (core * (0.65 + 0.35 * cg) + (halo + streak) * cg + g1 * (0.8 * cg + 0.2 * cr) + g2 * (0.6 * cg + 0.4 * cb) + g3 * (cg * 0.7))
+    let add_b = inten * (core * (0.65 + 0.35 * cb) + (halo + streak) * cb + g1 * cb + g2 * (0.9 * cb + 0.1) + g3 * (cb * 0.5 + 0.5 * cr))
+
+    vfx_linear_to_rgba8(br + add_r, bg + add_g, bb + add_b, ba)
+}
+
+// --- Public VFX execution (single-threaded & 16-core parallel) ---
+
+/// Apply a `VfxStack` to `img` at `time_sec` (single-threaded, deterministic).
+pub fn apply_vfx(img: zmedia.ImageRgba, stack: VfxStack, time_sec: f32) -> zmedia.ImageRgba {
+    if stack.is_empty() || img.width == 0 || img.height == 0 {
+        return vfx_clone_img(img)
+    }
+    let w = img.width
+    let h = img.height
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let total = wu * hu * 4
+    let cur = vfx_clone_img(img)
+
+    if stack.shake is .Some(s) {
+        if abs_f32(s.amp_px) > 1e-4 || abs_f32(s.rot_deg) > 1e-4 {
+            let (dx, dy, cs, sn, inv_zoom) = eval_shake_params(s, w, h, time_sec)
+            let out_px: Vec<u8> = Vec.filled(total, 0)
+            let src_v = cur.pixels.view_of()
+            for y in 0..hu {
+                let row = y * wu * 4
+                for x in 0..wu {
+                    let (r, g, b, a) = eval_shake_pixel(src_v, w, h, x, y, dx, dy, cs, sn, inv_zoom)
+                    let idx = row + x * 4
+                    out_px[idx] = r
+                    out_px[idx + 1] = g
+                    out_px[idx + 2] = b
+                    out_px[idx + 3] = a
+                }
+            }
+            cur = zmedia.ImageRgba { width: w, height: h, pixels: out_px }
+        }
+    }
+
+    if stack.radial_blur is .Some(rb) {
+        if abs_f32(rb.strength) > 1e-4 && rb.samples > 1 {
+            let out_px: Vec<u8> = Vec.filled(total, 0)
+            let src_v = cur.pixels.view_of()
+            for y in 0..hu {
+                let row = y * wu * 4
+                for x in 0..wu {
+                    let (r, g, b, a) = eval_radial_blur_pixel(src_v, w, h, x, y, rb)
+                    let idx = row + x * 4
+                    out_px[idx] = r
+                    out_px[idx + 1] = g
+                    out_px[idx + 2] = b
+                    out_px[idx + 3] = a
+                }
+            }
+            cur = zmedia.ImageRgba { width: w, height: h, pixels: out_px }
+        }
+    }
+
+    if stack.dir_blur is .Some(db) {
+        if abs_f32(db.distance_px) > 1e-4 && db.samples > 1 {
+            let rad = db.angle_deg * (std.f32.PI / 180.0)
+            let dir_x = std.f32.cos(rad) * db.distance_px
+            let dir_y = std.f32.sin(rad) * db.distance_px
+            let out_px: Vec<u8> = Vec.filled(total, 0)
+            let src_v = cur.pixels.view_of()
+            for y in 0..hu {
+                let row = y * wu * 4
+                for x in 0..wu {
+                    let (r, g, b, a) = eval_dir_blur_pixel(src_v, w, h, x, y, dir_x, dir_y, db.samples)
+                    let idx = row + x * 4
+                    out_px[idx] = r
+                    out_px[idx + 1] = g
+                    out_px[idx + 2] = b
+                    out_px[idx + 3] = a
+                }
+            }
+            cur = zmedia.ImageRgba { width: w, height: h, pixels: out_px }
+        }
+    }
+
+    if stack.glitch is .Some(gl) {
+        if gl.amount > 1e-4 || gl.scanlines > 1e-4 {
+            let time_step = (max_f32(time_sec, 0.0) * 18.0).to_u32()
+            let out_px: Vec<u8> = Vec.filled(total, 0)
+            let src_v = cur.pixels.view_of()
+            for y in 0..hu {
+                let row = y * wu * 4
+                for x in 0..wu {
+                    let (r, g, b, a) = eval_glitch_pixel(src_v, w, h, x, y, gl, time_step)
+                    let idx = row + x * 4
+                    out_px[idx] = r
+                    out_px[idx + 1] = g
+                    out_px[idx + 2] = b
+                    out_px[idx + 3] = a
+                }
+            }
+            cur = zmedia.ImageRgba { width: w, height: h, pixels: out_px }
+        }
+    }
+
+    if stack.flare is .Some(fl) {
+        if fl.intensity > 1e-4 {
+            let out_px: Vec<u8> = Vec.filled(total, 0)
+            let src_v = cur.pixels.view_of()
+            for y in 0..hu {
+                let row = y * wu * 4
+                for x in 0..wu {
+                    let (r, g, b, a) = eval_flare_pixel(src_v, w, h, x, y, fl)
+                    let idx = row + x * 4
+                    out_px[idx] = r
+                    out_px[idx + 1] = g
+                    out_px[idx + 2] = b
+                    out_px[idx + 3] = a
+                }
+            }
+            cur = zmedia.ImageRgba { width: w, height: h, pixels: out_px }
+        }
+    }
+
+    cur
+}
+
+/// Multi-core parallel `VfxStack` processor producing bit-identical output to `apply_vfx`.
+pub fn apply_vfx_parallel(img: zmedia.ImageRgba, stack: VfxStack, time_sec: f32) -> zmedia.ImageRgba needs { std.tasks.Tasks } {
+    if stack.is_empty() || img.width == 0 || img.height == 0 {
+        return vfx_clone_img(img)
+    }
+    let w = img.width
+    let h = img.height
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let stride = wu * 4
+    let total = stride * hu
+    let chunk_rows = vfx_chunk_rows(h)
+    let chunk_len = stride * chunk_rows
+    let cur = vfx_clone_img(img)
+
+    if stack.shake is .Some(s) {
+        if abs_f32(s.amp_px) > 1e-4 || abs_f32(s.rot_deg) > 1e-4 {
+            let (dx, dy, cs, sn, inv_zoom) = eval_shake_params(s, w, h, time_sec)
+            let out_px: Vec<u8> = Vec.filled(total, 0)
+            let src_v = cur.pixels.view_of()
+            std.tasks.par_for_chunks_mut(mut out_px.items.slice_mut(0, total), chunk_len, { ci, mut chunk =>
+                let y0 = ci * chunk_rows
+                let nrows = chunk.len() / stride
+                for ly in 0..nrows {
+                    let y = y0 + ly
+                    let crow = ly * stride
+                    for x in 0..wu {
+                        let (r, g, b, a) = eval_shake_pixel(src_v, w, h, x, y, dx, dy, cs, sn, inv_zoom)
+                        let idx = crow + x * 4
+                        chunk[idx] = r
+                        chunk[idx + 1] = g
+                        chunk[idx + 2] = b
+                        chunk[idx + 3] = a
+                    }
+                }
+            })
+            cur = zmedia.ImageRgba { width: w, height: h, pixels: out_px }
+        }
+    }
+
+    if stack.radial_blur is .Some(rb) {
+        if abs_f32(rb.strength) > 1e-4 && rb.samples > 1 {
+            let out_px: Vec<u8> = Vec.filled(total, 0)
+            let src_v = cur.pixels.view_of()
+            std.tasks.par_for_chunks_mut(mut out_px.items.slice_mut(0, total), chunk_len, { ci, mut chunk =>
+                let y0 = ci * chunk_rows
+                let nrows = chunk.len() / stride
+                for ly in 0..nrows {
+                    let y = y0 + ly
+                    let crow = ly * stride
+                    for x in 0..wu {
+                        let (r, g, b, a) = eval_radial_blur_pixel(src_v, w, h, x, y, rb)
+                        let idx = crow + x * 4
+                        chunk[idx] = r
+                        chunk[idx + 1] = g
+                        chunk[idx + 2] = b
+                        chunk[idx + 3] = a
+                    }
+                }
+            })
+            cur = zmedia.ImageRgba { width: w, height: h, pixels: out_px }
+        }
+    }
+
+    if stack.dir_blur is .Some(db) {
+        if abs_f32(db.distance_px) > 1e-4 && db.samples > 1 {
+            let rad = db.angle_deg * (std.f32.PI / 180.0)
+            let dir_x = std.f32.cos(rad) * db.distance_px
+            let dir_y = std.f32.sin(rad) * db.distance_px
+            let out_px: Vec<u8> = Vec.filled(total, 0)
+            let src_v = cur.pixels.view_of()
+            std.tasks.par_for_chunks_mut(mut out_px.items.slice_mut(0, total), chunk_len, { ci, mut chunk =>
+                let y0 = ci * chunk_rows
+                let nrows = chunk.len() / stride
+                for ly in 0..nrows {
+                    let y = y0 + ly
+                    let crow = ly * stride
+                    for x in 0..wu {
+                        let (r, g, b, a) = eval_dir_blur_pixel(src_v, w, h, x, y, dir_x, dir_y, db.samples)
+                        let idx = crow + x * 4
+                        chunk[idx] = r
+                        chunk[idx + 1] = g
+                        chunk[idx + 2] = b
+                        chunk[idx + 3] = a
+                    }
+                }
+            })
+            cur = zmedia.ImageRgba { width: w, height: h, pixels: out_px }
+        }
+    }
+
+    if stack.glitch is .Some(gl) {
+        if gl.amount > 1e-4 || gl.scanlines > 1e-4 {
+            let time_step = (max_f32(time_sec, 0.0) * 18.0).to_u32()
+            let out_px: Vec<u8> = Vec.filled(total, 0)
+            let src_v = cur.pixels.view_of()
+            std.tasks.par_for_chunks_mut(mut out_px.items.slice_mut(0, total), chunk_len, { ci, mut chunk =>
+                let y0 = ci * chunk_rows
+                let nrows = chunk.len() / stride
+                for ly in 0..nrows {
+                    let y = y0 + ly
+                    let crow = ly * stride
+                    for x in 0..wu {
+                        let (r, g, b, a) = eval_glitch_pixel(src_v, w, h, x, y, gl, time_step)
+                        let idx = crow + x * 4
+                        chunk[idx] = r
+                        chunk[idx + 1] = g
+                        chunk[idx + 2] = b
+                        chunk[idx + 3] = a
+                    }
+                }
+            })
+            cur = zmedia.ImageRgba { width: w, height: h, pixels: out_px }
+        }
+    }
+
+    if stack.flare is .Some(fl) {
+        if fl.intensity > 1e-4 {
+            let out_px: Vec<u8> = Vec.filled(total, 0)
+            let src_v = cur.pixels.view_of()
+            std.tasks.par_for_chunks_mut(mut out_px.items.slice_mut(0, total), chunk_len, { ci, mut chunk =>
+                let y0 = ci * chunk_rows
+                let nrows = chunk.len() / stride
+                for ly in 0..nrows {
+                    let y = y0 + ly
+                    let crow = ly * stride
+                    for x in 0..wu {
+                        let (r, g, b, a) = eval_flare_pixel(src_v, w, h, x, y, fl)
+                        let idx = crow + x * 4
+                        chunk[idx] = r
+                        chunk[idx + 1] = g
+                        chunk[idx + 2] = b
+                        chunk[idx + 3] = a
+                    }
+                }
+            })
+            cur = zmedia.ImageRgba { width: w, height: h, pixels: out_px }
+        }
+    }
+
+    cur
+}
