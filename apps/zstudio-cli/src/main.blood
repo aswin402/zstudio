@@ -31,8 +31,8 @@ priv fn usage_text() -> str {
     """
     zstudio - headless pure-Blood 2D/3D/motion studio CLI
     Usage:
-      zstudio eval [--strict] [--json] [--set k=v] [--out path]... [--at t] [--codec h264|mjpeg] [--qp 12..46] [--view preset] [--mode shaded|wireframe|section] [--width px] [--height px] [--size WxH] [--transparent] [--part name] [--comp name] [--journal path] [file.zs]
-      zstudio render <file.zs> [--comp name] [--at t | --frames a..b] [--set k=v] [--codec h264|mjpeg] [--qp 12..46] [--view preset] [--mode shaded|wireframe|section] [--width px] [--height px] [--size WxH] [--transparent] [--part name] [--journal path] --out <path>
+      zstudio eval [--strict] [--json] [--set k=v] [--out path]... [--at t] [--codec h264|mjpeg] [--audio-codec flac|pcm] [--qp 12..46] [--gop N] [--view preset] [--mode shaded|clay|wireframe|section|pathtrace] [--samples N] [--bounces N] [--no-denoise] [--width px] [--height px] [--size WxH] [--transparent] [--part name] [--comp name] [--journal path] [file.zs]
+      zstudio render <file.zs> [--comp name] [--at t | --frames a..b] [--set k=v] [--codec h264|mjpeg] [--audio-codec flac|pcm] [--qp 12..46] [--gop N] [--view preset] [--mode shaded|clay|wireframe|section|pathtrace] [--samples N] [--bounces N] [--no-denoise] [--width px] [--height px] [--size WxH] [--transparent] [--part name] [--journal path] --out <path>
       zstudio inspect <file.zs> [--part name] [--pick x,y] [--width px] [--height px] [--size WxH] [--clearance a,b] [--section part,z] [--json]
       zstudio lint <file.zs> [--strict] [--json]
       zstudio diff <a.png|jpg> <b.png|jpg> [--heatmap out.png] [--threshold 0.98] [--json]
@@ -78,8 +78,10 @@ priv fn parse_render_mode(raw: str) -> zcad.RenderMode fails { CliError } {
         .Wireframe
     } else if k == "section" {
         .Section
+    } else if k == "pathtrace" || k == "pt" {
+        .Pathtrace
     } else {
-        fail cli_err("unknown render mode '$raw' (expected shaded|clay|wireframe|section)")
+        fail cli_err("unknown render mode '$raw' (expected shaded|clay|wireframe|section|pathtrace|pt)")
     }
 }
 
@@ -469,6 +471,9 @@ priv fn render_single_rgba(
         include_svg: false,
         render_mode_override: if render_cfg.mode != .Shaded { .Some(render_cfg.mode) } else { .None },
         section_z_override: render_cfg.section_z,
+        pt_samples: render_cfg.pt_samples,
+        pt_bounces: render_cfg.pt_bounces,
+        pt_denoise: render_cfg.pt_denoise,
     }
     if comp_opt.is_some() || at_opt.is_some() {
         let .Some(cname) = resolve_comp_name(doc, comp_opt) else {
@@ -575,6 +580,9 @@ priv fn render_pdf_bytes(
         include_pdf: true,
         render_mode_override: if render_cfg.mode != .Shaded { .Some(render_cfg.mode) } else { .None },
         section_z_override: render_cfg.section_z,
+        pt_samples: render_cfg.pt_samples,
+        pt_bounces: render_cfg.pt_bounces,
+        pt_denoise: render_cfg.pt_denoise,
     }
     if comp_opt.is_some() || at_opt.is_some() {
         let .Some(cname) = resolve_comp_name(doc, comp_opt) else {
@@ -621,6 +629,11 @@ priv struct FrameJob {
     frame: u64,
     fps_num: u32,
     fps_den: u32,
+    render_mode: zcad.RenderMode,
+    section_z: Option<f64>,
+    pt_samples: u32,
+    pt_bounces: u32,
+    pt_denoise: bool,
 }
 
 priv struct FrameOut {
@@ -643,7 +656,14 @@ priv fn render_one_frame_job(job: FrameJob) -> FrameOut {
         }
     }
     let tick = zmotion.Tick.from_frame(job.frame, fr)
-    let res = zstudio.ir.render_frame(sess.doc_view(), job.comp_name, tick, false) catch {
+    let fopts = zstudio.ir.FrameRenderOptions {
+        render_mode_override: if job.render_mode != .Shaded { .Some(job.render_mode) } else { .None },
+        section_z_override: job.section_z,
+        pt_samples: job.pt_samples,
+        pt_bounces: job.pt_bounces,
+        pt_denoise: job.pt_denoise,
+    }
+    let res = zstudio.ir.render_frame_with(sess.doc_view(), job.comp_name, tick, fopts) catch {
         zstudio.ir.Error { detail, .. } => {
             return FrameOut { ok: false, width: 0, height: 0, pixels: [], err: detail }
         }
@@ -661,6 +681,7 @@ priv fn render_frames_seq(
     session: zstudio.ir.TxSession,
     comp_opt: Option<str>,
     frames_opt: Option<str>,
+    render_cfg: zcad.RenderConfig,
 ) -> (Vec<zmedia.ImageRgba>, zmotion.FrameRate, Option<zmedia.AudioBuffer>) needs { std.tasks.Tasks } fails { CliError } {
     let doc = session.doc_view()
     let .Some(cname) = resolve_comp_name(doc, comp_opt) else {
@@ -678,11 +699,27 @@ priv fn render_frames_seq(
     }
     let count = end_f - start_f
     let frames: Vec<zmedia.ImageRgba> = Vec.with_capacity(count)
-    if count <= 1 {
+    let use_custom_cfg = render_cfg.mode != .Shaded || render_cfg.section_z.is_some() || render_cfg.pt_samples != 32 || render_cfg.pt_bounces != 4 || !render_cfg.pt_denoise
+    if count <= 1 && !use_custom_cfg {
         let seq = zstudio.ir.render_sequence(doc, cname, start_f, end_f) catch {
             zstudio.ir.Error { detail, .. } => fail cli_err("sequence render failed: $detail"),
         }
         frames = seq
+    } else if count <= 1 {
+        let fopts = zstudio.ir.FrameRenderOptions {
+            render_mode_override: if render_cfg.mode != .Shaded { .Some(render_cfg.mode) } else { .None },
+            section_z_override: render_cfg.section_z,
+            pt_samples: render_cfg.pt_samples,
+            pt_bounces: render_cfg.pt_bounces,
+            pt_denoise: render_cfg.pt_denoise,
+        }
+        for f in start_f..end_f {
+            let tick = zmotion.Tick.from_frame(f, fps)
+            let res = zstudio.ir.render_frame_parallel(doc, cname, tick, fopts) catch {
+                zstudio.ir.Error { detail, .. } => fail cli_err("frame render failed: $detail"),
+            }
+            frames.push(res.rgba)
+        }
     } else {
         let doc_json = active_doc_json(session)?
         let jobs: Vec<FrameJob> = Vec.with_capacity(count)
@@ -693,6 +730,11 @@ priv fn render_frames_seq(
                 frame: f,
                 fps_num: fps.num,
                 fps_den: fps.den,
+                render_mode: render_cfg.mode,
+                section_z: render_cfg.section_z,
+                pt_samples: render_cfg.pt_samples,
+                pt_bounces: render_cfg.pt_bounces,
+                pt_denoise: render_cfg.pt_denoise,
             })
         }
         let outs = std.tasks.par_map_dynamic(jobs.view_of(), 1, { job => render_one_frame_job(job) })
@@ -725,7 +767,30 @@ priv fn render_frames_seq(
 @derive(Copy)
 priv struct ExportCodecOptions {
     codec: zmedia.Mp4Codec = .H264,
+    audio_codec: zmedia.Mp4AudioCodec = .Flac,
     qp: u8 = 24,
+    gop_size: u32 = 24,
+}
+
+priv fn parse_mp4_audio_codec(raw: str) -> zmedia.Mp4AudioCodec fails { CliError } {
+    let k = ascii_lower(raw.trim())
+    if k == "flac" {
+        .Flac
+    } else if k == "pcm" || k == "pcm16" {
+        .Pcm16
+    } else {
+        fail cli_err("unknown audio codec '$raw' (expected flac|pcm)")
+    }
+}
+
+priv fn parse_pos_u32_flag(raw: str, flag: str) -> u32 fails { CliError } {
+    let v = std.num.parse_u64(raw.trim()) catch {
+        _ => fail cli_err("invalid integer '$raw' for $flag"),
+    }
+    if v == 0 || v > 10000 {
+        fail cli_err("$flag must be in 1..=10000, got $v")
+    }
+    v.to_u32()
 }
 
 priv fn parse_mp4_codec(raw: str) -> zmedia.Mp4Codec fails { CliError } {
@@ -795,7 +860,7 @@ priv fn export_output(
         return bytes.len()
     }
     if lower.ends_with(".apng") {
-        let (frames, fps, _audio) = render_frames_seq(session, comp_opt, frames_opt)?
+        let (frames, fps, _audio) = render_frames_seq(session, comp_opt, frames_opt, render_cfg)?
         let delay_num = std.num.max(fps.den, 1).to_u16()
         let delay_den = std.num.max(fps.num, 1).to_u16()
         let bytes = zmedia.encode_apng(frames.view_of(), delay_num, delay_den, 0) catch {
@@ -805,7 +870,7 @@ priv fn export_output(
         return bytes.len()
     }
     if lower.ends_with(".gif") {
-        let (frames, fps, _audio) = render_frames_seq(session, comp_opt, frames_opt)?
+        let (frames, fps, _audio) = render_frames_seq(session, comp_opt, frames_opt, render_cfg)?
         let cs = std.num.max(std.f64.round(100.0 / fps.to_f64()).to_u16(), 2u16)
         let bytes = zmedia.encode_gif(frames.view_of(), cs, 0) catch {
             zmedia.Error { detail, .. } => fail cli_err("GIF encode failed: $detail"),
@@ -868,13 +933,14 @@ priv fn export_output(
         return bytes.len()
     }
     if lower.ends_with(".mp4") {
-        let (frames, fps, audio_opt) = render_frames_seq(session, comp_opt, frames_opt)?
+        let (frames, fps, audio_opt) = render_frames_seq(session, comp_opt, frames_opt, render_cfg)?
         let opts = zmedia.Mp4Options {
             fps_num: fps.num,
             fps_den: fps.den,
             jpeg_quality: 88,
             qp: codec_opts.qp,
             codec: codec_opts.codec,
+            audio_codec: codec_opts.audio_codec,
         }
         let bytes = match codec_opts.codec {
             .H264 => zmedia.encode_mp4_h264_parallel(frames.view_of(), audio_opt, opts) catch {
@@ -888,11 +954,12 @@ priv fn export_output(
         return bytes.len()
     }
     if lower.ends_with(".h264") {
-        let (frames, fps, _audio_opt) = render_frames_seq(session, comp_opt, frames_opt)?
+        let (frames, fps, _audio_opt) = render_frames_seq(session, comp_opt, frames_opt, render_cfg)?
         let cfg = zmedia.H264Config {
             qp: codec_opts.qp,
             fps_num: fps.num,
             fps_den: fps.den,
+            gop_size: codec_opts.gop_size,
         }
         let bytes = zmedia.encode_h264_annexb(frames.view_of(), cfg) catch {
             zmedia.Error { detail, .. } => fail cli_err("H.264 encode failed: $detail"),
@@ -901,7 +968,7 @@ priv fn export_output(
         return bytes.len()
     }
     if lower.ends_with(".mkv") {
-        let (frames, fps, audio_opt) = render_frames_seq(session, comp_opt, frames_opt)?
+        let (frames, fps, audio_opt) = render_frames_seq(session, comp_opt, frames_opt, render_cfg)?
         let opts = zmedia.MkvOptions {
             fps_num: fps.num,
             fps_den: fps.den,
@@ -1179,6 +1246,36 @@ priv fn cmd_eval(args: [str], stdin_text: str) -> CliOutput needs { std.sys.Fs, 
             as_json = true
         } else if a == "--transparent" {
             render_cfg.transparent_bg = true
+        } else if a == "--no-denoise" {
+            render_cfg.pt_denoise = false
+        } else if a == "--samples" {
+            i += 1
+            if i >= args.len() { return err_out("missing value for --samples") }
+            let sv = parse_pos_u32_flag(args[i], "--samples") catch {
+                CliError { detail } => return err_out(detail),
+            }
+            render_cfg.pt_samples = sv
+        } else if a == "--bounces" {
+            i += 1
+            if i >= args.len() { return err_out("missing value for --bounces") }
+            let bv = parse_pos_u32_flag(args[i], "--bounces") catch {
+                CliError { detail } => return err_out(detail),
+            }
+            render_cfg.pt_bounces = bv
+        } else if a == "--gop" {
+            i += 1
+            if i >= args.len() { return err_out("missing value for --gop") }
+            let gv = parse_pos_u32_flag(args[i], "--gop") catch {
+                CliError { detail } => return err_out(detail),
+            }
+            codec_opts.gop_size = gv
+        } else if a == "--audio-codec" {
+            i += 1
+            if i >= args.len() { return err_out("missing value for --audio-codec") }
+            let ac = parse_mp4_audio_codec(args[i]) catch {
+                CliError { detail } => return err_out(detail),
+            }
+            codec_opts.audio_codec = ac
         } else if a == "--codec" {
             i += 1
             if i >= args.len() { return err_out("missing value for --codec") }
@@ -1376,6 +1473,36 @@ priv fn cmd_render(args: [str], stdin_text: str) -> CliOutput needs { std.sys.Fs
             comp_opt = .Some(args[i].clone())
         } else if a == "--transparent" {
             render_cfg.transparent_bg = true
+        } else if a == "--no-denoise" {
+            render_cfg.pt_denoise = false
+        } else if a == "--samples" {
+            i += 1
+            if i >= args.len() { return err_out("missing value for --samples") }
+            let sv = parse_pos_u32_flag(args[i], "--samples") catch {
+                CliError { detail } => return err_out(detail),
+            }
+            render_cfg.pt_samples = sv
+        } else if a == "--bounces" {
+            i += 1
+            if i >= args.len() { return err_out("missing value for --bounces") }
+            let bv = parse_pos_u32_flag(args[i], "--bounces") catch {
+                CliError { detail } => return err_out(detail),
+            }
+            render_cfg.pt_bounces = bv
+        } else if a == "--gop" {
+            i += 1
+            if i >= args.len() { return err_out("missing value for --gop") }
+            let gv = parse_pos_u32_flag(args[i], "--gop") catch {
+                CliError { detail } => return err_out(detail),
+            }
+            codec_opts.gop_size = gv
+        } else if a == "--audio-codec" {
+            i += 1
+            if i >= args.len() { return err_out("missing value for --audio-codec") }
+            let ac = parse_mp4_audio_codec(args[i]) catch {
+                CliError { detail } => return err_out(detail),
+            }
+            codec_opts.audio_codec = ac
         } else if a == "--codec" {
             i += 1
             if i >= args.len() { return err_out("missing value for --codec") }
