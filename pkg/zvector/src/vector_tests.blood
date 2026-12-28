@@ -824,3 +824,209 @@ test "svg export emits mesh approximation filters and textPath" {
     assert svg.contains("<filter")
     assert svg.contains("<textPath")
 }
+
+priv fn make_solid_img(w: u32, h: u32, r: u8, g: u8, b: u8, a: u8) -> zmedia.ImageRgba {
+    let px: Vec<u8> = Vec.with_capacity(w.to_u64() * h.to_u64() * 4)
+    for _i in 0..(w.to_u64() * h.to_u64()) {
+        px.push(r)
+        px.push(g)
+        px.push(b)
+        px.push(a)
+    }
+    zmedia.ImageRgba { width: w, height: h, pixels: px }
+}
+
+test "oklab and oklch round-trip accuracy" {
+    let samples: [(f32, f32, f32)] = [
+        (0.0, 0.0, 0.0),
+        (1.0, 1.0, 1.0),
+        (0.5, 0.2, 0.8),
+        (0.9, 0.45, 0.15),
+        (0.1, 0.75, 0.55),
+        (0.18, 0.18, 0.18),
+    ]
+    for i in 0..samples.len() {
+        let (r, g, b) = samples[i]
+        let (l, a, okb) = linear_rgb_to_oklab(r, g, b)
+        let (r2, g2, b2) = oklab_to_linear_rgb(l, a, okb)
+        assert abs_f32_t(r - r2) < 1e-4
+        assert abs_f32_t(g - g2) < 1e-4
+        assert abs_f32_t(b - b2) < 1e-4
+        let (cl, cc, ch) = oklab_to_oklch(l, a, okb)
+        let (l2, a2, b2o) = oklch_to_oklab(cl, cc, ch)
+        assert abs_f32_t(l - l2) < 1e-4
+        assert abs_f32_t(a - a2) < 1e-4
+        assert abs_f32_t(okb - b2o) < 1e-4
+        // sRGB <-> linear round-trip
+        assert abs_f32_t(linear_to_srgb(srgb_to_linear(r)) - r) < 1e-4
+        assert abs_f32_t(linear_to_srgb(srgb_to_linear(g)) - g) < 1e-4
+    }
+}
+
+test "color grade identity exposure bw and noir preset" {
+    let img = make_solid_img(16, 16, 128, 128, 128, 200)
+    // Identity short-circuit preserves pixels & alpha exactly.
+    let g_id = ColorGrade {}
+    assert g_id.is_identity()
+    let out_id = apply_color_grade(img, g_id, 0)
+    assert px_rgba(out_id, 8, 8) == (128, 128, 128, 200)
+
+    // Exposure +1.0 EV doubles linear value (0.502 sRGB -> ~0.216 linear -> ~0.432 linear -> ~0.691 sRGB -> ~176).
+    let g_ev = ColorGrade { exposure: 1.0 }
+    let out_ev = apply_color_grade(img, g_ev, 0)
+    let (er, eg, eb, ea) = px_rgba(out_ev, 8, 8)
+    assert ea == 200
+    assert abs_diff_u8(er, 176) <= 2
+    assert abs_diff_u8(eg, 176) <= 2
+    assert abs_diff_u8(eb, 176) <= 2
+
+    // Saturation -1.0 converts vivid color to neutral grayscale.
+    let vivid = make_solid_img(8, 8, 230, 80, 40, 255)
+    let bw = apply_color_grade(vivid, ColorGrade { saturation: -1.0 }, 0)
+    let (br, bg, bb, _) = px_rgba(bw, 4, 4)
+    assert abs_diff_u8(br, bg) <= 1
+    assert abs_diff_u8(bg, bb) <= 1
+
+    // Noir preset produces monochrome image.
+    let noir = apply_color_grade(vivid, ColorGrade { preset: .Noir }, 42)
+    let (nr, ng, nb, _) = px_rgba(noir, 4, 4)
+    assert abs_diff_u8(nr, ng) <= 3
+    assert abs_diff_u8(ng, nb) <= 3
+    assert parse_grade_preset("kodak_portra") == .Some(.KodakPortra)
+    assert parse_grade_preset("Cyber-Grade") == .Some(.CyberGrade)
+    assert grade_preset_name(.FujiVelvia) == "fuji_velvia"
+}
+
+test "color grade monotone curve lut wheels and hsl bands" {
+    // Monotone 1024-entry Fritsch-Carlson curve LUT never reverses order.
+    let lut = build_monotone_curve_lut([(0.0, 0.02), (0.25, 0.20), (0.5, 0.55), (0.75, 0.85), (1.0, 0.98)])
+    assert lut.len() == 1024
+    for i in 1..lut.len() {
+        assert lut[i] >= lut[i - 1] - 1e-5
+    }
+
+    // 3-way OkLCh color wheel shifts warm highlights / cool shadows.
+    let gray_lo = make_solid_img(8, 8, 45, 45, 45, 255)
+    let gray_hi = make_solid_img(8, 8, 220, 220, 220, 255)
+    let w_grade = ColorGrade {
+        lift: ColorWheel { hue_deg: 240.0, sat: 0.6, luma: 0.0 },
+        gain: ColorWheel { hue_deg: 40.0, sat: 0.6, luma: 0.0 },
+    }
+    let out_lo = apply_color_grade(gray_lo, w_grade, 0)
+    let out_hi = apply_color_grade(gray_hi, w_grade, 0)
+    let (lr, _lg, lb, _) = px_rgba(out_lo, 4, 4)
+    let (hr, _hg, hb, _) = px_rgba(out_hi, 4, 4)
+    assert lb > lr
+    assert hr > hb
+
+    // 8-band HSL mixer desaturates only targeted red band.
+    let red_img = make_solid_img(8, 8, 220, 40, 40, 255)
+    let green_img = make_solid_img(8, 8, 40, 200, 60, 255)
+    let hsl_g = ColorGrade { hsl_bands: [(0, HslBand { sat: -0.9 })] }
+    let r_after = apply_color_grade(red_img, hsl_g, 0)
+    let g_after = apply_color_grade(green_img, hsl_g, 0)
+    let (rr, rg, rb, _) = px_rgba(r_after, 4, 4)
+    let (gr, gg, gb, _) = px_rgba(g_after, 4, 4)
+    assert abs_diff_u8(rr, rg) < 60
+    assert abs_diff_u8(rr, rb) < 60
+    assert gg > gr + 100
+    assert gg > gb + 80
+}
+
+test "cube 3d lut parsing and trilinear sampling" {
+    let cube_txt = """
+    TITLE "SwapRB"
+    LUT_3D_SIZE 2
+    DOMAIN_MIN 0.0 0.0 0.0
+    DOMAIN_MAX 1.0 1.0 1.0
+    0.0 0.0 0.0
+    0.0 0.0 1.0
+    0.0 1.0 0.0
+    0.0 1.0 1.0
+    1.0 0.0 0.0
+    1.0 0.0 1.0
+    1.0 1.0 0.0
+    1.0 1.0 1.0
+    """
+    let lut = parse_cube_lut(cube_txt)?
+    assert lut.title == "SwapRB"
+    assert lut.size == 2
+    let (sr, sg, sb) = sample_cube_lut(lut, 0.8, 0.2, 0.1)
+    assert abs_f32_t(sr - 0.1) < 1e-4
+    assert abs_f32_t(sg - 0.2) < 1e-4
+    assert abs_f32_t(sb - 0.8) < 1e-4
+
+    let src = make_solid_img(8, 8, 220, 40, 20, 255)
+    let graded = apply_color_grade(src, ColorGrade { lut: .Some(lut), lut_strength: 1.0 }, 0)
+    let (or, og, ob, _) = px_rgba(graded, 4, 4)
+    assert ob > or
+    assert abs_diff_u8(or, 20) <= 2
+    assert abs_diff_u8(og, 40) <= 2
+    assert abs_diff_u8(ob, 220) <= 2
+}
+
+test "composable local masks grain rolloff halation and histogram" {
+    let gray = make_solid_img(48, 48, 128, 128, 128, 255)
+    // Add radial left mask, subtract smaller center hole -> edge brightened, center & right untouched.
+    let mask = LocalMask {
+        shapes: [
+            (.Add, .Radial { cx: 0.5, cy: 0.5, rx: 0.45, ry: 0.45, feather: 0.05 }),
+            (.Subtract, .Radial { cx: 0.5, cy: 0.5, rx: 0.18, ry: 0.18, feather: 0.05 }),
+        ],
+        grade: ColorGrade { exposure: 1.0 },
+        opacity: 1.0,
+    }
+    let masked = apply_color_grade(gray, ColorGrade { local_masks: [mask] }, 0)
+    let (cr, _, _, _) = px_rgba(masked, 24, 24)
+    let (mr, _, _, _) = px_rgba(masked, 12, 24)
+    let (er, _, _, _) = px_rgba(masked, 1, 1)
+    assert abs_diff_u8(cr, 128) <= 2
+    assert mr > 165
+    assert abs_diff_u8(er, 128) <= 2
+
+    // Film grain rolls off to zero on pure black & pure white, active on mid-gray.
+    let black = make_solid_img(24, 24, 0, 0, 0, 255)
+    let white = make_solid_img(24, 24, 255, 255, 255, 255)
+    let g_grain = ColorGrade { grain: 0.8 }
+    let b_out = apply_color_grade(black, g_grain, 7)
+    let w_out = apply_color_grade(white, g_grain, 7)
+    let m_out = apply_color_grade(gray, g_grain, 7)
+    assert px_rgba(b_out, 12, 12) == (0, 0, 0, 255)
+    assert px_rgba(w_out, 12, 12) == (255, 255, 255, 255)
+    let m_min: u8 = 255
+    let m_max: u8 = 0
+    for y in 0u32..24u32 {
+        for x in 0u32..24u32 {
+            let (rv, _, _, _) = px_rgba(m_out, x, y)
+            if rv < m_min { m_min = rv }
+            if rv > m_max { m_max = rv }
+        }
+    }
+    assert m_max > m_min
+
+    // Halation spreads warm red-orange bloom from bright center onto dark neighbors.
+    let spot = make_solid_img(48, 48, 8, 8, 8, 255)
+    for y in 20u32..28u32 {
+        for x in 20u32..28u32 {
+            let pi = (y.to_u64() * 48 + x.to_u64()) * 4
+            spot.pixels[pi] = 255
+            spot.pixels[pi + 1] = 255
+            spot.pixels[pi + 2] = 255
+        }
+    }
+    let hal = apply_color_grade(spot, ColorGrade { halation: 0.9 }, 0)
+    let (hr, hg, hb, _) = px_rgba(hal, 17, 24)
+    assert hr > 20
+    assert hr > hg
+    assert hg > hb
+
+    // Histogram counts match total pixels.
+    let hist = compute_histogram(gray, 64)
+    assert hist.r.len() == 64
+    let sum_l: u32 = 0
+    for i in 0..64 {
+        sum_l += hist.luma[i]
+    }
+    assert sum_l == 48 * 48
+    assert hist.max_count == 48 * 48
+}

@@ -1,0 +1,1638 @@
+namespace zvector
+
+// LightCraft-inspired scene-referred 32-bit linear float + OkLCh non-destructive
+// color grading, tone curves, 8-band HSL mixer, composable local masks, optical
+// halation, chromatic aberration, physical film grain, Adobe .cube 3D LUTs, and histogram.
+
+// --- Exact perceptual color math (sRGB <-> Linear <-> OkLab <-> OkLCh) ---
+
+/// Convert display-referred sRGB channel (`0..=1`) to scene-referred linear light.
+pub fn srgb_to_linear(c: f32) -> f32 {
+    let x = clamp_f32(c, 0.0, 1.0)
+    if x <= 0.04045 {
+        x / 12.92
+    } else {
+        std.f32.pow((x + 0.055) / 1.055, 2.4)
+    }
+}
+
+/// Convert scene-referred linear light channel (`0..=1`) to display-referred sRGB.
+pub fn linear_to_srgb(c: f32) -> f32 {
+    let x = clamp_f32(c, 0.0, 1.0)
+    if x <= 0.0031308 {
+        x * 12.92
+    } else {
+        1.055 * std.f32.pow(x, 1.0 / 2.4) - 0.055
+    }
+}
+
+priv fn cbrt_signed(x: f32) -> f32 {
+    if x >= 0.0 {
+        std.f32.pow(x, 1.0 / 3.0)
+    } else {
+        -std.f32.pow(-x, 1.0 / 3.0)
+    }
+}
+
+/// Convert linear sRGB (D65) to Björn Ottosson OkLab `(L, a, b)`.
+pub fn linear_rgb_to_oklab(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+    let l = 0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b
+    let m = 0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b
+    let s = 0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b
+
+    let l_ = cbrt_signed(l)
+    let m_ = cbrt_signed(m)
+    let s_ = cbrt_signed(s)
+
+    let out_l = 0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_
+    let out_a = 1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_
+    let out_b = 0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_
+    (out_l, out_a, out_b)
+}
+
+/// Convert Björn Ottosson OkLab `(L, a, b)` to linear sRGB (D65).
+pub fn oklab_to_linear_rgb(l: f32, a: f32, b: f32) -> (f32, f32, f32) {
+    let l_ = l + 0.3963377774 * a + 0.2158037573 * b
+    let m_ = l - 0.1055613458 * a - 0.0638541728 * b
+    let s_ = l - 0.0894841775 * a - 1.2914855480 * b
+
+    let l3 = l_ * l_ * l_
+    let m3 = m_ * m_ * m_
+    let s3 = s_ * s_ * s_
+
+    let r = 4.0767416621 * l3 - 3.3077115913 * m3 + 0.2309699292 * s3
+    let g = -1.2684380046 * l3 + 2.6097574011 * m3 - 0.3413193965 * s3
+    let out_b = -0.0041960863 * l3 - 0.7034186147 * m3 + 1.7076147010 * s3
+    (r, g, out_b)
+}
+
+/// Convert OkLab `(L, a, b)` to polar OkLCh `(L, C, hue_deg)` with hue in `0..360`.
+pub fn oklab_to_oklch(l: f32, a: f32, b: f32) -> (f32, f32, f32) {
+    let c = std.f32.sqrt(a * a + b * b)
+    let h = std.f32.atan2(b, a) * (180.0 / std.f32.PI)
+    let h_norm = if h < 0.0 { h + 360.0 } else { h }
+    (l, c, h_norm)
+}
+
+/// Convert polar OkLCh `(L, C, hue_deg)` to OkLab `(L, a, b)`.
+pub fn oklch_to_oklab(l: f32, c: f32, h_deg: f32) -> (f32, f32, f32) {
+    let rad = h_deg * (std.f32.PI / 180.0)
+    (l, c * std.f32.cos(rad), c * std.f32.sin(rad))
+}
+
+priv fn hue_diff_deg(a: f32, b: f32) -> f32 {
+    let d = a - b
+    while d > 180.0 { d -= 360.0 }
+    while d < -180.0 { d += 360.0 }
+    abs_f32(d)
+}
+
+priv fn smoothstep_f32(e0: f32, e1: f32, x: f32) -> f32 {
+    if abs_f32(e1 - e0) < 1e-6 {
+        return if x >= e1 { 1.0 } else { 0.0 }
+    }
+    let t = clamp_f32((x - e0) / (e1 - e0), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+// --- Core public grading types ---
+
+/// Curated photographic & cinematic color-grading presets.
+@derive(Copy, Eq)
+pub enum GradePreset {
+    None,
+    Cinematic,
+    KodakPortra,
+    FujiVelvia,
+    Noir,
+    Editorial,
+    CyberGrade,
+    WarmFilm,
+    Matte,
+}
+
+/// Parse a preset name (case-insensitive, accepts snake_case/kebab-case/compact).
+pub fn parse_grade_preset(name: str) -> Option<GradePreset> {
+    let t = name.trim()
+    let b = std.text.Builder.new()
+    for i in 0..t.len() {
+        let ch = t.byte(i)
+        if ch >= 65 && ch <= 90 {
+            b.push_byte(ch + 32)
+        } else if ch == 45 || ch == 32 {
+            b.push_byte(95)
+        } else if ch < 128 {
+            b.push_byte(ch)
+        } else {
+            return .None
+        }
+    }
+    let low = b.finish()
+    if low == "none" || low == "" {
+        .Some(.None)
+    } else if low == "cinematic" || low == "teal_orange" || low == "tealorange" {
+        .Some(.Cinematic)
+    } else if low == "kodak_portra" || low == "kodakportra" || low == "portra" {
+        .Some(.KodakPortra)
+    } else if low == "fuji_velvia" || low == "fujivelvia" || low == "velvia" {
+        .Some(.FujiVelvia)
+    } else if low == "noir" || low == "bw" || low == "monochrome" {
+        .Some(.Noir)
+    } else if low == "editorial" {
+        .Some(.Editorial)
+    } else if low == "cyber_grade" || low == "cybergrade" || low == "cyber" {
+        .Some(.CyberGrade)
+    } else if low == "warm_film" || low == "warmfilm" {
+        .Some(.WarmFilm)
+    } else if low == "matte" {
+        .Some(.Matte)
+    } else {
+        .None
+    }
+}
+
+/// Canonical snake_case preset name.
+pub fn grade_preset_name(p: GradePreset) -> str {
+    match p {
+        .None => "none",
+        .Cinematic => "cinematic",
+        .KodakPortra => "kodak_portra",
+        .FujiVelvia => "fuji_velvia",
+        .Noir => "noir",
+        .Editorial => "editorial",
+        .CyberGrade => "cyber_grade",
+        .WarmFilm => "warm_film",
+        .Matte => "matte",
+    }
+}
+
+/// 3-way OkLCh color balance wheel (Shadows Lift / Midtones Gamma / Highlights Gain).
+@derive(Copy)
+pub struct ColorWheel {
+    pub hue_deg: f32 = 0.0,
+    pub sat: f32 = 0.0,
+    pub luma: f32 = 0.0,
+}
+
+priv fn wheel_is_zero(w: ColorWheel) -> bool {
+    abs_f32(w.sat) < 1e-5 && abs_f32(w.luma) < 1e-5
+}
+
+/// Perceptual HSL adjustment band (indices `0..7`: Red=0°, Orange=30°, Yellow=60°,
+/// Green=120°, Aqua=180°, Blue=225°, Purple=275°, Magenta=320°).
+@derive(Copy)
+pub struct HslBand {
+    pub hue_deg: f32 = 0.0,
+    pub sat: f32 = 0.0,
+    pub luma: f32 = 0.0,
+}
+
+priv fn hsl_band_is_zero(h: HslBand) -> bool {
+    abs_f32(h.hue_deg) < 1e-4 && abs_f32(h.sat) < 1e-5 && abs_f32(h.luma) < 1e-5
+}
+
+priv fn hsl_band_center_deg(idx: u8) -> f32 {
+    if idx == 0 { 0.0 }
+    else if idx == 1 { 30.0 }
+    else if idx == 2 { 60.0 }
+    else if idx == 3 { 120.0 }
+    else if idx == 4 { 180.0 }
+    else if idx == 5 { 225.0 }
+    else if idx == 6 { 275.0 }
+    else { 320.0 }
+}
+
+/// Adobe `.cube` 3D lookup table (`N^3` RGB triplets in `[R fastest, G, B]`).
+pub struct CubeLut3D {
+    pub title: str = "",
+    pub size: u32 = 0,
+    pub domain_min: [f32; 3] = [0.0, 0.0, 0.0],
+    pub domain_max: [f32; 3] = [1.0, 1.0, 1.0],
+    pub data: Vec<f32> = [],
+}
+
+/// Deep-clone a `CubeLut3D`.
+pub fn clone_cube_lut(lut: CubeLut3D) -> CubeLut3D {
+    let data: Vec<f32> = Vec.with_capacity(lut.data.len())
+    for i in 0..lut.data.len() {
+        data.push(lut.data[i])
+    }
+    CubeLut3D {
+        title: lut.title.clone(),
+        size: lut.size,
+        domain_min: lut.domain_min,
+        domain_max: lut.domain_max,
+        data,
+    }
+}
+
+priv fn parse_f32_token(tok: str) -> Option<f32> {
+    let v = std.num.parse_f64(tok.trim()) catch { std.Malformed { .. } => return .None }
+    if !std.f64.is_finite(v) {
+        return .None
+    }
+    .Some(v.to_f32())
+}
+
+priv fn split_ws_tokens(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = std.text.Builder.new()
+    for i in 0..line.len() {
+        let ch = line.byte(i)
+        if ch == 32 || ch == 9 || ch == 13 {
+            if cur.len() > 0 {
+                out.push(cur.finish())
+                cur = std.text.Builder.new()
+            }
+        } else {
+            cur.push_byte(ch)
+        }
+    }
+    if cur.len() > 0 {
+        out.push(cur.finish())
+    }
+    out
+}
+
+/// Parse an Adobe `.cube` 3D LUT file (`TITLE`, `LUT_3D_SIZE`, `DOMAIN_MIN`, `DOMAIN_MAX`, `N^3` RGB triplets).
+pub fn parse_cube_lut(text: str) -> CubeLut3D fails { Error } {
+    let title = ""
+    let size: u32 = 0
+    let domain_min: [f32; 3] = [0.0, 0.0, 0.0]
+    let domain_max: [f32; 3] = [1.0, 1.0, 1.0]
+    let data: Vec<f32> = []
+
+    let lines = text.lines()
+    for li in 0..lines.len() {
+        let raw = lines[li].trim()
+        if raw.is_empty() || raw.starts_with("#") {
+            continue
+        }
+        // Strip inline comments after '#'.
+        let clean = match raw.find("#") catch { NotFound => raw.len() } {
+            hi => raw[0..hi].trim(),
+        }
+        if clean.is_empty() {
+            continue
+        }
+        if clean.starts_with("TITLE") {
+            let rest = clean[5..clean.len()].trim()
+            if rest.len() >= 2 && rest.starts_with("\"") && rest.ends_with("\"") {
+                title = rest[1..(rest.len() - 1)].clone()
+            } else {
+                title = rest.clone()
+            }
+            continue
+        }
+        let toks = split_ws_tokens(clean)
+        if toks.is_empty() {
+            continue
+        }
+        let kw = toks[0]
+        if kw == "LUT_3D_SIZE" {
+            if toks.len() < 2 {
+                fail make_error(.InvalidNode, "LUT_3D_SIZE missing value")
+            }
+            let n = std.num.parse_u64(toks[1]) catch {
+                _ => fail make_error(.InvalidNode, "invalid LUT_3D_SIZE integer"),
+            }
+            if n < 2 || n > 65 {
+                fail make_error(.InvalidNode, "LUT_3D_SIZE must be in 2..=65")
+            }
+            size = n.to_u32()
+            data = Vec.with_capacity(n * n * n * 3)
+        } else if kw == "LUT_1D_SIZE" {
+            fail make_error(.InvalidNode, "only 3D .cube LUTs are supported")
+        } else if kw == "DOMAIN_MIN" {
+            if toks.len() < 4 {
+                fail make_error(.InvalidNode, "DOMAIN_MIN requires 3 floats")
+            }
+            let .Some(d0) = parse_f32_token(toks[1]) else { fail make_error(.InvalidNode, "invalid DOMAIN_MIN") }
+            let .Some(d1) = parse_f32_token(toks[2]) else { fail make_error(.InvalidNode, "invalid DOMAIN_MIN") }
+            let .Some(d2) = parse_f32_token(toks[3]) else { fail make_error(.InvalidNode, "invalid DOMAIN_MIN") }
+            domain_min = [d0, d1, d2]
+        } else if kw == "DOMAIN_MAX" {
+            if toks.len() < 4 {
+                fail make_error(.InvalidNode, "DOMAIN_MAX requires 3 floats")
+            }
+            let .Some(d0) = parse_f32_token(toks[1]) else { fail make_error(.InvalidNode, "invalid DOMAIN_MAX") }
+            let .Some(d1) = parse_f32_token(toks[2]) else { fail make_error(.InvalidNode, "invalid DOMAIN_MAX") }
+            let .Some(d2) = parse_f32_token(toks[3]) else { fail make_error(.InvalidNode, "invalid DOMAIN_MAX") }
+            domain_max = [d0, d1, d2]
+        } else if kw == "LUT_3D_INPUT_RANGE" || kw == "LUT_1D_INPUT_RANGE" {
+            // Optional legacy header keyword ignored for compatibility.
+            continue
+        } else {
+            if toks.len() != 3 {
+                fail make_error(.InvalidNode, "expected 3 RGB floats per .cube LUT entry")
+            }
+            let .Some(rv) = parse_f32_token(toks[0]) else { fail make_error(.InvalidNode, "invalid .cube float value") }
+            let .Some(gv) = parse_f32_token(toks[1]) else { fail make_error(.InvalidNode, "invalid .cube float value") }
+            let .Some(bv) = parse_f32_token(toks[2]) else { fail make_error(.InvalidNode, "invalid .cube float value") }
+            data.push(rv)
+            data.push(gv)
+            data.push(bv)
+        }
+    }
+
+    if size < 2 || size > 65 {
+        fail make_error(.InvalidNode, ".cube LUT missing valid LUT_3D_SIZE (2..=65)")
+    }
+    let expected = size.to_u64() * size.to_u64() * size.to_u64() * 3
+    if data.len() != expected {
+        fail make_error(.InvalidNode, ".cube LUT entry count mismatch: got ${data.len() / 3}, expected ${expected / 3}")
+    }
+    CubeLut3D { title, size, domain_min, domain_max, data }
+}
+
+priv fn lut_fetch(lut: CubeLut3D, ri: u64, gi: u64, bi: u64) -> (f32, f32, f32) {
+    let n = lut.size.to_u64()
+    let idx = ((bi * n + gi) * n + ri) * 3
+    (lut.data[idx], lut.data[idx + 1], lut.data[idx + 2])
+}
+
+/// Trilinearly sample a 3D `.cube` LUT for display-referred sRGB `(r, g, b)`.
+pub fn sample_cube_lut(lut: CubeLut3D, r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+    if lut.size < 2 {
+        return (r, g, b)
+    }
+    let dr = max_f32(lut.domain_max[0] - lut.domain_min[0], 1e-6)
+    let dg = max_f32(lut.domain_max[1] - lut.domain_min[1], 1e-6)
+    let db = max_f32(lut.domain_max[2] - lut.domain_min[2], 1e-6)
+    let max_idx = (lut.size - 1).to_f32()
+    let ur = clamp_f32((r - lut.domain_min[0]) / dr, 0.0, 1.0) * max_idx
+    let ug = clamp_f32((g - lut.domain_min[1]) / dg, 0.0, 1.0) * max_idx
+    let ub = clamp_f32((b - lut.domain_min[2]) / db, 0.0, 1.0) * max_idx
+
+    let r0 = std.f32.floor(ur).to_u64()
+    let g0 = std.f32.floor(ug).to_u64()
+    let b0 = std.f32.floor(ub).to_u64()
+    let last = (lut.size - 1).to_u64()
+    let r1 = if r0 < last { r0 + 1 } else { last }
+    let g1 = if g0 < last { g0 + 1 } else { last }
+    let b1 = if b0 < last { b0 + 1 } else { last }
+    let fr = ur - r0.to_f32()
+    let fg = ug - g0.to_f32()
+    let fb = ub - b0.to_f32()
+
+    let (c000r, c000g, c000b) = lut_fetch(lut, r0, g0, b0)
+    let (c100r, c100g, c100b) = lut_fetch(lut, r1, g0, b0)
+    let (c010r, c010g, c010b) = lut_fetch(lut, r0, g1, b0)
+    let (c110r, c110g, c110b) = lut_fetch(lut, r1, g1, b0)
+    let (c001r, c001g, c001b) = lut_fetch(lut, r0, g0, b1)
+    let (c101r, c101g, c101b) = lut_fetch(lut, r1, g0, b1)
+    let (c011r, c011g, c011b) = lut_fetch(lut, r0, g1, b1)
+    let (c111r, c111g, c111b) = lut_fetch(lut, r1, g1, b1)
+
+    let c00r = lerp_f32(c000r, c100r, fr)
+    let c00g = lerp_f32(c000g, c100g, fr)
+    let c00b = lerp_f32(c000b, c100b, fr)
+    let c10r = lerp_f32(c010r, c110r, fr)
+    let c10g = lerp_f32(c010g, c110g, fr)
+    let c10b = lerp_f32(c010b, c110b, fr)
+    let c01r = lerp_f32(c001r, c101r, fr)
+    let c01g = lerp_f32(c001g, c101g, fr)
+    let c01b = lerp_f32(c001b, c101b, fr)
+    let c11r = lerp_f32(c011r, c111r, fr)
+    let c11g = lerp_f32(c011g, c111g, fr)
+    let c11b = lerp_f32(c011b, c111b, fr)
+
+    let c0r = lerp_f32(c00r, c10r, fg)
+    let c0g = lerp_f32(c00g, c10g, fg)
+    let c0b = lerp_f32(c00b, c10b, fg)
+    let c1r = lerp_f32(c01r, c11r, fg)
+    let c1g = lerp_f32(c01g, c11g, fg)
+    let c1b = lerp_f32(c01b, c11b, fg)
+
+    (
+        lerp_f32(c0r, c1r, fb),
+        lerp_f32(c0g, c1g, fb),
+        lerp_f32(c0b, c1b, fb),
+    )
+}
+
+/// Boolean composition operator for local adjustment mask shapes.
+@derive(Copy, Eq)
+pub enum MaskOp {
+    Add,
+    Subtract,
+    Intersect,
+}
+
+/// Local mask primitive evaluated in normalized `[0..1]` screen coordinates and OkLCh space.
+@derive(Copy)
+pub enum MaskShape {
+    Linear { x0: f32, y0: f32, x1: f32, y1: f32 },
+    Radial { cx: f32, cy: f32, rx: f32, ry: f32, feather: f32 = 0.45, invert: bool = false },
+    LumaRange { min_l: f32, max_l: f32, feather: f32 = 0.15 },
+    ColorRange { hue_deg: f32, hue_width: f32 = 30.0, min_sat: f32 = 0.08, feather: f32 = 15.0 },
+}
+
+/// Composable local adjustment mask carrying boolean shapes and a scoped `ColorGrade`.
+pub struct LocalMask {
+    pub shapes: Vec<(MaskOp, MaskShape)> = [],
+    pub grade: ColorGrade,
+    pub opacity: f32 = 1.0,
+}
+
+/// Non-destructive LightCraft-style 32-bit linear + OkLCh color grade definition.
+pub struct ColorGrade {
+    pub preset: GradePreset = .None,
+    pub exposure: f32 = 0.0,
+    pub contrast: f32 = 0.0,
+    pub highlights: f32 = 0.0,
+    pub shadows: f32 = 0.0,
+    pub whites: f32 = 0.0,
+    pub blacks: f32 = 0.0,
+    pub clarity: f32 = 0.0,
+    pub sharpen: f32 = 0.0,
+    pub temp: f32 = 0.0,
+    pub tint: f32 = 0.0,
+    pub vibrance: f32 = 0.0,
+    pub saturation: f32 = 0.0,
+    pub lift: ColorWheel = ColorWheel {},
+    pub gamma: ColorWheel = ColorWheel {},
+    pub gain: ColorWheel = ColorWheel {},
+    pub curve_points: Vec<(f32, f32)> = [],
+    pub hsl_bands: Vec<(u8, HslBand)> = [],
+    pub grain: f32 = 0.0,
+    pub grain_size: f32 = 1.0,
+    pub vignette: f32 = 0.0,
+    pub vignette_feather: f32 = 0.55,
+    pub halation: f32 = 0.0,
+    pub chromatic_aberration: f32 = 0.0,
+    pub lut: Option<CubeLut3D> = .None,
+    pub lut_strength: f32 = 1.0,
+    pub local_masks: Vec<LocalMask> = [],
+}
+
+/// Deep-clone a `LocalMask`.
+pub fn clone_local_mask(m: LocalMask) -> LocalMask {
+    let shapes: Vec<(MaskOp, MaskShape)> = Vec.with_capacity(m.shapes.len())
+    for i in 0..m.shapes.len() {
+        shapes.push(m.shapes[i])
+    }
+    LocalMask {
+        shapes,
+        grade: clone_color_grade(m.grade),
+        opacity: m.opacity,
+    }
+}
+
+/// Deep-clone a `ColorGrade` including curve points, HSL bands, `.cube` LUT, and local masks.
+pub fn clone_color_grade(g: ColorGrade) -> ColorGrade {
+    let curve_points: Vec<(f32, f32)> = Vec.with_capacity(g.curve_points.len())
+    for i in 0..g.curve_points.len() {
+        curve_points.push(g.curve_points[i])
+    }
+    let hsl_bands: Vec<(u8, HslBand)> = Vec.with_capacity(g.hsl_bands.len())
+    for i in 0..g.hsl_bands.len() {
+        hsl_bands.push(g.hsl_bands[i])
+    }
+    let lut: Option<CubeLut3D> = match g.lut {
+        .Some(l) => .Some(clone_cube_lut(l)),
+        .None => .None,
+    }
+    let local_masks: Vec<LocalMask> = Vec.with_capacity(g.local_masks.len())
+    for i in 0..g.local_masks.len() {
+        local_masks.push(clone_local_mask(g.local_masks[i]))
+    }
+    ColorGrade {
+        preset: g.preset,
+        exposure: g.exposure,
+        contrast: g.contrast,
+        highlights: g.highlights,
+        shadows: g.shadows,
+        whites: g.whites,
+        blacks: g.blacks,
+        clarity: g.clarity,
+        sharpen: g.sharpen,
+        temp: g.temp,
+        tint: g.tint,
+        vibrance: g.vibrance,
+        saturation: g.saturation,
+        lift: g.lift,
+        gamma: g.gamma,
+        gain: g.gain,
+        curve_points,
+        hsl_bands,
+        grain: g.grain,
+        grain_size: g.grain_size,
+        vignette: g.vignette,
+        vignette_feather: g.vignette_feather,
+        halation: g.halation,
+        chromatic_aberration: g.chromatic_aberration,
+        lut,
+        lut_strength: g.lut_strength,
+        local_masks,
+    }
+}
+
+priv fn has_active_hsl(bands: [(u8, HslBand)]) -> bool {
+    for i in 0..bands.len() {
+        if !hsl_band_is_zero(bands[i].1) {
+            return true
+        }
+    }
+    false
+}
+
+/// Return `true` when applying `g` is a guaranteed zero-cost no-op.
+pub fn ColorGrade.is_identity(g: ColorGrade) -> bool {
+    if g.preset != .None {
+        return false
+    }
+    let scalar_zero = abs_f32(g.exposure) < 1e-5
+        && abs_f32(g.contrast) < 1e-5
+        && abs_f32(g.highlights) < 1e-5
+        && abs_f32(g.shadows) < 1e-5
+        && abs_f32(g.whites) < 1e-5
+        && abs_f32(g.blacks) < 1e-5
+        && abs_f32(g.clarity) < 1e-5
+        && abs_f32(g.sharpen) < 1e-5
+        && abs_f32(g.temp) < 1e-5
+        && abs_f32(g.tint) < 1e-5
+        && abs_f32(g.vibrance) < 1e-5
+        && abs_f32(g.saturation) < 1e-5
+        && wheel_is_zero(g.lift)
+        && wheel_is_zero(g.gamma)
+        && wheel_is_zero(g.gain)
+        && g.curve_points.len() < 2
+        && !has_active_hsl(g.hsl_bands.view_of())
+        && abs_f32(g.grain) < 1e-5
+        && abs_f32(g.vignette) < 1e-5
+        && abs_f32(g.halation) < 1e-5
+        && abs_f32(g.chromatic_aberration) < 1e-5
+        && (g.lut.is_none() || abs_f32(g.lut_strength) < 1e-5)
+        && g.local_masks.is_empty()
+    scalar_zero
+}
+
+/// Return the curated photographic base `ColorGrade` for a preset.
+pub fn preset_base_grade(p: GradePreset) -> ColorGrade {
+    match p {
+        .None => ColorGrade {},
+        .Cinematic => ColorGrade {
+            contrast: 0.16,
+            highlights: -0.14,
+            shadows: 0.12,
+            blacks: -0.06,
+            clarity: 0.10,
+            temp: -0.02,
+            vibrance: 0.12,
+            saturation: -0.04,
+            lift: ColorWheel { hue_deg: 205.0, sat: 0.14, luma: -0.015 },
+            gamma: ColorWheel { hue_deg: 195.0, sat: 0.04, luma: 0.0 },
+            gain: ColorWheel { hue_deg: 42.0, sat: 0.15, luma: 0.02 },
+            curve_points: [(0.0, 0.02), (0.25, 0.21), (0.75, 0.79), (1.0, 0.97)],
+            vignette: 0.26,
+            grain: 0.06,
+        },
+        .KodakPortra => ColorGrade {
+            exposure: 0.08,
+            contrast: 0.06,
+            highlights: -0.22,
+            shadows: 0.18,
+            whites: -0.04,
+            blacks: 0.04,
+            temp: 0.10,
+            tint: 0.04,
+            vibrance: 0.12,
+            saturation: -0.05,
+            lift: ColorWheel { hue_deg: 35.0, sat: 0.05, luma: 0.015 },
+            gamma: ColorWheel { hue_deg: 32.0, sat: 0.04, luma: 0.01 },
+            gain: ColorWheel { hue_deg: 48.0, sat: 0.10, luma: 0.02 },
+            curve_points: [(0.0, 0.03), (0.22, 0.23), (0.78, 0.80), (1.0, 0.96)],
+            hsl_bands: [
+                (1, HslBand { hue_deg: 2.0, sat: -0.06, luma: 0.06 }),
+                (3, HslBand { hue_deg: -6.0, sat: -0.14, luma: -0.02 }),
+            ],
+            grain: 0.08,
+            vignette: 0.14,
+        },
+        .FujiVelvia => ColorGrade {
+            contrast: 0.24,
+            highlights: -0.08,
+            shadows: -0.10,
+            whites: 0.06,
+            blacks: -0.12,
+            clarity: 0.14,
+            vibrance: 0.24,
+            saturation: 0.22,
+            lift: ColorWheel { hue_deg: 235.0, sat: 0.06, luma: -0.02 },
+            gain: ColorWheel { hue_deg: 35.0, sat: 0.05, luma: 0.02 },
+            curve_points: [(0.0, 0.0), (0.22, 0.17), (0.76, 0.83), (1.0, 1.0)],
+            vignette: 0.18,
+        },
+        .Noir => ColorGrade {
+            contrast: 0.34,
+            highlights: -0.12,
+            shadows: -0.08,
+            whites: 0.14,
+            blacks: -0.18,
+            clarity: 0.22,
+            saturation: -1.0,
+            curve_points: [(0.0, 0.01), (0.20, 0.14), (0.50, 0.48), (0.80, 0.85), (1.0, 0.98)],
+            grain: 0.18,
+            grain_size: 1.25,
+            vignette: 0.36,
+        },
+        .Editorial => ColorGrade {
+            contrast: 0.12,
+            highlights: -0.10,
+            shadows: 0.10,
+            clarity: 0.16,
+            sharpen: 0.22,
+            vibrance: 0.06,
+            saturation: -0.06,
+            curve_points: [(0.0, 0.015), (0.25, 0.23), (0.75, 0.78), (1.0, 0.985)],
+            vignette: 0.10,
+        },
+        .CyberGrade => ColorGrade {
+            contrast: 0.22,
+            highlights: -0.10,
+            shadows: 0.06,
+            blacks: -0.08,
+            clarity: 0.16,
+            temp: -0.14,
+            tint: 0.14,
+            vibrance: 0.22,
+            lift: ColorWheel { hue_deg: 255.0, sat: 0.18, luma: -0.015 },
+            gamma: ColorWheel { hue_deg: 210.0, sat: 0.08, luma: 0.0 },
+            gain: ColorWheel { hue_deg: 315.0, sat: 0.16, luma: 0.02 },
+            hsl_bands: [
+                (4, HslBand { hue_deg: -6.0, sat: 0.24, luma: 0.06 }),
+                (7, HslBand { hue_deg: 8.0, sat: 0.22, luma: 0.04 }),
+            ],
+            halation: 0.22,
+            chromatic_aberration: 0.12,
+            vignette: 0.28,
+        },
+        .WarmFilm => ColorGrade {
+            exposure: 0.05,
+            contrast: 0.08,
+            highlights: -0.16,
+            shadows: 0.20,
+            blacks: 0.08,
+            temp: 0.18,
+            tint: 0.02,
+            vibrance: 0.10,
+            lift: ColorWheel { hue_deg: 42.0, sat: 0.10, luma: 0.03 },
+            gain: ColorWheel { hue_deg: 46.0, sat: 0.14, luma: 0.02 },
+            curve_points: [(0.0, 0.055), (0.28, 0.27), (0.76, 0.79), (1.0, 0.95)],
+            halation: 0.24,
+            grain: 0.14,
+            vignette: 0.22,
+        },
+        .Matte => ColorGrade {
+            contrast: -0.10,
+            highlights: -0.18,
+            shadows: 0.26,
+            whites: -0.10,
+            blacks: 0.16,
+            saturation: -0.12,
+            curve_points: [(0.0, 0.09), (0.28, 0.28), (0.75, 0.75), (1.0, 0.92)],
+            vignette: 0.10,
+        },
+    }
+}
+
+priv fn merge_wheel(base: ColorWheel, delta: ColorWheel) -> ColorWheel {
+    if wheel_is_zero(delta) {
+        return base
+    }
+    if wheel_is_zero(base) {
+        return delta
+    }
+    let br = base.hue_deg * (std.f32.PI / 180.0)
+    let dr = delta.hue_deg * (std.f32.PI / 180.0)
+    let ax = base.sat * std.f32.cos(br) + delta.sat * std.f32.cos(dr)
+    let ay = base.sat * std.f32.sin(br) + delta.sat * std.f32.sin(dr)
+    let sat = clamp_f32(std.f32.sqrt(ax * ax + ay * ay), 0.0, 1.0)
+    let h = std.f32.atan2(ay, ax) * (180.0 / std.f32.PI)
+    let hue_deg = if h < 0.0 { h + 360.0 } else { h }
+    ColorWheel { hue_deg, sat, luma: clamp_f32(base.luma + delta.luma, -1.0, 1.0) }
+}
+
+/// Compose `preset_base_grade(g.preset)` cleanly with user slider deltas on `g`.
+pub fn merge_preset_with_grade(g: ColorGrade) -> ColorGrade {
+    if g.preset == .None {
+        return clone_color_grade(g)
+    }
+    let base = preset_base_grade(g.preset)
+    let hsl_out: Vec<(u8, HslBand)> = Vec.with_capacity(base.hsl_bands.len() + g.hsl_bands.len())
+    for i in 0..base.hsl_bands.len() {
+        hsl_out.push(base.hsl_bands[i])
+    }
+    for i in 0..g.hsl_bands.len() {
+        let (bidx, bval) = g.hsl_bands[i]
+        let found = for j in 0..hsl_out.len() {
+            if hsl_out[j].0 == bidx {
+                let prev = hsl_out[j].1
+                hsl_out[j] = (bidx, HslBand {
+                    hue_deg: prev.hue_deg + bval.hue_deg,
+                    sat: clamp_f32(prev.sat + bval.sat, -1.0, 1.0),
+                    luma: clamp_f32(prev.luma + bval.luma, -1.0, 1.0),
+                })
+                break true
+            }
+        } else {
+            false
+        }
+        if !found {
+            hsl_out.push((bidx, bval))
+        }
+    }
+    let curve_out: Vec<(f32, f32)> = if g.curve_points.len() >= 2 {
+        let cp: Vec<(f32, f32)> = Vec.with_capacity(g.curve_points.len())
+        for i in 0..g.curve_points.len() {
+            cp.push(g.curve_points[i])
+        }
+        cp
+    } else {
+        let cp: Vec<(f32, f32)> = Vec.with_capacity(base.curve_points.len())
+        for i in 0..base.curve_points.len() {
+            cp.push(base.curve_points[i])
+        }
+        cp
+    }
+    let lut_opt: Option<CubeLut3D> = match g.lut {
+        .Some(l) => .Some(clone_cube_lut(l)),
+        .None => .None,
+    }
+    let masks_out: Vec<LocalMask> = Vec.with_capacity(g.local_masks.len())
+    for i in 0..g.local_masks.len() {
+        masks_out.push(clone_local_mask(g.local_masks[i]))
+    }
+    ColorGrade {
+        preset: .None,
+        exposure: base.exposure + g.exposure,
+        contrast: clamp_f32(base.contrast + g.contrast, -1.0, 1.0),
+        highlights: clamp_f32(base.highlights + g.highlights, -1.0, 1.0),
+        shadows: clamp_f32(base.shadows + g.shadows, -1.0, 1.0),
+        whites: clamp_f32(base.whites + g.whites, -1.0, 1.0),
+        blacks: clamp_f32(base.blacks + g.blacks, -1.0, 1.0),
+        clarity: clamp_f32(base.clarity + g.clarity, -1.0, 1.0),
+        sharpen: clamp_f32(base.sharpen + g.sharpen, 0.0, 2.0),
+        temp: clamp_f32(base.temp + g.temp, -1.0, 1.0),
+        tint: clamp_f32(base.tint + g.tint, -1.0, 1.0),
+        vibrance: clamp_f32(base.vibrance + g.vibrance, -1.0, 1.0),
+        saturation: clamp_f32(base.saturation + g.saturation, -1.0, 1.0),
+        lift: merge_wheel(base.lift, g.lift),
+        gamma: merge_wheel(base.gamma, g.gamma),
+        gain: merge_wheel(base.gain, g.gain),
+        curve_points: curve_out,
+        hsl_bands: hsl_out,
+        grain: clamp_f32(base.grain + g.grain, 0.0, 1.0),
+        grain_size: if abs_f32(g.grain_size - 1.0) > 1e-4 { g.grain_size } else { base.grain_size },
+        vignette: clamp_f32(base.vignette + g.vignette, -1.0, 1.0),
+        vignette_feather: if abs_f32(g.vignette_feather - 0.55) > 1e-4 { g.vignette_feather } else { base.vignette_feather },
+        halation: clamp_f32(base.halation + g.halation, 0.0, 1.0),
+        chromatic_aberration: clamp_f32(base.chromatic_aberration + g.chromatic_aberration, 0.0, 1.0),
+        lut: lut_opt,
+        lut_strength: g.lut_strength,
+        local_masks: masks_out,
+    }
+}
+
+// --- Monotone Fritsch-Carlson cubic Hermite 1024-entry Tone Curve LUT ---
+
+priv fn build_monotone_curve_lut(points: [(f32, f32)]) -> Vec<f32> {
+    let lut_len: u64 = 1024
+    let pts: Vec<(f32, f32)> = Vec.with_capacity(points.len() + 2)
+    for i in 0..points.len() {
+        pts.push((clamp_f32(points[i].0, 0.0, 1.0), clamp_f32(points[i].1, 0.0, 1.0)))
+    }
+    // Insertion sort by x coordinate.
+    for i in 1..pts.len() {
+        let key = pts[i]
+        let j = i
+        while j > 0 && pts[j - 1].0 > key.0 {
+            pts[j] = pts[j - 1]
+            j -= 1
+        }
+        pts[j] = key
+    }
+    // Deduplicate identical x entries.
+    let clean: Vec<(f32, f32)> = Vec.with_capacity(pts.len() + 2)
+    if pts.is_empty() || pts[0].0 > 1e-4 {
+        clean.push((0.0, 0.0))
+    }
+    for i in 0..pts.len() {
+        if clean.len() > 0 && abs_f32(pts[i].0 - clean[clean.len() - 1].0) < 1e-4 {
+            clean[clean.len() - 1] = pts[i]
+        } else {
+            clean.push(pts[i])
+        }
+    }
+    if clean[clean.len() - 1].0 < 1.0 - 1e-4 {
+        clean.push((1.0, 1.0))
+    }
+
+    let n = clean.len()
+    let lut: Vec<f32> = Vec.filled(lut_len, 0.0)
+    if n < 2 {
+        for i in 0..lut_len {
+            lut[i] = i.to_f32() / (lut_len - 1).to_f32()
+        }
+        return lut
+    }
+
+    let segs = n - 1
+    let dx: Vec<f32> = Vec.filled(segs, 0.0)
+    let dy: Vec<f32> = Vec.filled(segs, 0.0)
+    let slope: Vec<f32> = Vec.filled(segs, 0.0)
+    for i in 0..segs {
+        dx[i] = max_f32(clean[i + 1].0 - clean[i].0, 1e-6)
+        dy[i] = clean[i + 1].1 - clean[i].1
+        slope[i] = dy[i] / dx[i]
+    }
+    let m: Vec<f32> = Vec.filled(n, 0.0)
+    m[0] = slope[0]
+    m[n - 1] = slope[segs - 1]
+    for i in 1..(n - 1) {
+        if slope[i - 1] * slope[i] <= 0.0 {
+            m[i] = 0.0
+        } else {
+            m[i] = 0.5 * (slope[i - 1] + slope[i])
+        }
+    }
+    // Fritsch-Carlson tangent limiter for strict monotonicity.
+    for i in 0..segs {
+        if abs_f32(slope[i]) < 1e-6 {
+            m[i] = 0.0
+            m[i + 1] = 0.0
+        } else {
+            let a = m[i] / slope[i]
+            let b = m[i + 1] / slope[i]
+            let s = a * a + b * b
+            if s > 9.0 {
+                let t = 3.0 / std.f32.sqrt(s)
+                m[i] = t * a * slope[i]
+                m[i + 1] = t * b * slope[i]
+            }
+        }
+    }
+
+    let seg: u64 = 0
+    for i in 0..lut_len {
+        let x = i.to_f32() / (lut_len - 1).to_f32()
+        while seg + 1 < segs && x > clean[seg + 1].0 {
+            seg += 1
+        }
+        let h = dx[seg]
+        let t = clamp_f32((x - clean[seg].0) / h, 0.0, 1.0)
+        let t2 = t * t
+        let t3 = t2 * t
+        let h00 = 2.0 * t3 - 3.0 * t2 + 1.0
+        let h10 = t3 - 2.0 * t2 + t
+        let h01 = -2.0 * t3 + 3.0 * t2
+        let h11 = t3 - t2
+        let y = h00 * clean[seg].1 + h10 * h * m[seg] + h01 * clean[seg + 1].1 + h11 * h * m[seg + 1]
+        lut[i] = clamp_f32(y, 0.0, 1.0)
+    }
+    lut
+}
+
+priv fn sample_curve_lut(lut: [f32], x: f32) -> f32 {
+    if lut.len() < 2 {
+        return clamp_f32(x, 0.0, 1.0)
+    }
+    let last = (lut.len() - 1).to_f32()
+    let pos = clamp_f32(x, 0.0, 1.0) * last
+    let i0 = std.f32.floor(pos).to_u64()
+    let i1 = if i0 + 1 < lut.len() { i0 + 1 } else { i0 }
+    let f = pos - i0.to_f32()
+    lerp_f32(lut[i0], lut[i1], f)
+}
+
+// --- Fast separable Gaussian blur for planar float buffers ---
+
+priv fn make_gaussian_kernel(sigma: f32) -> Vec<f32> {
+    let s = max_f32(sigma, 0.35)
+    let rad_i = std.f32.ceil(s * 2.5).to_u64()
+    let rad = if rad_i < 1 { 1u64 } else if rad_i > 24 { 24u64 } else { rad_i }
+    let k: Vec<f32> = Vec.with_capacity(rad * 2 + 1)
+    let sum: f32 = 0.0
+    let inv_2s2 = 1.0 / (2.0 * s * s)
+    for i in 0..(rad * 2 + 1) {
+        let d = i.to_f32() - rad.to_f32()
+        let w = std.f32.exp(-(d * d) * inv_2s2)
+        k.push(w)
+        sum += w
+    }
+    let inv_sum = 1.0 / max_f32(sum, 1e-6)
+    for i in 0..k.len() {
+        k[i] *= inv_sum
+    }
+    k
+}
+
+priv fn blur_plane_separable(src: [f32], w: u32, h: u32, sigma: f32) -> Vec<f32> {
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let n = wu * hu
+    if n == 0 {
+        return []
+    }
+    let kernel = make_gaussian_kernel(sigma)
+    let rad = (kernel.len() / 2).to_i64()
+    let wi = w.to_i64()
+    let hi = h.to_i64()
+    let tmp: Vec<f32> = Vec.filled(n, 0.0)
+    let out: Vec<f32> = Vec.filled(n, 0.0)
+
+    // Horizontal pass.
+    for y in 0..hu {
+        let row = y * wu
+        for x in 0..wu {
+            let acc: f32 = 0.0
+            let xi = x.to_i64()
+            for ki in 0..kernel.len() {
+                let sx = xi + (ki.to_i64() - rad)
+                let cx = if sx < 0 { 0u64 } else if sx >= wi { wu - 1 } else { sx.to_u64() }
+                acc += src[row + cx] * kernel[ki]
+            }
+            tmp[row + x] = acc
+        }
+    }
+    // Vertical pass.
+    for y in 0..hu {
+        let yi = y.to_i64()
+        let row = y * wu
+        for x in 0..wu {
+            let acc: f32 = 0.0
+            for ki in 0..kernel.len() {
+                let sy = yi + (ki.to_i64() - rad)
+                let cy = if sy < 0 { 0u64 } else if sy >= hi { hu - 1 } else { sy.to_u64() }
+                acc += tmp[cy * wu + x] * kernel[ki]
+            }
+            out[row + x] = acc
+        }
+    }
+    out
+}
+
+priv fn compute_luma_plane(br: [f32], bg: [f32], bb: [f32]) -> Vec<f32> {
+    let n = br.len()
+    let out: Vec<f32> = Vec.filled(n, 0.0)
+    for i in 0..n {
+        out[i] = max_f32(0.0, 0.2126 * br[i] + 0.7152 * bg[i] + 0.0722 * bb[i])
+    }
+    out
+}
+
+// --- Deterministic resolution-independent physical film grain ---
+
+@overflow(wrap)
+priv fn hash_u32(x: u32) -> u32 {
+    let v = x * 0x45D9F3Bu32
+    v = v ^ (v >> 16)
+    v = v * 0x45D9F3Bu32
+    v = v ^ (v >> 16)
+    v
+}
+
+@overflow(wrap)
+priv fn hash_2d(ix: i32, iy: i32, seed: u32) -> f32 {
+    let h = (ix.to_u32() * 374761393u32) + (iy.to_u32() * 668265263u32) + (seed * 1442695041u32)
+    let m = hash_u32(h)
+    ((m & 0x00FFFFFFu32).to_f32() / 16777216.0) * 2.0 - 1.0
+}
+
+priv fn grain_noise(u: f32, v: f32, seed: u32) -> f32 {
+    let fx = std.f32.floor(u)
+    let fy = std.f32.floor(v)
+    let ix = fx.to_i32()
+    let iy = fy.to_i32()
+    let tx = u - fx
+    let ty = v - fy
+    let sx = tx * tx * (3.0 - 2.0 * tx)
+    let sy = ty * ty * (3.0 - 2.0 * ty)
+    let n00 = hash_2d(ix, iy, seed)
+    let n10 = hash_2d(ix + 1, iy, seed)
+    let n01 = hash_2d(ix, iy + 1, seed)
+    let n11 = hash_2d(ix + 1, iy + 1, seed)
+    lerp_f32(lerp_f32(n00, n10, sx), lerp_f32(n01, n11, sx), sy)
+}
+
+// --- Soft-shoulder highlight rolloff (preserves midtones & pure white, tames HDR spikes) ---
+
+priv fn soft_shoulder(x: f32) -> f32 {
+    if x <= 0.0 {
+        return 0.0
+    }
+    let knee: f32 = 0.98
+    if x <= knee {
+        return x
+    }
+    let excess = x - knee
+    let range = 1.0 - knee
+    knee + range * (excess / (excess + range * 0.15))
+}
+
+priv fn linear_rgb_hue_deg(r: f32, g: f32, b: f32) -> f32 {
+    let sr = linear_to_srgb(clamp_f32(r, 0.0, 1.0))
+    let sg = linear_to_srgb(clamp_f32(g, 0.0, 1.0))
+    let sb = linear_to_srgb(clamp_f32(b, 0.0, 1.0))
+    let mx = max_f32(sr, max_f32(sg, sb))
+    let mn = min_f32(sr, min_f32(sg, sb))
+    let d = mx - mn
+    if d < 1e-5 {
+        return 0.0
+    }
+    let h: f32 = if mx == sr {
+        ((sg - sb) / d) * 60.0
+    } else if mx == sg {
+        (2.0 + (sb - sr) / d) * 60.0
+    } else {
+        (4.0 + (sr - sg) / d) * 60.0
+    }
+    if h < 0.0 { h + 360.0 } else if h >= 360.0 { h - 360.0 } else { h }
+}
+
+// --- Per-pixel linear + OkLCh grade evaluation (reused for global and local masks) ---
+
+priv fn apply_grade_pixel(
+    in_r: f32,
+    in_g: f32,
+    in_b: f32,
+    g: ColorGrade,
+    curve_lut: [f32],
+    has_curve: bool,
+    has_wheels: bool,
+    has_hsl: bool,
+    has_oklch: bool,
+) -> (f32, f32, f32) {
+    let r = max_f32(0.0, in_r)
+    let gr = max_f32(0.0, in_g)
+    let b = max_f32(0.0, in_b)
+
+    // 1. Linear EV exposure.
+    if abs_f32(g.exposure) > 1e-5 {
+        let gain = std.f32.exp2(g.exposure)
+        r *= gain
+        gr *= gain
+        b *= gain
+    }
+
+    // 2. White balance (temp cool↔warm, tint green↔magenta) in linear light.
+    if abs_f32(g.temp) > 1e-5 || abs_f32(g.tint) > 1e-5 {
+        let wb_r = std.f32.exp2(g.temp * 0.42 + g.tint * 0.14)
+        let wb_g = std.f32.exp2(-g.tint * 0.28)
+        let wb_b = std.f32.exp2(-g.temp * 0.42 + g.tint * 0.14)
+        r *= wb_r
+        gr *= wb_g
+        b *= wb_b
+    }
+
+    // 3. Linear tonal controls: highlights, shadows, whites, blacks.
+    if abs_f32(g.highlights) > 1e-5 || abs_f32(g.shadows) > 1e-5 || abs_f32(g.whites) > 1e-5 || abs_f32(g.blacks) > 1e-5 {
+        let lum = max_f32(0.0, 0.2126 * r + 0.7152 * gr + 0.0722 * b)
+        let lum_p = clamp_f32(std.f32.pow(lum, 1.0 / 2.2), 0.0, 1.5)
+        let sh_w = (1.0 - smoothstep_f32(0.02, 0.55, lum_p))
+        let hi_w = smoothstep_f32(0.35, 0.92, lum_p)
+        let wh_w = smoothstep_f32(0.65, 1.05, lum_p)
+        let bl_w = (1.0 - smoothstep_f32(0.0, 0.30, lum_p))
+        let ev_delta = g.shadows * 0.85 * sh_w + g.highlights * 0.80 * hi_w + g.whites * 0.55 * wh_w + g.blacks * 0.45 * bl_w
+        let scale = std.f32.exp2(ev_delta)
+        let lift_black = g.blacks * 0.035 * bl_w
+        r = max_f32(0.0, r * scale + lift_black)
+        gr = max_f32(0.0, gr * scale + lift_black)
+        b = max_f32(0.0, b * scale + lift_black)
+    }
+
+    // 4. Linear contrast pivoted around 18% middle gray (0.18).
+    if abs_f32(g.contrast) > 1e-5 {
+        let pivot: f32 = 0.18
+        let c_pow = std.f32.exp2(g.contrast * 0.85)
+        r = if r > 1e-6 { pivot * std.f32.pow(r / pivot, c_pow) } else { 0.0 }
+        gr = if gr > 1e-6 { pivot * std.f32.pow(gr / pivot, c_pow) } else { 0.0 }
+        b = if b > 1e-6 { pivot * std.f32.pow(b / pivot, c_pow) } else { 0.0 }
+    }
+
+    // 5. OkLCh perceptual color operations (3-way wheels, 8-band HSL, skin-safe vibrance, saturation).
+    if has_oklch {
+        let (l, oa, ob) = linear_rgb_to_oklab(r, gr, b)
+        let (cl, cc, ch) = oklab_to_oklch(l, oa, ob)
+
+        if has_wheels {
+            let l_n = clamp_f32(cl, 0.0, 1.0)
+            let w_lift = (1.0 - smoothstep_f32(0.0, 0.52, l_n))
+            let w_gain = smoothstep_f32(0.45, 1.0, l_n)
+            let w_gamma = max_f32(0.0, 1.0 - w_lift * 0.85 - w_gain * 0.85)
+            // Apply wheel lightness offsets.
+            cl = clamp_f32(cl + g.lift.luma * 0.35 * w_lift + g.gamma.luma * 0.35 * w_gamma + g.gain.luma * 0.35 * w_gain, 0.0, 1.35)
+            // Apply wheel chromatic tint vectors in OkLab a/b space.
+            let (ol, o_a, o_b) = oklch_to_oklab(cl, cc, ch)
+            if !wheel_is_zero(g.lift) {
+                let rad = g.lift.hue_deg * (std.f32.PI / 180.0)
+                let amt = g.lift.sat * 0.14 * w_lift
+                o_a += amt * std.f32.cos(rad)
+                o_b += amt * std.f32.sin(rad)
+            }
+            if !wheel_is_zero(g.gamma) {
+                let rad = g.gamma.hue_deg * (std.f32.PI / 180.0)
+                let amt = g.gamma.sat * 0.14 * w_gamma
+                o_a += amt * std.f32.cos(rad)
+                o_b += amt * std.f32.sin(rad)
+            }
+            if !wheel_is_zero(g.gain) {
+                let rad = g.gain.hue_deg * (std.f32.PI / 180.0)
+                let amt = g.gain.sat * 0.14 * w_gain
+                o_a += amt * std.f32.cos(rad)
+                o_b += amt * std.f32.sin(rad)
+            }
+            let (nl, nc, nh) = oklab_to_oklch(ol, o_a, o_b)
+            cl = nl
+            cc = nc
+            ch = nh
+        }
+
+        if has_hsl && cc > 1e-4 {
+            let sel_hue = linear_rgb_hue_deg(r, gr, b)
+            let dh: f32 = 0.0
+            let ds: f32 = 0.0
+            let dl: f32 = 0.0
+            for bi in 0..g.hsl_bands.len() {
+                let (band_idx, band) = g.hsl_bands[bi]
+                let center = hsl_band_center_deg(band_idx)
+                let dist = hue_diff_deg(sel_hue, center)
+                let half_w: f32 = 42.0
+                if dist < half_w {
+                    let u = dist / half_w
+                    let w = 0.5 * (1.0 + std.f32.cos(u * std.f32.PI))
+                    dh += band.hue_deg * w
+                    ds += band.sat * w
+                    dl += band.luma * w
+                }
+            }
+            ch += dh
+            if ch < 0.0 { ch += 360.0 }
+            if ch >= 360.0 { ch -= 360.0 }
+            cc = max_f32(0.0, cc * max_f32(0.0, 1.0 + ds))
+            cl = clamp_f32(cl + dl * 0.22 * clamp_f32(cc * 6.0, 0.0, 1.0), 0.0, 1.35)
+        }
+
+        // Skin-safe vibrance: boosts muted chroma more, gently protects orange/skin hue 18..55 deg.
+        if abs_f32(g.vibrance) > 1e-5 {
+            let low_sat_w = clamp_f32(1.0 - cc / 0.28, 0.15, 1.0)
+            let skin_dist = hue_diff_deg(ch, 38.0)
+            let skin_protect: f32 = if skin_dist < 26.0 && g.vibrance > 0.0 {
+                0.35 + 0.65 * (skin_dist / 26.0)
+            } else {
+                1.0
+            }
+            let v_scale = max_f32(0.0, 1.0 + g.vibrance * 0.90 * low_sat_w * skin_protect)
+            cc *= v_scale
+        }
+
+        // Uniform perceptual saturation (-1.0 produces crisp perceptual B&W).
+        if abs_f32(g.saturation) > 1e-5 {
+            cc *= max_f32(0.0, 1.0 + g.saturation)
+        }
+
+        let (fl, fa, fb) = oklch_to_oklab(cl, cc, ch)
+        let (nr, ng, nb) = oklab_to_linear_rgb(fl, fa, fb)
+        r = max_f32(0.0, nr)
+        gr = max_f32(0.0, ng)
+        b = max_f32(0.0, nb)
+    }
+
+    // 6. Compiled 1024-entry monotone cubic Tone Curve (applied in perceptual space preserving chroma ratio).
+    if has_curve {
+        let cr = linear_to_srgb(soft_shoulder(r))
+        let cg = linear_to_srgb(soft_shoulder(gr))
+        let cb = linear_to_srgb(soft_shoulder(b))
+        let nr = sample_curve_lut(curve_lut, cr)
+        let ng = sample_curve_lut(curve_lut, cg)
+        let nb = sample_curve_lut(curve_lut, cb)
+        r = srgb_to_linear(nr)
+        gr = srgb_to_linear(ng)
+        b = srgb_to_linear(nb)
+    }
+
+    (r, gr, b)
+}
+
+priv fn eval_mask_shape(shape: MaskShape, u: f32, v: f32, l: f32, c: f32, h_deg: f32) -> f32 {
+    match shape {
+        .Linear { x0, y0, x1, y1 } => {
+            let dx = x1 - x0
+            let dy = y1 - y0
+            let len2 = dx * dx + dy * dy
+            if len2 < 1e-6 {
+                return 1.0
+            }
+            let t = clamp_f32(((u - x0) * dx + (v - y0) * dy) / len2, 0.0, 1.0)
+            1.0 - smoothstep_f32(0.0, 1.0, t)
+        }
+        .Radial { cx, cy, rx, ry, feather, invert } => {
+            let nx = (u - cx) / max_f32(rx, 1e-4)
+            let ny = (v - cy) / max_f32(ry, 1e-4)
+            let dist = std.f32.sqrt(nx * nx + ny * ny)
+            let f = clamp_f32(feather, 0.01, 1.0)
+            let inner = max_f32(0.0, 1.0 - f)
+            let alpha = 1.0 - smoothstep_f32(inner, 1.0, dist)
+            if invert { 1.0 - alpha } else { alpha }
+        }
+        .LumaRange { min_l, max_l, feather } => {
+            let f = max_f32(feather, 0.005)
+            let lo = smoothstep_f32(min_l - f, min_l + f * 0.5, l)
+            let hi = 1.0 - smoothstep_f32(max_l - f * 0.5, max_l + f, l)
+            clamp_f32(lo * hi, 0.0, 1.0)
+        }
+        .ColorRange { hue_deg, hue_width, min_sat, feather } => {
+            let dist = hue_diff_deg(h_deg, hue_deg)
+            let hw = max_f32(hue_width, 1.0)
+            let f = max_f32(feather, 1.0)
+            let hue_w = 1.0 - smoothstep_f32(hw, hw + f, dist)
+            let sat_w = smoothstep_f32(max_f32(0.0, min_sat - 0.03), min_sat + 0.03, c)
+            clamp_f32(hue_w * sat_w, 0.0, 1.0)
+        }
+    }
+}
+
+priv fn eval_local_mask_alpha(mask: LocalMask, u: f32, v: f32, l: f32, c: f32, h_deg: f32) -> f32 {
+    if mask.shapes.is_empty() {
+        return 0.0
+    }
+    let acc: f32 = 0.0
+    for i in 0..mask.shapes.len() {
+        let (op, shape) = mask.shapes[i]
+        let sv = eval_mask_shape(shape, u, v, l, c, h_deg)
+        if i == 0 && op == .Add {
+            acc = sv
+        } else {
+            match op {
+                .Add => acc = clamp_f32(acc + sv, 0.0, 1.0),
+                .Subtract => acc = clamp_f32(acc - sv, 0.0, 1.0),
+                .Intersect => acc = clamp_f32(acc * sv, 0.0, 1.0),
+            }
+        }
+    }
+    clamp_f32(acc * clamp_f32(mask.opacity, 0.0, 1.0), 0.0, 1.0)
+}
+
+priv fn grade_needs_wheels(g: ColorGrade) -> bool {
+    !wheel_is_zero(g.lift) || !wheel_is_zero(g.gamma) || !wheel_is_zero(g.gain)
+}
+
+priv fn grade_needs_oklch(g: ColorGrade) -> bool {
+    grade_needs_wheels(g)
+        || has_active_hsl(g.hsl_bands.view_of())
+        || abs_f32(g.vibrance) > 1e-5
+        || abs_f32(g.saturation) > 1e-5
+}
+
+priv fn sample_linear_bilinear(buf: [f32], w: u32, h: u32, x: f32, y: f32) -> f32 {
+    let fx = clamp_f32(x, 0.0, (w - 1).to_f32())
+    let fy = clamp_f32(y, 0.0, (h - 1).to_f32())
+    let x0 = std.f32.floor(fx).to_u64()
+    let y0 = std.f32.floor(fy).to_u64()
+    let x1 = if x0 + 1 < w.to_u64() { x0 + 1 } else { x0 }
+    let y1 = if y0 + 1 < h.to_u64() { y0 + 1 } else { y0 }
+    let tx = fx - x0.to_f32()
+    let ty = fy - y0.to_f32()
+    let wu = w.to_u64()
+    let p00 = buf[y0 * wu + x0]
+    let p10 = buf[y0 * wu + x1]
+    let p01 = buf[y1 * wu + x0]
+    let p11 = buf[y1 * wu + x1]
+    lerp_f32(lerp_f32(p00, p10, tx), lerp_f32(p01, p11, tx), ty)
+}
+
+priv fn clone_image_rgba_local(img: zmedia.ImageRgba) -> zmedia.ImageRgba {
+    let px: Vec<u8> = Vec.with_capacity(img.pixels.len())
+    for i in 0..img.pixels.len() {
+        px.push(img.pixels[i])
+    }
+    zmedia.ImageRgba { width: img.width, height: img.height, pixels: px }
+}
+
+/// Apply the full LightCraft 32-bit linear + OkLCh non-destructive color grading pipeline.
+/// Preserves original pixel alpha verbatim and short-circuits cleanly when `grade.is_identity()`.
+pub fn apply_color_grade(img: zmedia.ImageRgba, grade: ColorGrade, seed: u32 = 0) -> zmedia.ImageRgba {
+    if img.width == 0 || img.height == 0 || grade.is_identity() {
+        return clone_image_rgba_local(img)
+    }
+    let g = merge_preset_with_grade(grade)
+    if g.is_identity() {
+        return clone_image_rgba_local(img)
+    }
+
+    let w = img.width
+    let h = img.height
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let npix = wu * hu
+    let inv_255: f32 = 1.0 / 255.0
+    let wf = max_f32(w.to_f32(), 1.0)
+    let hf = max_f32(h.to_f32(), 1.0)
+    let cx = wf * 0.5
+    let cy = hf * 0.5
+    let max_rad = max_f32(std.f32.sqrt(cx * cx + cy * cy), 1.0)
+
+    // 1. Unpack sRGB RGBA8 -> 32-bit scene-referred linear float buffers (with optional chromatic aberration).
+    let buf_r: Vec<f32> = Vec.filled(npix, 0.0)
+    let buf_g: Vec<f32> = Vec.filled(npix, 0.0)
+    let buf_b: Vec<f32> = Vec.filled(npix, 0.0)
+    let do_ca = abs_f32(g.chromatic_aberration) > 1e-4
+
+    if do_ca {
+        let ca_strength = g.chromatic_aberration * max_f32(wf, hf) * 0.0045
+        for y in 0..hu {
+            let yf = y.to_f32() + 0.5
+            let dy = yf - cy
+            let row = y * wu
+            for x in 0..wu {
+                let xf = x.to_f32() + 0.5
+                let dx = xf - cx
+                let rn = std.f32.sqrt(dx * dx + dy * dy) / max_rad
+                let shift = ca_strength * rn * rn
+                let ux = if rn > 1e-4 { dx / (rn * max_rad) } else { 0.0 }
+                let uy = if rn > 1e-4 { dy / (rn * max_rad) } else { 0.0 }
+                let rx_f = clamp_f32(xf + ux * shift, 0.0, wf - 1.0).to_u64()
+                let ry_f = clamp_f32(yf + uy * shift, 0.0, hf - 1.0).to_u64()
+                let bx_f = clamp_f32(xf - ux * shift, 0.0, wf - 1.0).to_u64()
+                let by_f = clamp_f32(yf - uy * shift, 0.0, hf - 1.0).to_u64()
+                let gi = (row + x) * 4
+                let ri = (ry_f * wu + rx_f) * 4
+                let bi = (by_f * wu + bx_f) * 4
+                buf_r[row + x] = srgb_to_linear(img.pixels[ri].to_f32() * inv_255)
+                buf_g[row + x] = srgb_to_linear(img.pixels[gi + 1].to_f32() * inv_255)
+                buf_b[row + x] = srgb_to_linear(img.pixels[bi + 2].to_f32() * inv_255)
+            }
+        }
+    } else {
+        for i in 0..npix {
+            let pi = i * 4
+            buf_r[i] = srgb_to_linear(img.pixels[pi].to_f32() * inv_255)
+            buf_g[i] = srgb_to_linear(img.pixels[pi + 1].to_f32() * inv_255)
+            buf_b[i] = srgb_to_linear(img.pixels[pi + 2].to_f32() * inv_255)
+        }
+    }
+
+    // 2. Spatial clarity (midtone local micro-contrast) & sharpen (small-radius unsharp mask) in linear light.
+    if abs_f32(g.clarity) > 1e-4 {
+        let luma = compute_luma_plane(buf_r.view_of(), buf_g.view_of(), buf_b.view_of())
+        let c_sigma = clamp_f32(min_f32(wf, hf) * 0.015, 2.0, 10.0)
+        let blurred = blur_plane_separable(luma.view_of(), w, h, c_sigma)
+        let amt = g.clarity * 0.65
+        for i in 0..npix {
+            let l = luma[i]
+            let mid_w = clamp_f32(4.0 * clamp_f32(l, 0.0, 1.0) * (1.0 - clamp_f32(l, 0.0, 1.0)), 0.12, 1.0)
+            let detail = l - blurred[i]
+            let delta = detail * amt * mid_w
+            let scale = if l > 1e-4 { clamp_f32((l + delta) / l, 0.25, 2.5) } else { 1.0 }
+            buf_r[i] = max_f32(0.0, buf_r[i] * scale)
+            buf_g[i] = max_f32(0.0, buf_g[i] * scale)
+            buf_b[i] = max_f32(0.0, buf_b[i] * scale)
+        }
+    }
+    if g.sharpen > 1e-4 {
+        let luma = compute_luma_plane(buf_r.view_of(), buf_g.view_of(), buf_b.view_of())
+        let blurred = blur_plane_separable(luma.view_of(), w, h, 1.2)
+        let amt = g.sharpen * 0.65
+        for i in 0..npix {
+            let l = luma[i]
+            let detail = l - blurred[i]
+            let delta = detail * amt
+            let scale = if l > 1e-4 { clamp_f32((l + delta) / l, 0.2, 3.0) } else { 1.0 }
+            buf_r[i] = max_f32(0.0, buf_r[i] * scale)
+            buf_g[i] = max_f32(0.0, buf_g[i] * scale)
+            buf_b[i] = max_f32(0.0, buf_b[i] * scale)
+        }
+    }
+
+    // 3. Global linear + OkLCh + compiled 1024-entry monotone cubic Tone Curve pass.
+    let has_curve = g.curve_points.len() >= 2
+    let curve_lut: Vec<f32> = if has_curve { build_monotone_curve_lut(g.curve_points.view_of()) } else { [] }
+    let has_wheels = grade_needs_wheels(g)
+    let has_hsl = has_active_hsl(g.hsl_bands.view_of())
+    let has_oklch = grade_needs_oklch(g)
+
+    for i in 0..npix {
+        let (nr, ng, nb) = apply_grade_pixel(
+            buf_r[i], buf_g[i], buf_b[i],
+            g, curve_lut.view_of(), has_curve, has_wheels, has_hsl, has_oklch,
+        )
+        buf_r[i] = nr
+        buf_g[i] = ng
+        buf_b[i] = nb
+    }
+
+    // 4. Composable local masks (Add / Subtract / Intersect) evaluated in normalized [0..1] + OkLCh space.
+    for mi in 0..g.local_masks.len() {
+        let mask = g.local_masks[mi]
+        if mask.shapes.is_empty() || mask.opacity < 1e-4 {
+            continue
+        }
+        let mg = merge_preset_with_grade(mask.grade)
+        if mg.is_identity() {
+            continue
+        }
+        let m_has_curve = mg.curve_points.len() >= 2
+        let m_curve_lut: Vec<f32> = if m_has_curve { build_monotone_curve_lut(mg.curve_points.view_of()) } else { [] }
+        let m_has_wheels = grade_needs_wheels(mg)
+        let m_has_hsl = has_active_hsl(mg.hsl_bands.view_of())
+        let m_has_oklch = grade_needs_oklch(mg)
+        let needs_pixel_color = false
+        for si in 0..mask.shapes.len() {
+            match mask.shapes[si].1 {
+                .LumaRange { .. } => needs_pixel_color = true,
+                .ColorRange { .. } => needs_pixel_color = true,
+                _ => {}
+            }
+        }
+        for y in 0..hu {
+            let v = (y.to_f32() + 0.5) / hf
+            let row = y * wu
+            for x in 0..wu {
+                let u = (x.to_f32() + 0.5) / wf
+                let idx = row + x
+                let pl: f32 = 0.0
+                let pc: f32 = 0.0
+                let ph: f32 = 0.0
+                if needs_pixel_color {
+                    let (ol, oa, ob) = linear_rgb_to_oklab(buf_r[idx], buf_g[idx], buf_b[idx])
+                    let (ll, cc, hh) = oklab_to_oklch(ol, oa, ob)
+                    pl = ll
+                    pc = cc
+                    ph = hh
+                }
+                let alpha = eval_local_mask_alpha(mask, u, v, pl, pc, ph)
+                if alpha > 1e-4 {
+                    let (mr, mg_v, mb) = apply_grade_pixel(
+                        buf_r[idx], buf_g[idx], buf_b[idx],
+                        mg, m_curve_lut.view_of(), m_has_curve, m_has_wheels, m_has_hsl, m_has_oklch,
+                    )
+                    buf_r[idx] = lerp_f32(buf_r[idx], mr, alpha)
+                    buf_g[idx] = lerp_f32(buf_g[idx], mg_v, alpha)
+                    buf_b[idx] = lerp_f32(buf_b[idx], mb, alpha)
+                }
+            }
+        }
+    }
+
+    // 5. Warm red-orange optical film halation bloom around bright highlights (L > 0.72).
+    if g.halation > 1e-4 {
+        let downscale: u32 = if w >= 320 && h >= 200 { 2 } else { 1 }
+        let hw = std.num.max(w / downscale, 1)
+        let hh = std.num.max(h / downscale, 1)
+        let bright: Vec<f32> = Vec.filled(hw.to_u64() * hh.to_u64(), 0.0)
+        for y in 0..hh {
+            let sy = std.num.min(y * downscale, h - 1).to_u64()
+            for x in 0..hw {
+                let sx = std.num.min(x * downscale, w - 1).to_u64()
+                let idx = sy * wu + sx
+                let lum = 0.2126 * buf_r[idx] + 0.7152 * buf_g[idx] + 0.0722 * buf_b[idx]
+                // Express threshold in perceptual luminance ~0.72 (~0.48 linear).
+                let l_perc = if lum > 0.0 { std.f32.pow(clamp_f32(lum, 0.0, 4.0), 1.0 / 2.2) } else { 0.0 }
+                if l_perc > 0.72 {
+                    bright[y.to_u64() * hw.to_u64() + x.to_u64()] = (l_perc - 0.72) / 0.28
+                }
+            }
+        }
+        let h_sigma = clamp_f32(min_f32(hw.to_f32(), hh.to_f32()) * 0.032, 2.0, 12.0)
+        let bloom = blur_plane_separable(bright.view_of(), hw, hh, h_sigma)
+        let hal = g.halation * 0.55
+        for y in 0..hu {
+            let by = (y.to_f32() + 0.5) / downscale.to_f32() - 0.5
+            let row = y * wu
+            for x in 0..wu {
+                let bx = (x.to_f32() + 0.5) / downscale.to_f32() - 0.5
+                let glow = if downscale == 1 {
+                    bloom[row + x]
+                } else {
+                    sample_linear_bilinear(bloom.view_of(), hw, hh, bx, by)
+                }
+                if glow > 1e-4 {
+                    let amt = glow * hal
+                    buf_r[row + x] += amt * 1.0
+                    buf_g[row + x] += amt * 0.32
+                    buf_b[row + x] += amt * 0.08
+                }
+            }
+        }
+    }
+
+    // 6. Soft-shoulder highlight rolloff -> sRGB -> optional .cube 3D LUT -> vignette -> grain -> RGBA8.
+    let has_lut = match g.lut {
+        .Some(l) => l.size >= 2 && abs_f32(g.lut_strength) > 1e-4,
+        .None => false,
+    }
+    let lut_w = clamp_f32(g.lut_strength, 0.0, 1.0)
+    let do_vig = abs_f32(g.vignette) > 1e-4
+    let vig_f = clamp_f32(g.vignette_feather, 0.08, 1.0)
+    let do_grain = g.grain > 1e-4
+    let grain_scale = 1.0 / clamp_f32(g.grain_size, 0.5, 3.0)
+    let ref_dim = max_f32(1.0, std.f32.sqrt(wf * hf))
+    let out_px: Vec<u8> = Vec.filled(img.pixels.len(), 0)
+
+    for y in 0..hu {
+        let v_n = (y.to_f32() + 0.5) / hf
+        let dy = (y.to_f32() + 0.5 - cy) / max_f32(cy, 1.0)
+        let row = y * wu
+        for x in 0..wu {
+            let u_n = (x.to_f32() + 0.5) / wf
+            let dx = (x.to_f32() + 0.5 - cx) / max_f32(cx, 1.0)
+            let idx = row + x
+            let sr = linear_to_srgb(soft_shoulder(buf_r[idx]))
+            let sg = linear_to_srgb(soft_shoulder(buf_g[idx]))
+            let sb = linear_to_srgb(soft_shoulder(buf_b[idx]))
+
+            if has_lut {
+                if g.lut is .Some(l) {
+                    let (lr, lg, lb) = sample_cube_lut(l, sr, sg, sb)
+                    sr = lerp_f32(sr, lr, lut_w)
+                    sg = lerp_f32(sg, lg, lut_w)
+                    sb = lerp_f32(sb, lb, lut_w)
+                }
+            }
+
+            if do_vig {
+                let dist = std.f32.sqrt(dx * dx + dy * dy) / 1.4142135
+                let inner = max_f32(0.0, 0.92 - vig_f * 0.72)
+                let mask = smoothstep_f32(inner, 1.02, dist)
+                let mult = if g.vignette > 0.0 {
+                    1.0 - g.vignette * 0.78 * mask
+                } else {
+                    1.0 + (-g.vignette) * 0.45 * mask
+                }
+                sr = clamp_f32(sr * mult, 0.0, 1.0)
+                sg = clamp_f32(sg * mult, 0.0, 1.0)
+                sb = clamp_f32(sb * mult, 0.0, 1.0)
+            }
+
+            if do_grain {
+                let lum = clamp_f32(0.2126 * sr + 0.7152 * sg + 0.0722 * sb, 0.0, 1.0)
+                // Bell-curve rolloff so pure black (L->0) and pure white (L->1) remain clean.
+                let bell = 4.0 * lum * (1.0 - lum)
+                let freq = min_f32(ref_dim, 900.0) * 0.65 * grain_scale
+                let n_l = grain_noise(u_n * freq, v_n * freq, seed)
+                let n_c = grain_noise(u_n * freq * 1.13 + 37.0, v_n * freq * 1.13 + 19.0, seed + 7919)
+                let amp = g.grain * 0.14 * bell
+                sr = clamp_f32(sr + (n_l + n_c * 0.18) * amp, 0.0, 1.0)
+                sg = clamp_f32(sg + (n_l - n_c * 0.08) * amp, 0.0, 1.0)
+                sb = clamp_f32(sb + (n_l - n_c * 0.18) * amp, 0.0, 1.0)
+            }
+
+            let pi = idx * 4
+            out_px[pi] = f32_to_u8(sr)
+            out_px[pi + 1] = f32_to_u8(sg)
+            out_px[pi + 2] = f32_to_u8(sb)
+            out_px[pi + 3] = img.pixels[pi + 3]
+        }
+    }
+
+    zmedia.ImageRgba { width: w, height: h, pixels: out_px }
+}
+
+// --- Histogram computation for Phase 4 scopes ---
+
+/// RGB + Rec.709 luminance histogram for live scope rendering.
+pub struct Histogram {
+    pub r: Vec<u32> = [],
+    pub g: Vec<u32> = [],
+    pub b: Vec<u32> = [],
+    pub luma: Vec<u32> = [],
+    pub max_count: u32 = 0,
+}
+
+/// Compute an `r`/`g`/`b`/Rec.709 `luma` histogram with `bins` buckets (`1..=256`).
+pub fn compute_histogram(img: zmedia.ImageRgba, bins: u32 = 64) -> Histogram {
+    let nb = if bins < 1 { 1u32 } else if bins > 256 { 256u32 } else { bins }
+    let nu = nb.to_u64()
+    let r_bins: Vec<u32> = Vec.filled(nu, 0)
+    let g_bins: Vec<u32> = Vec.filled(nu, 0)
+    let b_bins: Vec<u32> = Vec.filled(nu, 0)
+    let l_bins: Vec<u32> = Vec.filled(nu, 0)
+    let npix = img.width.to_u64() * img.height.to_u64()
+    let nbf = nb.to_f32()
+
+    for i in 0..npix {
+        let pi = i * 4
+        let rv = img.pixels[pi]
+        let gv = img.pixels[pi + 1]
+        let bv = img.pixels[pi + 2]
+        let rb = std.num.min(((rv.to_u32() * nb) / 256).to_u64(), nu - 1)
+        let gb = std.num.min(((gv.to_u32() * nb) / 256).to_u64(), nu - 1)
+        let bb = std.num.min(((bv.to_u32() * nb) / 256).to_u64(), nu - 1)
+        let lum = 0.2126 * rv.to_f32() + 0.7152 * gv.to_f32() + 0.0722 * bv.to_f32()
+        let lb = std.num.min(std.f32.floor(lum / 256.0 * nbf).to_u64(), nu - 1)
+        r_bins[rb] += 1
+        g_bins[gb] += 1
+        b_bins[bb] += 1
+        l_bins[lb] += 1
+    }
+
+    let max_count: u32 = 0
+    for i in 0..nu {
+        if r_bins[i] > max_count { max_count = r_bins[i] }
+        if g_bins[i] > max_count { max_count = g_bins[i] }
+        if b_bins[i] > max_count { max_count = b_bins[i] }
+        if l_bins[i] > max_count { max_count = l_bins[i] }
+    }
+    Histogram { r: r_bins, g: g_bins, b: b_bins, luma: l_bins, max_count }
+}
