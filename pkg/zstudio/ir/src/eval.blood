@@ -89,6 +89,96 @@ priv fn camera_up_for(eye: zcad.Vec3, target: zcad.Vec3) -> zcad.Vec3 {
     }
 }
 
+priv fn vec3_norm(v: zcad.Vec3) -> zcad.Vec3 {
+    let l = std.f64.sqrt(v.x * v.x + v.y * v.y + v.z * v.z)
+    if l > 1e-9 {
+        zcad.Vec3.new(v.x / l, v.y / l, v.z / l)
+    } else {
+        zcad.Vec3.new(0.0, 0.0, 1.0)
+    }
+}
+
+priv fn vec3_cross(a: zcad.Vec3, b: zcad.Vec3) -> zcad.Vec3 {
+    zcad.Vec3.new(
+        a.y * b.z - a.z * b.y,
+        a.z * b.x - a.x * b.z,
+        a.x * b.y - a.y * b.x,
+    )
+}
+
+priv fn vec3_dot(a: zcad.Vec3, b: zcad.Vec3) -> f64 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+priv fn banked_up_for(eye: zcad.Vec3, target: zcad.Vec3, roll_deg: f64) -> zcad.Vec3 {
+    let base_up = camera_up_for(eye, target)
+    if std.f64.abs(roll_deg) < 1e-6 {
+        return base_up
+    }
+    let fwd = vec3_norm(zcad.Vec3.new(target.x - eye.x, target.y - eye.y, target.z - eye.z))
+    let d = vec3_dot(base_up, fwd)
+    let up0 = vec3_norm(zcad.Vec3.new(base_up.x - fwd.x * d, base_up.y - fwd.y * d, base_up.z - fwd.z * d))
+    let right = vec3_norm(vec3_cross(fwd, up0))
+    let rad = roll_deg * (std.f64.PI / 180.0)
+    let c = std.f64.cos(rad)
+    let s = std.f64.sin(rad)
+    vec3_norm(zcad.Vec3.new(
+        up0.x * c + right.x * s,
+        up0.y * c + right.y * s,
+        up0.z * c + right.z * s,
+    ))
+}
+
+priv fn rail_param_u(rail: SplineRailBinding, eval_tick: zmotion.Tick) -> f64 {
+    let s = rail.start_tick.value
+    let e = rail.end_tick.value
+    if e <= s {
+        return 0.0
+    }
+    let raw = (eval_tick.value.to_f64() - s.to_f64()) / (e.to_f64() - s.to_f64())
+    match rail.wrap {
+        .Closed => std.f64.rem_euclid(raw, 1.0),
+        .Open => std.f64.clamp(raw, 0.0, 1.0),
+    }
+}
+
+priv fn apply_spline_rails_to_solids(mut scene: zcad.Scene3D, comp: Composition, eval_tick: zmotion.Tick) {
+    if comp.spline_rails.is_empty() {
+        return
+    }
+    for ri in 0..comp.spline_rails.len() {
+        let rail = comp.spline_rails[ri]
+        let min_pts: u64 = if rail.wrap == .Closed { 3 } else { 2 }
+        if rail.points.len() < min_pts {
+            continue
+        }
+        for pi in 0..scene.parts.len() {
+            if scene.parts[pi].0 != rail.target {
+                continue
+            }
+            let u = rail_param_u(rail, eval_tick)
+            let pose = zmotion.sample_spline3d(rail.points.view_of(), u, rail.wrap, rail.bank) catch {
+                zmotion.Error { .. } => continue
+            }
+            let solid = clone_solid(scene.parts[pi].1)
+            let orig_bb = solid.bbox()
+            let pc = if orig_bb.is_valid() { orig_bb.center() } else { zcad.Vec3.zero() }
+            solid = zcad.translate(solid, zcad.Vec3.new(-pc.x, -pc.y, -pc.z))
+            if std.f64.abs(pose.roll_deg) > 1e-6 {
+                solid = zcad.rotate_deg(solid, .X, pose.roll_deg)
+            }
+            if std.f64.abs(pose.pitch_deg) > 1e-6 {
+                solid = zcad.rotate_deg(solid, .Y, -pose.pitch_deg)
+            }
+            if std.f64.abs(pose.yaw_deg) > 1e-6 {
+                solid = zcad.rotate_deg(solid, .Z, pose.yaw_deg)
+            }
+            solid = zcad.translate(solid, zcad.Vec3.new(pose.pos.x, pose.pos.y, pose.pos.z))
+            scene.parts[pi] = (scene.parts[pi].0.clone(), solid)
+        }
+    }
+}
+
 priv fn extract_seq_window(layer: Layer) -> Option<(u64, u64)> {
     for i in 0..layer.tracks.len() {
         let tr = layer.tracks[i]
@@ -849,6 +939,7 @@ priv fn prepare_stage_render(
     }
 
     apply_per_part_tracks(mut stage_scene, trv, eval_tick, comp, react, expr_map)
+    apply_spline_rails_to_solids(mut stage_scene, comp, eval_tick)
 
     let r_bloom = react_target_delta(comp, react, [stage_layer_name.clone(), "stage3d"], ["bloom"])
     let r_zoom = react_target_delta(comp, react, [stage_layer_name.clone(), "stage3d"], ["camera_zoom"])
@@ -904,12 +995,61 @@ priv fn prepare_stage_render(
         bloom_strength: bloom_str,
     }
 
+    // Check if a spline camera rail targets this Stage3D layer.
+    let rail_cam_opt: Option<(zcad.Vec3, zcad.Vec3, zcad.Vec3)> = .None
+    for ri in 0..comp.spline_rails.len() {
+        let rail = comp.spline_rails[ri]
+        let matches_cam = rail.target == stage_layer_name || rail.target == "stage3d" || rail.target == "camera"
+        if !matches_cam {
+            continue
+        }
+        let min_pts: u64 = if rail.wrap == .Closed { 3 } else { 2 }
+        if rail.points.len() < min_pts {
+            continue
+        }
+        let u = rail_param_u(rail, eval_tick)
+        let pose = zmotion.sample_spline3d(rail.points.view_of(), u, rail.wrap, rail.bank) catch {
+            zmotion.Error { .. } => continue
+        }
+        let r_eye = zcad.Vec3.new(pose.pos.x, pose.pos.y, pose.pos.z)
+        let r_tgt: zcad.Vec3 = match rail.look_at_point {
+            .Some(lp) => zcad.Vec3.new(lp.x, lp.y, lp.z),
+            .None => if !rail.look_at_solid.is_empty() {
+                let found_c: Option<zcad.Vec3> = .None
+                for pi in 0..stage_scene.parts.len() {
+                    if stage_scene.parts[pi].0 == rail.look_at_solid {
+                        let sbb = stage_scene.parts[pi].1.bbox()
+                        if sbb.is_valid() {
+                            found_c = .Some(sbb.center())
+                        }
+                        break
+                    }
+                }
+                found_c ?? zcad.Vec3.new(
+                    pose.pos.x + pose.tangent.x * 20.0,
+                    pose.pos.y + pose.tangent.y * 20.0,
+                    pose.pos.z + pose.tangent.z * 20.0,
+                )
+            } else {
+                zcad.Vec3.new(
+                    pose.pos.x + pose.tangent.x * 20.0,
+                    pose.pos.y + pose.tangent.y * 20.0,
+                    pose.pos.z + pose.tangent.z * 20.0,
+                )
+            },
+        }
+        let r_up = banked_up_for(r_eye, r_tgt, pose.roll_deg)
+        rail_cam_opt = .Some((r_eye, r_tgt, r_up))
+    }
+
     match options.camera_override {
         .Some(ov) => {
             let (cam_eye, cam_tgt, cam_up, cam_fov) = zcad.orbit_camera(focus_bb, ov.yaw_deg, ov.pitch_deg, ov.zoom, ov.pan_x, ov.pan_y)
             PreparedStage { scene: stage_scene, rw, rh, rcfg, eye: cam_eye, target: cam_tgt, up: cam_up, fov_deg: cam_fov, studio_view: .None }
         }
-        .None => if has_studio_cam {
+        .None => if rail_cam_opt is .Some((r_eye, r_tgt, r_up)) {
+            PreparedStage { scene: stage_scene, rw, rh, rcfg, eye: r_eye, target: r_tgt, up: r_up, fov_deg, studio_view: .None }
+        } else if has_studio_cam {
             let yaw = e_yaw ?? eval_prop(trv, "camera_yaw", eval_tick, -43.0)
             let pitch = e_pitch ?? eval_prop(trv, "camera_pitch", eval_tick, 28.0)
             let zoom = std.f64.max(0.1, e_zoom ?? (eval_prop(trv, "camera_zoom", eval_tick, 1.0) + r_zoom))
@@ -1421,12 +1561,61 @@ priv fn apply_layer_raster_fx(
     out
 }
 
-priv fn layer_needs_full_plate(layer: Layer) -> bool {
-    layer.corner_pin.is_some() || !layer.matte_target.is_empty()
+priv fn has_corner_pin_tracks(tracks: [zmotion.Track]) -> bool {
+    has_track_prop(tracks, "corner_tl_x")
+        || has_track_prop(tracks, "corner_tl_y")
+        || has_track_prop(tracks, "corner_tr_x")
+        || has_track_prop(tracks, "corner_tr_y")
+        || has_track_prop(tracks, "corner_br_x")
+        || has_track_prop(tracks, "corner_br_y")
+        || has_track_prop(tracks, "corner_bl_x")
+        || has_track_prop(tracks, "corner_bl_y")
 }
 
-priv fn layer_needs_nonraster_fx(layer: Layer) -> bool {
-    layer.chroma_key.is_some() || layer.displace.is_some() || layer.corner_pin.is_some() || !layer.matte_target.is_empty()
+priv fn resolve_effective_corner_pin(
+    layer: Layer,
+    tracks: [zmotion.Track],
+    eval_tick: zmotion.Tick,
+    cw_p: u32,
+    ch_p: u32,
+    preview_scale: f32,
+) -> Option<zvector.CornerPinParams> {
+    let has_tr = has_corner_pin_tracks(tracks)
+    if layer.corner_pin.is_none() && !has_tr {
+        return .None
+    }
+    let wf = cw_p.to_f32()
+    let hf = ch_p.to_f32()
+    let base = match layer.corner_pin {
+        .Some(raw_pin) => resolve_corner_pin(raw_pin, cw_p, ch_p),
+        .None => zvector.CornerPinParams {
+            tl_x: 0.0, tl_y: 0.0,
+            tr_x: wf, tr_y: 0.0,
+            br_x: wf, br_y: hf,
+            bl_x: 0.0, bl_y: hf,
+        },
+    }
+    if !has_tr {
+        return .Some(base)
+    }
+    let sc = if preview_scale > 0.0 { preview_scale } else { 1.0 }
+    let tl_x = if has_track_prop(tracks, "corner_tl_x") { eval_prop(tracks, "corner_tl_x", eval_tick, (base.tl_x / sc).to_f64()).to_f32() * sc } else { base.tl_x }
+    let tl_y = if has_track_prop(tracks, "corner_tl_y") { eval_prop(tracks, "corner_tl_y", eval_tick, (base.tl_y / sc).to_f64()).to_f32() * sc } else { base.tl_y }
+    let tr_x = if has_track_prop(tracks, "corner_tr_x") { eval_prop(tracks, "corner_tr_x", eval_tick, (base.tr_x / sc).to_f64()).to_f32() * sc } else { base.tr_x }
+    let tr_y = if has_track_prop(tracks, "corner_tr_y") { eval_prop(tracks, "corner_tr_y", eval_tick, (base.tr_y / sc).to_f64()).to_f32() * sc } else { base.tr_y }
+    let br_x = if has_track_prop(tracks, "corner_br_x") { eval_prop(tracks, "corner_br_x", eval_tick, (base.br_x / sc).to_f64()).to_f32() * sc } else { base.br_x }
+    let br_y = if has_track_prop(tracks, "corner_br_y") { eval_prop(tracks, "corner_br_y", eval_tick, (base.br_y / sc).to_f64()).to_f32() * sc } else { base.br_y }
+    let bl_x = if has_track_prop(tracks, "corner_bl_x") { eval_prop(tracks, "corner_bl_x", eval_tick, (base.bl_x / sc).to_f64()).to_f32() * sc } else { base.bl_x }
+    let bl_y = if has_track_prop(tracks, "corner_bl_y") { eval_prop(tracks, "corner_bl_y", eval_tick, (base.bl_y / sc).to_f64()).to_f32() * sc } else { base.bl_y }
+    .Some(zvector.CornerPinParams { tl_x, tl_y, tr_x, tr_y, br_x, br_y, bl_x, bl_y })
+}
+
+priv fn layer_needs_full_plate(layer: Layer, tracks: [zmotion.Track]) -> bool {
+    layer.corner_pin.is_some() || !layer.matte_target.is_empty() || has_corner_pin_tracks(tracks)
+}
+
+priv fn layer_needs_nonraster_fx(layer: Layer, tracks: [zmotion.Track]) -> bool {
+    layer.chroma_key.is_some() || layer.displace.is_some() || layer.corner_pin.is_some() || !layer.matte_target.is_empty() || has_corner_pin_tracks(tracks)
 }
 
 priv fn eval_apply_captions_layer(
@@ -1622,14 +1811,16 @@ priv fn composite_post_plate_parallel(
     mut target_canvas: zvector.Canvas2D,
     move plate: zmedia.ImageRgba,
     layer: Layer,
+    tracks: [zmotion.Track],
+    eval_tick: zmotion.Tick,
+    preview_scale: f32,
     matte_img: Option<zmedia.ImageRgba>,
     cw_p: u32,
     ch_p: u32,
     eff_opacity: f32,
 ) needs { std.tasks.Tasks } fails { Error } {
     let out = plate
-    if layer.corner_pin is .Some(raw_pin) {
-        let pin = resolve_corner_pin(raw_pin, cw_p, ch_p)
+    if resolve_effective_corner_pin(layer, tracks, eval_tick, cw_p, ch_p, preview_scale) is .Some(pin) {
         out = zvector.apply_corner_pin_parallel(out, cw_p, ch_p, pin)
     }
     if matte_img is .Some(mi) {
@@ -1862,6 +2053,7 @@ priv fn emit_layer_into_canvas(
 }
 
 priv fn compute_layer_eval_state(
+    doc: Document,
     comp: Composition,
     visible: [bool],
     parent_of: [Option<u64>],
@@ -1874,27 +2066,31 @@ priv fn compute_layer_eval_state(
 ) -> (Vec<zmotion.Track>, zvector.Transform2D, f32) {
     let tracks = collect_eval_tracks(comp, visible, parent_of, li, layer)
     let tv = tracks.view_of()
+    let (ov_dx, ov_dy, ov_rot, ov_scale, ov_op_opt) = resolve_layer_direct_overrides(doc, comp.name, layer.name)
     let r_op = react_target_delta(comp, react_metrics, [layer.name.clone()], ["opacity"])
     let base_op = eval_prop(tv, "opacity", eval_tick, layer.opacity.to_f64()) + r_op
-    let eff_opacity = clamp_f32(
-        expr_layer_prop_override(expr_map, layer.name, ["opacity"], base_op).to_f32(),
-        0.0,
-        1.0,
-    )
+    let eff_opacity: f32 = match ov_op_opt {
+        .Some(ov_op) => ov_op,
+        .None => clamp_f32(
+            expr_layer_prop_override(expr_map, layer.name, ["opacity"], base_op).to_f32(),
+            0.0,
+            1.0,
+        ),
+    }
     let r_tx = react_target_delta(comp, react_metrics, [layer.name.clone()], ["x", "tx", "translate_x"])
     let r_ty = react_target_delta(comp, react_metrics, [layer.name.clone()], ["y", "ty", "translate_y"])
     let r_sc = react_target_delta(comp, react_metrics, [layer.name.clone()], ["scale"])
     let r_sx = react_target_delta(comp, react_metrics, [layer.name.clone()], ["scale_x"])
     let r_sy = react_target_delta(comp, react_metrics, [layer.name.clone()], ["scale_y"])
     let r_rot = react_target_delta(comp, react_metrics, [layer.name.clone()], ["rotation_deg", "rotation", "rotate"])
-    let tx_base = eval_prop_any(tv, ["x", "tx", "translate_x"], eval_tick, 0.0) + r_tx
-    let ty_base = eval_prop_any(tv, ["y", "ty", "translate_y"], eval_tick, 0.0) + r_ty
-    let tx = expr_layer_prop_override(expr_map, layer.name, ["x", "tx", "translate_x"], tx_base).to_f32() * preview_scale
-    let ty = expr_layer_prop_override(expr_map, layer.name, ["y", "ty", "translate_y"], ty_base).to_f32() * preview_scale
-    let sc_base = expr_layer_prop_override(expr_map, layer.name, ["scale"], eval_prop(tv, "scale", eval_tick, 1.0) + r_sc)
+    let tx_base = eval_prop_any(tv, ["x", "tx", "translate_x"], eval_tick, 0.0) + r_tx + ov_dx
+    let ty_base = eval_prop_any(tv, ["y", "ty", "translate_y"], eval_tick, 0.0) + r_ty + ov_dy
+    let tx = (expr_layer_prop_override(expr_map, layer.name, ["x", "tx", "translate_x"], tx_base)).to_f32() * preview_scale
+    let ty = (expr_layer_prop_override(expr_map, layer.name, ["y", "ty", "translate_y"], ty_base)).to_f32() * preview_scale
+    let sc_base = expr_layer_prop_override(expr_map, layer.name, ["scale"], eval_prop(tv, "scale", eval_tick, 1.0) + r_sc) * ov_scale
     let sx = expr_layer_prop_override(expr_map, layer.name, ["scale_x"], eval_prop(tv, "scale_x", eval_tick, sc_base) + r_sx).to_f32()
     let sy = expr_layer_prop_override(expr_map, layer.name, ["scale_y"], eval_prop(tv, "scale_y", eval_tick, sc_base) + r_sy).to_f32()
-    let rot_base = eval_prop_any(tv, ["rotation_deg", "rotation", "rotate"], eval_tick, 0.0) + r_rot
+    let rot_base = eval_prop_any(tv, ["rotation_deg", "rotation", "rotate"], eval_tick, 0.0) + r_rot + ov_rot
     let rot_deg = expr_layer_prop_override(expr_map, layer.name, ["rot", "rotation_deg", "rotation", "rotate"], rot_base).to_f32()
     let rot_rad = rot_deg * (std.f32.PI / 180.0)
     let layer_xf = zvector.Transform2D.translate(tx, ty)
@@ -1932,7 +2128,7 @@ priv fn render_matte_source_img(
         }
         let mf = zfont.Font.builtin_sans()
         let mf_map = load_doc_fonts(doc, mut mc)
-        let (tracks, layer_xf, eff_opacity) = compute_layer_eval_state(comp, visible, parent_of, li, layer, tick, preview_scale, react_metrics, expr_map)
+        let (tracks, layer_xf, eff_opacity) = compute_layer_eval_state(doc, comp, visible, parent_of, li, layer, tick, preview_scale, react_metrics, expr_map)
         let dummy_mrt: Option<zcad.FrameMrt> = .None
         let dummy_rect: Option<(f32, f32, f32, f32)> = .None
         let px = entry.abs_x * preview_scale
@@ -2043,7 +2239,7 @@ priv fn render_scene_pass_parallel(
         }
 
         let (tracks, layer_xf, eff_opacity) = compute_layer_eval_state(
-            comp, visible, parent_of, li, layer, eval_tick, preview_scale, react_metrics, expr_map,
+            doc, comp, visible, parent_of, li, layer, eval_tick, preview_scale, react_metrics, expr_map,
         )
         let px = entry.abs_x * preview_scale
         let py = entry.abs_y * preview_scale
@@ -2101,7 +2297,7 @@ priv fn render_scene_pass_parallel(
             .Video { .. } => true,
             _ => false,
         }
-        let need_offscreen = layer_needs_full_plate(layer) || (!is_raster_kind && layer_needs_nonraster_fx(layer))
+        let need_offscreen = layer_needs_full_plate(layer, tracks.view_of()) || (!is_raster_kind && layer_needs_nonraster_fx(layer, tracks.view_of()))
 
         if need_offscreen {
             let off_c = zvector.Canvas2D.new(cw_p, ch_p, zvector.Color.rgba(0.0, 0.0, 0.0, 0.0)) catch {
@@ -2138,7 +2334,7 @@ priv fn render_scene_pass_parallel(
             } else {
                 .None
             }
-            composite_post_plate_parallel(mut canvas, move processed, layer, matte_opt, cw_p, ch_p, eff_opacity)?
+            composite_post_plate_parallel(mut canvas, move processed, layer, tracks.view_of(), eval_tick, preview_scale, matte_opt, cw_p, ch_p, eff_opacity)?
         } else {
             emit_layer_into_canvas(
                 mut canvas, doc, comp, font, font_map, layer, tracks.view_of(), eval_tick, options,
@@ -2457,14 +2653,16 @@ priv fn composite_post_plate_scalar(
     mut target_canvas: zvector.Canvas2D,
     move plate: zmedia.ImageRgba,
     layer: Layer,
+    tracks: [zmotion.Track],
+    eval_tick: zmotion.Tick,
+    preview_scale: f32,
     matte_img: Option<zmedia.ImageRgba>,
     cw_p: u32,
     ch_p: u32,
     eff_opacity: f32,
 ) fails { Error } {
     let out = plate
-    if layer.corner_pin is .Some(raw_pin) {
-        let pin = resolve_corner_pin(raw_pin, cw_p, ch_p)
+    if resolve_effective_corner_pin(layer, tracks, eval_tick, cw_p, ch_p, preview_scale) is .Some(pin) {
         out = fxs_apply_corner_pin(out, cw_p, ch_p, pin)
     }
     if matte_img is .Some(mi) {
@@ -2700,7 +2898,7 @@ priv fn render_matte_source_img_scalar(
         }
         let mf = zfont.Font.builtin_sans()
         let mf_map = load_doc_fonts(doc, mut mc)
-        let (tracks, layer_xf, eff_opacity) = compute_layer_eval_state(comp, visible, parent_of, li, layer, tick, preview_scale, react_metrics, expr_map)
+        let (tracks, layer_xf, eff_opacity) = compute_layer_eval_state(doc, comp, visible, parent_of, li, layer, tick, preview_scale, react_metrics, expr_map)
         let dummy_mrt: Option<zcad.FrameMrt> = .None
         let dummy_rect: Option<(f32, f32, f32, f32)> = .None
         emit_layer_into_canvas_scalar(
@@ -2791,7 +2989,7 @@ priv fn render_scene_pass_scalar(
             }
         }
         let (tracks, layer_xf, eff_opacity) = compute_layer_eval_state(
-            comp, visible, parent_of, li, layer, eval_tick, preview_scale, react_metrics, expr_map,
+            doc, comp, visible, parent_of, li, layer, eval_tick, preview_scale, react_metrics, expr_map,
         )
         let px = entry.abs_x * preview_scale
         let py = entry.abs_y * preview_scale
@@ -2849,7 +3047,7 @@ priv fn render_scene_pass_scalar(
             .Video { .. } => true,
             _ => false,
         }
-        let need_offscreen = layer_needs_full_plate(layer) || (!is_raster_kind && layer_needs_nonraster_fx(layer))
+        let need_offscreen = layer_needs_full_plate(layer, tracks.view_of()) || (!is_raster_kind && layer_needs_nonraster_fx(layer, tracks.view_of()))
         if need_offscreen {
             let off_c = zvector.Canvas2D.new(cw_p, ch_p, zvector.Color.rgba(0.0, 0.0, 0.0, 0.0)) catch {
                 zvector.Error { detail, .. } => fail make_error(.EvalFailed, detail)
@@ -2884,7 +3082,7 @@ priv fn render_scene_pass_scalar(
             } else {
                 .None
             }
-            composite_post_plate_scalar(mut canvas, move processed, layer, matte_opt, cw_p, ch_p, eff_opacity)?
+            composite_post_plate_scalar(mut canvas, move processed, layer, tracks.view_of(), eval_tick, preview_scale, matte_opt, cw_p, ch_p, eff_opacity)?
         } else {
             emit_layer_into_canvas_scalar(
                 mut canvas, doc, comp, font, font_map, layer, tracks.view_of(), eval_tick, options,

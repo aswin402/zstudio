@@ -302,18 +302,21 @@ priv fn write_tools_array(mut w: std.json.Writer) {
     // 2. inspect
     w.begin_object()
     w.field_str("name", "inspect")
-    w.field_str("description", "Inspect scene summary, part manifold stats, clearance, section, pick, recipes, or spec topic.")
+    w.field_str("description", "Inspect scene, part, clearance, section, pick, recipes, spec, audit, or diff.")
     w.key("inputSchema")
     w.begin_object()
     w.field_str("type", "object")
     w.key("properties")
     w.begin_object()
-    write_prop(mut w, "part", "string", "solid name")
-    write_prop_str_array(mut w, "clearance", "[partA,partB]")
+    write_prop(mut w, "part", "string", "solid")
+    write_prop_str_array(mut w, "clearance", "[a,b]")
     write_prop(mut w, "section", "object", "{part,z}")
     write_prop(mut w, "pick", "object", "{x,y,view?,width?,height?}")
-    write_prop(mut w, "recipes", "boolean", "list SHOTBOOK recipes")
-    write_prop(mut w, "topic", "string", "core|2d|3d|motion|shaders|recipes|audio|gbnf")
+    write_prop(mut w, "recipes", "boolean", "recipes")
+    write_prop(mut w, "topic", "string", "core|2d|3d|motion|shaders|recipes|audio|gbnf|audit|diff")
+    write_prop(mut w, "at", "number", "audit sec")
+    write_prop(mut w, "a", "string", "diff img A")
+    write_prop(mut w, "b", "string", "diff img B")
     w.end_object()
     w.end_object()
     w.end_object()
@@ -366,7 +369,7 @@ priv fn write_tools_array(mut w: std.json.Writer) {
     // 5. export
     w.begin_object()
     w.field_str("name", "export")
-    w.field_str("description", "Export path/paths[] (.png,.apng,.gif,.exr,.svg,.pdf,.lottie.json,.wav,.flac,.ffv1,.mp4,.mkv,.otio,.edl,.srt,.vtt,.glb,.stl,.obj,.3mf,.step).")
+    w.field_str("description", "Export path/paths[] (.png,.apng,.gif,.exr,.svg,.pdf,.lottie.json,.wav,.flac,.ffv1,.h264,.mp4,.mkv,.otio,.edl,.srt,.vtt,.glb,.stl,.obj,.3mf,.step).")
     w.key("inputSchema")
     w.begin_object()
     w.field_str("type", "object")
@@ -863,7 +866,7 @@ priv fn export_single_path(
     doc: zstudio.ir.Document,
     path: str,
     opts: ExportOpts,
-) needs { std.sys.Fs } fails { McpErr } {
+) needs { std.sys.Fs, std.tasks.Tasks } fails { McpErr } {
     let lp = ascii_lower(path)
     if lp.ends_with(".lottie.json") {
         if opts.comp is .Some(cn) && find_comp_index(doc, cn).is_none() {
@@ -956,9 +959,24 @@ priv fn export_single_path(
         let mp4_opts = zmedia.Mp4Options {
             fps_num: fps.num,
             fps_den: fps.den,
-            jpeg_quality: 85,
+            jpeg_quality: 88,
+            qp: 24,
+            codec: .H264,
         }
-        let bytes = zmedia.encode_mp4_mjpeg(frames.view_of(), audio_opt, mp4_opts) catch {
+        let bytes = zmedia.encode_mp4_h264_parallel(frames.view_of(), audio_opt, mp4_opts) catch {
+            zmedia.Error { detail, .. } => fail mcp_err(detail)
+        }
+        write_file_atomic(path, bytes.view_of())?
+        return ()
+    }
+    if lp.ends_with(".h264") {
+        let (frames, fps) = render_frames_for_export(doc, opts)?
+        let cfg = zmedia.H264Config {
+            qp: 24,
+            fps_num: fps.num,
+            fps_den: fps.den,
+        }
+        let bytes = zmedia.encode_h264_annexb(frames.view_of(), cfg) catch {
             zmedia.Error { detail, .. } => fail mcp_err(detail)
         }
         write_file_atomic(path, bytes.view_of())?
@@ -1332,11 +1350,72 @@ priv fn load_sibling_overrides(zs_path: str) -> Option<zstudio.ir.OverridePatch>
 
 // --- 5 Tool Handlers ---
 
+priv fn load_mcp_assets_recursive(
+    source: str,
+    base_file_opt: Option<str>,
+    root_file_opt: Option<str>,
+    depth: u32,
+    mut visited_imports: Set<str>,
+    mut assets: std.OrderedMap<str, Vec<u8>>,
+) needs { std.sys.Fs } {
+    if depth > 6 {
+        return
+    }
+    let load_paths = zstudio.dsl.collect_load_paths(source)
+    for lpi in 0..load_paths.len() {
+        let lp = load_paths[lpi].clone()
+        if assets.contains(lp) {
+            continue
+        }
+        let loaded_path_bytes: Option<(str, Vec<u8>)> = .None
+        if !lp.starts_with("/") {
+            if base_file_opt is .Some(bf) {
+                let pr = try std.path.parent(bf)
+                if pr is .Ok(dir) {
+                    let resolved = std.path.join(dir, lp)
+                    let rr = try std.sys.Fs.read(resolved)
+                    if rr is .Ok(bytes) {
+                        loaded_path_bytes = .Some((resolved, bytes))
+                    }
+                }
+            }
+            if loaded_path_bytes.is_none() {
+                if root_file_opt is .Some(rf) {
+                    let pr = try std.path.parent(rf)
+                    if pr is .Ok(dir) {
+                        let resolved = std.path.join(dir, lp)
+                        let rr = try std.sys.Fs.read(resolved)
+                        if rr is .Ok(bytes) {
+                            loaded_path_bytes = .Some((resolved, bytes))
+                        }
+                    }
+                }
+            }
+        }
+        if loaded_path_bytes.is_none() {
+            let rr = try std.sys.Fs.read(lp)
+            if rr is .Ok(bytes) {
+                loaded_path_bytes = .Some((lp.clone(), bytes))
+            }
+        }
+        if loaded_path_bytes is .Some((rpath, bytes)) {
+            let low = ascii_lower(lp.trim())
+            if low.ends_with(".zs") && depth < 6 && visited_imports.insert(rpath.clone()) {
+                let sub_res = try std.text.from_utf8_slice(bytes.view_of())
+                if sub_res is .Ok(sub_src) {
+                    load_mcp_assets_recursive(sub_src, .Some(rpath), root_file_opt, depth + 1, mut visited_imports, mut assets)
+                }
+            }
+            assets.insert(lp, bytes)
+        }
+    }
+}
+
 priv fn handle_eval(
     mut server: McpServer,
     id_opt: Option<std.json.DocNode>,
     args: std.json.DocNode,
-) -> str needs { std.sys.Fs } {
+) -> str needs { std.sys.Fs, std.tasks.Tasks } {
     let target_journal: Option<str> = match args.get("journal") {
         .Some(jn) => match jn.as_str() {
             .Some(jp) => {
@@ -1478,36 +1557,11 @@ priv fn handle_eval(
 
     if !source.trim().is_empty() {
         let assets: std.OrderedMap<str, Vec<u8>> = std.OrderedMap.new()
-        let load_paths = zstudio.dsl.collect_load_paths(source)
-        for lpi in 0..load_paths.len() {
-            let lp = load_paths[lpi].clone()
-            let loaded_opt: Option<Vec<u8>> = if !lp.starts_with("/") {
-                match file_path_opt {
-                    .Some(fp) => {
-                        let resolved = match try std.path.parent(fp) {
-                            .Ok(dir) => std.path.join(dir, lp),
-                            .Err(_) => lp.clone(),
-                        }
-                        match try std.sys.Fs.read(resolved) {
-                            .Ok(bytes) => .Some(bytes),
-                            .Err(_) => .None,
-                        }
-                    }
-                    .None => .None,
-                }
-            } else {
-                .None
-            }
-            match loaded_opt {
-                .Some(bytes) => assets.insert(lp, bytes),
-                .None => {
-                    let r = try std.sys.Fs.read(lp)
-                    if r is .Ok(bytes) {
-                        assets.insert(lp, bytes)
-                    }
-                }
-            }
+        let visited_imports: Set<str> = Set.new()
+        if file_path_opt is .Some(fp) {
+            let _ = visited_imports.insert(fp.clone())
         }
+        load_mcp_assets_recursive(source, file_path_opt, file_path_opt, 0, mut visited_imports, mut assets)
         let dsl_cmds = zstudio.dsl.compile_to_commands_with_assets(
             source,
             eff_params,
@@ -1686,11 +1740,27 @@ priv fn handle_eval(
     tool_text_response(id_opt, out, false)
 }
 
+priv fn decode_mcp_image(path: str) -> zmedia.ImageRgba needs { std.sys.Fs } fails { McpErr } {
+    let bytes = std.sys.Fs.read(path) catch {
+        _ => fail mcp_err("failed to read image '$path'"),
+    }
+    let low = ascii_lower(path)
+    if low.ends_with(".jpg") || low.ends_with(".jpeg") {
+        zmedia.decode_jpeg(bytes.view_of()) catch {
+            zmedia.Error { detail, .. } => fail mcp_err("JPEG decode failed: $detail"),
+        }
+    } else {
+        zmedia.decode_png(bytes.view_of()) catch {
+            zmedia.Error { detail, .. } => fail mcp_err("PNG decode failed: $detail"),
+        }
+    }
+}
+
 priv fn handle_inspect(
     server: McpServer,
     id_opt: Option<std.json.DocNode>,
     args: std.json.DocNode,
-) -> str {
+) -> str needs { std.sys.Fs } {
     let doc_v = server.session.doc_view()
 
     if args.get("topic") is .Some(tn) {
@@ -1700,6 +1770,105 @@ priv fn handle_inspect(
         }
         if topic == "gbnf" {
             return tool_text_response(id_opt, zstudio.dsl.gbnf_grammar(), false)
+        }
+        if topic == "diff" {
+            let .Some(an) = args.get("a") else {
+                return jsonrpc_error(id_opt, -32602, "inspect topic='diff' requires 'a' and 'b' image paths")
+            }
+            let .Some(bn) = args.get("b") else {
+                return jsonrpc_error(id_opt, -32602, "inspect topic='diff' requires 'a' and 'b' image paths")
+            }
+            let pa = an.as_str() ?? ""
+            let pb = bn.as_str() ?? ""
+            let img_a = decode_mcp_image(pa) catch {
+                McpErr { detail } => return tool_text_response(id_opt, detail, true),
+            }
+            let img_b = decode_mcp_image(pb) catch {
+                McpErr { detail } => return tool_text_response(id_opt, detail, true),
+            }
+            let rep = zvector.compute_ssim(img_a, img_b) catch {
+                zvector.Error { detail, .. } => return tool_text_response(id_opt, "diff failed: $detail", true),
+            }
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_f64("ssim", rep.ssim)
+            w.field_f64("psnr_db", rep.psnr_db)
+            w.field_f64("mae", rep.mae)
+            w.field_u64("max_abs_diff", rep.max_abs_diff.to_u64())
+            w.field_f64("diff_pixel_pct", rep.diff_pixel_pct)
+            w.field_bool("pass", rep.ssim >= 0.98)
+            w.end_object()
+            return tool_text_response(id_opt, w.finish(), false)
+        }
+        if topic == "audit" {
+            let at_sec: f64 = match args.get("at") {
+                .Some(an) => an.as_f64() ?? 0.0,
+                .None => 0.0,
+            }
+            let lint_diags = zstudio.ir.lint_document(doc_v)
+            let lint_errors: u64 = 0
+            let lint_warnings: u64 = 0
+            for li in 0..lint_diags.len() {
+                match lint_diags[li].severity {
+                    .Error => lint_errors += 1,
+                    .Warning => lint_warnings += 1,
+                }
+            }
+            let eopts = ExportOpts {
+                comp: .None,
+                at_sec: .Some(at_sec),
+                frames: .None,
+                view: .None,
+                width: 320,
+                height: 240,
+                scene: true,
+                part: .None,
+                render_cfg: zcad.RenderConfig {},
+            }
+            let img = render_single_rgba(doc_v, eopts) catch {
+                McpErr { detail } => return tool_text_response(id_opt, "audit render failed: $detail", true),
+            }
+            let vis = zvector.audit_frame_visual(img)
+            let scopes = zvector.compute_broadcast_scopes(img, 64, 32, 32)
+            let has_audio = false
+            let audio_lufs: f64 = 0.0
+            let audio_clips: u64 = 0
+            if resolve_comp_name(doc_v, .None) is .Some(cname) {
+                if find_comp_index(doc_v, cname) is .Some(ci) && !doc_v.comps[ci].audio_tracks.is_empty() {
+                    let ar = try zstudio.ir.render_audio(doc_v, cname)
+                    if ar is .Ok(ab) {
+                        let lr = try zmedia.measure_loudness(ab)
+                        if lr is .Ok(rep) {
+                            has_audio = true
+                            audio_lufs = rep.integrated_lufs
+                            audio_clips = rep.clipped_samples
+                        }
+                    }
+                }
+            }
+            let ok = lint_errors == 0 && !vis.is_blank && vis.issues.is_empty() && audio_clips == 0
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_bool("ok", ok)
+            w.field_u64("lint_errors", lint_errors)
+            w.field_u64("lint_warnings", lint_warnings)
+            w.field_bool("is_blank", vis.is_blank)
+            w.field_f64("mean_luma", vis.mean_luma)
+            w.field_f64("edge_density", vis.edge_density)
+            w.field_f64("clipped_hi_pct", scopes.clipped_hi_pct.to_f64())
+            w.field_f64("clipped_lo_pct", scopes.clipped_lo_pct.to_f64())
+            w.key("issues")
+            w.begin_array()
+            for ii in 0..vis.issues.len() {
+                w.str(vis.issues[ii])
+            }
+            w.end_array()
+            if has_audio {
+                w.field_f64("integrated_lufs", audio_lufs)
+                w.field_u64("audio_clips", audio_clips)
+            }
+            w.end_object()
+            return tool_text_response(id_opt, w.finish(), false)
         }
         let spec = zstudio.dsl.topic_spec(topic) catch {
             zstudio.dsl.Error { message, .. } => return tool_text_response(id_opt, message, true)
@@ -1948,7 +2117,7 @@ priv fn handle_export(
     mut server: McpServer,
     id_opt: Option<std.json.DocNode>,
     args: std.json.DocNode,
-) -> str needs { std.sys.Fs } {
+) -> str needs { std.sys.Fs, std.tasks.Tasks } {
     let paths: Vec<str> = []
     if args.get("path") is .Some(pn) {
         if pn.as_str() is .Some(ps) && !ps.trim().is_empty() {
@@ -1985,7 +2154,7 @@ priv fn handle_export(
 
 /// Handle one newline-delimited JSON-RPC 2.0 message.
 /// Returns `None` for notifications that require no response.
-pub fn handle_message(mut server: McpServer, raw_json: str) -> Option<str> needs { std.sys.Fs } {
+pub fn handle_message(mut server: McpServer, raw_json: str) -> Option<str> needs { std.sys.Fs, std.tasks.Tasks } {
     let trimmed = raw_json.trim()
     if trimmed.is_empty() {
         return .None

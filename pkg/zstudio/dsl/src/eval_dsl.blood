@@ -1,6 +1,7 @@
 namespace zstudio.dsl
 
 priv const MAX_EVAL_DEPTH: u32 = 32
+priv const MAX_IMPORT_DEPTH: u32 = 8
 priv const MAX_RANGE_LEN: u64 = 10000
 
 priv enum Value {
@@ -19,6 +20,7 @@ priv enum Value {
 }
 
 priv struct MacroDef {
+    prog_idx: u32 = 0,
     params: Vec<ParamDef>,
     body: ExprId,
 }
@@ -27,12 +29,219 @@ priv struct Env {
     vars: std.OrderedMap<str, Value>,
     locked_params: std.OrderedMap<str, Value>,
     macros: std.OrderedMap<str, MacroDef>,
+    programs: Vec<Program> = [],
+    import_stack: Vec<str> = [],
+    import_depth: u32 = 0,
     materials: Vec<zcad.Material>,
     units: str,
     bpm: f64,
     commands: Vec<zstudio.ir.Command>,
     assets: std.OrderedMap<str, Vec<u8>>,
     depth: u32,
+}
+
+priv struct PendingSplineRail {
+    target: str,
+    points: Vec<zmotion.Vec3d>,
+    wrap: zmotion.PathWrap,
+    bank: f64,
+    look_at_point: Option<zmotion.Vec3d>,
+    look_at_solid: str,
+    seq_name: Option<str>,
+    rel_start_sec: Option<f64>,
+    dur_sec: Option<f64>,
+}
+
+priv fn clone_args_ast(xs: [Arg]) -> Vec<Arg> {
+    let out: Vec<Arg> = Vec.with_capacity(xs.len())
+    for i in 0..xs.len() {
+        let nm: Option<str> = match xs[i].name {
+            .Some(s) => .Some(s.clone()),
+            .None => .None,
+        }
+        out.push(Arg { name: nm, value: xs[i].value })
+    }
+    out
+}
+
+priv fn clone_expr_ids(xs: [ExprId]) -> Vec<ExprId> {
+    let out: Vec<ExprId> = Vec.with_capacity(xs.len())
+    for i in 0..xs.len() {
+        out.push(xs[i])
+    }
+    out
+}
+
+priv fn clone_stmt_ids(xs: [StmtId]) -> Vec<StmtId> {
+    let out: Vec<StmtId> = Vec.with_capacity(xs.len())
+    for i in 0..xs.len() {
+        out.push(xs[i])
+    }
+    out
+}
+
+priv fn clone_expr_node(n: ExprNode) -> ExprNode {
+    let kind: Expr = match n.kind {
+        .Num(v) => .Num(v),
+        .Str(s) => .Str(s.clone()),
+        .Bool(b) => .Bool(b),
+        .DurationSec(v) => .DurationSec(v),
+        .DurationFrames(v) => .DurationFrames(v),
+        .Ident(s) => .Ident(s.clone()),
+        .List { items } => .List { items: clone_expr_ids(items.view_of()) },
+        .ListComp { body, var_name, iter, filter } => .ListComp { body, var_name: var_name.clone(), iter, filter },
+        .Unary { op, operand } => .Unary { op, operand },
+        .Binary { op, lhs, rhs } => .Binary { op, lhs, rhs },
+        .Call { name, args } => .Call { name: name.clone(), args: clone_args_ast(args.view_of()) },
+        .Pipe { lhs, stage } => .Pipe { lhs, stage },
+        .IfExpr { cond, then_expr, else_expr } => .IfExpr { cond, then_expr, else_expr },
+    }
+    ExprNode { kind, line: n.line, col: n.col }
+}
+
+priv fn clone_stmt_node(n: StmtNode) -> StmtNode {
+    let kind: Stmt = match n.kind {
+        .Assign { name, value } => .Assign { name: name.clone(), value },
+        .FuncDef { name, params, body } => .FuncDef { name: name.clone(), params: clone_param_defs(params.view_of()), body },
+        .Import { path } => .Import { path: path.clone() },
+        .ExprStmt { expr } => .ExprStmt { expr },
+        .CompBlock { name, width, height, fps, duration_val, duration_is_frames, body } => .CompBlock {
+            name: name.clone(),
+            width,
+            height,
+            fps,
+            duration_val,
+            duration_is_frames,
+            body: clone_stmt_ids(body.view_of()),
+        },
+        .SeqBlock { name, anchor, duration_expr, body } => .SeqBlock {
+            name: name.clone(),
+            anchor,
+            duration_expr,
+            body: clone_stmt_ids(body.view_of()),
+        },
+    }
+    StmtNode { kind, line: n.line, col: n.col }
+}
+
+priv fn clone_program(p: Program) -> Program {
+    let exprs: Vec<ExprNode> = Vec.with_capacity(p.exprs.len())
+    for i in 0..p.exprs.len() {
+        exprs.push(clone_expr_node(p.exprs[i]))
+    }
+    let stmts: Vec<StmtNode> = Vec.with_capacity(p.stmts.len())
+    for i in 0..p.stmts.len() {
+        stmts.push(clone_stmt_node(p.stmts[i]))
+    }
+    Program {
+        exprs,
+        stmts,
+        root_stmts: clone_stmt_ids(p.root_stmts.view_of()),
+    }
+}
+
+priv fn has_import_cycle(stack: [str], path: str) -> bool {
+    for i in 0..stack.len() {
+        if stack[i] == path {
+            return true
+        }
+    }
+    false
+}
+
+priv fn pop_import_frame(mut env: Env) {
+    if env.import_depth > 0 {
+        env.import_depth -= 1
+    }
+    if !env.import_stack.is_empty() {
+        let popped = try env.import_stack.pop()
+        if popped is .Ok(_) {}
+    }
+}
+
+priv fn load_imported_program(mut env: Env, raw_path: str, line: u32, col: u32) -> (str, u32, Program) fails { Error } {
+    let key = raw_path.trim().clone()
+    if key.is_empty() {
+        fail make_error(.EvalError, line, col, "import path cannot be empty")
+    }
+    if env.import_depth >= MAX_IMPORT_DEPTH {
+        fail make_error(.DepthLimit, line, col, "import recursion depth limit ($MAX_IMPORT_DEPTH) exceeded at '$key'")
+    }
+    if has_import_cycle(env.import_stack.view_of(), key) {
+        fail make_error(.EvalError, line, col, "circular import detected: '$key'")
+    }
+    let .Some(bytes_v) = env.assets.get_view(key) else {
+        fail make_error(.EvalError, line, col, "missing imported script asset '$key'")
+    }
+    let src = std.text.from_utf8_slice(bytes_v.view_of()) catch {
+        std.Malformed { .. } => fail make_error(.EvalError, line, col, "imported script '$key' is not valid UTF-8"),
+    }
+    let sub_prog = parse(src)?
+    let sub_idx = env.programs.len().to_u32()
+    env.programs.push(clone_program(sub_prog))
+    (key, sub_idx, sub_prog)
+}
+
+priv fn clone_opt_str(o: Option<str>) -> Option<str> {
+    match o {
+        .Some(s) => .Some(s.clone()),
+        .None => .None,
+    }
+}
+
+priv fn push_track_anim(
+    mut pending_anims: Vec<PendingAnim>,
+    target_name: str,
+    seq_tag: Option<str>,
+    prop: str,
+    move keys: Vec<(f64, f64)>,
+    dur_sec: f64,
+) {
+    pending_anims.push(PendingAnim {
+        layer_name: .Some(target_name.clone()),
+        fallback_layer_idx: .None,
+        seq_name: clone_opt_str(seq_tag),
+        prop: prop.clone(),
+        from_val: 0.0,
+        to_val: 0.0,
+        keys,
+        yoyo: false,
+        repeat: 1,
+        ease: .Linear,
+        rel_start_sec: .Some(0.0),
+        dur_sec: .Some(dur_sec),
+    })
+}
+
+priv fn resolve_video_clip_for_track(
+    env: Env,
+    comp: zstudio.ir.Composition,
+    target: str,
+    line: u32,
+    col: u32,
+    ctx: str,
+) -> (zmedia.VideoClip, Option<u64>) fails { Error } {
+    let key = target.trim()
+    for li in 0..comp.layers.len() {
+        if comp.layers[li].name == key {
+            if comp.layers[li].kind is .Video { path, .. } {
+                let .Some(bytes_v) = env.assets.get_view(path.trim()) else {
+                    fail make_error(.EvalError, line, col, "$ctx: video layer '$key' asset '$path' not loaded")
+                }
+                let clip = zmedia.decode_video_auto(bytes_v.view_of(), path) catch {
+                    zmedia.Error { detail, .. } => fail make_error(.EvalError, line, col, "$ctx: video decode failed for '$path': $detail"),
+                }
+                return (clip, .Some(li))
+            }
+        }
+    }
+    let .Some(bytes_v) = env.assets.get_view(key) else {
+        fail make_error(.EvalError, line, col, "$ctx: video asset or layer '$key' not found")
+    }
+    let clip = zmedia.decode_video_auto(bytes_v.view_of(), key) catch {
+        zmedia.Error { detail, .. } => fail make_error(.EvalError, line, col, "$ctx: video decode failed for '$key': $detail"),
+    }
+    (clip, .None)
 }
 
 priv struct EvalArg {
@@ -964,6 +1173,39 @@ priv fn fill_tone_duck_meta(mut pt: PendingTone, evaled: [EvalArg], line: u32, c
     pt.duck_release_s = std.f64.max(0.001, opt_num(evaled, 99, "duck_release", 0.30, line, col, name)?)
 }
 
+priv fn parse_corner_pin_arg(cpv: Value, line: u32, col: u32, name: str) -> Option<zvector.CornerPinParams> fails { Error } {
+    match cpv {
+        .List(xs) => {
+            if xs.len() == 8 {
+                .Some(zvector.CornerPinParams {
+                    tl_x: value_to_num(xs[0], line, col, "$name corner_pin")?.to_f32(),
+                    tl_y: value_to_num(xs[1], line, col, "$name corner_pin")?.to_f32(),
+                    tr_x: value_to_num(xs[2], line, col, "$name corner_pin")?.to_f32(),
+                    tr_y: value_to_num(xs[3], line, col, "$name corner_pin")?.to_f32(),
+                    br_x: value_to_num(xs[4], line, col, "$name corner_pin")?.to_f32(),
+                    br_y: value_to_num(xs[5], line, col, "$name corner_pin")?.to_f32(),
+                    bl_x: value_to_num(xs[6], line, col, "$name corner_pin")?.to_f32(),
+                    bl_y: value_to_num(xs[7], line, col, "$name corner_pin")?.to_f32(),
+                })
+            } else if xs.len() == 4 {
+                let p0 = value_to_pair2d(xs[0], line, col, "$name corner_pin")?
+                let p1 = value_to_pair2d(xs[1], line, col, "$name corner_pin")?
+                let p2 = value_to_pair2d(xs[2], line, col, "$name corner_pin")?
+                let p3 = value_to_pair2d(xs[3], line, col, "$name corner_pin")?
+                .Some(zvector.CornerPinParams {
+                    tl_x: p0.0.to_f32(), tl_y: p0.1.to_f32(),
+                    tr_x: p1.0.to_f32(), tr_y: p1.1.to_f32(),
+                    br_x: p2.0.to_f32(), br_y: p2.1.to_f32(),
+                    bl_x: p3.0.to_f32(), bl_y: p3.1.to_f32(),
+                })
+            } else {
+                .None
+            }
+        }
+        _ => fail make_error(.TypeMismatch, line, col, "$name corner_pin must be a list"),
+    }
+}
+
 priv fn apply_layer_composite_kwargs(
     mut layer: zstudio.ir.Layer,
     evaled: [EvalArg],
@@ -1000,36 +1242,10 @@ priv fn apply_layer_composite_kwargs(
         }
     }
     if find_kw(evaled, "corner_pin") is .Some(cpv) {
-        match cpv {
-            .List(xs) => {
-                if xs.len() == 8 {
-                    layer.corner_pin = .Some(zvector.CornerPinParams {
-                        tl_x: value_to_num(xs[0], line, col, "$name corner_pin")?.to_f32(),
-                        tl_y: value_to_num(xs[1], line, col, "$name corner_pin")?.to_f32(),
-                        tr_x: value_to_num(xs[2], line, col, "$name corner_pin")?.to_f32(),
-                        tr_y: value_to_num(xs[3], line, col, "$name corner_pin")?.to_f32(),
-                        br_x: value_to_num(xs[4], line, col, "$name corner_pin")?.to_f32(),
-                        br_y: value_to_num(xs[5], line, col, "$name corner_pin")?.to_f32(),
-                        bl_x: value_to_num(xs[6], line, col, "$name corner_pin")?.to_f32(),
-                        bl_y: value_to_num(xs[7], line, col, "$name corner_pin")?.to_f32(),
-                    })
-                } else if xs.len() == 4 {
-                    let p0 = value_to_pair2d(xs[0], line, col, "$name corner_pin")?
-                    let p1 = value_to_pair2d(xs[1], line, col, "$name corner_pin")?
-                    let p2 = value_to_pair2d(xs[2], line, col, "$name corner_pin")?
-                    let p3 = value_to_pair2d(xs[3], line, col, "$name corner_pin")?
-                    layer.corner_pin = .Some(zvector.CornerPinParams {
-                        tl_x: p0.0.to_f32(), tl_y: p0.1.to_f32(),
-                        tr_x: p1.0.to_f32(), tr_y: p1.1.to_f32(),
-                        br_x: p2.0.to_f32(), br_y: p2.1.to_f32(),
-                        bl_x: p3.0.to_f32(), bl_y: p3.1.to_f32(),
-                    })
-                } else {
-                    fail make_error(.EvalError, line, col, "$name corner_pin expects 4 [x,y] pairs or 8 numbers")
-                }
-            }
-            _ => fail make_error(.TypeMismatch, line, col, "$name corner_pin must be a list"),
+        let .Some(pin) = parse_corner_pin_arg(cpv, line, col, name)? else {
+            fail make_error(.EvalError, line, col, "$name corner_pin expects 4 [x,y] pairs or 8 numbers")
         }
+        layer.corner_pin = .Some(pin)
     }
     if find_kw(evaled, "matte") is .Some(mv) {
         layer.matte_target = value_to_str(mv, line, col, "$name matte")?
@@ -3638,6 +3854,12 @@ priv fn invoke_call(
         errdefer { env.vars = saved_vars }
         let params = clone_param_defs(mdef.params.view_of())
         let body = mdef.body
+        let mprog_idx = mdef.prog_idx.to_u64()
+        let mprog = if mprog_idx < env.programs.len() {
+            clone_program(env.programs[mprog_idx])
+        } else {
+            clone_program(prog)
+        }
         let pos_start: u64 = 0
         let pos_off: u64 = 0
         if pipe_in is .Some(pv) && params.len() > 0 {
@@ -3660,7 +3882,7 @@ priv fn invoke_call(
                     .Some(def_expr) => {
                         env.depth += 1
                         errdefer { if env.depth > 0 { env.depth -= 1 } }
-                        let dv = eval_expr(prog, mut env, def_expr)?
+                        let dv = eval_expr(mprog, mut env, def_expr)?
                         if env.depth > 0 { env.depth -= 1 }
                         dv
                     }
@@ -3671,7 +3893,7 @@ priv fn invoke_call(
         }
         env.depth += 1
         errdefer { if env.depth > 0 { env.depth -= 1 } }
-        let res = eval_expr(prog, mut env, body)?
+        let res = eval_expr(mprog, mut env, body)?
         if env.depth > 0 { env.depth -= 1 }
         env.vars = saved_vars
         return res
@@ -4096,6 +4318,7 @@ priv fn parse_dsl_color_grade(
 
 priv fn eval_layer_call(
     prog: Program,
+    prog_idx: u32,
     mut env: Env,
     mut comp: zstudio.ir.Composition,
     name: str,
@@ -4107,12 +4330,13 @@ priv fn eval_layer_call(
     mut layer_seq_tags: Vec<Option<str>>,
     mut pending_tones: Vec<PendingTone>,
     mut pending_anims: Vec<PendingAnim>,
+    mut pending_rails: Vec<PendingSplineRail>,
 ) -> bool fails { Error } {
     let evaled = eval_call_args(prog, mut env, name, args, false)?
     let prev_len = comp.layers.len()
     let handled = eval_layer_call_inner(
-        prog, mut env, mut comp, name, evaled, seq_name, layer_counter, line, col,
-        mut layer_seq_tags, mut pending_tones, mut pending_anims,
+        prog, prog_idx, mut env, mut comp, name, evaled, seq_name, layer_counter, line, col,
+        mut layer_seq_tags, mut pending_tones, mut pending_anims, mut pending_rails,
     )?
     if handled && comp.layers.len() > prev_len {
         for li in prev_len..comp.layers.len() {
@@ -4124,6 +4348,7 @@ priv fn eval_layer_call(
 
 priv fn eval_layer_call_inner(
     prog: Program,
+    prog_idx: u32,
     mut env: Env,
     mut comp: zstudio.ir.Composition,
     name: str,
@@ -4135,8 +4360,10 @@ priv fn eval_layer_call_inner(
     mut layer_seq_tags: Vec<Option<str>>,
     mut pending_tones: Vec<PendingTone>,
     mut pending_anims: Vec<PendingAnim>,
+    mut pending_rails: Vec<PendingSplineRail>,
 ) -> bool fails { Error } {
     let _ = prog
+    let _ = prog_idx
     let seq_tag: Option<str> = if seq_name.is_empty() { .None } else { .Some(seq_name.clone()) }
 
     if name == "bg" || name == "background" {
@@ -5894,6 +6121,176 @@ priv fn eval_layer_call_inner(
         return true
     }
 
+    if name == "follow_path" {
+        let target = opt_str(evaled.view_of(), 0, "target", "stage3d", line, col, name)?
+        let .Some(pts_val) = get_arg(evaled.view_of(), 1, "points") else {
+            fail make_error(.EvalError, line, col, "follow_path requires points=[[x,y,z], ...]")
+        }
+        let points: Vec<zmotion.Vec3d> = []
+        match pts_val {
+            .List(items) => {
+                for pi in 0..items.len() {
+                    let v3 = value_to_vec3(items[pi], line, col, "follow_path point")?
+                    points.push(zmotion.Vec3d { x: v3.x, y: v3.y, z: v3.z })
+                }
+            }
+            _ => fail make_error(.TypeMismatch, line, col, "follow_path points must be a list of [x,y,z] coordinates"),
+        }
+        let closed = opt_bool(evaled.view_of(), 99, "closed", false, line, col, name)?
+        let min_pts: u64 = if closed { 3 } else { 2 }
+        if points.len() < min_pts {
+            fail make_error(.EvalError, line, col, "follow_path requires at least $min_pts control points")
+        }
+        let bank = opt_num(evaled.view_of(), 99, "bank", 0.0, line, col, name)?
+        let look_at_point: Option<zmotion.Vec3d> = .None
+        let look_at_solid = ""
+        if find_kw(evaled.view_of(), "look_at") is .Some(lv) {
+            match lv {
+                .Str(sname) => { look_at_solid = sname.trim().clone() }
+                _ => {
+                    let l3 = value_to_vec3(lv, line, col, "follow_path look_at")?
+                    look_at_point = .Some(zmotion.Vec3d { x: l3.x, y: l3.y, z: l3.z })
+                }
+            }
+        }
+        let start_arg: Option<Value> = match find_kw(evaled.view_of(), "start") {
+            .Some(v) => .Some(v),
+            .None => find_kw(evaled.view_of(), "at"),
+        }
+        let rel_start_sec: Option<f64> = match start_arg {
+            .Some(.DurationSec(s)) => .Some(s),
+            .Some(.DurationFrames(f)) => .Some(f / comp.fps.to_f64()),
+            .Some(.Num(s)) => .Some(s),
+            .Some(_) => fail make_error(.TypeMismatch, line, col, "follow_path start must be a duration or number"),
+            .None => .None,
+        }
+        let dur_sec: Option<f64> = match find_kw(evaled.view_of(), "dur") {
+            .Some(.DurationSec(s)) => .Some(s),
+            .Some(.DurationFrames(f)) => .Some(f / comp.fps.to_f64()),
+            .Some(.Num(s)) => .Some(s),
+            .Some(_) => fail make_error(.TypeMismatch, line, col, "follow_path dur must be a duration or number"),
+            .None => .None,
+        }
+        pending_rails.push(PendingSplineRail {
+            target,
+            points,
+            wrap: if closed { .Closed } else { .Open },
+            bank,
+            look_at_point,
+            look_at_solid,
+            seq_name: seq_tag,
+            rel_start_sec,
+            dur_sec,
+        })
+        return true
+    }
+
+    if name == "track_point" {
+        let vid_ref = opt_str(evaled.view_of(), 0, "video", "", line, col, name)?
+        if vid_ref.is_empty() {
+            fail make_error(.EvalError, line, col, "track_point requires a video path or layer name")
+        }
+        let init_x = opt_num(evaled.view_of(), 99, "x", 0.0, line, col, name)?
+        let init_y = opt_num(evaled.view_of(), 99, "y", 0.0, line, col, name)?
+        let target_name = opt_str(evaled.view_of(), 99, "target", "", line, col, name)?
+        if target_name.is_empty() {
+            fail make_error(.EvalError, line, col, "track_point requires target=\"layer_name\"")
+        }
+        let patch_r = std.num.max(std.f64.round(opt_num(evaled.view_of(), 99, "patch", 12.0, line, col, name)?).to_u32(), 2)
+        let search_r = std.num.max(std.f64.round(opt_num(evaled.view_of(), 99, "search", 24.0, line, col, name)?).to_u32(), 2)
+        let relative = opt_bool(evaled.view_of(), 99, "relative", false, line, col, name)?
+        let (clip, _) = resolve_video_clip_for_track(env, comp, vid_ref, line, col, name)?
+        let opts = zvector.TrackOptions {
+            patch_radius: patch_r,
+            search_radius: search_r,
+        }
+        let samples = zvector.track_point_sequence(clip.frames.view_of(), init_x.to_f32(), init_y.to_f32(), opts) catch {
+            zvector.Error { detail, .. } => fail make_error(.EvalError, line, col, "track_point failed: $detail"),
+        }
+        if !samples.is_empty() {
+            let n = samples.len()
+            let denom = if n > 1 { (n - 1).to_f64() } else { 1.0 }
+            let clip_fps = if clip.fps > 0.0 { clip.fps } else { comp.fps.to_f64() }
+            let dur_sec: f64 = if n > 1 { (n - 1).to_f64() / clip_fps } else { 1.0 / clip_fps }
+            let x_keys: Vec<(f64, f64)> = Vec.with_capacity(n)
+            let y_keys: Vec<(f64, f64)> = Vec.with_capacity(n)
+            for si in 0..n {
+                let tf = si.to_f64() / denom
+                let sx = samples[si].x.to_f64()
+                let sy = samples[si].y.to_f64()
+                let vx = if relative { sx - init_x } else { sx }
+                let vy = if relative { sy - init_y } else { sy }
+                x_keys.push((tf, vx))
+                y_keys.push((tf, vy))
+            }
+            push_track_anim(mut pending_anims, target_name, clone_opt_str(seq_tag), "x", move x_keys, dur_sec)
+            push_track_anim(mut pending_anims, target_name, clone_opt_str(seq_tag), "y", move y_keys, dur_sec)
+        }
+        return true
+    }
+
+    if name == "track_quad" {
+        let vid_ref = opt_str(evaled.view_of(), 0, "video", "", line, col, name)?
+        if vid_ref.is_empty() {
+            fail make_error(.EvalError, line, col, "track_quad requires a video path or layer name")
+        }
+        let target_name = opt_str(evaled.view_of(), 99, "target", "", line, col, name)?
+        if target_name.is_empty() {
+            fail make_error(.EvalError, line, col, "track_quad requires target=\"layer_name\"")
+        }
+        let .Some(pin_val) = find_kw(evaled.view_of(), "pin") else {
+            fail make_error(.EvalError, line, col, "track_quad requires pin=[[x0,y0],[x1,y1],[x2,y2],[x3,y3]]")
+        }
+        let .Some(init_pin) = parse_corner_pin_arg(pin_val, line, col, name)? else {
+            fail make_error(.EvalError, line, col, "track_quad pin must have 4 corner [x,y] pairs")
+        }
+        let patch_r = std.num.max(std.f64.round(opt_num(evaled.view_of(), 99, "patch", 10.0, line, col, name)?).to_u32(), 2)
+        let search_r = std.num.max(std.f64.round(opt_num(evaled.view_of(), 99, "search", 20.0, line, col, name)?).to_u32(), 2)
+        let (clip, _) = resolve_video_clip_for_track(env, comp, vid_ref, line, col, name)?
+        let opts = zvector.TrackOptions {
+            patch_radius: patch_r,
+            search_radius: search_r,
+        }
+        let qframes = zvector.track_quad_sequence(clip.frames.view_of(), init_pin, opts) catch {
+            zvector.Error { detail, .. } => fail make_error(.EvalError, line, col, "track_quad failed: $detail"),
+        }
+        if !qframes.is_empty() {
+            let n = qframes.len()
+            let denom = if n > 1 { (n - 1).to_f64() } else { 1.0 }
+            let clip_fps = if clip.fps > 0.0 { clip.fps } else { comp.fps.to_f64() }
+            let dur_sec: f64 = if n > 1 { (n - 1).to_f64() / clip_fps } else { 1.0 / clip_fps }
+            let k_tlx: Vec<(f64, f64)> = Vec.with_capacity(n)
+            let k_tly: Vec<(f64, f64)> = Vec.with_capacity(n)
+            let k_trx: Vec<(f64, f64)> = Vec.with_capacity(n)
+            let k_try: Vec<(f64, f64)> = Vec.with_capacity(n)
+            let k_brx: Vec<(f64, f64)> = Vec.with_capacity(n)
+            let k_bry: Vec<(f64, f64)> = Vec.with_capacity(n)
+            let k_blx: Vec<(f64, f64)> = Vec.with_capacity(n)
+            let k_bly: Vec<(f64, f64)> = Vec.with_capacity(n)
+            for si in 0..n {
+                let tf = si.to_f64() / denom
+                let q = qframes[si]
+                k_tlx.push((tf, q.tl_x.to_f64()))
+                k_tly.push((tf, q.tl_y.to_f64()))
+                k_trx.push((tf, q.tr_x.to_f64()))
+                k_try.push((tf, q.tr_y.to_f64()))
+                k_brx.push((tf, q.br_x.to_f64()))
+                k_bry.push((tf, q.br_y.to_f64()))
+                k_blx.push((tf, q.bl_x.to_f64()))
+                k_bly.push((tf, q.bl_y.to_f64()))
+            }
+            push_track_anim(mut pending_anims, target_name, clone_opt_str(seq_tag), "corner_tl_x", move k_tlx, dur_sec)
+            push_track_anim(mut pending_anims, target_name, clone_opt_str(seq_tag), "corner_tl_y", move k_tly, dur_sec)
+            push_track_anim(mut pending_anims, target_name, clone_opt_str(seq_tag), "corner_tr_x", move k_trx, dur_sec)
+            push_track_anim(mut pending_anims, target_name, clone_opt_str(seq_tag), "corner_tr_y", move k_try, dur_sec)
+            push_track_anim(mut pending_anims, target_name, clone_opt_str(seq_tag), "corner_br_x", move k_brx, dur_sec)
+            push_track_anim(mut pending_anims, target_name, clone_opt_str(seq_tag), "corner_br_y", move k_bry, dur_sec)
+            push_track_anim(mut pending_anims, target_name, clone_opt_str(seq_tag), "corner_bl_x", move k_blx, dur_sec)
+            push_track_anim(mut pending_anims, target_name, clone_opt_str(seq_tag), "corner_bl_y", move k_bly, dur_sec)
+        }
+        return true
+    }
+
     if name == "recipe" {
         let recipe_id = opt_str(evaled.view_of(), 0, "id", "", line, col, name)?
         let rparams: std.OrderedMap<str, str> = std.OrderedMap.new()
@@ -5927,6 +6324,7 @@ priv fn eval_layer_call_inner(
 
 priv fn eval_comp_body_stmt(
     prog: Program,
+    prog_idx: u32,
     mut env: Env,
     mut comp: zstudio.ir.Composition,
     sid: StmtId,
@@ -5935,6 +6333,7 @@ priv fn eval_comp_body_stmt(
     mut layer_seq_tags: Vec<Option<str>>,
     mut pending_tones: Vec<PendingTone>,
     mut pending_anims: Vec<PendingAnim>,
+    mut pending_rails: Vec<PendingSplineRail>,
 ) fails { Error } {
     let idx = sid.index.to_u64()
     if idx >= prog.stmts.len() {
@@ -5952,7 +6351,7 @@ priv fn eval_comp_body_stmt(
                 duration_ticks: dur_ticks,
             })
             for i in 0..body.len() {
-                eval_comp_body_stmt(prog, mut env, mut comp, body[i], name, mut layer_counter, mut layer_seq_tags, mut pending_tones, mut pending_anims)?
+                eval_comp_body_stmt(prog, prog_idx, mut env, mut comp, body[i], name, mut layer_counter, mut layer_seq_tags, mut pending_tones, mut pending_anims, mut pending_rails)?
             }
         }
         .Assign { name, value } => {
@@ -5961,17 +6360,45 @@ priv fn eval_comp_body_stmt(
         }
         .FuncDef { name, params, body } => {
             env.macros.insert(name.clone(), MacroDef {
+                prog_idx,
                 params: clone_param_defs(params.view_of()),
                 body,
             })
+        }
+        .Import { path } => {
+            let (imp_key, sub_idx, sub_prog) = load_imported_program(mut env, path, snode.line, snode.col)?
+            env.import_stack.push(imp_key)
+            env.import_depth += 1
+            errdefer pop_import_frame(mut env)
+            for i in 0..sub_prog.root_stmts.len() {
+                eval_comp_body_stmt(sub_prog, sub_idx, mut env, mut comp, sub_prog.root_stmts[i], seq_name, mut layer_counter, mut layer_seq_tags, mut pending_tones, mut pending_anims, mut pending_rails)?
+            }
+            pop_import_frame(mut env)
         }
         .ExprStmt { expr } => {
             let e_idx = expr.index.to_u64()
             if e_idx < prog.exprs.len() {
                 let enode = prog.exprs[e_idx]
                 if enode.kind is .Call { name, args } {
+                    if name == "import" {
+                        if args.len() != 1 {
+                            fail make_error(.EvalError, enode.line, enode.col, "import expects exactly 1 string path argument")
+                        }
+                        let pv = eval_expr(prog, mut env, args[0].value)?
+                        let imp_path = value_to_str(pv, enode.line, enode.col, "import")?
+                        let (imp_key, sub_idx, sub_prog) = load_imported_program(mut env, imp_path, enode.line, enode.col)?
+                        env.import_stack.push(imp_key)
+                        env.import_depth += 1
+                        errdefer pop_import_frame(mut env)
+                        for i in 0..sub_prog.root_stmts.len() {
+                            eval_comp_body_stmt(sub_prog, sub_idx, mut env, mut comp, sub_prog.root_stmts[i], seq_name, mut layer_counter, mut layer_seq_tags, mut pending_tones, mut pending_anims, mut pending_rails)?
+                        }
+                        pop_import_frame(mut env)
+                        return ()
+                    }
                     let handled = eval_layer_call(
                         prog,
+                        prog_idx,
                         mut env,
                         mut comp,
                         name,
@@ -5983,6 +6410,7 @@ priv fn eval_comp_body_stmt(
                         mut layer_seq_tags,
                         mut pending_tones,
                         mut pending_anims,
+                        mut pending_rails,
                     )?
                     if handled {
                         layer_counter += 1
@@ -6016,7 +6444,7 @@ priv fn make_frame_rate(fps_f: f64, line: u32, col: u32) -> zmotion.FrameRate fa
     }
 }
 
-priv fn eval_root_stmt(prog: Program, mut env: Env, sid: StmtId) fails { Error } {
+priv fn eval_root_stmt(prog: Program, prog_idx: u32, mut env: Env, sid: StmtId) fails { Error } {
     let idx = sid.index.to_u64()
     if idx >= prog.stmts.len() {
         return ()
@@ -6025,9 +6453,20 @@ priv fn eval_root_stmt(prog: Program, mut env: Env, sid: StmtId) fails { Error }
     match snode.kind {
         .FuncDef { name, params, body } => {
             env.macros.insert(name.clone(), MacroDef {
+                prog_idx,
                 params: clone_param_defs(params.view_of()),
                 body,
             })
+        }
+        .Import { path } => {
+            let (imp_key, sub_idx, sub_prog) = load_imported_program(mut env, path, snode.line, snode.col)?
+            env.import_stack.push(imp_key)
+            env.import_depth += 1
+            errdefer pop_import_frame(mut env)
+            for i in 0..sub_prog.root_stmts.len() {
+                eval_root_stmt(sub_prog, sub_idx, mut env, sub_prog.root_stmts[i])?
+            }
+            pop_import_frame(mut env)
         }
         .Assign { name, value } => {
             let v = eval_expr(prog, mut env, value)?
@@ -6054,6 +6493,26 @@ priv fn eval_root_stmt(prog: Program, mut env: Env, sid: StmtId) fails { Error }
             }
         }
         .ExprStmt { expr } => {
+            let e_idx = expr.index.to_u64()
+            if e_idx < prog.exprs.len() {
+                let enode = prog.exprs[e_idx]
+                if enode.kind is .Call { name, args } && name == "import" {
+                    if args.len() != 1 {
+                        fail make_error(.EvalError, enode.line, enode.col, "import expects exactly 1 string path argument")
+                    }
+                    let pv = eval_expr(prog, mut env, args[0].value)?
+                    let imp_path = value_to_str(pv, enode.line, enode.col, "import")?
+                    let (imp_key, sub_idx, sub_prog) = load_imported_program(mut env, imp_path, enode.line, enode.col)?
+                    env.import_stack.push(imp_key)
+                    env.import_depth += 1
+                    errdefer pop_import_frame(mut env)
+                    for i in 0..sub_prog.root_stmts.len() {
+                        eval_root_stmt(sub_prog, sub_idx, mut env, sub_prog.root_stmts[i])?
+                    }
+                    pop_import_frame(mut env)
+                    return ()
+                }
+            }
             let _ = eval_expr(prog, mut env, expr)?
         }
         .CompBlock { name, width, height, fps, duration_val, duration_is_frames, body } => {
@@ -6078,8 +6537,9 @@ priv fn eval_root_stmt(prog: Program, mut env: Env, sid: StmtId) fails { Error }
             let layer_seq_tags: Vec<Option<str>> = []
             let pending_tones: Vec<PendingTone> = []
             let pending_anims: Vec<PendingAnim> = []
+            let pending_rails: Vec<PendingSplineRail> = []
             for i in 0..body.len() {
-                eval_comp_body_stmt(prog, mut env, mut comp, body[i], "", mut layer_counter, mut layer_seq_tags, mut pending_tones, mut pending_anims)?
+                eval_comp_body_stmt(prog, prog_idx, mut env, mut comp, body[i], "", mut layer_counter, mut layer_seq_tags, mut pending_tones, mut pending_anims, mut pending_rails)?
             }
             // Attach sequence-scoped Hold opacity tracks and resolve pending audio tone cues.
             let resolved_spans: Vec<zmotion.ResolvedSpan> = if !comp.sequences.is_empty() {
@@ -6385,6 +6845,50 @@ priv fn eval_root_stmt(prog: Program, mut env: Env, sid: StmtId) fails { Error }
                 }
                 merge_track_keyframes(mut comp.layers[ti], eff_prop, new_kfs.view_of())
             }
+            for ri in 0..pending_rails.len() {
+                let pr = pending_rails[ri]
+                let (win_start, win_end): (u64, u64) = match pr.seq_name {
+                    .Some(sname) => {
+                        let ws: u64 = 0
+                        let we: u64 = comp.duration_ticks
+                        for si in 0..resolved_spans.len() {
+                            if resolved_spans[si].name == sname {
+                                ws = resolved_spans[si].start.value
+                                we = resolved_spans[si].end.value
+                                break
+                            }
+                        }
+                        (ws, we)
+                    }
+                    .None => (0u64, comp.duration_ticks),
+                }
+                let start_offset = match pr.rel_start_sec {
+                    .Some(rs) => zmotion.Tick.from_seconds(std.f64.max(0.0, rs)).value,
+                    .None => 0u64,
+                }
+                let start_tick = win_start + start_offset
+                let end_tick = match pr.dur_sec {
+                    .Some(d) => start_tick + zmotion.Tick.from_seconds(std.f64.max(0.0, d)).value,
+                    .None => win_end,
+                }
+                if end_tick <= start_tick {
+                    end_tick = start_tick + 1
+                }
+                let rpts: Vec<zmotion.Vec3d> = Vec.with_capacity(pr.points.len())
+                for pi in 0..pr.points.len() {
+                    rpts.push(pr.points[pi])
+                }
+                comp.spline_rails.push(zstudio.ir.SplineRailBinding {
+                    target: pr.target.clone(),
+                    points: rpts,
+                    wrap: pr.wrap,
+                    bank: pr.bank,
+                    look_at_point: pr.look_at_point,
+                    look_at_solid: pr.look_at_solid.clone(),
+                    start_tick: zmotion.Tick { value: start_tick },
+                    end_tick: zmotion.Tick { value: end_tick },
+                })
+            }
             env.commands.push(.UpsertComp(comp))
         }
         .SeqBlock { .. } => {
@@ -6409,16 +6913,52 @@ priv fn clone_assets_map(m: std.OrderedMap<str, Vec<u8>>) -> std.OrderedMap<str,
     out
 }
 
-/// Collect string literal asset paths passed to `load("...")` or `env("*.hdr|*.exr", ...)` anywhere in `source`.
+/// Collect string literal paths passed to `import "..."` or `import("...")` anywhere in `source`.
+pub fn collect_import_paths(source: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let prog = parse(source) catch {
+        Error { .. } => return out
+    }
+    let seen: Set<str> = Set.new()
+    for i in 0..prog.stmts.len() {
+        if prog.stmts[i].kind is .Import { path } && !path.is_empty() {
+            if seen.insert(path.clone()) {
+                out.push(path.clone())
+            }
+        }
+    }
+    for i in 0..prog.exprs.len() {
+        if prog.exprs[i].kind is .Call { name, args } && name == "import" && args.len() >= 1 {
+            let a_idx = args[0].value.index.to_u64()
+            if a_idx < prog.exprs.len() {
+                if prog.exprs[a_idx].kind is .Str(p) && !p.is_empty() {
+                    if seen.insert(p.clone()) {
+                        out.push(p.clone())
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Collect string literal asset paths passed to `load("...")`, `import("...")`, `import "..."`, or `env("*.hdr|*.exr", ...)` anywhere in `source`.
 pub fn collect_load_paths(source: str) -> Vec<str> {
     let out: Vec<str> = []
     let prog = parse(source) catch {
         Error { .. } => return out
     }
     let seen: Set<str> = Set.new()
+    for i in 0..prog.stmts.len() {
+        if prog.stmts[i].kind is .Import { path } && !path.is_empty() {
+            if seen.insert(path.clone()) {
+                out.push(path.clone())
+            }
+        }
+    }
     for i in 0..prog.exprs.len() {
         if prog.exprs[i].kind is .Call { name, args } && args.len() >= 1 {
-            if name == "load" || name == "image" || name == "svg" || name == "trace" || name == "svg_trace" || name == "audio" || name == "video" {
+            if name == "import" || name == "load" || name == "image" || name == "svg" || name == "trace" || name == "svg_trace" || name == "audio" || name == "video" {
                 let first_is_path = match args[0].name {
                     .None => true,
                     .Some(kw) => kw == "path",
@@ -6507,6 +7047,9 @@ priv fn compile_to_commands_impl(
         vars,
         locked_params,
         macros: std.OrderedMap.new(),
+        programs: [clone_program(prog)],
+        import_stack: [],
+        import_depth: 0,
         materials,
         units,
         bpm,
@@ -6515,7 +7058,7 @@ priv fn compile_to_commands_impl(
         depth: 0,
     }
     for i in 0..prog.root_stmts.len() {
-        eval_root_stmt(prog, mut env, prog.root_stmts[i])?
+        eval_root_stmt(prog, 0, mut env, prog.root_stmts[i])?
     }
     env.commands
 }

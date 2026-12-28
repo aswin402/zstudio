@@ -31,10 +31,13 @@ priv fn usage_text() -> str {
     """
     zstudio - headless pure-Blood 2D/3D/motion studio CLI
     Usage:
-      zstudio eval [--strict] [--json] [--set k=v] [--out path]... [--at t] [--view preset] [--mode shaded|wireframe|section] [--width px] [--height px] [--size WxH] [--transparent] [--part name] [--comp name] [--journal path] [file.zs]
-      zstudio render <file.zs> [--comp name] [--at t | --frames a..b] [--set k=v] [--view preset] [--mode shaded|wireframe|section] [--width px] [--height px] [--size WxH] [--transparent] [--part name] [--journal path] --out <path>
+      zstudio eval [--strict] [--json] [--set k=v] [--out path]... [--at t] [--codec h264|mjpeg] [--qp 12..46] [--view preset] [--mode shaded|wireframe|section] [--width px] [--height px] [--size WxH] [--transparent] [--part name] [--comp name] [--journal path] [file.zs]
+      zstudio render <file.zs> [--comp name] [--at t | --frames a..b] [--set k=v] [--codec h264|mjpeg] [--qp 12..46] [--view preset] [--mode shaded|wireframe|section] [--width px] [--height px] [--size WxH] [--transparent] [--part name] [--journal path] --out <path>
       zstudio inspect <file.zs> [--part name] [--pick x,y] [--width px] [--height px] [--size WxH] [--clearance a,b] [--section part,z] [--json]
       zstudio lint <file.zs> [--strict] [--json]
+      zstudio diff <a.png|jpg> <b.png|jpg> [--heatmap out.png] [--threshold 0.98] [--json]
+      zstudio audit <file.zs> [--at sec] [--strict] [--json]
+      zstudio new <commercial|cad|poster|reel|visualizer> <dir>
       zstudio tx <checkpoint|rollback|undo|redo|reset> [tag] [--journal path]
       zstudio spec [--topic 2d|3d|motion|shaders|recipes|audio | --gbnf]
       zstudio recipes [--json]
@@ -719,6 +722,33 @@ priv fn render_frames_seq(
     (frames, fps, audio_opt)
 }
 
+@derive(Copy)
+priv struct ExportCodecOptions {
+    codec: zmedia.Mp4Codec = .H264,
+    qp: u8 = 24,
+}
+
+priv fn parse_mp4_codec(raw: str) -> zmedia.Mp4Codec fails { CliError } {
+    let k = ascii_lower(raw.trim())
+    if k == "h264" || k == "avc" {
+        .H264
+    } else if k == "mjpeg" {
+        .Mjpeg
+    } else {
+        fail cli_err("unknown codec '$raw' (expected h264|mjpeg)")
+    }
+}
+
+priv fn parse_qp_u8(raw: str) -> u8 fails { CliError } {
+    let v = std.num.parse_u64(raw.trim()) catch {
+        _ => fail cli_err("invalid --qp value '$raw' (expected 12..46)"),
+    }
+    if v < 12 || v > 46 {
+        fail cli_err("--qp must be in 12..46, got $v")
+    }
+    v.to_u8()
+}
+
 priv fn export_output(
     session: zstudio.ir.TxSession,
     out_path: str,
@@ -730,6 +760,7 @@ priv fn export_output(
     render_cfg: zcad.RenderConfig,
     width_opt: Option<u32>,
     height_opt: Option<u32>,
+    codec_opts: ExportCodecOptions,
 ) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { CliError } {
     let doc = session.doc_view()
     let lower = ascii_lower(out_path)
@@ -842,9 +873,29 @@ priv fn export_output(
             fps_num: fps.num,
             fps_den: fps.den,
             jpeg_quality: 88,
+            qp: codec_opts.qp,
+            codec: codec_opts.codec,
         }
-        let bytes = zmedia.encode_mp4_mjpeg(frames.view_of(), audio_opt, opts) catch {
-            zmedia.Error { detail, .. } => fail cli_err("MP4 encode failed: $detail"),
+        let bytes = match codec_opts.codec {
+            .H264 => zmedia.encode_mp4_h264_parallel(frames.view_of(), audio_opt, opts) catch {
+                zmedia.Error { detail, .. } => fail cli_err("MP4 H.264 encode failed: $detail"),
+            },
+            .Mjpeg => zmedia.encode_mp4_mjpeg(frames.view_of(), audio_opt, opts) catch {
+                zmedia.Error { detail, .. } => fail cli_err("MP4 MJPEG encode failed: $detail"),
+            },
+        }
+        write_file_atomic(out_path, bytes.view_of())?
+        return bytes.len()
+    }
+    if lower.ends_with(".h264") {
+        let (frames, fps, _audio_opt) = render_frames_seq(session, comp_opt, frames_opt)?
+        let cfg = zmedia.H264Config {
+            qp: codec_opts.qp,
+            fps_num: fps.num,
+            fps_den: fps.den,
+        }
+        let bytes = zmedia.encode_h264_annexb(frames.view_of(), cfg) catch {
+            zmedia.Error { detail, .. } => fail cli_err("H.264 encode failed: $detail"),
         }
         write_file_atomic(out_path, bytes.view_of())?
         return bytes.len()
@@ -1115,6 +1166,7 @@ priv fn cmd_eval(args: [str], stdin_text: str) -> CliOutput needs { std.sys.Fs, 
     let width_opt: Option<u32> = .None
     let height_opt: Option<u32> = .None
     let render_cfg = zcad.RenderConfig {}
+    let codec_opts = ExportCodecOptions {}
     let sets: Vec<str> = []
     let outs: Vec<str> = []
 
@@ -1127,6 +1179,20 @@ priv fn cmd_eval(args: [str], stdin_text: str) -> CliOutput needs { std.sys.Fs, 
             as_json = true
         } else if a == "--transparent" {
             render_cfg.transparent_bg = true
+        } else if a == "--codec" {
+            i += 1
+            if i >= args.len() { return err_out("missing value for --codec") }
+            let cv = parse_mp4_codec(args[i]) catch {
+                CliError { detail } => return err_out(detail),
+            }
+            codec_opts.codec = cv
+        } else if a == "--qp" {
+            i += 1
+            if i >= args.len() { return err_out("missing value for --qp") }
+            let qv = parse_qp_u8(args[i]) catch {
+                CliError { detail } => return err_out(detail),
+            }
+            codec_opts.qp = qv
         } else if a == "--width" {
             i += 1
             if i >= args.len() { return err_out("missing value for --width") }
@@ -1247,7 +1313,7 @@ priv fn cmd_eval(args: [str], stdin_text: str) -> CliOutput needs { std.sys.Fs, 
     let doc = session.doc_view()
     let written: Vec<(str, u64)> = []
     for oi in 0..outs.len() {
-        let sz = export_output(session, outs[oi], comp_opt, at_opt, .None, view_opt, part_opt, render_cfg, width_opt, height_opt) catch {
+        let sz = export_output(session, outs[oi], comp_opt, at_opt, .None, view_opt, part_opt, render_cfg, width_opt, height_opt, codec_opts) catch {
             CliError { detail } => return err_out(detail),
         }
         written.push((outs[oi].clone(), sz))
@@ -1298,6 +1364,7 @@ priv fn cmd_render(args: [str], stdin_text: str) -> CliOutput needs { std.sys.Fs
     let width_opt: Option<u32> = .None
     let height_opt: Option<u32> = .None
     let render_cfg = zcad.RenderConfig {}
+    let codec_opts = ExportCodecOptions {}
     let sets: Vec<str> = []
 
     let i: u64 = 0
@@ -1309,6 +1376,20 @@ priv fn cmd_render(args: [str], stdin_text: str) -> CliOutput needs { std.sys.Fs
             comp_opt = .Some(args[i].clone())
         } else if a == "--transparent" {
             render_cfg.transparent_bg = true
+        } else if a == "--codec" {
+            i += 1
+            if i >= args.len() { return err_out("missing value for --codec") }
+            let cv = parse_mp4_codec(args[i]) catch {
+                CliError { detail } => return err_out(detail),
+            }
+            codec_opts.codec = cv
+        } else if a == "--qp" {
+            i += 1
+            if i >= args.len() { return err_out("missing value for --qp") }
+            let qv = parse_qp_u8(args[i]) catch {
+                CliError { detail } => return err_out(detail),
+            }
+            codec_opts.qp = qv
         } else if a == "--width" {
             i += 1
             if i >= args.len() { return err_out("missing value for --width") }
@@ -1429,7 +1510,7 @@ priv fn cmd_render(args: [str], stdin_text: str) -> CliOutput needs { std.sys.Fs
             CliError { detail } => return err_out(detail),
         }
     }
-    let sz = export_output(session, out_path, comp_opt, at_opt, frames_opt, view_opt, part_opt, render_cfg, width_opt, height_opt) catch {
+    let sz = export_output(session, out_path, comp_opt, at_opt, frames_opt, view_opt, part_opt, render_cfg, width_opt, height_opt, codec_opts) catch {
         CliError { detail } => return err_out(detail),
     }
     ok_out("rendered $out_path ($sz bytes)\n")
@@ -1691,32 +1772,92 @@ priv fn cmd_inspect(args: [str], stdin_text: str) -> CliOutput needs { std.sys.F
     ok_out(b.finish())
 }
 
+priv fn resolve_relative_asset(lp: str, base_file_opt: Option<str>, root_file_opt: Option<str>) -> Vec<str> {
+    let candidates: Vec<str> = []
+    if lp.starts_with("/") {
+        candidates.push(lp.clone())
+        return candidates
+    }
+    if base_file_opt is .Some(bf) {
+        let pr = try std.path.parent(bf)
+        if pr is .Ok(dir) {
+            candidates.push(std.path.join(dir, lp))
+        }
+    }
+    if root_file_opt is .Some(rf) {
+        let pr = try std.path.parent(rf)
+        if pr is .Ok(dir) {
+            let joined = std.path.join(dir, lp)
+            let dup = for ci in 0..candidates.len() {
+                if candidates[ci] == joined {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !dup {
+                candidates.push(joined)
+            }
+        }
+    }
+    candidates.push(lp.clone())
+    candidates
+}
+
+priv fn read_asset_with_fallback(candidates: [str], lp: str) -> (str, Vec<u8>) needs { std.sys.Fs } fails { CliError } {
+    for ci in 0..candidates.len() {
+        let p = candidates[ci]
+        let rr = try std.sys.Fs.read(p)
+        if rr is .Ok(bytes) {
+            return (p.clone(), bytes)
+        }
+    }
+    fail cli_err("failed to read asset '$lp'")
+}
+
+priv fn load_script_assets_recursive(
+    source: str,
+    base_file_opt: Option<str>,
+    root_file_opt: Option<str>,
+    depth: u32,
+    mut visited_imports: Set<str>,
+    mut assets: std.OrderedMap<str, Vec<u8>>,
+) -> () needs { std.sys.Fs } fails { CliError } {
+    if depth > 6 {
+        return
+    }
+    let load_paths = zstudio.dsl.collect_load_paths(source)
+    for lpi in 0..load_paths.len() {
+        let lp = load_paths[lpi]
+        if assets.contains(lp) {
+            continue
+        }
+        let cands = resolve_relative_asset(lp, base_file_opt, root_file_opt)
+        let (resolved_path, bytes) = read_asset_with_fallback(cands.view_of(), lp)?
+        let lower_lp = ascii_lower(lp.trim())
+        if lower_lp.ends_with(".zs") && depth < 6 {
+            if visited_imports.insert(resolved_path.clone()) {
+                let sub_src = std.text.from_utf8_slice(bytes.view_of()) catch {
+                    std.Malformed { .. } => fail cli_err("imported script '$lp' is not valid UTF-8"),
+                }
+                let next_base: Option<str> = .Some(resolved_path)
+                load_script_assets_recursive(sub_src, next_base, root_file_opt, depth + 1, mut visited_imports, mut assets)?
+            }
+        }
+        assets.insert(lp.clone(), bytes)
+    }
+}
+
 priv fn load_script_assets(
     source: str,
     file_opt: Option<str>,
 ) -> std.OrderedMap<str, Vec<u8>> needs { std.sys.Fs } fails { CliError } {
     let assets: std.OrderedMap<str, Vec<u8>> = std.OrderedMap.new()
-    let load_paths = zstudio.dsl.collect_load_paths(source)
-    for lpi in 0..load_paths.len() {
-        let lp = load_paths[lpi]
-        let full_path = if lp.starts_with("/") {
-            lp.clone()
-        } else if file_opt is .Some(fp) {
-            let parent_res = try std.path.parent(fp)
-            match parent_res {
-                .Ok(dir) => std.path.join(dir, lp),
-                .Err(_) => lp.clone(),
-            }
-        } else {
-            lp.clone()
-        }
-        let bytes = std.sys.Fs.read(full_path) catch {
-            _ => std.sys.Fs.read(lp) catch {
-                _ => fail cli_err("failed to read asset '$lp'"),
-            },
-        }
-        assets.insert(lp.clone(), bytes)
+    let visited: Set<str> = Set.new()
+    if file_opt is .Some(fp) {
+        let _ = visited.insert(fp.clone())
     }
+    load_script_assets_recursive(source, file_opt, file_opt, 0, mut visited, mut assets)?
     assets
 }
 
@@ -2009,6 +2150,380 @@ priv fn cmd_recipes(args: [str]) -> CliOutput {
     ok_out(b.finish())
 }
 
+priv fn decode_image_file(path: str) -> zmedia.ImageRgba needs { std.sys.Fs } fails { CliError } {
+    let bytes = std.sys.Fs.read(path) catch {
+        _ => fail cli_err("failed to read image '$path'"),
+    }
+    let lower = ascii_lower(path)
+    if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        zmedia.decode_jpeg(bytes.view_of()) catch {
+            zmedia.Error { detail, .. } => fail cli_err("JPEG decode failed for '$path': $detail"),
+        }
+    } else {
+        zmedia.decode_png(bytes.view_of()) catch {
+            zmedia.Error { detail, .. } => fail cli_err("PNG decode failed for '$path': $detail"),
+        }
+    }
+}
+
+priv fn cmd_diff(args: [str]) -> CliOutput needs { std.sys.Fs } {
+    let as_json = false
+    let heatmap_opt: Option<str> = .None
+    let threshold: f64 = 0.98
+    let positional: Vec<str> = []
+
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--json" {
+            as_json = true
+        } else if a == "--heatmap" {
+            i += 1
+            if i >= args.len() { return err_out("missing value for --heatmap") }
+            heatmap_opt = .Some(args[i].clone())
+        } else if a == "--threshold" {
+            i += 1
+            if i >= args.len() { return err_out("missing value for --threshold") }
+            let tv = std.num.parse_f64(args[i].trim()) catch {
+                Malformed => return err_out("invalid float '${args[i]}' for --threshold"),
+            }
+            threshold = tv
+        } else if a.starts_with("--") {
+            return err_out("unknown flag '$a'")
+        } else {
+            positional.push(a.clone())
+        }
+        i += 1
+    }
+
+    if positional.len() != 2 {
+        return err_out("usage: zstudio diff <a.png|jpg> <b.png|jpg> [--heatmap out.png] [--threshold 0.98] [--json]")
+    }
+    let img_a = decode_image_file(positional[0]) catch {
+        CliError { detail } => return err_out(detail),
+    }
+    let img_b = decode_image_file(positional[1]) catch {
+        CliError { detail } => return err_out(detail),
+    }
+    let rep = zvector.compute_ssim(img_a, img_b) catch {
+        zvector.Error { detail, .. } => return err_out("diff failed: $detail"),
+    }
+    if heatmap_opt is .Some(hm_path) {
+        let hm = zvector.render_diff_heatmap(img_a, img_b, 4.0) catch {
+            zvector.Error { detail, .. } => return err_out("heatmap failed: $detail"),
+        }
+        let png = zmedia.encode_png(hm) catch {
+            zmedia.Error { detail, .. } => return err_out("heatmap PNG encode failed: $detail"),
+        }
+        write_file_atomic(hm_path, png.view_of()) catch {
+            CliError { detail } => return err_out(detail),
+        }
+    }
+    let pass = rep.ssim >= threshold
+    let exit_code: u8 = if pass { 0 } else { 1 }
+    if as_json {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_f64("ssim", rep.ssim)
+        w.field_f64("psnr_db", rep.psnr_db)
+        w.field_f64("mae", rep.mae)
+        w.field_u64("max_abs_diff", rep.max_abs_diff.to_u64())
+        w.field_f64("diff_pixel_pct", rep.diff_pixel_pct)
+        w.field_bool("pass", pass)
+        w.end_object()
+        return CliOutput { exit_code, stdout: "${w.finish()}\n", stderr: "" }
+    }
+    let status = if pass { "PASS" } else { "FAIL" }
+    let text = "diff $status ssim=${rep.ssim} psnr_db=${rep.psnr_db} mae=${rep.mae} max_abs_diff=${rep.max_abs_diff} diff_pixel_pct=${rep.diff_pixel_pct}\n"
+    CliOutput { exit_code, stdout: text, stderr: "" }
+}
+
+priv fn cmd_audit(args: [str], stdin_text: str) -> CliOutput needs { std.sys.Fs, std.tasks.Tasks } {
+    let as_json = false
+    let strict = false
+    let at_opt: Option<str> = .None
+    let file_opt: Option<str> = .None
+    let comp_opt: Option<str> = .None
+
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--json" {
+            as_json = true
+        } else if a == "--strict" {
+            strict = true
+        } else if a == "--at" {
+            i += 1
+            if i >= args.len() { return err_out("missing value for --at") }
+            at_opt = .Some(args[i].clone())
+        } else if a == "--comp" {
+            i += 1
+            if i >= args.len() { return err_out("missing value for --comp") }
+            comp_opt = .Some(args[i].clone())
+        } else if a.starts_with("--") {
+            return err_out("unknown flag '$a'")
+        } else {
+            file_opt = .Some(a.clone())
+        }
+        i += 1
+    }
+
+    let (session, _delta) = load_source_and_prepare_session(
+        file_opt,
+        stdin_text,
+        default_journal_path(),
+        false,
+        [],
+        false,
+    ) catch {
+        CliError { detail } => return err_out(detail),
+    }
+    let doc = session.doc_view()
+    let lint_diags = zstudio.ir.lint_document(doc)
+    let lint_errors: u64 = 0
+    let lint_warnings: u64 = 0
+    for li in 0..lint_diags.len() {
+        match lint_diags[li].severity {
+            .Error => lint_errors += 1,
+            .Warning => lint_warnings += 1,
+        }
+    }
+
+    let render_cfg = zcad.RenderConfig {}
+    let eff_at: Option<str> = match at_opt {
+        .Some(s) => .Some(s),
+        .None => .Some("0.0"),
+    }
+    let img = render_single_rgba(doc, comp_opt, eff_at, .None, .None, render_cfg, .None, .None) catch {
+        CliError { detail } => return err_out("audit render failed: $detail"),
+    }
+    let vis = zvector.audit_frame_visual(img)
+    let scopes = zvector.compute_broadcast_scopes(img, 64, 32, 32)
+
+    let has_audio = false
+    let audio_lufs: f64 = 0.0
+    let audio_peak_dbtp: f64 = 0.0
+    let audio_clips: u64 = 0
+    if resolve_comp_name(doc, comp_opt) is .Some(cname) {
+        for ci in 0..doc.comps.len() {
+            if doc.comps[ci].name == cname && !doc.comps[ci].audio_tracks.is_empty() {
+                has_audio = true
+                let ab = zstudio.ir.render_audio(doc, cname) catch {
+                    zstudio.ir.Error { detail, .. } => return err_out("audit audio render failed: $detail"),
+                }
+                let lr = zmedia.measure_loudness(ab) catch {
+                    zmedia.Error { detail, .. } => return err_out("audit loudness failed: $detail"),
+                }
+                audio_lufs = lr.integrated_lufs
+                audio_peak_dbtp = lr.true_peak_dbtp
+                audio_clips = lr.clipped_samples
+                break
+            }
+        }
+    }
+
+    let has_fail = lint_errors > 0 || vis.is_blank || !vis.issues.is_empty() || audio_clips > 0
+    let exit_code: u8 = if strict && has_fail { 1 } else { 0 }
+
+    if as_json {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("ok", !has_fail)
+        w.field_u64("lint_errors", lint_errors)
+        w.field_u64("lint_warnings", lint_warnings)
+        w.key("visual")
+        w.begin_object()
+        w.field_u64("width", vis.width.to_u64())
+        w.field_u64("height", vis.height.to_u64())
+        w.field_f64("mean_luma", vis.mean_luma)
+        w.field_f64("luma_p05", vis.luma_p05)
+        w.field_f64("luma_p95", vis.luma_p95)
+        w.field_f64("dynamic_range_stops", vis.dynamic_range_stops)
+        w.field_f64("clipped_hi_pct", vis.clipped_hi_pct)
+        w.field_f64("clipped_lo_pct", vis.clipped_lo_pct)
+        w.field_f64("edge_density", vis.edge_density)
+        w.field_bool("is_blank", vis.is_blank)
+        w.field_f64("thirds_balance", vis.thirds_balance)
+        w.field_f64("saturation_p99", vis.saturation_p99)
+        w.key("issues")
+        w.begin_array()
+        for ii in 0..vis.issues.len() {
+            w.str(vis.issues[ii])
+        }
+        w.end_array()
+        w.end_object()
+        w.key("scopes")
+        w.begin_object()
+        w.field_f64("avg_luma", scopes.avg_luma.to_f64())
+        w.field_f64("peak_luma", scopes.peak_luma.to_f64())
+        w.field_f64("clipped_hi_pct", scopes.clipped_hi_pct.to_f64())
+        w.field_f64("clipped_lo_pct", scopes.clipped_lo_pct.to_f64())
+        w.end_object()
+        if has_audio {
+            w.key("audio")
+            w.begin_object()
+            w.field_f64("integrated_lufs", audio_lufs)
+            w.field_f64("true_peak_dbtp", audio_peak_dbtp)
+            w.field_u64("clipped_samples", audio_clips)
+            w.end_object()
+        }
+        w.end_object()
+        return CliOutput { exit_code, stdout: "${w.finish()}\n", stderr: "" }
+    }
+    let out = "audit ${if has_fail { "ISSUES" } else { "PASS" }} lint_errors=$lint_errors lint_warnings=$lint_warnings blank=${vis.is_blank} mean_luma=${vis.mean_luma} edge_density=${vis.edge_density} clipped_hi_pct=${scopes.clipped_hi_pct} clipped_lo_pct=${scopes.clipped_lo_pct}"
+    if has_audio {
+        out.push(" lufs=$audio_lufs peak_dbtp=$audio_peak_dbtp audio_clips=$audio_clips")
+    }
+    for ii in 0..vis.issues.len() {
+        out.push("\n  visual: ${vis.issues[ii]}")
+    }
+    for li in 0..lint_diags.len() {
+        if lint_diags[li].severity == .Error {
+            out.push("\n  lint error [${lint_diags[li].code}]: ${lint_diags[li].message}")
+        }
+    }
+    out.push("\n")
+    CliOutput { exit_code, stdout: out, stderr: "" }
+}
+
+priv fn write_template_file(dir: str, rel: str, content: str) -> () needs { std.sys.Fs } fails { CliError } {
+    let full = std.path.join(dir, rel)
+    let parent_res = try std.path.parent(full)
+    if parent_res is .Ok(pdir) && !pdir.is_empty() {
+        std.sys.Fs.make_dir_all(pdir) catch {
+            _ => fail cli_err("failed to create directory '$pdir'"),
+        }
+    }
+    write_file_atomic(full, std.bytes.of_str(content).view_of())?
+}
+
+priv fn cmd_new(args: [str]) -> CliOutput needs { std.sys.Fs } {
+    if args.len() != 2 {
+        return err_out("usage: zstudio new <commercial|cad|poster|reel|visualizer> <dir>")
+    }
+    let tmpl = ascii_lower(args[0].trim())
+    let dir = args[1].trim()
+    if dir.is_empty() {
+        return err_out("target directory cannot be empty")
+    }
+    std.sys.Fs.make_dir_all(dir) catch {
+        std.sys.IoError { .. } => return err_out("failed to create directory '$dir'"),
+    }
+
+    if tmpl == "commercial" {
+        let brand_zs = """
+        // Shared brand tokens & hero macro imported by main.zs
+        brand_bg = "#0b1220"
+        brand_accent = "#38bdf8"
+        brand_ink = "#f8fafc"
+        def hero_badge(w=28, h=12, t=4) = box(w, h, t) | bevel(sharp(30), 0.8) | mat("steel", metallic=0.92, roughness=0.22)
+        """
+        let subs_srt = """
+        1
+        00:00:00,200 --> 00:00:02,800
+        Built in pure Blood. Zero FFI.
+        """
+        let main_zs = """
+        import "lib/brand.zs"
+        units("mm")
+        env("studio", intensity=1.1)
+        badge = hero_badge(30, 14, 5)
+        comp "main" 640x360 @24fps 3s {
+          bg(brand_bg)
+          seq "intro" 3s {
+            stage3d("badge", name="hero", view="iso", transparent=true, z=1)
+            follow_path("hero", points=[[-45,-45,25],[0,-52,20],[45,-35,28]], look_at="badge", bank=0.4)
+            text("ZSTUDIO", name="title", x=48, y=44, size=44, color=brand_ink, z=4)
+            rect(name="accent", x=48, y=104, w=120, h=4, rx=2, fill=brand_accent, z=4)
+            captions(file="subs.srt", style="pill", z=6)
+            anim("title", "opacity", 0.0, 1.0, dur=0.8s, ease="out_cubic")
+            anim("accent", "scale_x", 0.0, 1.0, dur=0.9s, ease="out_cubic")
+          }
+          sfx("impact", at=0s, dur=0.8s, gain=0.4)
+          audio_fx(normalize=-14.0)
+        }
+        """
+        let r1 = try write_template_file(dir, "lib/brand.zs", brand_zs)
+        if r1 is .Err(e) { return err_out(e.detail) }
+        let r2 = try write_template_file(dir, "subs.srt", subs_srt)
+        if r2 is .Err(e) { return err_out(e.detail) }
+        let r3 = try write_template_file(dir, "main.zs", main_zs)
+        if r3 is .Err(e) { return err_out(e.detail) }
+        return ok_out("created commercial template in $dir (main.zs, lib/brand.zs, subs.srt)\n")
+    }
+    if tmpl == "cad" {
+        let main_zs = """
+        units("mm")
+        env("studio", intensity=1.2)
+        base = rect2d(60, 40) | fillet2d(4) | cut2d(circle2d(8)) | extrude2d(8) | mat("steel", metallic=0.88, roughness=0.28)
+        boss = cyl(14, 16) | on(base, gap=0) | mat("gold", metallic=0.95, roughness=0.20)
+        comp "main" 640x360 @24fps 2s {
+          bg("#101722")
+          stage3d(["base", "boss"], name="cad_stage", view="iso", transparent=true, z=1)
+          anim("cad_stage", "camera_yaw", -45, -15, ease="in_out_cubic")
+        }
+        """
+        let r = try write_template_file(dir, "main.zs", main_zs)
+        if r is .Err(e) { return err_out(e.detail) }
+        return ok_out("created cad template in $dir/main.zs\n")
+    }
+    if tmpl == "poster" {
+        let main_zs = """
+        comp "main" 540x675 @24fps 1s {
+          bg("#0f172a")
+          rect(name="card", x=40, y=40, w=460, h=595, rx=24, fill="#1e293b", fill_to="#0f172a", grad_dir="v", stroke="#38bdf8", stroke_w=2, z=1)
+          circle(name="orb", cx=270, cy=270, r=110, fill="#38bdf8", fill_to="#6366f1", grad_type="radial", z=2)
+          text("PRECISION", name="headline", x=72, y=440, size=54, color="#f8fafc", z=4)
+          text("Pure-Blood Design Studio", name="sub", x=72, y=514, size=24, color="#94a3b8", z=4)
+        }
+        """
+        let r = try write_template_file(dir, "main.zs", main_zs)
+        if r is .Err(e) { return err_out(e.detail) }
+        return ok_out("created poster template in $dir/main.zs\n")
+    }
+    if tmpl == "reel" {
+        let main_zs = """
+        comp "main" 640x360 @24fps 4s {
+          bg("#090d16")
+          seq "shot_a" 2s {
+            rect(name="panel_a", x=48, y=48, w=544, h=264, rx=18, fill="#1d4ed8", fill_to="#0f172a", grad_dir="d", z=1)
+            text("CHAPTER 01", name="t1", x=96, y=148, size=48, color="#ffffff", z=3)
+            anim("t1", "y", 20, 0, dur=0.7s, ease="out_cubic")
+            anim("t1", "opacity", 0.0, 1.0, dur=0.5s, ease="out_quad")
+          }
+          seq "shot_b" after("shot_a", -0.4s) 2.4s {
+            transition("wipe_left", dur=0.4s)
+            rect(name="panel_b", x=48, y=48, w=544, h=264, rx=18, fill="#0ea5e9", fill_to="#111827", grad_dir="d", z=1)
+            text("BUILT FOR SPEED", name="t2", x=96, y=148, size=44, color="#ffffff", z=3)
+            anim("t2", "opacity", 0.0, 1.0, dur=0.5s, ease="out_quad")
+          }
+        }
+        """
+        let r = try write_template_file(dir, "main.zs", main_zs)
+        if r is .Err(e) { return err_out(e.detail) }
+        return ok_out("created reel template in $dir/main.zs\n")
+    }
+    if tmpl == "visualizer" {
+        let main_zs = """
+        comp "main" 640x360 @24fps 3s {
+          bg("#090d16")
+          sfx("kick", at=0s, dur=0.35s, gain=0.6)
+          sfx("kick", at=0.5s, dur=0.35s, gain=0.6)
+          sfx("chord", at=1.0s, dur=1.2s, freq=220, gain=0.45)
+          sfx("kick", at=1.5s, dur=0.35s, gain=0.6)
+          audio_bars(name="eq", x=64, y=110, w=512, h=140, bands=16, gap=8, rx=4, fill="#38bdf8", fill_to="#a855f7", grad_dir="v", z=3)
+          text("PULSE", name="label", x=64, y=42, size=34, color="#f8fafc", z=4)
+          react("label", "scale", band="bass", gain=0.06, base=1.0)
+          audio_fx(normalize=-14.0)
+        }
+        """
+        let r = try write_template_file(dir, "main.zs", main_zs)
+        if r is .Err(e) { return err_out(e.detail) }
+        return ok_out("created visualizer template in $dir/main.zs\n")
+    }
+    err_out("unknown template '$tmpl' (expected commercial|cad|poster|reel|visualizer)")
+}
+
 priv fn cmd_studio(args: [str]) -> CliOutput {
     let file_opt: Option<str> = .None
     for i in 0..args.len() {
@@ -2048,6 +2563,15 @@ priv fn run_cli(args: [str], stdin_text: str) -> CliOutput needs { std.sys.Fs, s
     if sub == "lint" {
         return cmd_lint(rest, stdin_text)
     }
+    if sub == "diff" {
+        return cmd_diff(rest)
+    }
+    if sub == "audit" {
+        return cmd_audit(rest, stdin_text)
+    }
+    if sub == "new" {
+        return cmd_new(rest)
+    }
     if sub == "tx" {
         return cmd_tx(rest)
     }
@@ -2068,13 +2592,13 @@ priv fn args_need_stdin(args: [str]) -> bool {
         return false
     }
     let sub = args[0]
-    if sub != "eval" && sub != "lint" && sub != "inspect" {
+    if sub != "eval" && sub != "lint" && sub != "inspect" && sub != "audit" {
         return false
     }
     let i: u64 = 1
     while i < args.len() {
         let a = args[i]
-        if a == "--journal" || a == "--set" || a == "--out" || a == "--comp" || a == "--at" || a == "--view" || a == "--mode" || a == "--width" || a == "--height" || a == "--size" || a == "--part" || a == "--pick" || a == "--clearance" || a == "--section" {
+        if a == "--journal" || a == "--set" || a == "--out" || a == "--comp" || a == "--at" || a == "--codec" || a == "--qp" || a == "--view" || a == "--mode" || a == "--width" || a == "--height" || a == "--size" || a == "--part" || a == "--pick" || a == "--clearance" || a == "--section" {
             i += 2
             continue
         }
