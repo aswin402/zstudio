@@ -2168,3 +2168,346 @@ test "stage a benchmark timings 640x360 fast vs 1280x720 studio hd" {
         assert _f_par.rgba.width == 640
     }
 }
+
+test "pathtrace sah bvh hits misses and section clip" {
+    let s = sphere(3.0, 20, 14)?
+    let b = translate(box_solid(2.0, 2.0, 2.0)?, Vec3 { x: 8.0, y: 0.0, z: 0.0 })
+    let t = translate(torus(2.5, 0.8, 24, 14)?, Vec3 { x: -8.0, y: 0.0, z: 0.0 })
+    for fi in 0..t.fmat.len() { t.fmat[fi] = 1 }
+    let scene = Scene3D {
+        units: "mm",
+        parts: [("sphere", s), ("box", b), ("glass_torus", t)],
+        materials: [Material.matte("white", 0.9, 0.9, 0.9), Material.glass("clear", 0.95, 0.98, 1.0, 1.5)],
+    }
+    let pt = pathtrace_build_scene(scene, RenderConfig { transparent_bg: true })
+    assert pt.n_tris > 100
+    assert !pt.nodes.is_empty()
+
+    // Direct hit on sphere center from +Y toward origin
+    let h_sph = pt_intersect_bvh(
+        pt.nodes.view_of(), pt.tri_geo.view_of(),
+        0.0, 20.0, 0.0, 0.0, -1.0, 0.0,
+        0.001, 100.0, false, 0.0, false, 0.0,
+    )
+    assert h_sph.tri_idx != PT_NO_HIT
+    assert h_sph.t > 16.5 && h_sph.t < 17.5
+
+    // Direct hit on offset box
+    let h_box = pt_intersect_bvh(
+        pt.nodes.view_of(), pt.tri_geo.view_of(),
+        8.0, 20.0, 0.0, 0.0, -1.0, 0.0,
+        0.001, 100.0, false, 0.0, false, 0.0,
+    )
+    assert h_box.tri_idx != PT_NO_HIT
+    assert h_box.t > 18.5 && h_box.t < 19.5
+
+    // Direct hit on glass torus (lies in XY plane at z = 0, centered at x = -8)
+    let h_tor = pt_intersect_bvh(
+        pt.nodes.view_of(), pt.tri_geo.view_of(),
+        -8.0, 20.0, 0.0, 0.0, -1.0, 0.0,
+        0.001, 100.0, false, 0.0, false, 0.0,
+    )
+    assert h_tor.tri_idx != PT_NO_HIT
+
+    // Complete miss far above geometry
+    let h_miss = pt_intersect_bvh(
+        pt.nodes.view_of(), pt.tri_geo.view_of(),
+        0.0, 20.0, 20.0, 0.0, -1.0, 0.0,
+        0.001, 100.0, false, 0.0, false, 0.0,
+    )
+    assert h_miss.tri_idx == PT_NO_HIT
+
+    // Section clip hides upper cap of sphere above z = 0
+    let h_cut = pt_intersect_bvh(
+        pt.nodes.view_of(), pt.tri_geo.view_of(),
+        0.0, 20.0, 2.2, 0.0, -1.0, 0.0,
+        0.001, 100.0, true, 0.0, false, 0.0,
+    )
+    assert h_cut.tri_idx == PT_NO_HIT
+
+    // Glass shadow ray transmits tinted light instead of hard black
+    let sh_glass = pt_intersect_shadow_bvh(
+        pt.nodes.view_of(), pt.tri_geo.view_of(), pt.tri_mat.view_of(), pt.mat_snaps.view_of(),
+        -8.0, 20.0, 0.0, 0.0, -1.0, 0.0,
+        0.001, 100.0, false, 0.0,
+    )
+    assert sh_glass.0 > 0.1 && sh_glass.2 > 0.1
+}
+
+test "pathtrace multi-bounce gi red color bleeding onto white cube" {
+    let white_cube = box_solid(4.0, 4.0, 4.0)?
+    let red_wall = translate(box_solid(0.5, 16.0, 16.0)?, Vec3 { x: 3.2, y: 0.0, z: 2.0 })
+    for fi in 0..red_wall.fmat.len() { red_wall.fmat[fi] = 1 }
+
+    let mat_white = Material.matte("white", 0.92, 0.92, 0.92)
+    let mat_red = Material {
+        name: "bright_red",
+        color: [0.98, 0.05, 0.05, 1.0],
+        metallic: 0.0,
+        roughness: 0.85,
+        emissive: [1.0, 0.02, 0.02],
+        emissive_strength: 6.0,
+    }
+    let black_env = EnvMap {
+        width: 1,
+        height: 1,
+        mips: [[0.0, 0.0, 0.0]],
+        mip_dims: [(1, 1)],
+        irradiance: [0.0, 0.0, 0.0],
+        irr_w: 1,
+        irr_h: 1,
+        intensity: 0.0,
+    }
+    let scene = Scene3D {
+        units: "mm",
+        parts: [("cube", white_cube), ("wall", red_wall)],
+        materials: [mat_white, mat_red],
+        custom_env: .Some(black_env),
+        lights: [SceneLight {
+            kind: .Directional,
+            direction: Vec3 { x: -1.0, y: 0.1, z: -0.2 },
+            color: [1.0, 1.0, 1.0],
+            intensity: 2.2,
+        }],
+    }
+    let cfg = RenderConfig {
+        mode: .Pathtrace,
+        pt_samples: 24,
+        pt_bounces: 4,
+        pt_denoise: false,
+        transparent_bg: true,
+        bloom_strength: 0.0,
+    }
+    provide { std.tasks.PoolTasks } {
+        let pt_scene = pathtrace_build_scene(scene, cfg)
+        let buf = PathtraceBuffer.new(64, 64)
+        // Camera looking directly at the +X face of the white cube (facing the red wall)
+        // Wait: put camera angled from (+X, -Y) seeing the cube side lit by the red wall
+        let eye = Vec3 { x: 2.6, y: -7.5, z: 0.0 }
+        let tgt = Vec3 { x: 1.5, y: 0.0, z: 0.0 }
+        let up = Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+        let env = pt_scene_env(scene)
+        pathtrace_step_parallel(mut buf, pt_scene, eye, tgt, up, 42.0, cfg, env, 24)
+
+        let red_sum: f32 = 0.0
+        let blue_sum: f32 = 0.0
+        let hits: u32 = 0
+        for i in 0..(64u64 * 64u64) {
+            let i3 = i * 3
+            // Pixels hitting the white cube have near-neutral white albedo (r ~ g ~ b > 0.5)
+            let ar = buf.aov_albedo[i3]
+            let ab = buf.aov_albedo[i3 + 2]
+            if ar > 0.5 && ab > 0.5 && buf.aov_normal[i3] > 0.5 {
+                red_sum += buf.accum_rgb[i3]
+                blue_sum += buf.accum_rgb[i3 + 2]
+                hits += 1
+            }
+        }
+        assert hits > 10
+        assert red_sum > blue_sum * 1.4
+    }
+}
+
+test "pathtrace progressive accumulation and atrous denoiser variance reduction" {
+    let orb = sphere(4.0, 20, 14)?
+    let base = align_z0(cyl(5.0, 1.5, 24)?, -5.5)
+    for fi in 0..base.fmat.len() { base.fmat[fi] = 1 }
+    let scene = Scene3D {
+        units: "mm",
+        parts: [("orb", orb), ("base", base)],
+        materials: [Material.matte("clay", 0.78, 0.72, 0.65), Material.default_metal()],
+        env_preset: .Studio,
+    }
+    let cfg = RenderConfig {
+        mode: .Pathtrace,
+        pt_samples: 8,
+        pt_bounces: 4,
+        pt_denoise: true,
+        bloom_strength: 0.0,
+    }
+    provide { std.tasks.PoolTasks } {
+        let env = build_preset_env(.Studio, 1.0, 0.0)
+        let pt_scene = pathtrace_build_scene(scene, cfg)
+        let buf = PathtraceBuffer.new(64, 48)
+        let eye = Vec3 { x: 14.0, y: -14.0, z: 8.0 }
+        let tgt = Vec3 { x: 0.0, y: 0.0, z: -0.5 }
+        let up = Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+
+        pathtrace_step_parallel(mut buf, pt_scene, eye, tgt, up, 38.0, cfg, env, 4)
+        assert buf.total_spp == 4
+        pathtrace_step_parallel(mut buf, pt_scene, eye, tgt, up, 38.0, cfg, env, 4)
+        assert buf.total_spp == 8
+
+        let img = pathtrace_resolve_image_parallel(buf, cfg)
+        assert img.width == 64 && img.height == 48
+        let non_black: u32 = 0
+        for i in 0..(64u64 * 48u64) {
+            let c = i * 4
+            if img.pixels[c] > 10 || img.pixels[c + 1] > 10 || img.pixels[c + 2] > 10 {
+                non_black += 1
+            }
+        }
+        assert non_black > 2000
+
+        // Reset shrinks/re-zeroes cleanly
+        buf.reset(32, 24)
+        assert buf.total_spp == 0
+        assert buf.width == 32 && buf.height == 24
+
+        // Test À-Trous denoiser reduces variance on a flat noisy patch while preserving edge
+        let dw: u32 = 32
+        let dh: u32 = 32
+        let dn = dw.to_u64() * dh.to_u64()
+        let noisy_rgb: Vec<f32> = Vec.filled(dn * 3, 0.0)
+        let alb: Vec<f32> = Vec.filled(dn * 3, 0.8)
+        let nrm: Vec<f32> = Vec.filled(dn * 3, 0.0)
+        let dep: Vec<f32> = Vec.filled(dn, 10.0)
+        for y in 0..dh {
+            for x in 0..dw {
+                let i = y.to_u64() * dw.to_u64() + x.to_u64()
+                let i3 = i * 3
+                let is_right = x >= 16
+                let mean: f32 = if is_right { 2.0 } else { 0.4 }
+                let jitter: f32 = if ((x + y) & 1) == 0 { 0.28 } else { -0.28 }
+                noisy_rgb[i3] = mean + jitter
+                noisy_rgb[i3 + 1] = mean + jitter
+                noisy_rgb[i3 + 2] = mean + jitter
+                if is_right {
+                    alb[i3] = 0.2; alb[i3 + 1] = 0.2; alb[i3 + 2] = 0.9
+                    nrm[i3] = 1.0; nrm[i3 + 1] = 0.0; nrm[i3 + 2] = 0.0
+                    dep[i] = 25.0
+                } else {
+                    nrm[i3] = 0.0; nrm[i3 + 1] = 0.0; nrm[i3 + 2] = 1.0
+                }
+            }
+        }
+        let denoised = denoise_atrous_parallel(noisy_rgb.view_of(), alb.view_of(), nrm.view_of(), dep.view_of(), dw, dh, 4)
+        let var_in: f32 = 0.0
+        let var_out: f32 = 0.0
+        for y in 4..28u32 {
+            for x in 2..14u32 {
+                let i3 = (y.to_u64() * dw.to_u64() + x.to_u64()) * 3
+                let di = noisy_rgb[i3] - 0.4
+                let do_v = denoised[i3] - 0.4
+                var_in += di * di
+                var_out += do_v * do_v
+            }
+        }
+        assert var_out < var_in * 0.20
+        // Sharp step edge preserved across x=15 -> x=16
+        let left_edge = denoised[(16u64 * dw.to_u64() + 15) * 3]
+        let right_edge = denoised[(16u64 * dw.to_u64() + 16) * 3]
+        assert right_edge - left_edge > 1.0
+    }
+}
+
+test "pathtrace render_camera_parallel transparent_bg and rectarea soft shadow" {
+    let orb = sphere(3.5, 18, 12)?
+    let floor_slab = translate(box_solid(24.0, 24.0, 0.5)?, Vec3 { x: 0.0, y: 0.0, z: -3.75 })
+    for fi in 0..floor_slab.fmat.len() { floor_slab.fmat[fi] = 1 }
+    let scene = Scene3D {
+        units: "mm",
+        parts: [("orb", orb), ("slab", floor_slab)],
+        materials: [Material.matte("hero", 0.85, 0.45, 0.22), Material.matte("stage", 0.72, 0.74, 0.78)],
+        env_preset: .Studio,
+        lights: [SceneLight {
+            kind: .RectArea,
+            position: Vec3 { x: 10.0, y: -6.0, z: 14.0 },
+            direction: v3_norm(Vec3 { x: -0.6, y: 0.35, z: -0.8 }),
+            color: [1.0, 0.96, 0.90],
+            intensity: 4.5,
+            width: 8.0,
+            height: 8.0,
+        }],
+    }
+    let eye = Vec3 { x: 16.0, y: -18.0, z: 12.0 }
+    let tgt = Vec3 { x: 0.0, y: 0.0, z: -1.0 }
+    let up = Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+    let cfg_tr = RenderConfig {
+        mode: .Pathtrace,
+        transparent_bg: true,
+        pt_samples: 8,
+        pt_bounces: 3,
+        pt_denoise: true,
+        bloom_strength: 0.0,
+    }
+    provide { std.tasks.PoolTasks } {
+        let mrt = render_camera_parallel(scene, 96, 64, eye, tgt, up, 38.0, cfg_tr)?
+        assert mrt.rgba.width == 96 && mrt.rgba.height == 64
+        // Top-left corner misses geometry -> transparent alpha == 0
+        assert mrt.rgba.pixels[3] == 0
+        // Center hits hero sphere -> opaque alpha == 255
+        let mid_c = (32u64 * 96u64 + 48u64) * 4
+        assert mrt.rgba.pixels[mid_c + 3] == 255
+        assert mrt.object_id[32u64 * 96u64 + 48u64] == 1
+
+        // Also test fast_preview cap + studio parallel routing
+        let cfg_fast = RenderConfig { mode: .Pathtrace, fast_preview: true, pt_samples: 32, pt_bounces: 4, pt_denoise: true }
+        let st = render_studio_parallel(scene, 96, 64, .Iso, cfg_fast)?
+        assert st.rgba.width == 96 && st.rgba.height == 64
+    }
+}
+
+test "pathtrace multi-material preview 160x90 at 8spp" {
+    let orb = sphere(6.0, 28, 20)?
+    let base = align_z0(cyl(7.0, 2.0, 32)?, -8.5)
+    let dome = translate(sphere(3.8, 20, 14)?, Vec3 { x: 5.5, y: -3.5, z: -2.0 })
+    for fi in 0..base.fmat.len() { base.fmat[fi] = 1 }
+    for fi in 0..dome.fmat.len() { dome.fmat[fi] = 2 }
+    let scene = Scene3D {
+        units: "mm",
+        parts: [("orb", orb), ("base", base), ("dome", dome)],
+        materials: [
+            Material.matte("clay_hero", 0.78, 0.72, 0.65),
+            Material { name: "brushed_steel", color: [0.78, 0.80, 0.84, 1.0], metallic: 0.92, roughness: 0.26, texture: .Brushed, texture_strength: 0.35 },
+            Material.glass("sapphire", 0.88, 0.95, 1.0, 1.55),
+        ],
+        env_preset: .Showroom,
+        env_show_bg: true,
+        env_bg_blur: 0.35,
+    }
+    let eye = Vec3 { x: 18.0, y: -20.0, z: 12.0 }
+    let tgt = Vec3 { x: 1.0, y: -0.5, z: -1.5 }
+    let up = Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let env = build_preset_env(.Showroom, 1.0, 0.0)
+        let img160 = render_pathtrace_parallel(
+            scene, 160, 90, eye, tgt, up, 38.0,
+            RenderConfig { mode: .Pathtrace, pt_samples: 8, pt_bounces: 4, pt_denoise: true },
+            env,
+        )
+        assert img160.width == 160 && img160.height == 90
+    }
+}
+
+test "pathtrace multi-material denoised 320x180 at 16spp" {
+    let orb = sphere(6.0, 28, 20)?
+    let base = align_z0(cyl(7.0, 2.0, 32)?, -8.5)
+    let dome = translate(sphere(3.8, 20, 14)?, Vec3 { x: 5.5, y: -3.5, z: -2.0 })
+    for fi in 0..base.fmat.len() { base.fmat[fi] = 1 }
+    for fi in 0..dome.fmat.len() { dome.fmat[fi] = 2 }
+    let scene = Scene3D {
+        units: "mm",
+        parts: [("orb", orb), ("base", base), ("dome", dome)],
+        materials: [
+            Material.matte("clay_hero", 0.78, 0.72, 0.65),
+            Material { name: "brushed_steel", color: [0.78, 0.80, 0.84, 1.0], metallic: 0.92, roughness: 0.26, texture: .Brushed, texture_strength: 0.35 },
+            Material.glass("sapphire", 0.88, 0.95, 1.0, 1.55),
+        ],
+        env_preset: .Showroom,
+        env_show_bg: true,
+        env_bg_blur: 0.35,
+    }
+    let eye = Vec3 { x: 18.0, y: -20.0, z: 12.0 }
+    let tgt = Vec3 { x: 1.0, y: -0.5, z: -1.5 }
+    let up = Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let env = build_preset_env(.Showroom, 1.0, 0.0)
+        let img320 = render_pathtrace_parallel(
+            scene, 320, 180, eye, tgt, up, 38.0,
+            RenderConfig { mode: .Pathtrace, pt_samples: 16, pt_bounces: 4, pt_denoise: true },
+            env,
+        )
+        assert img320.width == 320 && img320.height == 180
+    }
+}

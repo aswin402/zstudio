@@ -189,6 +189,7 @@ priv struct Mp4VideoTrack {
     sample_sizes: Vec<u32>,
     chunk_offsets: Vec<u64>,
     stsc: Vec<StscEntry>,
+    avcc: Vec<u8>,
 }
 
 priv fn empty_mp4_video_track() -> Mp4VideoTrack {
@@ -203,6 +204,7 @@ priv fn empty_mp4_video_track() -> Mp4VideoTrack {
         sample_sizes: [],
         chunk_offsets: [],
         stsc: [],
+        avcc: [],
     }
 }
 
@@ -222,7 +224,28 @@ priv fn mp4_parse_stbl(data: [u8], start: u64, end: u64, mut track: Mp4VideoTrac
             if p + 16 <= b.box_end {
                 let entry_count = dv_u32_be(data, p + 4)?
                 if entry_count >= 1 {
-                    track.codec_fourcc = dv_u32_be(data, p + 12)?
+                    let t_avcc = dv_fourcc('a', 'v', 'c', 'C')
+                    let entry_pos = p + 8
+                    let .Some(entry_box) = mp4_next_box(data, entry_pos, b.box_end)? else {
+                        pos = b.box_end
+                        continue
+                    }
+                    track.codec_fourcc = entry_box.box_type
+                    // Walk child boxes of VisualSampleEntry (after 78-byte header) to locate avcC
+                    if entry_box.payload_start + 78 <= entry_box.box_end {
+                        let cp = entry_box.payload_start + 78
+                        while cp < entry_box.box_end {
+                            let .Some(cb) = mp4_next_box(data, cp, entry_box.box_end)? else { break }
+                            if cb.box_type == t_avcc {
+                                let len = cb.box_end - cb.payload_start
+                                track.avcc = Vec.with_capacity(len)
+                                for k in 0..len {
+                                    track.avcc.push(data[cb.payload_start + k])
+                                }
+                            }
+                            cp = cb.box_end
+                        }
+                    }
                 }
             }
         } else if b.box_type == t_stts {
@@ -1567,8 +1590,146 @@ priv fn ascii_lower_str(s: str) -> str {
     out.to_str() catch { std.Malformed => s.clone() }
 }
 
+/// Decode an ISOBMFF H.264/AVC (`avc1`/`avc3`) MP4 container into a `VideoClip` using pure-Blood `decode_h264_avcc`.
+pub fn decode_mp4_h264(data: [u8]) -> VideoClip fails { Error } {
+    if data.len() < 16 {
+        fail make_error(.Truncated, "MP4 data too short")
+    }
+    let t_moov = dv_fourcc('m', 'o', 'o', 'v')
+    let t_trak = dv_fourcc('t', 'r', 'a', 'k')
+    let t_avc1 = dv_fourcc('a', 'v', 'c', '1')
+    let t_avc3 = dv_fourcc('a', 'v', 'c', '3')
+
+    let moov_opt: Option<Mp4Box> = .None
+    let pos: u64 = 0
+    while pos < data.len() {
+        let .Some(b) = mp4_next_box(data, pos, data.len())? else { break }
+        if b.box_type == t_moov {
+            moov_opt = .Some(b)
+        }
+        pos = b.box_end
+    }
+    let .Some(moov) = moov_opt else {
+        fail make_error(.BadHeader, "MP4 missing moov box")
+    }
+
+    let video_opt: Option<Mp4VideoTrack> = .None
+    let tp = moov.payload_start
+    while tp < moov.box_end {
+        let .Some(tb) = mp4_next_box(data, tp, moov.box_end)? else { break }
+        if tb.box_type == t_trak {
+            let parsed = mp4_parse_trak(data, tb.payload_start, tb.box_end)?
+            if parsed.is_video {
+                video_opt = .Some(parsed)
+                break
+            }
+        }
+        tp = tb.box_end
+    }
+    let .Some(vt) = video_opt else {
+        fail make_error(.UnsupportedFormat, "MP4 contains no video track")
+    }
+    if vt.codec_fourcc != t_avc1 && vt.codec_fourcc != t_avc3 {
+        fail make_error(.UnsupportedFormat, "MP4 video track is not H.264/avc1")
+    }
+    if vt.avcc.is_empty() {
+        fail make_error(.BadHeader, "MP4 H.264 video track missing avcC box")
+    }
+    if vt.sample_count == 0 || vt.chunk_offsets.is_empty() || vt.stsc.is_empty() {
+        fail make_error(.EmptySequence, "MP4 video track has no samples")
+    }
+
+    let samples: Vec<Vec<u8>> = Vec.with_capacity(vt.sample_count.to_u64())
+    let sample_idx: u64 = 0
+    let total_samples = vt.sample_count.to_u64()
+    let stsc_idx: u64 = 0
+
+    for chunk_i in 0..vt.chunk_offsets.len() {
+        if sample_idx >= total_samples {
+            break
+        }
+        let chunk_num = (chunk_i + 1).to_u32()
+        while stsc_idx + 1 < vt.stsc.len() && chunk_num >= vt.stsc[stsc_idx + 1].first_chunk {
+            stsc_idx += 1
+        }
+        let spc = vt.stsc[stsc_idx].samples_per_chunk.to_u64()
+        if spc == 0 {
+            continue
+        }
+        let cur_off = vt.chunk_offsets[chunk_i]
+        for _ in 0..spc {
+            if sample_idx >= total_samples {
+                break
+            }
+            let sz: u64 = if vt.const_sample_size > 0 {
+                vt.const_sample_size.to_u64()
+            } else {
+                vt.sample_sizes[sample_idx].to_u64()
+            }
+            if cur_off > data.len() || sz > data.len() - cur_off {
+                fail make_error(.Truncated, "MP4 H.264 sample exceeds container size")
+            }
+            let sbuf: Vec<u8> = Vec.with_capacity(sz)
+            for k in 0..sz {
+                sbuf.push(data[cur_off + k])
+            }
+            samples.push(sbuf)
+            cur_off += sz
+            sample_idx += 1
+        }
+    }
+
+    let frames = decode_h264_avcc(vt.avcc, samples)?
+    if frames.is_empty() {
+        fail make_error(.EmptySequence, "MP4 H.264 decoded zero video frames")
+    }
+    let width = frames[0].width
+    let height = frames[0].height
+    let fps: f64 = if vt.timescale > 0 && vt.total_ticks > 0 && vt.stts_samples > 0 {
+        (vt.timescale.to_f64() * vt.stts_samples.to_f64()) / vt.total_ticks.to_f64()
+    } else {
+        30.0
+    }
+    VideoClip { width, height, fps, frames }
+}
+
+priv fn mp4_sniff_video_fourcc(data: [u8]) -> u32 fails { Error } {
+    let t_moov = dv_fourcc('m', 'o', 'o', 'v')
+    let t_trak = dv_fourcc('t', 'r', 'a', 'k')
+    let pos: u64 = 0
+    while pos < data.len() {
+        let .Some(b) = mp4_next_box(data, pos, data.len())? else { return 0 }
+        if b.box_type == t_moov {
+            let tp = b.payload_start
+            while tp < b.box_end {
+                let .Some(tb) = mp4_next_box(data, tp, b.box_end)? else { break }
+                if tb.box_type == t_trak {
+                    let parsed = mp4_parse_trak(data, tb.payload_start, tb.box_end)?
+                    if parsed.is_video {
+                        return parsed.codec_fourcc
+                    }
+                }
+                tp = tb.box_end
+            }
+        }
+        pos = b.box_end
+    }
+    0
+}
+
+priv fn decode_mp4_auto(data: [u8]) -> VideoClip fails { Error } {
+    let fourcc = mp4_sniff_video_fourcc(data)?
+    let t_avc1 = dv_fourcc('a', 'v', 'c', '1')
+    let t_avc3 = dv_fourcc('a', 'v', 'c', '3')
+    if fourcc == t_avc1 || fourcc == t_avc3 {
+        decode_mp4_h264(data)?
+    } else {
+        decode_mp4_mjpeg(data)?
+    }
+}
+
 /// Sniff magic bytes (falling back to `path_hint` extension) and dispatch to the matching
-/// pure-Blood decoder (`GIF`, `APNG`/`PNG`, `MKV`/`FFV1`, `MP4`/`MJPEG`, or single-frame `JPEG`).
+/// pure-Blood decoder (`GIF`, `APNG`/`PNG`, `MKV`/`FFV1`, `MP4`/`H.264` or `MJPEG`, or single-frame `JPEG`).
 pub fn decode_video_auto(data: [u8], path_hint: str) -> VideoClip fails { Error } {
     if data.len() >= 6 && data[0] == 71 && data[1] == 73 && data[2] == 70 && data[3] == 56
         && (data[4] == 55 || data[4] == 57) && data[5] == 97 {
@@ -1582,7 +1743,7 @@ pub fn decode_video_auto(data: [u8], path_hint: str) -> VideoClip fails { Error 
         return decode_mkv_ffv1(data)?
     }
     if data.len() >= 8 && data[4] == 102 && data[5] == 116 && data[6] == 121 && data[7] == 112 {
-        return decode_mp4_mjpeg(data)?
+        return decode_mp4_auto(data)?
     }
     if data.len() >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF {
         let img = decode_jpeg(data)?
@@ -1597,7 +1758,7 @@ pub fn decode_video_auto(data: [u8], path_hint: str) -> VideoClip fails { Error 
     } else if hint.ends_with(".mkv") {
         decode_mkv_ffv1(data)?
     } else if hint.ends_with(".mp4") || hint.ends_with(".mov") {
-        decode_mp4_mjpeg(data)?
+        decode_mp4_auto(data)?
     } else if hint.ends_with(".jpg") || hint.ends_with(".jpeg") {
         let img = decode_jpeg(data)?
         VideoClip { width: img.width, height: img.height, fps: 30.0, frames: [img] }
