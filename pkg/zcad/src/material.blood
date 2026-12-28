@@ -856,3 +856,318 @@ priv fn eval_studio_ibl_physical(
 
     (out_r, out_g, out_b)
 }
+
+/// Evaluate pre-filtered PMREM environment IBL using Karis/Unreal EnvBRDFApprox split-sum.
+priv fn eval_env_ibl(
+    env: EnvMap,
+    n: Vec3,
+    v: Vec3,
+    base_rgb: (f32, f32, f32),
+    metallic: f32,
+    roughness: f32,
+) -> (f32, f32, f32) {
+    let n_dot_v_f64 = std.f64.max(v3_dot(n, v), 1e-4)
+    let n_dot_v = n_dot_v_f64.to_f32()
+    let m = std.f32.clamp(metallic, 0.0, 1.0)
+    let r = std.f32.clamp(roughness, 0.04, 1.0)
+
+    let refl = v3_norm(v3_sub(v3_scale(n, 2.0 * n_dot_v_f64), v))
+    let env_spec = sample_env_pmrem(env, refl, r)
+
+    // Energy-conserving split-sum BRDF approximation (Karis / Unreal EnvBRDFApprox).
+    let rx = -r + 1.0
+    let ry = -0.0275 * r + 0.0425
+    let rz = -0.572 * r + 1.04
+    let rw = 0.022 * r - 0.04
+    let exp_term = std.f32.exp(-6.432404 * n_dot_v)
+    let a004 = std.f32.min(rx * rx, exp_term) * rx + ry
+    let brdf_scale = std.f32.clamp(-1.04 * a004 + rz, 0.0, 1.0)
+    let brdf_bias = std.f32.clamp(1.04 * a004 + rw, 0.0, 1.0)
+
+    let f0_r = 0.04 * (1.0 - m) + base_rgb.0 * m
+    let f0_g = 0.04 * (1.0 - m) + base_rgb.1 * m
+    let f0_b = 0.04 * (1.0 - m) + base_rgb.2 * m
+
+    let spec_r = env_spec.0 * (f0_r * brdf_scale + brdf_bias)
+    let spec_g = env_spec.1 * (f0_g * brdf_scale + brdf_bias)
+    let spec_b = env_spec.2 * (f0_b * brdf_scale + brdf_bias)
+
+    let env_diff = sample_env_irradiance(env, n)
+
+    let omnv = 1.0 - n_dot_v
+    let omnv2 = omnv * omnv
+    let fres = omnv2 * omnv2 * omnv
+    let one_minus_r = 1.0 - r
+    let fr = f0_r + (std.f32.max(one_minus_r, f0_r) - f0_r) * fres
+    let fg = f0_g + (std.f32.max(one_minus_r, f0_g) - f0_g) * fres
+    let fb = f0_b + (std.f32.max(one_minus_r, f0_b) - f0_b) * fres
+
+    let diff_r = (1.0 - fr) * (1.0 - m) * base_rgb.0 * env_diff.0
+    let diff_g = (1.0 - fg) * (1.0 - m) * base_rgb.1 * env_diff.1
+    let diff_b = (1.0 - fb) * (1.0 - m) * base_rgb.2 * env_diff.2
+
+    (spec_r + diff_r, spec_g + diff_g, spec_b + diff_b)
+}
+
+/// Evaluate multi-layer PMREM environment IBL with iridescence, sheen lift, and clearcoat.
+priv fn eval_env_ibl_physical(
+    env: EnvMap,
+    n: Vec3,
+    v: Vec3,
+    base_rgb: (f32, f32, f32),
+    mat: Material,
+    eff_roughness: f32,
+) -> (f32, f32, f32) {
+    let base_ibl = eval_env_ibl(env, n, v, base_rgb, mat.metallic, eff_roughness)
+    let out_r = base_ibl.0
+    let out_g = base_ibl.1
+    let out_b = base_ibl.2
+
+    let n_dot_v_f64 = std.f64.max(v3_dot(n, v), 1e-4)
+    let n_dot_v = n_dot_v_f64.to_f32()
+    let omnv = 1.0 - n_dot_v
+    let omnv2 = omnv * omnv
+    let fres_nv = omnv2 * omnv2 * omnv
+    let refl = v3_norm(v3_sub(v3_scale(n, 2.0 * n_dot_v_f64), v))
+
+    if mat.iridescence > 0.001 {
+        let iri_w = std.f32.clamp(mat.iridescence, 0.0, 1.0)
+        let (ir, ig, ib) = eval_iridescence(n_dot_v, mat.iridescence_ior, mat.iridescence_thickness)
+        let env_i = sample_env_pmrem(env, refl, eff_roughness * 0.5)
+        let boost = (0.35 + 0.65 * fres_nv) * iri_w
+        out_r = out_r * (1.0 - 0.45 * iri_w) + env_i.0 * ir * boost * 1.15
+        out_g = out_g * (1.0 - 0.45 * iri_w) + env_i.1 * ig * boost * 1.15
+        out_b = out_b * (1.0 - 0.45 * iri_w) + env_i.2 * ib * boost * 1.15
+    }
+
+    if mat.sheen > 0.001 {
+        let sw = std.f32.clamp(mat.sheen, 0.0, 1.0)
+        let sr = std.f32.clamp(mat.sheen_roughness, 0.07, 1.0)
+        let grazing = std.f32.pow(omnv, 2.2 - sr * 1.2)
+        let irr = sample_env_irradiance(env, n)
+        let irr_lum = 0.2126 * irr.0 + 0.7152 * irr.1 + 0.0722 * irr.2
+        let sheen_lift = grazing * sw * std.f32.max(0.22, irr_lum * 1.35)
+        out_r += sheen_lift * srgb_to_linear_f32(mat.sheen_color[0])
+        out_g += sheen_lift * srgb_to_linear_f32(mat.sheen_color[1])
+        out_b += sheen_lift * srgb_to_linear_f32(mat.sheen_color[2])
+    }
+
+    if mat.clearcoat > 0.001 {
+        let cc = std.f32.clamp(mat.clearcoat, 0.0, 1.0)
+        let ccr = std.f32.clamp(mat.clearcoat_roughness, 0.03, 1.0)
+        let coat_env = sample_env_pmrem(env, refl, ccr)
+        let fc = 0.04 + 0.96 * fres_nv
+        let atten = 1.0 - cc * fc
+        out_r = out_r * atten + coat_env.0 * fc * cc
+        out_g = out_g * atten + coat_env.1 * fc * cc
+        out_b = out_b * atten + coat_env.2 * fc * cc
+    }
+
+    (out_r, out_g, out_b)
+}
+
+/// Orthonormal right/up axes on a rectangular area light plane facing `normal`.
+priv fn compute_rect_basis(normal: Vec3) -> (Vec3, Vec3) {
+    let ref_up = if std.f64.abs(normal.z) < 0.95 {
+        Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+    } else {
+        Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    }
+    let right = v3_norm(v3_cross(normal, ref_up))
+    let up = v3_norm(v3_cross(right, normal))
+    (right, up)
+}
+
+/// Smooth windowed inverse-square distance attenuation with optional hard `range` cutoff.
+priv fn light_distance_atten(dist: f32, range: f32, ref_d: f32) -> f32 {
+    let r_ref = std.f32.max(ref_d, 1.0)
+    let d_norm = dist / r_ref
+    let inv_sq = 1.0 / (1.0 + d_norm * d_norm)
+    if range <= 0.001 {
+        return inv_sq
+    }
+    if dist >= range {
+        return 0.0
+    }
+    let t = dist / range
+    let t4 = t * t * t * t
+    let win = std.f32.clamp(1.0 - t4, 0.0, 1.0)
+    inv_sq * win * win
+}
+
+/// Evaluate a physical `RectArea` softbox emitter using Karis 2013 UE4 representative-point
+/// specular + 5-tap area diffuse irradiance.
+priv fn eval_rect_area_light(
+    light: SceneLight,
+    wp: Vec3,
+    n: Vec3,
+    v: Vec3,
+    base_rgb: (f32, f32, f32),
+    mat: Material,
+    eff_roughness: f32,
+    aniso_rot_delta: f32,
+    has_phys_ext: bool,
+    ref_d: f32,
+    sh_vis: f32,
+) -> (f32, f32, f32) {
+    let l_n = if v3_len_sq(light.direction) > 1e-12 {
+        v3_norm(light.direction)
+    } else {
+        Vec3 { x: 0.0, y: 0.0, z: -1.0 }
+    }
+    let (l_right, l_up) = compute_rect_basis(l_n)
+    let hw = std.f64.max(light.width.to_f64() * 0.5, 0.1)
+    let hh = std.f64.max(light.height.to_f64() * 0.5, 0.1)
+    let col_lin = (
+        srgb_to_linear_f32(light.color[0]) * light.intensity * sh_vis,
+        srgb_to_linear_f32(light.color[1]) * light.intensity * sh_vis,
+        srgb_to_linear_f32(light.color[2]) * light.intensity * sh_vis,
+    )
+
+    // 5-tap soft area diffuse irradiance (center + 4 quadrant centers).
+    let off_u: [f64; 5] = [0.0, -0.5 * hw, 0.5 * hw, -0.5 * hw, 0.5 * hw]
+    let off_v: [f64; 5] = [0.0, -0.5 * hh, -0.5 * hh, 0.5 * hh, 0.5 * hh]
+    let wts: [f32; 5] = [0.28, 0.18, 0.18, 0.18, 0.18]
+    let diff_acc: f32 = 0.0
+    for si in 0..5u64 {
+        let sp = v3_add(light.position, v3_add(v3_scale(l_right, off_u[si]), v3_scale(l_up, off_v[si])))
+        let to_s = v3_sub(sp, wp)
+        let d_s = std.f64.max(v3_len(to_s), 1e-4)
+        let l_dir = v3_scale(to_s, 1.0 / d_s)
+        let ndl = std.f64.max(v3_dot(n, l_dir), 0.0).to_f32()
+        let facing = std.f64.max(v3_dot(v3_neg(l_dir), l_n), 0.0).to_f32()
+        if ndl > 0.0 && facing > 0.0 {
+            let att = light_distance_atten(d_s.to_f32(), light.range, ref_d)
+            diff_acc += ndl * (0.25 + 0.75 * facing) * att * wts[si]
+        }
+    }
+    let m = std.f32.clamp(mat.metallic, 0.0, 1.0)
+    let diff_r = (1.0 - m) * base_rgb.0 * std.f32.INV_PI * diff_acc * col_lin.0
+    let diff_g = (1.0 - m) * base_rgb.1 * std.f32.INV_PI * diff_acc * col_lin.1
+    let diff_b = (1.0 - m) * base_rgb.2 * std.f32.INV_PI * diff_acc * col_lin.2
+
+    // Karis 2013 UE4 representative point on rectangle for stretched softbox specular.
+    let ndv = std.f64.max(v3_dot(n, v), 1e-4)
+    let refl = v3_norm(v3_sub(v3_scale(n, 2.0 * ndv), v))
+    let denom = v3_dot(refl, l_n)
+    let to_center = v3_sub(light.position, wp)
+    let plane_pt = if std.f64.abs(denom) > 1e-4 {
+        let t_hit = v3_dot(to_center, l_n) / denom
+        if t_hit > 0.0 {
+            v3_add(wp, v3_scale(refl, t_hit))
+        } else {
+            let t_proj = std.f64.max(v3_dot(to_center, refl), 0.0)
+            let p_ray = v3_add(wp, v3_scale(refl, t_proj))
+            let d_pl = v3_dot(v3_sub(p_ray, light.position), l_n)
+            v3_sub(p_ray, v3_scale(l_n, d_pl))
+        }
+    } else {
+        light.position
+    }
+    let rel = v3_sub(plane_pt, light.position)
+    let lu = std.f64.clamp(v3_dot(rel, l_right), -hw, hw)
+    let lv = std.f64.clamp(v3_dot(rel, l_up), -hh, hh)
+    let rep_pos = v3_add(light.position, v3_add(v3_scale(l_right, lu), v3_scale(l_up, lv)))
+    let to_rep = v3_sub(rep_pos, wp)
+    let dist_rep = std.f64.max(v3_len(to_rep), 0.1)
+    let l_spec = v3_scale(to_rep, 1.0 / dist_rep)
+    let emit_facing = std.f64.max(v3_dot(v3_neg(l_spec), l_n), 0.0).to_f32()
+    if emit_facing <= 0.0 {
+        return (diff_r, diff_g, diff_b)
+    }
+
+    // Karis sphere/rect roughness normalization so softboxes stay smooth and energy-conserving.
+    let area_r = std.f32.sqrt((hw * hh).to_f32())
+    let alpha = eff_roughness * eff_roughness
+    let norm_r = std.f32.sqrt(std.f32.clamp(alpha + area_r / (2.0 * dist_rep.to_f32()), 0.0016, 1.0))
+    let att_s = light_distance_atten(dist_rep.to_f32(), light.range, ref_d) * (0.30 + 0.70 * emit_facing)
+    let spec_rgb_in = (col_lin.0 * att_s, col_lin.1 * att_s, col_lin.2 * att_s)
+    let spec_tot = if has_phys_ext {
+        eval_pbr_physical(n, v, l_spec, spec_rgb_in, base_rgb, mat, norm_r, aniso_rot_delta)
+    } else {
+        eval_pbr_ggx(n, v, l_spec, spec_rgb_in, base_rgb, mat.metallic, norm_r)
+    }
+    // Keep softbox energy balanced (combine 5-tap area diffuse with representative-point specular).
+    let d_weight: f32 = 0.35
+    (
+        diff_r * d_weight + spec_tot.0 * 0.85,
+        diff_g * d_weight + spec_tot.1 * 0.85,
+        diff_b * d_weight + spec_tot.2 * 0.85,
+    )
+}
+
+/// Evaluate one `SceneLight` (Directional, Point, Spot, or RectArea) on a shaded surface point.
+priv fn eval_scene_light(
+    light: SceneLight,
+    wp: Vec3,
+    n: Vec3,
+    v: Vec3,
+    base_rgb: (f32, f32, f32),
+    mat: Material,
+    eff_roughness: f32,
+    aniso_rot_delta: f32,
+    has_phys_ext: bool,
+    ref_d: f32,
+    sh_vis: f32,
+) -> (f32, f32, f32) {
+    if light.intensity <= 0.0001 || sh_vis <= 0.0001 {
+        return (0.0, 0.0, 0.0)
+    }
+    if light.kind == .RectArea {
+        return eval_rect_area_light(light, wp, n, v, base_rgb, mat, eff_roughness, aniso_rot_delta, has_phys_ext, ref_d, sh_vis)
+    }
+    let l_dir = Vec3.zero()
+    let atten: f32 = 1.0
+    match light.kind {
+        .Directional => {
+            let d = if v3_len_sq(light.direction) > 1e-12 {
+                v3_norm(v3_neg(light.direction))
+            } else {
+                v3_norm(Vec3 { x: 0.78, y: -0.10, z: 0.62 })
+            }
+            l_dir = d
+            atten = 1.0
+        }
+        .Point => {
+            let to_l = v3_sub(light.position, wp)
+            let dist = std.f64.max(v3_len(to_l), 1e-4)
+            l_dir = v3_scale(to_l, 1.0 / dist)
+            atten = light_distance_atten(dist.to_f32(), light.range, ref_d)
+        }
+        .Spot => {
+            let to_l = v3_sub(light.position, wp)
+            let dist = std.f64.max(v3_len(to_l), 1e-4)
+            l_dir = v3_scale(to_l, 1.0 / dist)
+            let spot_axis = if v3_len_sq(light.direction) > 1e-12 {
+                v3_norm(light.direction)
+            } else {
+                Vec3 { x: 0.0, y: 0.0, z: -1.0 }
+            }
+            let cos_theta = v3_dot(v3_neg(l_dir), spot_axis).to_f32()
+            let outer_rad = std.f32.clamp(light.spot_angle_deg, 1.0, 89.0) * (std.f32.PI / 180.0)
+            let pen = std.f32.clamp(light.spot_penumbra, 0.01, 1.0)
+            let inner_rad = outer_rad * (1.0 - pen * 0.9)
+            let cos_outer = std.f32.cos(outer_rad)
+            let cos_inner = std.f32.cos(inner_rad)
+            let cone = smoothstep_f32(cos_outer, std.f32.max(cos_inner, cos_outer + 1e-4), cos_theta)
+            atten = light_distance_atten(dist.to_f32(), light.range, ref_d) * cone
+        }
+        .RectArea => {
+            return (0.0, 0.0, 0.0)
+        }
+    }
+    if atten <= 0.0001 {
+        return (0.0, 0.0, 0.0)
+    }
+    let scale = light.intensity * atten * sh_vis
+    let lrgb = (
+        srgb_to_linear_f32(light.color[0]) * scale,
+        srgb_to_linear_f32(light.color[1]) * scale,
+        srgb_to_linear_f32(light.color[2]) * scale,
+    )
+    if has_phys_ext {
+        eval_pbr_physical(n, v, l_dir, lrgb, base_rgb, mat, eff_roughness, aniso_rot_delta)
+    } else {
+        eval_pbr_ggx(n, v, l_dir, lrgb, base_rgb, mat.metallic, eff_roughness)
+    }
+}

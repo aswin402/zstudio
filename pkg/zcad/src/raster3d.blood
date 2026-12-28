@@ -1202,6 +1202,7 @@ priv fn apply_hdr_bloom(
 /// screen-space UV maps 1-to-1 with zero alignment errors, then blurs with 2-pass box blur.
 priv fn rasterize_floor_reflection(
     scene: Scene3D,
+    active_env: EnvMap,
     vp: Mat4,
     eye: Vec3,
     near: f64,
@@ -1310,7 +1311,7 @@ priv fn rasterize_floor_reflection(
             let f_rgb = eval_pbr_ggx(shade_n, vdir_real, fill_dir, (0.50, 0.60, 0.78), base_rgb, mat.metallic, mat.roughness)
             let r_rgb = eval_pbr_ggx(shade_n, vdir_real, rim_dir, (0.72, 0.78, 0.92), base_rgb, mat.metallic, mat.roughness)
             let ndv_r = std.f64.max(v3_dot(shade_n, vdir_real), 1e-4)
-            let env_d = sample_studio_dome_sharp(v3_norm(v3_sub(v3_scale(shade_n, 2.0 * ndv_r), vdir_real)))
+            let env_d = sample_env_pmrem(active_env, v3_norm(v3_sub(v3_scale(shade_n, 2.0 * ndv_r), vdir_real)), mat.roughness)
             let ibl_scale = 0.25 + 0.55 * mat.metallic
             let col_r = k_rgb.0 + f_rgb.0 + r_rgb.0 + env_d.0 * base_rgb.0 * ibl_scale + mat.emissive[0] * mat.emissive_strength
             let col_g = k_rgb.1 + f_rgb.1 + r_rgb.1 + env_d.1 * base_rgb.1 * ibl_scale + mat.emissive[1] * mat.emissive_strength
@@ -1392,31 +1393,6 @@ priv fn render_into_rect(
         }
     }
 
-    // Studio cyclorama vertical gradient in linear HDR space (or pure transparent 0,0,0,0).
-    let bg_top_r = srgb_to_linear_f32(0.118)
-    let bg_top_g = srgb_to_linear_f32(0.141)
-    let bg_top_b = srgb_to_linear_f32(0.188)
-    let bg_bot_r = srgb_to_linear_f32(0.075)
-    let bg_bot_g = srgb_to_linear_f32(0.094)
-    let bg_bot_b = srgb_to_linear_f32(0.133)
-    if !config.transparent_bg {
-        let ss_h_denom = std.f32.max(1.0, (ss_h - 1).to_f32())
-        for sy in 0..ss_h {
-            let t = sy.to_f32() / ss_h_denom
-            let br = bg_top_r * (1.0 - t) + bg_bot_r * t
-            let bg = bg_top_g * (1.0 - t) + bg_bot_g * t
-            let bb_c = bg_top_b * (1.0 - t) + bg_bot_b * t
-            let row = sy.to_u64() * ss_w_u64
-            for sx in 0..ss_w {
-                let cidx = (row + sx.to_u64()) * 4
-                ss_hdr[cidx] = br
-                ss_hdr[cidx + 1] = bg
-                ss_hdr[cidx + 2] = bb_c
-                ss_hdr[cidx + 3] = 1.0
-            }
-        }
-    }
-
     let rad = std.f64.max(0.5, bb.diagonal() * 0.5)
     let aspect = rw.to_f64() / rh.to_f64()
     let view_m = Mat4.look_at(eye, target, up)
@@ -1431,6 +1407,76 @@ priv fn render_into_rect(
     let tan_y = std.f64.tan(deg_to_rad(fov_deg) * 0.5)
     let tan_x = tan_y * aspect
 
+    // Resolve active PMREM HDR environment map (custom .hdr/.exr or curated procedural preset).
+    let active_env: EnvMap = match scene.custom_env {
+        .Some(ref_env) => clone_env_map(ref_env),
+        .None => build_preset_env(scene.env_preset, scene.env_intensity, scene.env_rotation_deg),
+    }
+
+    // Studio cyclorama vertical gradient OR blurred HDRI skybox background in linear HDR space.
+    let bg_top_r = srgb_to_linear_f32(0.118)
+    let bg_top_g = srgb_to_linear_f32(0.141)
+    let bg_top_b = srgb_to_linear_f32(0.188)
+    let bg_bot_r = srgb_to_linear_f32(0.075)
+    let bg_bot_g = srgb_to_linear_f32(0.094)
+    let bg_bot_b = srgb_to_linear_f32(0.133)
+    if !config.transparent_bg {
+        if scene.env_show_bg {
+            let bg_blur = std.f32.clamp(scene.env_bg_blur, 0.0, 1.0)
+            let rw_f_bg = std.f64.max(rw.to_f64(), 1.0)
+            let rh_f_bg = std.f64.max(rh.to_f64(), 1.0)
+            for ly in 0..rh {
+                let ndc_y = 1.0 - ((ly.to_f64() + 0.5) / rh_f_bg) * 2.0
+                let ry_v = ndc_y * tan_y
+                let srow0 = (ly.to_u64() * 2) * ss_w_u64
+                let srow1 = srow0 + ss_w_u64
+                for lx in 0..rw {
+                    let ndc_x = ((lx.to_f64() + 0.5) / rw_f_bg) * 2.0 - 1.0
+                    let rx_v = ndc_x * tan_x
+                    let rdir = v3_norm(v3_add(fwd, v3_add(v3_scale(cam_right, rx_v), v3_scale(cam_up, ry_v))))
+                    let ec = sample_env_pmrem(active_env, rdir, bg_blur)
+                    let sx0 = lx.to_u64() * 2
+                    let i00 = (srow0 + sx0) * 4
+                    let i10 = i00 + 4
+                    let i01 = (srow1 + sx0) * 4
+                    let i11 = i01 + 4
+                    ss_hdr[i00] = ec.0
+                    ss_hdr[i00 + 1] = ec.1
+                    ss_hdr[i00 + 2] = ec.2
+                    ss_hdr[i00 + 3] = 1.0
+                    ss_hdr[i10] = ec.0
+                    ss_hdr[i10 + 1] = ec.1
+                    ss_hdr[i10 + 2] = ec.2
+                    ss_hdr[i10 + 3] = 1.0
+                    ss_hdr[i01] = ec.0
+                    ss_hdr[i01 + 1] = ec.1
+                    ss_hdr[i01 + 2] = ec.2
+                    ss_hdr[i01 + 3] = 1.0
+                    ss_hdr[i11] = ec.0
+                    ss_hdr[i11 + 1] = ec.1
+                    ss_hdr[i11 + 2] = ec.2
+                    ss_hdr[i11 + 3] = 1.0
+                }
+            }
+        } else {
+            let ss_h_denom = std.f32.max(1.0, (ss_h - 1).to_f32())
+            for sy in 0..ss_h {
+                let t = sy.to_f32() / ss_h_denom
+                let br = bg_top_r * (1.0 - t) + bg_bot_r * t
+                let bg = bg_top_g * (1.0 - t) + bg_bot_g * t
+                let bb_c = bg_top_b * (1.0 - t) + bg_bot_b * t
+                let row = sy.to_u64() * ss_w_u64
+                for sx in 0..ss_w {
+                    let cidx = (row + sx.to_u64()) * 4
+                    ss_hdr[cidx] = br
+                    ss_hdr[cidx + 1] = bg
+                    ss_hdr[cidx + 2] = bb_c
+                    ss_hdr[cidx + 3] = 1.0
+                }
+            }
+        }
+    }
+
     let cut_z_opt: Option<f64> = if config.mode == .Section {
         match config.section_z {
             .Some(z) => .Some(z),
@@ -1440,14 +1486,38 @@ priv fn render_into_rect(
         .None
     }
 
-    // Balanced 3-point studio lighting directions (pointing from surface toward light).
-    // 3/4 side key light sculpts form strongly and casts a visible soft shadow across the tabletop.
+    // Balanced 3-point studio lighting defaults (pointing from surface toward light).
+    let use_custom_lights = !scene.lights.is_empty()
+    let primary_shadow_idx: Option<u64> = .None
     let key_dir = v3_norm(Vec3 { x: 0.78, y: -0.10, z: 0.62 })
     let fill_dir = v3_norm(Vec3 { x: -0.72, y: -0.45, z: 0.36 })
     let rim_dir = v3_norm(Vec3 { x: -0.30, y: 0.85, z: 0.52 })
 
-    // Tight-fitting high-resolution shadow map pass from key light.
     let c = bb.center()
+    if use_custom_lights {
+        let picked: Option<u64> = .None
+        for li in 0..scene.lights.len() {
+            if scene.lights[li].cast_shadow {
+                picked = .Some(li)
+                break
+            }
+        }
+        let sidx = picked ?? 0
+        primary_shadow_idx = .Some(sidx)
+        let sl = scene.lights[sidx]
+        let raw_dir = match sl.kind {
+            .Directional => if v3_len_sq(sl.direction) > 1e-12 { v3_neg(sl.direction) } else { key_dir },
+            .Point => v3_sub(sl.position, c),
+            .Spot => v3_sub(sl.position, c),
+            .RectArea => v3_sub(sl.position, c),
+        }
+        if v3_len_sq(raw_dir) > 1e-12 {
+            key_dir = v3_norm(raw_dir)
+        }
+    }
+    let light_ref_d = std.f32.max((rad * 1.8).to_f32(), 4.0)
+
+    // Tight-fitting high-resolution shadow map pass from primary shadow-casting light.
     let light_eye = v3_add(c, v3_scale(key_dir, rad * 3.0))
     let light_view = Mat4.look_at(light_eye, c, Vec3 { x: 0.0, y: 0.0, z: 1.0 })
     let ls_min_x = std.f64.INFINITY
@@ -1754,11 +1824,31 @@ priv fn render_into_rect(
                         } else {
                             mod_base
                         }
-                        if has_phys_ext {
+                        if use_custom_lights {
+                            let n_eval = if has_tex { tex_n } else { shade_n }
+                            let acc_r: f32 = 0.0
+                            let acc_g: f32 = 0.0
+                            let acc_b: f32 = 0.0
+                            for li in 0..scene.lights.len() {
+                                let l_vis = if primary_shadow_idx == .Some(li) { sh_vis } else { 1.0 }
+                                let l_out = eval_scene_light(scene.lights[li], wp, n_eval, vdir, eff_base, mat, eff_rough, aniso_rot_delta, has_phys_ext, light_ref_d, l_vis)
+                                acc_r += l_out.0
+                                acc_g += l_out.1
+                                acc_b += l_out.2
+                            }
+                            let ibl_rgb = if has_phys_ext {
+                                eval_env_ibl_physical(active_env, n_eval, vdir, eff_base, mat, eff_rough)
+                            } else {
+                                eval_env_ibl(active_env, n_eval, vdir, eff_base, mat.metallic, eff_rough)
+                            }
+                            lin_r = acc_r + ibl_rgb.0 + mat.emissive[0] * mat.emissive_strength
+                            lin_g = acc_g + ibl_rgb.1 + mat.emissive[1] * mat.emissive_strength
+                            lin_b = acc_b + ibl_rgb.2 + mat.emissive[2] * mat.emissive_strength
+                        } else if has_phys_ext {
                             let k_rgb = eval_pbr_physical(tex_n, vdir, key_dir, (2.25 * sh_vis, 2.12 * sh_vis, 1.96 * sh_vis), eff_base, mat, eff_rough, aniso_rot_delta)
                             let f_rgb = eval_pbr_physical(tex_n, vdir, fill_dir, (0.58, 0.70, 0.90), eff_base, mat, eff_rough, aniso_rot_delta)
                             let r_rgb = eval_pbr_physical(tex_n, vdir, rim_dir, (0.85, 0.90, 1.05), eff_base, mat, eff_rough, aniso_rot_delta)
-                            let ibl_rgb = eval_studio_ibl_physical(tex_n, vdir, eff_base, mat, eff_rough)
+                            let ibl_rgb = eval_env_ibl_physical(active_env, tex_n, vdir, eff_base, mat, eff_rough)
                             lin_r = k_rgb.0 + f_rgb.0 + r_rgb.0 + ibl_rgb.0 + mat.emissive[0] * mat.emissive_strength
                             lin_g = k_rgb.1 + f_rgb.1 + r_rgb.1 + ibl_rgb.1 + mat.emissive[1] * mat.emissive_strength
                             lin_b = k_rgb.2 + f_rgb.2 + r_rgb.2 + ibl_rgb.2 + mat.emissive[2] * mat.emissive_strength
@@ -1766,7 +1856,7 @@ priv fn render_into_rect(
                             let k_rgb = eval_pbr_ggx(shade_n, vdir, key_dir, (2.25 * sh_vis, 2.12 * sh_vis, 1.96 * sh_vis), eff_base, mat.metallic, eff_rough)
                             let f_rgb = eval_pbr_ggx(shade_n, vdir, fill_dir, (0.58, 0.70, 0.90), eff_base, mat.metallic, eff_rough)
                             let r_rgb = eval_pbr_ggx(shade_n, vdir, rim_dir, (0.85, 0.90, 1.05), eff_base, mat.metallic, eff_rough)
-                            let ibl_rgb = eval_studio_ibl(shade_n, vdir, eff_base, mat.metallic, eff_rough)
+                            let ibl_rgb = eval_env_ibl(active_env, shade_n, vdir, eff_base, mat.metallic, eff_rough)
                             lin_r = k_rgb.0 + f_rgb.0 + r_rgb.0 + ibl_rgb.0 + mat.emissive[0] * mat.emissive_strength
                             lin_g = k_rgb.1 + f_rgb.1 + r_rgb.1 + ibl_rgb.1 + mat.emissive[1] * mat.emissive_strength
                             lin_b = k_rgb.2 + f_rgb.2 + r_rgb.2 + ibl_rgb.2 + mat.emissive[2] * mat.emissive_strength
@@ -1831,7 +1921,7 @@ priv fn render_into_rect(
         let ref_h = std.num.max((rh * ref_w) / std.num.max(rw, 1), 1)
         let ref_buf: Vec<f32> = if use_floor_refl {
             rasterize_floor_reflection(
-                scene, vp, eye, near, floor_z,
+                scene, active_env, vp, eye, near, floor_z,
                 key_dir, fill_dir, rim_dir,
                 ref_w, ref_h, cut_z_opt,
             )
@@ -2267,7 +2357,7 @@ priv fn render_into_rect(
                         let omc2 = omc * omc
                         let fres = f0_die + (1.0 - f0_die) * omc2 * omc2 * omc
                         let refl_vec = v3_norm(v3_sub(v3_scale(shade_n_face, 2.0 * cos_i), vdir))
-                        let env_r = sample_studio_dome_sharp(refl_vec)
+                        let env_r = sample_env_pmrem(active_env, refl_vec, mat.roughness)
                         let h_k = v3_norm(v3_add(vdir, key_dir))
                         let ndl_k = std.f64.max(v3_dot(shade_n_face, key_dir), 0.0).to_f32()
                         let ndh_k = std.f64.max(v3_dot(shade_n_face, h_k), 0.0).to_f32()
@@ -2402,6 +2492,54 @@ priv fn render_into_rect(
             v3_dist(eye, target).to_f32()
         }
         apply_macro_dof(mut nat_hdr, depth.view_of(), full_w, rx, ry, rw, rh, near, far, focus_d, config.dof_strength)
+    }
+
+    if scene.fog.enabled && !is_wire {
+        let fog = scene.fog
+        let fog_r = srgb_to_linear_f32(fog.color[0])
+        let fog_g = srgb_to_linear_f32(fog.color[1])
+        let fog_b = srgb_to_linear_f32(fog.color[2])
+        let use_linear_fog = fog.far > fog.near
+        let fog_span = std.f32.max(fog.far - fog.near, 1e-4)
+        let near_f = near.to_f32()
+        let far_f = far.to_f32()
+        let density_eff = if fog.density > 0.0 { fog.density } else { 0.012 }
+        for ly in 0..rh {
+            let gy = (ry + ly).to_u64() * full_w_u64
+            let lrow = ly.to_u64() * rw_u64
+            for lx in 0..rw {
+                let lidx = lrow + lx.to_u64()
+                if config.transparent_bg && nat_alpha[lidx] <= 1e-6 {
+                    continue
+                }
+                let pidx = gy + (rx + lx).to_u64()
+                let zd = depth[pidx]
+                let dist_lin: f32 = if zd < 1.0 {
+                    let z_ndc = zd * 2.0 - 1.0
+                    let denom = far_f + near_f - z_ndc * (far_f - near_f)
+                    if std.f32.abs(denom) > 1e-6 {
+                        (2.0 * near_f * far_f) / denom
+                    } else {
+                        far_f
+                    }
+                } else {
+                    far_f * 0.65
+                }
+                let fog_f: f32 = if use_linear_fog {
+                    std.f32.clamp((dist_lin - fog.near) / fog_span, 0.0, 1.0)
+                } else {
+                    let dd = dist_lin * density_eff
+                    std.f32.clamp(1.0 - std.f32.exp(-(dd * dd)), 0.0, 1.0)
+                }
+                if fog_f > 0.0001 {
+                    let ci = lidx * 3
+                    let inv_f = 1.0 - fog_f
+                    nat_hdr[ci] = nat_hdr[ci] * inv_f + fog_r * fog_f
+                    nat_hdr[ci + 1] = nat_hdr[ci + 1] * inv_f + fog_g * fog_f
+                    nat_hdr[ci + 2] = nat_hdr[ci + 2] * inv_f + fog_b * fog_f
+                }
+            }
+        }
     }
 
     if config.bloom_strength > 0.001 && !is_wire && rw >= 48 {
