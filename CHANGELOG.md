@@ -6,6 +6,41 @@ The format follows user-facing release notes organized by capability, highlighti
 
 ---
 
+## [0.0.3] — 2026-12-28
+
+**60 FPS Multi-Core Parallel Rendering, True 360°×360° Free Orbit, Blender + Sculta Pro Studio UX, Per-Part 3D Animation & Interactive Dopesheet** — still **100% pure native Blood (`0.0.24`)** with zero external runtime binaries and `caps: []` across all engine packages.
+
+### ✨ New Features
+
+#### 16-Core Parallel Rendering & 60 FPS Smooth Studio Pipeline (`zcad`, `zstudio.ir`, `zstudio-ui`, `zstudio-cli`)
+- **Lock-Free Multi-Core Parallel Rasterizer (`zcad.render_camera_parallel` / `render_studio_parallel`):** Parallelizes skybox, Pass 1 opaque shading, 12-tap bilateral SSAO, Pass 2 transmissive glass, and AgX tonemap/dither across all CPU cores via `std.tasks.par_for_chunks_mut` while preserving `caps: []` and pixel parity (`max_rgba_diff <= 1`). Delivers **9 ms (~111 FPS)** interactive PBR+PMREM (`640×360`), **17 ms (~59 FPS)** interactive Voronoi ZSL+glass, and **~214–363 ms** full `1280×720` `2×2` SSAA Studio HD (**4.2×–7.6× speedup**).
+- **Ultra-Fast Interactive `fast_preview`:** Flat `O(V+F)` smooth vertex normals, analytic ground fade, `2×2` block skybox sampling, single-tap glass refraction, bump-skipping ZSL fast path (`eval_zsl_graph_with`), and `0.5×` (`640×360`) scaled `Comp2D` interactive compositing (`zstudio.ir.render_frame_parallel` with cached `EnvMap`).
+- **60 FPS Input Coalescing, Camera Damping & Debounced HD Settle:** Burst mouse-drag, scroll-wheel, material/parametric slider, and timeline scrub events coalesce to at most 1 fast parallel preview frame per UI turn, paired with Blender/Three.js exponential camera damping, shortest-arc 360° glides (`SmoothTick` at `16 ms` only while active, `0%` idle CPU), and automatic debounced crisp `1280×720` Studio HD settle.
+
+#### Blender + Sculta Pro Studio UI/UX (`zstudio-ui`, `zcad`)
+- **Interactive Blender 3D Axis Orientation Gizmo:** Live depth-sorted RGB `X`/`Y`/`Z` sphere gizmo floating in the top-right viewport corner — click any axis (`+X`/`-X`/`+Y`/`-Y`/`+Z`/`-Z`) for a smooth orthographic snap, or drag directly on the gizmo to orbit 360°.
+- **Blender Shading Modes & Viewport Tools:** Added sculptural **`Clay` MatCap** (`RenderMode.Clay`, cycle all 4 modes with `Z`), **`Bottom` preset (`B`/`7`)** with unobstructed under-floor viewing (`eye.z <= floor_z`), **Focus Selected (`F` / double-click)**, **Isolate / Local View (`/`)**, **360° Turntable Auto-Spin (`T`)**, and toggleable **Sculta Telemetry HUD (`H`)**.
+- **Sculta Studio Inspector & Multi-Format Export:** Spring-animated right sidebar (`motion.SETTLE`) with selected-part **engineering metrics** (`Size`, `Vol`, `Faces`, `WT ok` / `NM`), inline `Focus`/`Isolate` icons, **live parametric `doc.params` sliders** that re-evaluate `.zs` geometry non-destructively, and a topbar **Export Format cycler** (`PNG` / `GLB` / `STEP` / `STL` / `SVG`).
+
+#### Per-Part 3D Animation, Rich Penner Easings & Blender Dopesheet (`zmotion`, `zstudio.ir`, `zstudio.dsl`, `zstudio-ui`)
+- **Per-Part 3D Transform & Material Animation:** Animate any named 3D solid right inside `seq` blocks (`anim("halo_gold", "rot_z", 0, 180, ease="in_out_sine")`) across `rot_x/y/z`, `move_x/y/z`, `scale*`, `metallic`, `roughness`, `clearcoat`, `emissive_strength`, and `transmission` pivoted cleanly around each part's center. Upgraded `examples/cyber-shader-studio/cyber.zs` so the gold halo, dispersive glass ring, and hovering Voronoi orb animate live in 3D.
+- **Rich Easings & Multi-Keyframe Tracks:** Added `in_out_sine`, `out_back`, `in_out_back`, `out_elastic`, `out_bounce`, `spring`, and `bezier(x1,y1,x2,y2)` to `zmotion.Easing` and `.zs`, plus `yoyo=true`, `repeat=N`, `keys=[[t, v], ...]`, and non-destructive track merging in `anim(...)`.
+- **Blender Keyframe Ruler, Expandable Dopesheet (`D` / `--dopesheet`) & RAM Frame Cache:** Custom canvas scrubber with sequence spans, **amber keyframe diamonds (`◆`)**, **sky-blue RAM cache ticks**, `Prev/Next Keyframe` jump buttons, `Loop` / `PingPong` / `Once` modes, `0.5× / 1× / 2×` speed pill, and an expandable multi-track Dopesheet drawer backed by instant RAM playback caching.
+
+### 🔧 Improvements
+
+- Eliminated all per-paint `zcad.verify_manifold`, scene-cloning, PMREM-rebuilding, and timeline-recomputation overhead inside `zstudio-ui` via revision-keyed O(1) caches (Vulkan GPU submit `p50 ~0.4–0.6 ms`).
+- Wired CLI `--mode clay|wireframe|section` into `comp` frame rendering via `render_frame_parallel`.
+- Expanded the pure-Blood automated test suite from 147 to **160 passing tests** covering parallel pixel parity, real `ui.Scene.input_with` pointer capture, 360°×360° pole wrapping, input coalescing, smooth damping, O(1) caches, per-part 3D animation, Penner easings, and multi-format export.
+
+### 🐛 Fixes
+
+- **Fixed broken 360° mouse orbit in `zstudio-ui`:** Moved `v.on_input(...)` immediately after `vp_frame` closes (previously called inside the open container before a child closed, which is a no-op in Blood `pkg/ui`).
+- **Fixed vertical `±85°` gimbal clamp & `Comp2D` orbit lock:** Replaced clamped Euler camera math in `zcad.orbit_camera` with a singularity-free orthonormal basis (`right = (-sin yaw, cos yaw, 0)`, `cam_up = cross(right, fwd)`), added intuitive horizontal drag inversion when upside-down (`cos(pitch) < 0`), enabled live 360° orbiting directly inside `Comp2D` scenes containing `stage3d`, and seeded drag angles from the active preset to prevent view jumps.
+- Fixed scroll-wheel and slider freezes caused by synchronous full-HD `1280×720` re-renders on every pointer/wheel event.
+
+---
+
 ## [0.0.2] — 2026-12-28
 
 Major **Three.js+-class 3D graphics, lighting, procedural shader, and interactive Studio UI** upgrade — still **100% pure native Blood (`0.0.24`)** with zero external runtime binaries and `caps: []` across all engine packages.

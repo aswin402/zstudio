@@ -6,7 +6,7 @@
 [![Stargazers][stars-shield]][stars-url]
 [![Issues][issues-shield]][issues-url]
 [![MIT License][license-shield]][license-url]
-[![Release v0.0.2][release-shield]][release-url]
+[![Release v0.0.3][release-shield]][release-url]
 [![Blood 0.0.24][blood-shield]][blood-url]
 
 <!-- PROJECT LOGO & HERO -->
@@ -21,7 +21,7 @@
   <p align="center">
     A <strong>100% pure-Blood</strong>, zero-external-binary creative studio engine for both <strong>AI agents</strong> and <strong>humans</strong> — unifying 2D vector graphics, SVG/Lottie animation, kinetic typography, watertight 3D/CAD modeling, audio synthesis, lossless video export, a live native Vulkan desktop UI, and a 5-tool MCP server.
     <br />
-    <a href="CHANGELOG.md"><strong>Release Notes (v0.0.2) »</strong></a>
+    <a href="CHANGELOG.md"><strong>Release Notes (v0.0.3) »</strong></a>
     <br />
     <br />
     <a href="#usage">View Showcases</a>
@@ -73,18 +73,18 @@
 <!-- ABOUT THE PROJECT -->
 ## About The Project
 
-[![ZStudio ZSL Procedural Shader & Dispersive Glass Showcase][cyber-hero-screenshot]](examples/cyber-shader-studio/cyber.zs)
+[![ZStudio Native Vulkan Studio — ZSL Shaders, Blender 3D Gizmo & Dopesheet][studio-cyber-ui-screenshot]](examples/cyber-shader-studio/cyber.zs)
 
 <div align="center">
   <table>
     <tr>
       <td align="center" width="50%">
-        <img src="docs/images/studio-watch-ui.png" alt="ZStudio Mechanical Watch — AgX, Sapphire Glass & Brushed Metal" /><br />
-        <sub><strong>MeshPhysical &amp; Sapphire Glass</strong> — Brushed titanium, knurled gold crown, AR-coated crystal lens, HDR bloom &amp; glossy floor (<a href="examples/mechanical-watch/watch.zs"><code>watch.zs</code></a>)</sub>
+        <img src="docs/images/studio-watch-ui.png" alt="ZStudio Mechanical Watch — AgX, Sapphire Glass & Sculta Inspector" /><br />
+        <sub><strong>MeshPhysical &amp; Sculta Inspector</strong> — Brushed titanium, sapphire lens, live watertight/volume metrics, 231ms parallel HD (<a href="examples/mechanical-watch/watch.zs"><code>watch.zs</code></a>)</sub>
       </td>
       <td align="center" width="50%">
         <img src="docs/images/studio-drone-ui.png" alt="ZStudio Quad CAD Viewport — Woven Carbon Fiber Drone Frame" /><br />
-        <sub><strong>4-View Parametric CAD</strong> — 2D sketch-boolean unibody drone frame with procedural carbon fiber weave (<a href="examples/drone-frame-cad/drone.zs"><code>drone.zs</code></a>)</sub>
+        <sub><strong>4-View Parametric CAD</strong> — 2D sketch-boolean carbon-fiber drone frame, 214ms parallel Quad HD (<a href="examples/drone-frame-cad/drone.zs"><code>drone.zs</code></a>)</sub>
       </td>
     </tr>
     <tr>
@@ -105,8 +105,8 @@
 Most creative pipelines split across incompatible stacks — headless Chromium + FFmpeg for motion graphics, heavy C++ kernels for CAD, separate tools for SVG/Lottie, and fragile scripts for AI agents. **ZStudio** builds the entire studio natively from scratch in **Blood `0.0.24`**:
 
 - **Zero External Runtime Binaries:** No FFmpeg, no Chromium, no Node, no Python required at runtime. Every codec, rasterizer, TrueType parser, CAD kernel, STEP exporter, and audio synthesizer is pure native Blood.
-- **Dual-Audience Design (Humans + AI Agents):** Humans get a fast, minimal native Vulkan desktop Studio UI (`zstudio-ui`) with smooth `fast_preview` 3D orbiting, click-to-select 3D part picking, live HDRI environment switching (`E`), diagnostic Wireframe/Section views, and non-destructive `.zs.overrides.json` sliders. AI agents get a compact `.zs` pipe DSL (`<= 2,400` chars core spec + GBNF grammar), a 5-tool transactional MCP server (`<= 4,400` chars schema) with automatic rollback and delta-first spatial diffs, and exact 4-state contact verification.
-- **Three.js+-Class 3D Graphics & Watertight CAD:** General polyhedral curved bevels, $C^2$ smooth SDF booleans with Newton `f(p)=0` projection, shared 2D sketch booleans, 3D Bezier/NURBS sweeps, post-boolean analytic B-Rep STEP AP214 lifting, **AgX** tone mapping, **`MeshPhysical`** materials (clearcoat, anisotropy, iridescence, sheen, smooth refractive/dispersive glass), triplanar procedural PBR textures (`brushed`, `carbon`, `knurled`, `grain`, `marble`), **5-level PMREM HDRI** + `.hdr`/`.exr` loaders, `RectArea`/`Point`/`Spot` lights, atmospheric fog, **Dual-Kawase HDR Bloom**, glossy floor reflections, and **ZSL procedural node shaders** (`voronoi`, `noise3d`, `fresnel`, `wave` + `zsl_to_wgsl`).
+- **Dual-Audience Design (Humans + AI Agents):** Humans get a silky-smooth native Vulkan desktop Studio UI (`zstudio-ui`) powered by **16-core parallel rendering** (`9–17 ms` interactive preview, automatic debounced Studio HD settle), **unclamped 360°×360° free orbit** with smooth camera damping, an interactive **Blender 3D RGB Axis Gizmo**, 4 shading modes (`Shaded` / `Clay` / `Wireframe` / `Section`), `Focus`/`Isolate`/`Turntable`, **Sculta live parametric sliders & engineering metrics**, multi-format export (`PNG`/`GLB`/`STEP`/`STL`/`SVG`), and an expandable **Blender Dopesheet** with RAM frame caching. AI agents get a compact `.zs` pipe DSL (`<= 2,400` chars core spec + GBNF grammar), a 5-tool transactional MCP server (`<= 4,400` chars schema) with automatic rollback and delta-first spatial diffs, and exact 4-state contact verification.
+- **Three.js+-Class 3D Graphics, Per-Part Animation & Watertight CAD:** General polyhedral curved bevels, $C^2$ smooth SDF booleans with Newton `f(p)=0` projection, shared 2D sketch booleans, 3D Bezier/NURBS sweeps, post-boolean analytic B-Rep STEP AP214 lifting, **AgX** tone mapping, **`MeshPhysical`** materials (clearcoat, anisotropy, iridescence, sheen, smooth refractive/dispersive glass), triplanar procedural PBR textures (`brushed`, `carbon`, `knurled`, `grain`, `marble`), **5-level PMREM HDRI** + `.hdr`/`.exr` loaders, `RectArea`/`Point`/`Spot` lights, atmospheric fog, **Dual-Kawase HDR Bloom**, glossy floor reflections, **ZSL procedural node shaders** (`voronoi`, `noise3d`, `fresnel`, `wave` + `zsl_to_wgsl`), and **per-part 3D transform/material keyframe animations** (`rot`/`move`/`scale`/`emissive`, `yoyo`, `repeat`, `keys`, Penner/spring/bezier easings).
 - **Reusable Pure-Blood Community Packages:** All 9 engine packages under `pkg/` declare `caps: []` (zero host I/O, zero FFI) and can be consumed directly in any Blood project.
 
 ### Workspace Architecture
@@ -154,7 +154,7 @@ Most creative pipelines split across incompatible stacks — headless Chromium +
    git clone https://github.com/aswin402/zstudio.git
    cd zstudio
    ```
-2. Verify checks, lints, and the full 147-test suite:
+2. Verify checks, lints, and the full 160-test suite:
    ```sh
    blood check && blood lint && blood test
    ```
@@ -200,13 +200,15 @@ orb = sphere(7.5, 36, 24, z0=5.2) | smooth(60)
 halo_glass = torus(14.6, 0.9, 48, 20) | smooth(55) | rot(x, -14) | rot(y, 12) | move(0, 0, 12.7)
   | mat("glass", transmission=0.92, ior=1.55, dispersion=0.45, roughness=0.04, thickness=1.8)
 
-// Unified 2D + animated 3D camera flythrough composition + audio
+// Unified 2D + animated 3D camera & per-part flythrough composition + audio
 comp "hero_reel" 1280x720 @24fps 2s {
   bg("#050811")
   seq "orbit" 2s {
     stage3d(["plinth", "orb", "halo_glass"], name="hero3d", view="iso", x=0, y=0, w=1280, h=720, z=1)
     anim("hero3d", "camera_yaw", -43, 17, ease="in_out_cubic")
-    text("ZSTUDIO 0.0.2", name="title", size=42, x=64, y=54, w=640, h=56, color="#f8fafc", z=10)
+    anim("halo_glass", "rot_y", 0, -180, ease="in_out_sine")
+    anim("orb", "move_z", 0.0, 1.4, ease="in_out_sine", yoyo=true)
+    text("ZSTUDIO 0.0.3", name="title", size=42, x=64, y=54, w=640, h=56, color="#f8fafc", z=10)
     tone(freq=440.0, dur=0.5s, wave="triangle", gain=0.18)
   }
 }
@@ -221,10 +223,11 @@ comp "hero_reel" 1280x720 @24fps 2s {
 # Inspect manifold metrics, exact volumes, and 4-state contact pairs (CONTACT / NEAR_GAP / INTERSECTING)
 ./target/zstudio inspect examples/mechanical-watch/watch.zs
 
-# Render HD 1280x720 studio PNG, animated ZSL frames, custom HDRI environments, or Section cutaways
+# Render HD 1280x720 studio PNG, animated 3D frames, Clay MatCap, custom HDRI, or Section cutaways
 ./target/zstudio render examples/cyber-shader-studio/cyber.zs --at 0.0 --out out/cyber_0.png
-./target/zstudio render examples/cyber-shader-studio/cyber.zs --at 1.5 --out out/cyber_1.png
+./target/zstudio render examples/cyber-shader-studio/cyber.zs --at 1.0 --out out/cyber_1.png
 ./target/zstudio render examples/mechanical-watch/watch.zs --env lighttent --out out/watch_lighttent.png
+./target/zstudio render examples/mechanical-watch/watch.zs --view iso --mode clay --out out/watch_clay.png
 ./target/zstudio render examples/drone-frame-cad/drone.zs --view iso --mode section --size 1920x1080 --out out/drone_cut.png
 
 # Export CAD (GLB, binary STL, OBJ, 3MF, post-boolean analytic STEP AP214) & 4-view blueprint SVG in one turn
@@ -239,15 +242,15 @@ comp "hero_reel" 1280x720 @24fps 2s {
 ### Native Desktop Studio UI
 
 ```sh
-./target/zstudio-ui examples/cyber-shader-studio/cyber.zs
+./target/zstudio-ui examples/cyber-shader-studio/cyber.zs --dopesheet
 ./target/zstudio-ui examples/mechanical-watch/watch.zs --view iso
 ./target/zstudio-ui examples/drone-frame-cad/drone.zs
 ./target/zstudio-ui examples/organic-sculpt-studio/sculpt.zs
 ./target/zstudio-ui --player examples/product-launch-video/launch.zs
 ```
 
-- **3D Viewport Controls:** Left-drag to orbit (`fast_preview` interactive HDR -> full SSAA+SSAO+Bloom on release) · Click any 3D part to pick & inspect · Shift-drag / right-drag to pan · Scroll to zoom · `E` Cycle HDRI environment (`studio` / `lighttent` / `showroom` / `sunset` / `cyber`) · `W` Wireframe · `X` Section cutaway (with live `Section Z` slider) · `R` Reset view · `1`–`6` Camera presets.
-- **Studio Controls:** `Space` Play/Pause · `←`/`→` Frame step · `I` Toggle Inspector · `Ctrl+Z` / `Ctrl+Shift+Z` Undo/Redo · `Ctrl+S` Save non-destructive `.zs.overrides.json` · `Ctrl+E` Export.
+- **3D Viewport Controls (60 FPS Coalesced Parallel Preview → Crisp HD Settle):** Left-drag (or gizmo drag) for unclamped **360°×360° free orbit** with smooth camera damping · Click any 3D part to select & inspect · Double-click or `F` Focus selected · `/` Isolate (Local View) · `T` 360° Turntable auto-spin · Shift-drag / right-drag to pan · Scroll to zoom (`0.15×–12×`) · Click top-right RGB Axis Gizmo to snap views · `Z` Cycle Shading (`Shaded` / `Clay` / `Wireframe` / `Section`) · `W` Wireframe · `X` Section cutaway · `E` Cycle HDRI (`studio` / `lighttent` / `showroom` / `sunset` / `cyber`) · `H` Toggle Telemetry HUD · `R` / `Home` Reset view · `1`–`7` Camera presets (`2D` / `Iso` / `Quad` / `T` / `F` / `R` / `B`).
+- **Studio & Animation Controls:** `Space` Play/Pause (RAM-cached playback) · `←`/`→` Frame step · `[`/`]` or `,`/`.` Prev/Next keyframe · `D` Expand/collapse **Blender Dopesheet** · `I` Toggle Inspector (live Sculta metrics & parametric sliders) · `Ctrl+Z` / `Ctrl+Shift+Z` Undo/Redo · `Ctrl+S` Save non-destructive `.zs.overrides.json` · `Ctrl+E` Export (`PNG` / `GLB` / `STEP` / `STL` / `SVG`).
 
 ### MCP Server for AI Agents
 
@@ -264,12 +267,12 @@ See the bundled agent skill at [`skills/zstudio/SKILL.md`](skills/zstudio/SKILL.
 Install any of the 6 foundational pure-Blood (`caps: []`) libraries into your own Blood `0.0.24` project:
 
 ```sh
-blood pkg add github:aswin402/zstudio@v0.0.2 --path pkg/zcad
-blood pkg add github:aswin402/zstudio@v0.0.2 --path pkg/zvector
-blood pkg add github:aswin402/zstudio@v0.0.2 --path pkg/zmedia
-blood pkg add github:aswin402/zstudio@v0.0.2 --path pkg/zfont
-blood pkg add github:aswin402/zstudio@v0.0.2 --path pkg/zlayout
-blood pkg add github:aswin402/zstudio@v0.0.2 --path pkg/zmotion
+blood pkg add github:aswin402/zstudio@v0.0.3 --path pkg/zcad
+blood pkg add github:aswin402/zstudio@v0.0.3 --path pkg/zvector
+blood pkg add github:aswin402/zstudio@v0.0.3 --path pkg/zmedia
+blood pkg add github:aswin402/zstudio@v0.0.3 --path pkg/zfont
+blood pkg add github:aswin402/zstudio@v0.0.3 --path pkg/zlayout
+blood pkg add github:aswin402/zstudio@v0.0.3 --path pkg/zmotion
 ```
 
 ### Supported Export Formats
@@ -302,10 +305,14 @@ _For deeper architecture and specifications, see [`docs/`](docs), [`CHANGELOG.md
     - [x] 5-level mipmapped PMREM HDRI environments (`studio`, `lighttent`, `showroom`, `sunset`, `cyber`) + pure-Blood `.hdr`/`.exr` decoders, `Directional`/`Point`/`Spot`/`RectArea` lights, and linear-HDR atmospheric fog
     - [x] 2-pass BatchedMesh WGSL PBR/PMREM/AgX/Bloom render graph (`zstudio.gpu`), `fast_preview` interactive orbiting, click-to-select 3D part picking, live HDRI switcher (`E`), and `Clearcoat` slider
     - [x] ZSL composable procedural node shaders (`voronoi`, `noise3d`, `fresnel`, `wave`, bump + `zsl_to_wgsl`), `anim(...)` 3D camera/scene flythroughs, and Showcase 6 (`cyber-shader-studio`)
-- [ ] **v0.0.3** — Live Vulkan viewport rasterization, visual curve editor & multi-platform binaries
-    - [ ] Direct Vulkan offscreen-to-swapchain PBR + SSAO surface binding for 60fps 4K live orbiting
-    - [ ] Visual keyframe Bezier curve editor & multi-track timeline scrubbing in `zstudio-ui`
-    - [ ] Hardware-accelerated 3D gizmos (translate / rotate / scale handles) in `zstudio-ui`
+- [x] **v0.0.3** — 16-core 60 FPS parallel rendering, 360°×360° orbit, Blender/Sculta UX & Dopesheet animation
+    - [x] Lock-free multi-core parallel PBR/SSAO/Glass/AgX rasterizer (`9–17 ms` interactive preview, `4.2×–7.6×` full-HD speedup), O(1) cached UI telemetry/PMREM/scene, input coalescing, smooth camera damping, and debounced HD settle
+    - [x] True unclamped 360°×360° free orbit (including inside hybrid `Comp2D` scenes & unobstructed under-floor viewing), interactive Blender 3D RGB Axis Gizmo, `Clay` MatCap mode, `Focus`/`Isolate`/`Turntable`, Sculta live parametric sliders & engineering metrics, and multi-format export (`PNG`/`GLB`/`STEP`/`STL`/`SVG`)
+    - [x] Per-part 3D transform/material animation (`anim("solid", "rot_z", ...)`, `yoyo`, `repeat`, `keys`), Penner/spring/bezier easings, and an expandable Blender Dopesheet timeline with amber keyframe diamonds & RAM playback cache
+- [ ] **v0.0.4** — Direct GPU swapchain viewport, visual Graph Editor & 3D transform gizmos
+    - [ ] Direct Vulkan offscreen-to-swapchain PBR + SSAO surface binding for native 60fps 4K live orbiting
+    - [ ] Interactive Bezier Graph Editor curve handles & drag-to-retime keyframes inside the Dopesheet
+    - [ ] Hardware-accelerated 3D transform gizmos (translate / rotate / scale handles) in `zstudio-ui`
     - [ ] macOS & Windows prebuilt release artifacts alongside Linux
 
 See the [open issues](https://github.com/aswin402/zstudio/issues) for a full list of proposed features and known issues.
@@ -374,7 +381,7 @@ ZStudio was inspired by and designed in conversation with great open-source crea
 [issues-url]: https://github.com/aswin402/zstudio/issues
 [license-shield]: https://img.shields.io/github/license/aswin402/zstudio.svg?style=for-the-badge
 [license-url]: https://github.com/aswin402/zstudio/blob/main/LICENSE
-[release-shield]: https://img.shields.io/badge/version-0.0.2-f59e0b?style=for-the-badge
+[release-shield]: https://img.shields.io/badge/version-0.0.3-f59e0b?style=for-the-badge
 [release-url]: https://github.com/aswin402/zstudio/blob/main/CHANGELOG.md
 [blood-shield]: https://img.shields.io/badge/Blood-0.0.24-dc2626?style=for-the-badge
 [blood-url]: https://github.com/blood-lang
@@ -386,4 +393,4 @@ ZStudio was inspired by and designed in conversation with great open-source crea
 [step-url]: https://www.iso.org/standard/63141.html
 [gltf-shield]: https://img.shields.io/badge/3D-glTF%202.0%20GLB-7c3aed?style=for-the-badge
 [gltf-url]: https://www.khronos.org/gltf/
-[cyber-hero-screenshot]: docs/images/showcase-cyber.png
+[studio-cyber-ui-screenshot]: docs/images/studio-cyber-ui.png
