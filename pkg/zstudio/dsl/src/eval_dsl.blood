@@ -29,6 +29,7 @@ priv struct Env {
     units: str,
     bpm: f64,
     commands: Vec<zstudio.ir.Command>,
+    assets: std.OrderedMap<str, Vec<u8>>,
     depth: u32,
 }
 
@@ -86,6 +87,14 @@ priv fn clone_solid(s: zcad.PolySolid) -> zcad.PolySolid {
         }),
         .None => .None,
     }
+    let uvs: Vec<(f32, f32)> = Vec.with_capacity(s.uvs.len())
+    for i in 0..s.uvs.len() {
+        uvs.push(s.uvs[i])
+    }
+    let vcolors: Vec<[f32; 4]> = Vec.with_capacity(s.vcolors.len())
+    for i in 0..s.vcolors.len() {
+        vcolors.push(s.vcolors[i])
+    }
     zcad.PolySolid {
         vx: clone_f64_slice(s.vx.view_of()),
         vy: clone_f64_slice(s.vy.view_of()),
@@ -97,6 +106,9 @@ priv fn clone_solid(s: zcad.PolySolid) -> zcad.PolySolid {
         analytic: s.analytic,
         extrude_spec: ext,
         revolve_spec: rev,
+        smooth_angle_deg: s.smooth_angle_deg,
+        uvs,
+        vcolors,
     }
 }
 
@@ -204,6 +216,146 @@ priv fn value_to_solid(v: Value, line: u32, col: u32, ctx: str) -> zcad.PolySoli
     match v {
         .Solid(s) => clone_solid(s),
         _ => fail make_error(.TypeMismatch, line, col, "expected 3D solid for $ctx"),
+    }
+}
+
+priv fn is_solid_list(v: Value) -> bool {
+    if v is .List(items) && items.len() > 0 {
+        for i in 0..items.len() {
+            if !(items[i] is .Solid(_)) {
+                return false
+            }
+        }
+        return true
+    }
+    false
+}
+
+priv fn value_to_solid_auto(v: Value, line: u32, col: u32, ctx: str) -> zcad.PolySolid fails { Error } {
+    match v {
+        .Solid(s) => clone_solid(s),
+        .List(items) => {
+            if items.len() == 0 {
+                fail make_error(.EvalError, line, col, "empty solid list for $ctx")
+            }
+            let first = value_to_solid(items[0], line, col, ctx)?
+            if items.len() == 1 {
+                return first
+            }
+            let rest: Vec<zcad.PolySolid> = Vec.with_capacity(items.len() - 1)
+            for i in 1..items.len() {
+                rest.push(value_to_solid(items[i], line, col, ctx)?)
+            }
+            zcad.csg_union_batch(first, rest.view_of()) catch {
+                zcad.Error { detail, .. } => fail make_error(.EvalError, line, col, detail),
+            }
+        }
+        _ => fail make_error(.TypeMismatch, line, col, "expected 3D solid or list of solids for $ctx"),
+    }
+}
+
+priv fn pairs_to_value(pts: [(f64, f64)]) -> Value {
+    let out: Vec<Value> = Vec.with_capacity(pts.len())
+    for i in 0..pts.len() {
+        out.push(.List([.Num(pts[i].0), .Num(pts[i].1)]))
+    }
+    .List(out)
+}
+
+priv fn loops_to_value(loops: [Vec<(f64, f64)>]) -> Value {
+    let out: Vec<Value> = Vec.with_capacity(loops.len())
+    for i in 0..loops.len() {
+        out.push(pairs_to_value(loops[i].view_of()))
+    }
+    .List(out)
+}
+
+priv fn vec3s_to_value(pts: [zcad.Vec3]) -> Value {
+    let out: Vec<Value> = Vec.with_capacity(pts.len())
+    for i in 0..pts.len() {
+        out.push(.List([.Num(pts[i].x), .Num(pts[i].y), .Num(pts[i].z)]))
+    }
+    .List(out)
+}
+
+priv fn is_multi_loop_sketch(v: Value) -> bool {
+    if v is .List(items) && items.len() > 0 {
+        if items[0] is .List(inner) && inner.len() > 0 {
+            return inner[0] is .List(_)
+        }
+    }
+    false
+}
+
+priv fn value_to_sketch_loops(v: Value, line: u32, col: u32, ctx: str) -> Vec<Vec<(f64, f64)>> fails { Error } {
+    match v {
+        .List(items) => {
+            if items.len() == 0 {
+                return []
+            }
+            if is_multi_loop_sketch(v) {
+                let out: Vec<Vec<(f64, f64)>> = Vec.with_capacity(items.len())
+                for i in 0..items.len() {
+                    out.push(value_to_vec2_list(items[i], line, col, ctx)?)
+                }
+                out
+            } else {
+                [value_to_vec2_list(v, line, col, ctx)?]
+            }
+        }
+        _ => fail make_error(.TypeMismatch, line, col, "expected 2D polygon or multi-loop sketch for $ctx"),
+    }
+}
+
+priv fn apply_prim_placement(solid: zcad.PolySolid, args: [EvalArg], line: u32, col: u32, ctx: str) -> Value fails { Error } {
+    let cur = clone_solid(solid)
+    if find_kw(args, "rot") is .Some(rv) {
+        let r = value_to_vec3(rv, line, col, "$ctx rot")?
+        if r.x != 0.0 { cur = zcad.rotate_deg(cur, .X, r.x) }
+        if r.y != 0.0 { cur = zcad.rotate_deg(cur, .Y, r.y) }
+        if r.z != 0.0 { cur = zcad.rotate_deg(cur, .Z, r.z) }
+    }
+    if find_kw(args, "z0") is .Some(zv) {
+        let z = value_to_num(zv, line, col, "$ctx z0")?
+        cur = zcad.align_z0(cur, z)
+    }
+    if find_kw(args, "at") is .Some(av) {
+        match av {
+            .Vec3(pt) => return .Solid(zcad.translate(cur, pt)),
+            .List(items) => {
+                if items.len() == 3 && items[0] is .Num(_) {
+                    let pt = value_to_vec3(av, line, col, "$ctx at")?
+                    return .Solid(zcad.translate(cur, pt))
+                }
+                let out: Vec<Value> = Vec.with_capacity(items.len())
+                for i in 0..items.len() {
+                    let pt = value_to_vec3(items[i], line, col, "$ctx at")?
+                    out.push(.Solid(zcad.translate(cur, pt)))
+                }
+                return .List(out)
+            }
+            _ => fail make_error(.TypeMismatch, line, col, "invalid 'at' placement in $ctx"),
+        }
+    }
+    .Solid(cur)
+}
+
+priv fn sketch_loops_to_svg_d(loops: [Vec<(f64, f64)>], line: u32, col: u32) -> str fails { Error } {
+    let b = std.bytes.Bytes.new()
+    for li in 0..loops.len() {
+        let lp = loops[li].view_of()
+        if lp.len() < 2 {
+            continue
+        }
+        if li > 0 { b.push_str(" ") }
+        b.push_str("M ${lp[0].0} ${lp[0].1}")
+        for i in 1..lp.len() {
+            b.push_str(" L ${lp[i].0} ${lp[i].1}")
+        }
+        b.push_str(" Z")
+    }
+    b.to_str() catch {
+        Malformed => fail make_error(.EvalError, line, col, "failed to encode SVG path string"),
     }
 }
 
@@ -402,8 +554,12 @@ priv fn parse_deform_name(s: str, line: u32, col: u32) -> zcad.DeformKind fails 
         .Twist
     } else if k == "taper" {
         .Taper
+    } else if k == "curve" {
+        .Curve
+    } else if k == "lattice" {
+        .Lattice
     } else {
-        fail make_error(.EvalError, line, col, "unknown deform kind '$s'; expected bend, twist, or taper")
+        fail make_error(.EvalError, line, col, "unknown deform kind '$s'; expected bend, twist, taper, curve, or lattice")
     }
 }
 
@@ -669,7 +825,8 @@ priv fn is_known_sym_keyword(name: str) -> bool {
         || k == "outer_rim" || k == "outerrim"
         || k == "sharp" || k == "all"
         || k == "min" || k == "center" || k == "mid" || k == "max"
-        || k == "bend" || k == "twist" || k == "taper"
+        || k == "base"
+        || k == "bend" || k == "twist" || k == "taper" || k == "curve" || k == "lattice"
 }
 
 priv fn is_sym_arg(fn_name: str, arg_name: Option<str>, pos_idx: Option<u64>, has_pipe: bool) -> bool {
@@ -678,10 +835,13 @@ priv fn is_sym_arg(fn_name: str, arg_name: Option<str>, pos_idx: Option<u64>, ha
             if fn_name == "bevel" || fn_name == "extrude" || fn_name == "inset" {
                 return k == "sel"
             }
-            if fn_name == "rot" || fn_name == "rotate" || fn_name == "mirror" || fn_name == "radial" {
+            if fn_name == "mat" {
+                return k == "faces"
+            }
+            if fn_name == "rot" || fn_name == "rotate" || fn_name == "mirror" || fn_name == "radial" || fn_name == "vcolor" {
                 return k == "axis"
             }
-            if fn_name == "align" {
+            if fn_name == "align" || fn_name == "pivot" {
                 return k == "axis" || k == "mode"
             }
             if fn_name == "deform" {
@@ -699,7 +859,7 @@ priv fn is_sym_arg(fn_name: str, arg_name: Option<str>, pos_idx: Option<u64>, ha
         return false
     }
     let p = raw_pos - off
-    if fn_name == "bevel" || fn_name == "extrude" || fn_name == "inset" || fn_name == "rot" || fn_name == "rotate" || fn_name == "mirror" {
+    if fn_name == "bevel" || fn_name == "extrude" || fn_name == "inset" || fn_name == "rot" || fn_name == "rotate" || fn_name == "mirror" || fn_name == "pivot" {
         return p == 0
     }
     if fn_name == "align" {
@@ -972,6 +1132,21 @@ priv fn call_builtin(mut env: Env, name: str, args: [EvalArg], pipe_in: Option<V
             _ => fail make_error(.TypeMismatch, line, col, "len expects list or string"),
         }
     }
+    if name == "sum" {
+        let .Some(v) = get_pos(args, 0) else {
+            fail make_error(.EvalError, line, col, "sum expects 1 list argument")
+        }
+        return match v {
+            .List(xs) => {
+                let acc: f64 = 0.0
+                for i in 0..xs.len() {
+                    acc += value_to_num(xs[i], line, col, "sum")?
+                }
+                .Num(acc)
+            }
+            _ => fail make_error(.TypeMismatch, line, col, "sum expects a numeric list"),
+        }
+    }
     if name == "vec3" {
         let x = req_num(args, 0, "x", line, col, name)?
         let y = req_num(args, 1, "y", line, col, name)?
@@ -1019,6 +1194,210 @@ priv fn call_builtin(mut env: Env, name: str, args: [EvalArg], pipe_in: Option<V
         return .Null
     }
 
+    // --- 2D Sketch & Curve Primitives / Modifiers / Booleans ---
+    if name == "rect2d" {
+        let w = req_num(args, 0, "w", line, col, name)?
+        let h = req_num(args, 1, "h", line, col, name)?
+        let r = opt_num(args, 2, "r", 0.0, line, col, name)?
+        let segs = opt_num(args, 3, "segs", 8.0, line, col, name)?.to_u32()
+        let pts = zcad.rect2d(w, h, r, segs) catch {
+            zcad.Error { detail, .. } => fail make_error(.EvalError, line, col, detail),
+        }
+        return pairs_to_value(pts.view_of())
+    }
+    if name == "circle2d" {
+        let r = req_num(args, 0, "r", line, col, name)?
+        let segs = opt_num(args, 1, "segs", 32.0, line, col, name)?.to_u32()
+        let pts = zcad.circle2d(r, segs) catch {
+            zcad.Error { detail, .. } => fail make_error(.EvalError, line, col, detail),
+        }
+        return pairs_to_value(pts.view_of())
+    }
+    if name == "ellipse2d" {
+        let rx = req_num(args, 0, "rx", line, col, name)?
+        let ry = req_num(args, 1, "ry", line, col, name)?
+        let segs = opt_num(args, 2, "segs", 32.0, line, col, name)?.to_u32()
+        let pts = zcad.ellipse2d(rx, ry, segs) catch {
+            zcad.Error { detail, .. } => fail make_error(.EvalError, line, col, detail),
+        }
+        return pairs_to_value(pts.view_of())
+    }
+    if name == "slot2d" {
+        let length = req_num(args, 0, "len", line, col, name)?
+        let width = req_num(args, 1, "w", line, col, name)?
+        let segs = opt_num(args, 2, "segs", 16.0, line, col, name)?.to_u32()
+        let pts = zcad.slot2d(length, width, segs) catch {
+            zcad.Error { detail, .. } => fail make_error(.EvalError, line, col, detail),
+        }
+        return pairs_to_value(pts.view_of())
+    }
+    if name == "regpoly2d" {
+        let sides = req_num(args, 0, "sides", line, col, name)?.to_u32()
+        let r = req_num(args, 1, "r", line, col, name)?
+        let pts = zcad.regpoly2d(sides, r) catch {
+            zcad.Error { detail, .. } => fail make_error(.EvalError, line, col, detail),
+        }
+        return pairs_to_value(pts.view_of())
+    }
+    if name == "move2d" {
+        let has_p2 = pipe_in is .Some(_)
+        let src_v = match pipe_in { .Some(v) => v, .None => get_pos(args, 0) ?? .Null }
+        let off: u64 = if has_p2 { 0 } else { 1 }
+        let dx = req_num(args, off, "dx", line, col, name)?
+        let dy = req_num(args, off + 1, "dy", line, col, name)?
+        if is_multi_loop_sketch(src_v) {
+            let ls = value_to_sketch_loops(src_v, line, col, name)?
+            let out: Vec<Vec<(f64, f64)>> = Vec.with_capacity(ls.len())
+            for i in 0..ls.len() { out.push(zcad.translate2d(ls[i].view_of(), dx, dy)) }
+            return loops_to_value(out.view_of())
+        }
+        let poly = value_to_vec2_list(src_v, line, col, name)?
+        return pairs_to_value(zcad.translate2d(poly.view_of(), dx, dy).view_of())
+    }
+    if name == "rot2d" {
+        let has_p2 = pipe_in is .Some(_)
+        let src_v = match pipe_in { .Some(v) => v, .None => get_pos(args, 0) ?? .Null }
+        let off: u64 = if has_p2 { 0 } else { 1 }
+        let deg = req_num(args, off, "deg", line, col, name)?
+        if is_multi_loop_sketch(src_v) {
+            let ls = value_to_sketch_loops(src_v, line, col, name)?
+            let out: Vec<Vec<(f64, f64)>> = Vec.with_capacity(ls.len())
+            for i in 0..ls.len() { out.push(zcad.rotate2d(ls[i].view_of(), deg)) }
+            return loops_to_value(out.view_of())
+        }
+        let poly = value_to_vec2_list(src_v, line, col, name)?
+        return pairs_to_value(zcad.rotate2d(poly.view_of(), deg).view_of())
+    }
+    if name == "scale2d" {
+        let has_p2 = pipe_in is .Some(_)
+        let src_v = match pipe_in { .Some(v) => v, .None => get_pos(args, 0) ?? .Null }
+        let off: u64 = if has_p2 { 0 } else { 1 }
+        let sx = req_num(args, off, "sx", line, col, name)?
+        let sy = opt_num(args, off + 1, "sy", sx, line, col, name)?
+        if is_multi_loop_sketch(src_v) {
+            let ls = value_to_sketch_loops(src_v, line, col, name)?
+            let out: Vec<Vec<(f64, f64)>> = Vec.with_capacity(ls.len())
+            for i in 0..ls.len() { out.push(zcad.scale2d(ls[i].view_of(), sx, sy)) }
+            return loops_to_value(out.view_of())
+        }
+        let poly = value_to_vec2_list(src_v, line, col, name)?
+        return pairs_to_value(zcad.scale2d(poly.view_of(), sx, sy).view_of())
+    }
+    if name == "fillet2d" {
+        let has_p2 = pipe_in is .Some(_)
+        let src_v = match pipe_in { .Some(v) => v, .None => get_pos(args, 0) ?? .Null }
+        let off: u64 = if has_p2 { 0 } else { 1 }
+        let r = req_num(args, off, "r", line, col, name)?
+        let segs = opt_num(args, off + 1, "segs", 6.0, line, col, name)?.to_u32()
+        let poly = value_to_vec2_list(src_v, line, col, name)?
+        let out = zcad.fillet2d(poly.view_of(), r, segs) catch {
+            zcad.Error { detail, .. } => fail make_error(.EvalError, line, col, detail),
+        }
+        return pairs_to_value(out.view_of())
+    }
+    if name == "chamfer2d" {
+        let has_p2 = pipe_in is .Some(_)
+        let src_v = match pipe_in { .Some(v) => v, .None => get_pos(args, 0) ?? .Null }
+        let off: u64 = if has_p2 { 0 } else { 1 }
+        let d = req_num(args, off, "d", line, col, name)?
+        let poly = value_to_vec2_list(src_v, line, col, name)?
+        let out = zcad.chamfer2d(poly.view_of(), d) catch {
+            zcad.Error { detail, .. } => fail make_error(.EvalError, line, col, detail),
+        }
+        return pairs_to_value(out.view_of())
+    }
+    if name == "offset2d" {
+        let has_p2 = pipe_in is .Some(_)
+        let src_v = match pipe_in { .Some(v) => v, .None => get_pos(args, 0) ?? .Null }
+        let off: u64 = if has_p2 { 0 } else { 1 }
+        let d = req_num(args, off, "d", line, col, name)?
+        let ml = opt_num(args, off + 1, "miter_limit", 4.0, line, col, name)?
+        let poly = value_to_vec2_list(src_v, line, col, name)?
+        let out = zcad.offset2d(poly.view_of(), d, ml) catch {
+            zcad.Error { detail, .. } => fail make_error(.EvalError, line, col, detail),
+        }
+        return pairs_to_value(out.view_of())
+    }
+    if name == "union2d" || name == "cut2d" || name == "intersect2d" {
+        let has_p2 = pipe_in is .Some(_)
+        let a_v = match pipe_in { .Some(v) => v, .None => get_pos(args, 0) ?? .Null }
+        let off: u64 = if has_p2 { 0 } else { 1 }
+        let .Some(b_v) = get_arg(args, off, "b") else {
+            fail make_error(.EvalError, line, col, "$name missing second sketch argument")
+        }
+        let la = value_to_sketch_loops(a_v, line, col, name)?
+        let lb = value_to_sketch_loops(b_v, line, col, name)?
+        let res = if name == "union2d" {
+            zcad.union2d_loops(la.view_of(), lb.view_of()) catch {
+                zcad.Error { detail, .. } => fail make_error(.EvalError, line, col, detail),
+            }
+        } else if name == "cut2d" {
+            zcad.cut2d_loops(la.view_of(), lb.view_of()) catch {
+                zcad.Error { detail, .. } => fail make_error(.EvalError, line, col, detail),
+            }
+        } else {
+            zcad.intersect2d_loops(la.view_of(), lb.view_of()) catch {
+                zcad.Error { detail, .. } => fail make_error(.EvalError, line, col, detail),
+            }
+        }
+        return loops_to_value(res.view_of())
+    }
+    if name == "bezier" {
+        let .Some(pts_v) = get_arg(args, 0, "pts") else {
+            fail make_error(.EvalError, line, col, "bezier missing control points")
+        }
+        let segs = opt_num(args, 1, "segs", 24.0, line, col, name)?.to_u32()
+        let is_3d = if pts_v is .List(xs) && xs.len() > 0 {
+            match xs[0] {
+                .Vec3(_) => true,
+                .List(c) => c.len() >= 3,
+                _ => false,
+            }
+        } else {
+            false
+        }
+        if is_3d {
+            let pts = value_to_vec3_list(pts_v, line, col, name)?
+            let curve = zcad.bezier3d(pts.view_of(), segs) catch {
+                zcad.Error { detail, .. } => fail make_error(.EvalError, line, col, detail),
+            }
+            return vec3s_to_value(curve.view_of())
+        }
+        let pts2 = value_to_vec2_list(pts_v, line, col, name)?
+        let curve2 = zcad.bezier2d(pts2.view_of(), segs) catch {
+            zcad.Error { detail, .. } => fail make_error(.EvalError, line, col, detail),
+        }
+        return pairs_to_value(curve2.view_of())
+    }
+    if name == "nurbs" {
+        let .Some(pts_v) = get_arg(args, 0, "pts") else {
+            fail make_error(.EvalError, line, col, "nurbs missing control points")
+        }
+        let deg = opt_num(args, 1, "degree", 3.0, line, col, name)?.to_u32()
+        let segs = opt_num(args, 2, "segs", 32.0, line, col, name)?.to_u32()
+        let is_3d = if pts_v is .List(xs) && xs.len() > 0 {
+            match xs[0] {
+                .Vec3(_) => true,
+                .List(c) => c.len() >= 3,
+                _ => false,
+            }
+        } else {
+            false
+        }
+        if is_3d {
+            let pts = value_to_vec3_list(pts_v, line, col, name)?
+            let curve = zcad.nurbs3d(pts.view_of(), deg, segs) catch {
+                zcad.Error { detail, .. } => fail make_error(.EvalError, line, col, detail),
+            }
+            return vec3s_to_value(curve.view_of())
+        }
+        let pts2 = value_to_vec2_list(pts_v, line, col, name)?
+        let curve2 = zcad.nurbs2d(pts2.view_of(), deg, segs) catch {
+            zcad.Error { detail, .. } => fail make_error(.EvalError, line, col, detail),
+        }
+        return pairs_to_value(curve2.view_of())
+    }
+
     // --- 3D Primitives ---
     if name == "box" {
         let sx = req_num(args, 0, "sx", line, col, name)?
@@ -1027,7 +1406,7 @@ priv fn call_builtin(mut env: Env, name: str, args: [EvalArg], pipe_in: Option<V
         let s = zcad.box_solid(sx, sy, sz) catch {
             zcad.Error { detail, .. } => fail make_error(.EvalError, line, col, detail),
         }
-        return .Solid(s)
+        return apply_prim_placement(s, args, line, col, name)?
     }
     if name == "cyl" {
         let r = req_num(args, 0, "r", line, col, name)?
@@ -1036,7 +1415,7 @@ priv fn call_builtin(mut env: Env, name: str, args: [EvalArg], pipe_in: Option<V
         let s = zcad.cyl(r, h, segs) catch {
             zcad.Error { detail, .. } => fail make_error(.EvalError, line, col, detail),
         }
-        return .Solid(s)
+        return apply_prim_placement(s, args, line, col, name)?
     }
     if name == "cone" {
         let rb = req_num(args, 0, "r_bottom", line, col, name)?
@@ -1046,7 +1425,7 @@ priv fn call_builtin(mut env: Env, name: str, args: [EvalArg], pipe_in: Option<V
         let s = zcad.cone(rb, rt, h, segs) catch {
             zcad.Error { detail, .. } => fail make_error(.EvalError, line, col, detail),
         }
-        return .Solid(s)
+        return apply_prim_placement(s, args, line, col, name)?
     }
     if name == "sphere" {
         let r = req_num(args, 0, "r", line, col, name)?
@@ -1055,7 +1434,7 @@ priv fn call_builtin(mut env: Env, name: str, args: [EvalArg], pipe_in: Option<V
         let s = zcad.sphere(r, segs, rings) catch {
             zcad.Error { detail, .. } => fail make_error(.EvalError, line, col, detail),
         }
-        return .Solid(s)
+        return apply_prim_placement(s, args, line, col, name)?
     }
     if name == "icosphere" {
         let r = req_num(args, 0, "r", line, col, name)?
@@ -1063,7 +1442,7 @@ priv fn call_builtin(mut env: Env, name: str, args: [EvalArg], pipe_in: Option<V
         let s = zcad.icosphere(r, subs) catch {
             zcad.Error { detail, .. } => fail make_error(.EvalError, line, col, detail),
         }
-        return .Solid(s)
+        return apply_prim_placement(s, args, line, col, name)?
     }
     if name == "torus" {
         let mr = req_num(args, 0, "major_r", line, col, name)?
@@ -1073,7 +1452,7 @@ priv fn call_builtin(mut env: Env, name: str, args: [EvalArg], pipe_in: Option<V
         let s = zcad.torus(mr, nr, ms, ns) catch {
             zcad.Error { detail, .. } => fail make_error(.EvalError, line, col, detail),
         }
-        return .Solid(s)
+        return apply_prim_placement(s, args, line, col, name)?
     }
     if name == "pipe" {
         let ro = req_num(args, 0, "outer_r", line, col, name)?
@@ -1083,7 +1462,7 @@ priv fn call_builtin(mut env: Env, name: str, args: [EvalArg], pipe_in: Option<V
         let s = zcad.pipe(ro, ri, h, segs) catch {
             zcad.Error { detail, .. } => fail make_error(.EvalError, line, col, detail),
         }
-        return .Solid(s)
+        return apply_prim_placement(s, args, line, col, name)?
     }
     if name == "gear" {
         let teeth = req_num(args, 0, "teeth", line, col, name)?.to_u32()
@@ -1094,7 +1473,7 @@ priv fn call_builtin(mut env: Env, name: str, args: [EvalArg], pipe_in: Option<V
         let s = zcad.gear(teeth, mod_m, thick, pa, bore) catch {
             zcad.Error { detail, .. } => fail make_error(.EvalError, line, col, detail),
         }
-        return .Solid(s)
+        return apply_prim_placement(s, args, line, col, name)?
     }
     if name == "thread" {
         let mr = req_num(args, 0, "major_r", line, col, name)?
@@ -1104,24 +1483,37 @@ priv fn call_builtin(mut env: Env, name: str, args: [EvalArg], pipe_in: Option<V
         let s = zcad.thread(mr, pitch, turns, segs) catch {
             zcad.Error { detail, .. } => fail make_error(.EvalError, line, col, detail),
         }
-        return .Solid(s)
+        return apply_prim_placement(s, args, line, col, name)?
     }
     if name == "extrude2d" {
-        let .Some(outer_v) = get_arg(args, 0, "outer") else {
-            fail make_error(.EvalError, line, col, "extrude2d missing outer profile")
+        let has_p2 = pipe_in is .Some(_)
+        let outer_v = match pipe_in {
+            .Some(v) => v,
+            .None => match get_arg(args, 0, "outer") {
+                .Some(v) => v,
+                .None => fail make_error(.EvalError, line, col, "extrude2d missing outer profile"),
+            },
         }
-        let outer = value_to_vec2_list(outer_v, line, col, name)?
-        let h = req_num(args, 1, "height", line, col, name)?
-        let holes: Vec<Vec<(f64, f64)>> = []
-        if get_arg(args, 2, "holes") is .Some(.List(hs)) {
-            for i in 0..hs.len() {
-                holes.push(value_to_vec2_list(hs[i], line, col, name)?)
+        let off: u64 = if has_p2 { 0 } else { 1 }
+        let h = req_num(args, off, "height", line, col, name)?
+        let s = if is_multi_loop_sketch(outer_v) {
+            let loops = value_to_sketch_loops(outer_v, line, col, name)?
+            zcad.extrude_sketch2d(loops.view_of(), h) catch {
+                zcad.Error { detail, .. } => fail make_error(.EvalError, line, col, detail),
+            }
+        } else {
+            let outer = value_to_vec2_list(outer_v, line, col, name)?
+            let holes: Vec<Vec<(f64, f64)>> = []
+            if get_arg(args, off + 1, "holes") is .Some(.List(hs)) {
+                for i in 0..hs.len() {
+                    holes.push(value_to_vec2_list(hs[i], line, col, name)?)
+                }
+            }
+            zcad.extrude2d(outer.view_of(), holes.view_of(), h) catch {
+                zcad.Error { detail, .. } => fail make_error(.EvalError, line, col, detail),
             }
         }
-        let s = zcad.extrude2d(outer.view_of(), holes.view_of(), h) catch {
-            zcad.Error { detail, .. } => fail make_error(.EvalError, line, col, detail),
-        }
-        return .Solid(s)
+        return apply_prim_placement(s, args, line, col, name)?
     }
     if name == "revolve" {
         let .Some(prof_v) = get_arg(args, 0, "profile") else {
@@ -1132,7 +1524,7 @@ priv fn call_builtin(mut env: Env, name: str, args: [EvalArg], pipe_in: Option<V
         let s = zcad.revolve(prof.view_of(), segs) catch {
             zcad.Error { detail, .. } => fail make_error(.EvalError, line, col, detail),
         }
-        return .Solid(s)
+        return apply_prim_placement(s, args, line, col, name)?
     }
     if name == "loft" {
         let .Some(secs_v) = get_arg(args, 0, "sections") else {
@@ -1151,7 +1543,24 @@ priv fn call_builtin(mut env: Env, name: str, args: [EvalArg], pipe_in: Option<V
         let s = zcad.loft(secs.view_of(), closed) catch {
             zcad.Error { detail, .. } => fail make_error(.EvalError, line, col, detail),
         }
-        return .Solid(s)
+        return apply_prim_placement(s, args, line, col, name)?
+    }
+    if name == "sweep" {
+        let .Some(prof_v) = get_arg(args, 0, "profile") else {
+            fail make_error(.EvalError, line, col, "sweep missing profile")
+        }
+        let .Some(path_v) = get_arg(args, 1, "path") else {
+            fail make_error(.EvalError, line, col, "sweep missing path")
+        }
+        let prof = value_to_vec2_list(prof_v, line, col, name)?
+        let path = value_to_vec3_list(path_v, line, col, name)?
+        let scale_end = opt_num(args, 2, "scale_end", 1.0, line, col, name)?
+        let twist = opt_num(args, 3, "twist", 0.0, line, col, name)?
+        let closed = opt_bool(args, 4, "closed", false, line, col, name)?
+        let s = zcad.sweep(prof.view_of(), path.view_of(), scale_end, twist, closed) catch {
+            zcad.Error { detail, .. } => fail make_error(.EvalError, line, col, detail),
+        }
+        return apply_prim_placement(s, args, line, col, name)?
     }
     if name == "arc_tube" {
         let mr = req_num(args, 0, "major_r", line, col, name)?
@@ -1162,7 +1571,7 @@ priv fn call_builtin(mut env: Env, name: str, args: [EvalArg], pipe_in: Option<V
         let s = zcad.arc_tube(mr, tr, deg, arc_s, tube_s) catch {
             zcad.Error { detail, .. } => fail make_error(.EvalError, line, col, detail),
         }
-        return .Solid(s)
+        return apply_prim_placement(s, args, line, col, name)?
     }
     if name == "tube" {
         let .Some(path_v) = get_arg(args, 0, "path") else {
@@ -1175,7 +1584,7 @@ priv fn call_builtin(mut env: Env, name: str, args: [EvalArg], pipe_in: Option<V
         let s = zcad.tube(path.view_of(), r, segs, closed) catch {
             zcad.Error { detail, .. } => fail make_error(.EvalError, line, col, detail),
         }
-        return .Solid(s)
+        return apply_prim_placement(s, args, line, col, name)?
     }
     if name == "sheet" {
         let w = req_num(args, 0, "width", line, col, name)?
@@ -1186,7 +1595,7 @@ priv fn call_builtin(mut env: Env, name: str, args: [EvalArg], pipe_in: Option<V
         let s = zcad.sheet(w, d, t, sx, sy) catch {
             zcad.Error { detail, .. } => fail make_error(.EvalError, line, col, detail),
         }
-        return .Solid(s)
+        return apply_prim_placement(s, args, line, col, name)?
     }
     if name == "text3d" {
         let txt = opt_str(args, 0, "text", "", line, col, name)?
@@ -1196,13 +1605,77 @@ priv fn call_builtin(mut env: Env, name: str, args: [EvalArg], pipe_in: Option<V
         let s = zcad.text3d(zfont.Font.builtin_sans(), txt, sz, dp, csegs) catch {
             zcad.Error { detail, .. } => fail make_error(.EvalError, line, col, detail),
         }
-        return .Solid(s)
+        return apply_prim_placement(s, args, line, col, name)?
+    }
+    if name == "load" {
+        let path_str = opt_str(args, 0, "path", "", line, col, name)?
+        if path_str.is_empty() {
+            fail make_error(.EvalError, line, col, "load requires a mesh file path")
+        }
+        let .Some(bytes) = env.assets.get_view(path_str) else {
+            fail make_error(.EvalError, line, col, "mesh asset not loaded for '$path_str'")
+        }
+        let ext = {
+            let dot: u64 = 0
+            let found = false
+            for i in 0..path_str.len() {
+                if path_str.byte(i) == 0x2E {
+                    dot = i
+                    found = true
+                }
+            }
+            if found { path_str[dot..path_str.len()].clone() } else { path_str.clone() }
+        }
+        let s = zcad.load_mesh_bytes(bytes.view_of(), ext) catch {
+            zcad.Error { detail, .. } => fail make_error(.EvalError, line, col, detail),
+        }
+        return apply_prim_placement(s, args, line, col, name)?
+    }
+    if name == "inst" {
+        let .Some(part_v) = get_arg(args, 0, "part") else {
+            fail make_error(.EvalError, line, col, "inst missing part argument")
+        }
+        let base = value_to_solid_auto(part_v, line, col, name)?
+        if find_kw(args, "scale") is .Some(sv) {
+            let sc = match sv {
+                .Num(n) => (n, n, n),
+                .Vec3(v) => (v.x, v.y, v.z),
+                .List(_) => {
+                    let v = value_to_vec3(sv, line, col, "inst scale")?
+                    (v.x, v.y, v.z)
+                }
+                _ => fail make_error(.TypeMismatch, line, col, "inst scale must be number or [sx,sy,sz]"),
+            }
+            base = zcad.scale_xyz(base, sc.0, sc.1, sc.2) catch {
+                zcad.Error { detail, .. } => fail make_error(.EvalError, line, col, detail),
+            }
+        }
+        return apply_prim_placement(base, args, line, col, name)?
+    }
+    if name == "group" {
+        let prefix = opt_str(args, 0, "prefix", "group", line, col, name)?
+        let .Some(val) = get_arg(args, 1, "items") else {
+            fail make_error(.EvalError, line, col, "group missing solid or list argument")
+        }
+        match val {
+            .Solid(s) => {
+                env.commands.push(.UpsertSolid { name: "${prefix}/0", solid: clone_solid(s) })
+                return .Solid(clone_solid(s))
+            }
+            .List(xs) => {
+                for i in 0..xs.len() {
+                    let s = value_to_solid_auto(xs[i], line, col, name)?
+                    env.commands.push(.UpsertSolid { name: "${prefix}/$i", solid: s })
+                }
+                return .Solid(value_to_solid_auto(val, line, col, name)?)
+            }
+            _ => fail make_error(.TypeMismatch, line, col, "group expects a solid or list of solids"),
+        }
     }
 
     // --- 3D Pipe Operations (use pipe_in as implicit solid if present) ---
     let base_solid_opt: Option<zcad.PolySolid> = match pipe_in {
-        .Some(.Solid(s)) => .Some(clone_solid(s)),
-        .Some(_) => fail make_error(.TypeMismatch, line, col, "pipe input to '$name' must be a 3D solid"),
+        .Some(pv) => .Some(value_to_solid_auto(pv, line, col, name)?),
         .None => .None,
     }
     let has_pipe = base_solid_opt is .Some(_)
@@ -1542,13 +2015,115 @@ priv fn call_builtin(mut env: Env, name: str, args: [EvalArg], pipe_in: Option<V
         }
         return .Solid(out)
     }
+    if name == "solidify" {
+        let base = match base_solid_opt {
+            .Some(s) => s,
+            .None => value_to_solid_auto(get_pos(args, 0) ?? .Null, line, col, name)?,
+        }
+        let off: u64 = if has_pipe { 0 } else { 1 }
+        let t = req_num(args, off, "thickness", line, col, name)?
+        let offset = opt_num(args, off + 1, "offset", -1.0, line, col, name)?
+        let open_top = opt_bool(args, off + 2, "open_top", false, line, col, name)?
+        let out = zcad.solidify(base, t, offset, open_top) catch {
+            zcad.Error { detail, .. } => fail make_error(.EvalError, line, col, detail),
+        }
+        return .Solid(out)
+    }
+    if name == "pivot" {
+        let base = match base_solid_opt {
+            .Some(s) => s,
+            .None => value_to_solid_auto(get_pos(args, 0) ?? .Null, line, col, name)?,
+        }
+        let off: u64 = if has_pipe { 0 } else { 1 }
+        let mode_s = ascii_lower_str(opt_str(args, off, "mode", "base", line, col, name)?.trim())
+        let mode: zcad.AlignMode = if mode_s == "base" || mode_s == "min" {
+            .Min
+        } else if mode_s == "center" || mode_s == "mid" {
+            .Center
+        } else if mode_s == "top" || mode_s == "max" {
+            .Max
+        } else {
+            fail make_error(.EvalError, line, col, "unknown pivot mode '$mode_s'; expected base, center, or top")
+        }
+        return .Solid(zcad.pivot(base, mode))
+    }
+    if name == "smooth" {
+        let base = match base_solid_opt {
+            .Some(s) => s,
+            .None => value_to_solid_auto(get_pos(args, 0) ?? .Null, line, col, name)?,
+        }
+        let off: u64 = if has_pipe { 0 } else { 1 }
+        let ang = opt_num(args, off, "angle", 35.0, line, col, name)?
+        return .Solid(zcad.set_smooth(base, ang))
+    }
+    if name == "flat" {
+        let base = match base_solid_opt {
+            .Some(s) => s,
+            .None => value_to_solid_auto(get_pos(args, 0) ?? .Null, line, col, name)?,
+        }
+        return .Solid(zcad.set_flat(base))
+    }
+    if name == "unwrap" {
+        let base = match base_solid_opt {
+            .Some(s) => s,
+            .None => value_to_solid_auto(get_pos(args, 0) ?? .Null, line, col, name)?,
+        }
+        let off: u64 = if has_pipe { 0 } else { 1 }
+        let sc = opt_num(args, off, "scale", 1.0, line, col, name)?
+        return .Solid(zcad.unwrap_box(base, sc))
+    }
+    if name == "vcolor" {
+        let base = match base_solid_opt {
+            .Some(s) => s,
+            .None => value_to_solid_auto(get_pos(args, 0) ?? .Null, line, col, name)?,
+        }
+        let off: u64 = if has_pipe { 0 } else { 1 }
+        let a0 = get_pos(args, off)
+        let a1 = get_pos(args, off + 1)
+        if a0 is .Some(.Str(_)) && a1 is .Some(.Str(_)) {
+            let c0 = value_to_color(a0 ?? .Null, line, col, name)?
+            let c1 = value_to_color(a1 ?? .Null, line, col, name)?
+            let axis = parse_axis_name(opt_str(args, off + 2, "axis", "z", line, col, name)?, line, col)?
+            return .Solid(zcad.set_vcolor_gradient(base, [c0.r, c0.g, c0.b, c0.a], [c1.r, c1.g, c1.b, c1.a], axis))
+        }
+        if a0 is .Some(.Str(_)) || a0 is .Some(.Color(_)) {
+            let c = value_to_color(a0 ?? .Null, line, col, name)?
+            return .Solid(zcad.set_vcolor(base, c.r, c.g, c.b, c.a))
+        }
+        let r = req_num(args, off, "r", line, col, name)?.to_f32()
+        let g = req_num(args, off + 1, "g", line, col, name)?.to_f32()
+        let b = req_num(args, off + 2, "b", line, col, name)?.to_f32()
+        let a = opt_num(args, off + 3, "a", 1.0, line, col, name)?.to_f32()
+        return .Solid(zcad.set_vcolor(base, r, g, b, a))
+    }
     if name == "deform" {
         let base = match base_solid_opt {
             .Some(s) => s,
-            .None => value_to_solid(get_pos(args, 0) ?? .Null, line, col, name)?,
+            .None => value_to_solid_auto(get_pos(args, 0) ?? .Null, line, col, name)?,
         }
         let off: u64 = if has_pipe { 0 } else { 1 }
         let kind = parse_deform_name(opt_str(args, off, "kind", "twist", line, col, name)?, line, col)?
+        if kind is .Curve {
+            let .Some(path_v) = get_arg(args, off + 1, "path") else {
+                fail make_error(.EvalError, line, col, "deform(curve, ...) requires a 3D path")
+            }
+            let path = value_to_vec3_list(path_v, line, col, name)?
+            let axis = parse_axis_name(opt_str(args, off + 2, "axis", "z", line, col, name)?, line, col)?
+            let out = zcad.deform_curve(base, path.view_of(), axis) catch {
+                zcad.Error { detail, .. } => fail make_error(.EvalError, line, col, detail),
+            }
+            return .Solid(out)
+        }
+        if kind is .Lattice {
+            let top_sx = req_num(args, off + 1, "sx", line, col, name)?
+            let top_sy = opt_num(args, off + 2, "sy", top_sx, line, col, name)?
+            let shx = opt_num(args, off + 3, "shear_x", 0.0, line, col, name)?
+            let shy = opt_num(args, off + 4, "shear_y", 0.0, line, col, name)?
+            let out = zcad.deform_lattice(base, top_sx, top_sy, shx, shy) catch {
+                zcad.Error { detail, .. } => fail make_error(.EvalError, line, col, detail),
+            }
+            return .Solid(out)
+        }
         let amt = req_num(args, off + 1, "amount", line, col, name)?
         let axis = parse_axis_name(opt_str(args, off + 2, "axis", "z", line, col, name)?, line, col)?
         let out = zcad.deform(base, kind, amt, axis) catch {
@@ -1559,7 +2134,7 @@ priv fn call_builtin(mut env: Env, name: str, args: [EvalArg], pipe_in: Option<V
     if name == "mat" {
         let base = match base_solid_opt {
             .Some(s) => s,
-            .None => value_to_solid(get_pos(args, 0) ?? .Null, line, col, name)?,
+            .None => value_to_solid_auto(get_pos(args, 0) ?? .Null, line, col, name)?,
         }
         let off: u64 = if has_pipe { 0 } else { 1 }
         let mname = opt_str(args, off, "name", "metal", line, col, name)?
@@ -1585,6 +2160,25 @@ priv fn call_builtin(mut env: Env, name: str, args: [EvalArg], pipe_in: Option<V
             transmission,
             ior,
             double_sided: transmission > 0.0,
+        }
+        if find_kw(args, "faces") is .Some(fv) {
+            let sel = parse_selector_arg(value_to_str(fv, line, col, "mat faces")?, line, col)?
+            let slot_idx: u32 = env.materials.len().to_u32()
+            let updated = for i in 0..env.materials.len() {
+                if env.materials[i].name == mat.name {
+                    slot_idx = i.to_u32()
+                    env.commands.push(.UpsertMaterial(clone_material(mat)))
+                    env.materials[i] = clone_material(mat)
+                    break true
+                }
+            } else {
+                false
+            }
+            if !updated {
+                env.commands.push(.UpsertMaterial(clone_material(mat)))
+                env.materials.push(mat)
+            }
+            return .Solid(zcad.assign_face_material(base, sel, slot_idx))
         }
         return .Solid(assign_material(mut env, mut base, mat))
     }
@@ -1675,7 +2269,19 @@ priv fn invoke_call(
 priv fn eval_binary(op: BinOp, lhs: Value, rhs: Value, line: u32, col: u32) -> Value fails { Error } {
     match op {
         .Add => {
-            if lhs is .Str(a) && rhs is .Str(b) {
+            if lhs is .Str(_) || rhs is .Str(_) {
+                let a = match lhs {
+                    .Str(s) => s.clone(),
+                    .Num(n) => fmt_num(n),
+                    .Bool(b) => if b { "true" } else { "false" },
+                    _ => fail make_error(.TypeMismatch, line, col, "cannot concatenate with '+'"),
+                }
+                let b = match rhs {
+                    .Str(s) => s.clone(),
+                    .Num(n) => fmt_num(n),
+                    .Bool(b) => if b { "true" } else { "false" },
+                    _ => fail make_error(.TypeMismatch, line, col, "cannot concatenate with '+'"),
+                }
                 let out = a.clone()
                 out.push(b)
                 return .Str(out)
@@ -1984,6 +2590,15 @@ priv fn eval_layer_call(
         let h = opt_num(evaled.view_of(), 99, "h", comp.height.to_f64(), line, col, name)?.to_f32()
         let opacity = opt_num(evaled.view_of(), 99, "opacity", 1.0, line, col, name)?.to_f32()
         let z_idx = opt_num(evaled.view_of(), 99, "z", 0.0, line, col, name)?.to_i32()
+        let transparent = opt_bool(evaled.view_of(), 99, "transparent", false, line, col, name)?
+        let mode_s = ascii_lower_str(opt_str(evaled.view_of(), 99, "mode", "shaded", line, col, name)?.trim())
+        let mode: zcad.RenderMode = if mode_s == "wireframe" {
+            .Wireframe
+        } else if mode_s == "section" {
+            .Section
+        } else {
+            .Shaded
+        }
         let lname = opt_str(evaled.view_of(), 99, "name", "stage3d_$layer_counter", line, col, name)?
         comp.layers.push(zstudio.ir.Layer {
             name: lname,
@@ -2000,6 +2615,8 @@ priv fn eval_layer_call(
                 camera_target: target,
                 fov_deg: fov,
                 view: view_opt,
+                transparent,
+                mode,
             },
             fill: .None,
             stroke: .None,
@@ -2286,7 +2903,13 @@ priv fn eval_layer_call(
     }
 
     if name == "path" {
-        let d = opt_str(evaled.view_of(), 0, "d", "", line, col, name)?
+        let d = match find_kw(evaled.view_of(), "poly") {
+            .Some(pv) => {
+                let loops = value_to_sketch_loops(pv, line, col, "path poly")?
+                sketch_loops_to_svg_d(loops.view_of(), line, col)?
+            }
+            .None => opt_str(evaled.view_of(), 0, "d", "", line, col, name)?,
+        }
         let vp = zvector.VectorPath.from_svg_d(d) catch {
             zvector.Error { detail, .. } => fail make_error(.EvalError, line, col, "invalid SVG path: $detail"),
         }
@@ -2470,7 +3093,10 @@ priv fn eval_root_stmt(prog: Program, mut env: Env, sid: StmtId) fails { Error }
                         env.commands.push(.UpsertSolid { name: name.clone(), solid: clone_solid(s) })
                     }
                     _ => {
-                        if value_to_param(v) is .Some(pv) {
+                        if is_solid_list(v) {
+                            let merged = value_to_solid_auto(v, snode.line, snode.col, name)?
+                            env.commands.push(.UpsertSolid { name: name.clone(), solid: merged })
+                        } else if value_to_param(v) is .Some(pv) {
                             env.commands.push(.SetParam { key: name.clone(), value: pv })
                         }
                     }
@@ -2572,6 +3198,44 @@ priv fn eval_root_stmt(prog: Program, mut env: Env, sid: StmtId) fails { Error }
     }
 }
 
+priv fn clone_assets_map(m: std.OrderedMap<str, Vec<u8>>) -> std.OrderedMap<str, Vec<u8>> {
+    let out: std.OrderedMap<str, Vec<u8>> = std.OrderedMap.with_capacity(m.len())
+    for i in 0..m.len() {
+        let ko = m.key_view_at(i)
+        let vo = m.value_view_at(i)
+        if ko is .Some(k) && vo is .Some(v) {
+            let copy: Vec<u8> = Vec.with_capacity(v.len())
+            for bi in 0..v.len() {
+                copy.push(v[bi])
+            }
+            out.insert(k.to_owned(), copy)
+        }
+    }
+    out
+}
+
+/// Collect string literal mesh paths passed to `load("...")` anywhere in `source`.
+pub fn collect_load_paths(source: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let prog = parse(source) catch {
+        Error { .. } => return out
+    }
+    let seen: Set<str> = Set.new()
+    for i in 0..prog.exprs.len() {
+        if prog.exprs[i].kind is .Call { name, args } && name == "load" && args.len() >= 1 {
+            let a_idx = args[0].value.index.to_u64()
+            if a_idx < prog.exprs.len() {
+                if prog.exprs[a_idx].kind is .Str(p) && !p.is_empty() {
+                    if seen.insert(p.clone()) {
+                        out.push(p.clone())
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 priv fn compile_to_commands_impl(
     source: str,
     base_params: std.OrderedMap<str, zstudio.ir.ParamValue>,
@@ -2580,6 +3244,7 @@ priv fn compile_to_commands_impl(
     seed_materials: [zcad.Material],
     seed_units: str,
     seed_solids: [(str, zcad.PolySolid)],
+    assets: std.OrderedMap<str, Vec<u8>>,
 ) -> Vec<zstudio.ir.Command> fails { Error } {
     let prog = parse(source)?
     let vars: std.OrderedMap<str, Value> = std.OrderedMap.new()
@@ -2619,12 +3284,27 @@ priv fn compile_to_commands_impl(
         units,
         bpm,
         commands: [],
+        assets: clone_assets_map(assets),
         depth: 0,
     }
     for i in 0..prog.root_stmts.len() {
         eval_root_stmt(prog, mut env, prog.root_stmts[i])?
     }
     env.commands
+}
+
+/// Compile a `.zs` source script with in-memory mesh assets for `load("path")` calls.
+pub fn compile_to_commands_with_assets(
+    source: str,
+    base_params: std.OrderedMap<str, zstudio.ir.ParamValue>,
+    param_overrides: std.OrderedMap<str, zstudio.ir.ParamValue>,
+    bpm: f64,
+    seed_materials: [zcad.Material],
+    seed_units: str,
+    seed_solids: [(str, zcad.PolySolid)],
+    assets: std.OrderedMap<str, Vec<u8>>,
+) -> Vec<zstudio.ir.Command> fails { Error } {
+    compile_to_commands_impl(source, base_params, param_overrides, bpm, seed_materials, seed_units, seed_solids, assets)?
 }
 
 /// Compile a `.zs` source script with active `param(<k>)` overrides, BPM, materials, units, and existing session solids.
@@ -2637,7 +3317,8 @@ pub fn compile_to_commands_with_session(
     seed_units: str,
     seed_solids: [(str, zcad.PolySolid)],
 ) -> Vec<zstudio.ir.Command> fails { Error } {
-    compile_to_commands_impl(source, base_params, param_overrides, bpm, seed_materials, seed_units, seed_solids)?
+    let empty_assets: std.OrderedMap<str, Vec<u8>> = std.OrderedMap.new()
+    compile_to_commands_impl(source, base_params, param_overrides, bpm, seed_materials, seed_units, seed_solids, empty_assets)?
 }
 
 /// Compile a `.zs` source script with seeded BPM, materials, and units.
@@ -2649,7 +3330,8 @@ pub fn compile_to_commands_with_context(
     seed_units: str,
 ) -> Vec<zstudio.ir.Command> fails { Error } {
     let empty_ov: std.OrderedMap<str, zstudio.ir.ParamValue> = std.OrderedMap.new()
-    compile_to_commands_impl(source, base_params, empty_ov, bpm, seed_materials, seed_units, [])?
+    let empty_assets: std.OrderedMap<str, Vec<u8>> = std.OrderedMap.new()
+    compile_to_commands_impl(source, base_params, empty_ov, bpm, seed_materials, seed_units, [], empty_assets)?
 }
 
 /// Compile a `.zs` source script with active `param(<k>)` overrides, BPM, materials, and units.
@@ -2661,7 +3343,8 @@ pub fn compile_to_commands_with_overrides(
     seed_materials: [zcad.Material],
     seed_units: str,
 ) -> Vec<zstudio.ir.Command> fails { Error } {
-    compile_to_commands_impl(source, base_params, param_overrides, bpm, seed_materials, seed_units, [])?
+    let empty_assets: std.OrderedMap<str, Vec<u8>> = std.OrderedMap.new()
+    compile_to_commands_impl(source, base_params, param_overrides, bpm, seed_materials, seed_units, [], empty_assets)?
 }
 
 /// Compile a `.zs` source script into a list of typed `zstudio.ir.Command`s.

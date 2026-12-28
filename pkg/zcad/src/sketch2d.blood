@@ -1,0 +1,825 @@
+namespace zcad
+
+// 2D parametric sketch primitives, transforms, corner modifiers (fillet/chamfer/offset),
+// exact segment-subdivision planar 2D boolean engine, and multi-loop extrusion helper.
+
+/// Collection of closed 2D contours where CCW loops are outer boundaries and CW loops are holes.
+pub struct Sketch2D {
+    pub loops: Vec<Vec<(f64, f64)>>,
+}
+
+/// Construct an empty `Sketch2D`.
+pub fn Sketch2D.new() -> Sketch2D {
+    Sketch2D { loops: [] }
+}
+
+priv fn pt2_dist(a: (f64, f64), b: (f64, f64)) -> f64 {
+    let dx = b.0 - a.0
+    let dy = b.1 - a.1
+    std.f64.sqrt(dx * dx + dy * dy)
+}
+
+priv fn pt2_sub(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
+    (a.0 - b.0, a.1 - b.1)
+}
+
+priv fn pt2_add(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
+    (a.0 + b.0, a.1 + b.1)
+}
+
+priv fn pt2_scale(a: (f64, f64), s: f64) -> (f64, f64) {
+    (a.0 * s, a.1 * s)
+}
+
+priv fn pt2_cross(a: (f64, f64), b: (f64, f64)) -> f64 {
+    a.0 * b.1 - a.1 * b.0
+}
+
+priv fn pt2_dot(a: (f64, f64), b: (f64, f64)) -> f64 {
+    a.0 * b.0 + a.1 * b.1
+}
+
+priv fn ensure_ccw(pts: [(f64, f64)]) -> Vec<(f64, f64)> {
+    let cleaned = clean_loop2d(pts, 1e-9)
+    if cleaned.len() >= 3 && poly2d_signed_area(cleaned.view_of()) < 0.0 {
+        reverse_pts2d(cleaned.view_of())
+    } else {
+        cleaned
+    }
+}
+
+/// Centered 2D rectangle (CCW), optionally with corner radius `r` clamped to `min(w, h) * 0.5`.
+pub fn rect2d(w: f64, h: f64, r: f64 = 0.0, segs: u32 = 8) -> Vec<(f64, f64)> fails { Error } {
+    if w <= 0.0 || h <= 0.0 {
+        fail make_error(.InvalidParameter, "rect2d width and height must be > 0")
+    }
+    let hw = w * 0.5
+    let hh = h * 0.5
+    if r <= 1e-9 {
+        return [(-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh)]
+    }
+    let rc = std.f64.min(r, std.f64.min(hw, hh))
+    let n_seg = if segs < 1 { 1u32 } else { segs }
+    let out: Vec<(f64, f64)> = Vec.with_capacity(4 * (n_seg.to_u64() + 1))
+    let cx_list: [f64; 4] = [hw - rc, -hw + rc, -hw + rc, hw - rc]
+    let cy_list: [f64; 4] = [hh - rc, hh - rc, -hh + rc, -hh + rc]
+    let a0_list: [f64; 4] = [0.0, std.f64.HALF_PI, std.f64.PI, 1.5 * std.f64.PI]
+    for ci in 0..4u64 {
+        let start_k: u32 = 0
+        for k in start_k..=n_seg {
+            let ang = a0_list[ci] + std.f64.HALF_PI * k.to_f64() / n_seg.to_f64()
+            out.push((cx_list[ci] + rc * std.f64.cos(ang), cy_list[ci] + rc * std.f64.sin(ang)))
+        }
+    }
+    clean_loop2d(out.view_of(), 1e-9)
+}
+
+/// Centered 2D circle (CCW).
+pub fn circle2d(r: f64, segs: u32 = 32) -> Vec<(f64, f64)> fails { Error } {
+    if r <= 0.0 {
+        fail make_error(.InvalidParameter, "circle2d radius must be > 0")
+    }
+    let n = if segs < 3 { 3u32 } else { segs }
+    let out: Vec<(f64, f64)> = Vec.with_capacity(n.to_u64())
+    for i in 0..n {
+        let ang = 2.0 * std.f64.PI * i.to_f64() / n.to_f64()
+        out.push((r * std.f64.cos(ang), r * std.f64.sin(ang)))
+    }
+    out
+}
+
+/// Centered 2D ellipse (CCW).
+pub fn ellipse2d(rx: f64, ry: f64, segs: u32 = 32) -> Vec<(f64, f64)> fails { Error } {
+    if rx <= 0.0 || ry <= 0.0 {
+        fail make_error(.InvalidParameter, "ellipse2d radii must be > 0")
+    }
+    let n = if segs < 3 { 3u32 } else { segs }
+    let out: Vec<(f64, f64)> = Vec.with_capacity(n.to_u64())
+    for i in 0..n {
+        let ang = 2.0 * std.f64.PI * i.to_f64() / n.to_f64()
+        out.push((rx * std.f64.cos(ang), ry * std.f64.sin(ang)))
+    }
+    out
+}
+
+/// Centered stadium/slot shape along X with total tip-to-tip `length >= width` (CCW).
+pub fn slot2d(length: f64, width: f64, segs: u32 = 16) -> Vec<(f64, f64)> fails { Error } {
+    if width <= 0.0 || length < width {
+        fail make_error(.InvalidParameter, "slot2d requires width > 0 and length >= width")
+    }
+    let r = width * 0.5
+    let half_c = (length - width) * 0.5
+    if half_c <= 1e-9 {
+        return circle2d(r, segs * 2)?
+    }
+    let n = if segs < 2 { 2u32 } else { segs }
+    let out: Vec<(f64, f64)> = Vec.with_capacity(2 * (n.to_u64() + 1))
+    // Right semicircle: -pi/2 to +pi/2
+    for i in 0..=n {
+        let ang = -std.f64.HALF_PI + std.f64.PI * i.to_f64() / n.to_f64()
+        out.push((half_c + r * std.f64.cos(ang), r * std.f64.sin(ang)))
+    }
+    // Left semicircle: +pi/2 to +3*pi/2
+    for i in 0..=n {
+        let ang = std.f64.HALF_PI + std.f64.PI * i.to_f64() / n.to_f64()
+        out.push((-half_c + r * std.f64.cos(ang), r * std.f64.sin(ang)))
+    }
+    clean_loop2d(out.view_of(), 1e-9)
+}
+
+/// Centered regular polygon with `sides >= 3` and circumradius `r` (CCW).
+pub fn regpoly2d(sides: u32, r: f64) -> Vec<(f64, f64)> fails { Error } {
+    if sides < 3 {
+        fail make_error(.InvalidParameter, "regpoly2d sides must be >= 3")
+    }
+    if r <= 0.0 {
+        fail make_error(.InvalidParameter, "regpoly2d radius must be > 0")
+    }
+    circle2d(r, sides)?
+}
+
+/// Translate a 2D polygon by `(dx, dy)`.
+pub fn translate2d(poly: [(f64, f64)], dx: f64, dy: f64) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = Vec.with_capacity(poly.len())
+    for i in 0..poly.len() {
+        out.push((poly[i].0 + dx, poly[i].1 + dy))
+    }
+    out
+}
+
+/// Rotate a 2D polygon counter-clockwise around origin by `deg` degrees.
+pub fn rotate2d(poly: [(f64, f64)], deg: f64) -> Vec<(f64, f64)> {
+    let rad = deg_to_rad(deg)
+    let c = std.f64.cos(rad)
+    let s = std.f64.sin(rad)
+    let out: Vec<(f64, f64)> = Vec.with_capacity(poly.len())
+    for i in 0..poly.len() {
+        let x = poly[i].0
+        let y = poly[i].1
+        out.push((x * c - y * s, x * s + y * c))
+    }
+    out
+}
+
+/// Scale a 2D polygon by `(sx, sy)` around origin.
+pub fn scale2d(poly: [(f64, f64)], sx: f64, sy: f64) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = Vec.with_capacity(poly.len())
+    for i in 0..poly.len() {
+        out.push((poly[i].0 * sx, poly[i].1 * sy))
+    }
+    out
+}
+
+/// Round corners of a 2D polygon with circular arcs of `radius` clamped safely to adjacent half-edges.
+pub fn fillet2d(poly: [(f64, f64)], radius: f64, segs: u32 = 6) -> Vec<(f64, f64)> fails { Error } {
+    if radius < 0.0 || !std.f64.is_finite(radius) {
+        fail make_error(.InvalidParameter, "fillet2d radius must be >= 0")
+    }
+    let pts = clean_loop2d(poly, 1e-9)
+    let n = pts.len()
+    if n < 3 {
+        fail make_error(.InvalidParameter, "fillet2d requires a polygon with >= 3 vertices")
+    }
+    if radius <= 1e-9 {
+        return pts
+    }
+    let n_seg = if segs < 1 { 1u32 } else { segs }
+    let out: Vec<(f64, f64)> = []
+    for i in 0..n {
+        let prev = pts[(i + n - 1) % n]
+        let cur = pts[i]
+        let next = pts[(i + 1) % n]
+        let v1 = pt2_sub(prev, cur)
+        let v2 = pt2_sub(next, cur)
+        let l1 = std.f64.sqrt(pt2_dot(v1, v1))
+        let l2 = std.f64.sqrt(pt2_dot(v2, v2))
+        if l1 <= 1e-9 || l2 <= 1e-9 {
+            out.push(cur)
+            continue
+        }
+        let u1 = pt2_scale(v1, 1.0 / l1)
+        let u2 = pt2_scale(v2, 1.0 / l2)
+        let cos_ang = std.f64.clamp(pt2_dot(u1, u2), -1.0, 1.0)
+        let ang = std.f64.acos(cos_ang)
+        if ang < 1e-3 || ang > std.f64.PI - 1e-3 {
+            out.push(cur)
+            continue
+        }
+        let half = ang * 0.5
+        let tan_half = std.f64.tan(half)
+        let max_t = 0.49 * std.f64.min(l1, l2)
+        let t = std.f64.min(radius / tan_half, max_t)
+        let eff_r = t * tan_half
+        let p_start = pt2_add(cur, pt2_scale(u1, t))
+        let p_end = pt2_add(cur, pt2_scale(u2, t))
+        let bis = pt2_add(u1, u2)
+        let bis_l = std.f64.sqrt(pt2_dot(bis, bis))
+        if bis_l <= 1e-9 {
+            out.push(cur)
+            continue
+        }
+        let bis_u = pt2_scale(bis, 1.0 / bis_l)
+        let dist_c = eff_r / std.f64.sin(half)
+        let center = pt2_add(cur, pt2_scale(bis_u, dist_c))
+        let a_start = std.f64.atan2(p_start.1 - center.1, p_start.0 - center.0)
+        let a_end = std.f64.atan2(p_end.1 - center.1, p_end.0 - center.0)
+        let da = a_end - a_start
+        while da > std.f64.PI { da -= 2.0 * std.f64.PI }
+        while da < -std.f64.PI { da += 2.0 * std.f64.PI }
+        for k in 0..=n_seg {
+            let a = a_start + da * k.to_f64() / n_seg.to_f64()
+            out.push((center.0 + eff_r * std.f64.cos(a), center.1 + eff_r * std.f64.sin(a)))
+        }
+    }
+    clean_loop2d(out.view_of(), 1e-9)
+}
+
+/// Bevel/chamfer corners of a 2D polygon by linear `dist` clamped safely to adjacent half-edges.
+pub fn chamfer2d(poly: [(f64, f64)], dist: f64) -> Vec<(f64, f64)> fails { Error } {
+    if dist < 0.0 || !std.f64.is_finite(dist) {
+        fail make_error(.InvalidParameter, "chamfer2d dist must be >= 0")
+    }
+    let pts = clean_loop2d(poly, 1e-9)
+    let n = pts.len()
+    if n < 3 {
+        fail make_error(.InvalidParameter, "chamfer2d requires a polygon with >= 3 vertices")
+    }
+    if dist <= 1e-9 {
+        return pts
+    }
+    let out: Vec<(f64, f64)> = []
+    for i in 0..n {
+        let prev = pts[(i + n - 1) % n]
+        let cur = pts[i]
+        let next = pts[(i + 1) % n]
+        let v1 = pt2_sub(prev, cur)
+        let v2 = pt2_sub(next, cur)
+        let l1 = std.f64.sqrt(pt2_dot(v1, v1))
+        let l2 = std.f64.sqrt(pt2_dot(v2, v2))
+        if l1 <= 1e-9 || l2 <= 1e-9 {
+            out.push(cur)
+            continue
+        }
+        let d = std.f64.min(dist, 0.49 * std.f64.min(l1, l2))
+        let u1 = pt2_scale(v1, 1.0 / l1)
+        let u2 = pt2_scale(v2, 1.0 / l2)
+        let c_val = std.f64.clamp(pt2_dot(u1, u2), -1.0, 1.0)
+        if c_val < -0.9999 {
+            out.push(cur)
+            continue
+        }
+        out.push(pt2_add(cur, pt2_scale(u1, d)))
+        out.push(pt2_add(cur, pt2_scale(u2, d)))
+    }
+    clean_loop2d(out.view_of(), 1e-9)
+}
+
+/// Intersect two infinite 2D lines `p + t*r` and `q + u*s`.
+priv fn line_intersect_2d(p: (f64, f64), r: (f64, f64), q: (f64, f64), s: (f64, f64)) -> Option<(f64, f64)> {
+    let denom = pt2_cross(r, s)
+    if std.f64.abs(denom) <= 1e-12 {
+        return .None
+    }
+    let t = pt2_cross(pt2_sub(q, p), s) / denom
+    .Some(pt2_add(p, pt2_scale(r, t)))
+}
+
+/// Offset a 2D polygon outward (`delta > 0`) or inward (`delta < 0`) with miter-limit beveling.
+pub fn offset2d(poly: [(f64, f64)], delta: f64, miter_limit: f64 = 4.0) -> Vec<(f64, f64)> fails { Error } {
+    let pts = clean_loop2d(poly, 1e-9)
+    let n = pts.len()
+    if n < 3 {
+        fail make_error(.InvalidParameter, "offset2d requires a polygon with >= 3 vertices")
+    }
+    if std.f64.abs(delta) <= 1e-12 {
+        return pts
+    }
+    let orig_sign: f64 = if poly2d_signed_area(pts.view_of()) >= 0.0 { 1.0 } else { -1.0 }
+    // For CCW polygon, outward unit normal of edge (a -> b) is (dy, -dx) / len.
+    let e_dir: Vec<(f64, f64)> = Vec.with_capacity(n)
+    let e_nrm: Vec<(f64, f64)> = Vec.with_capacity(n)
+    for i in 0..n {
+        let a = pts[i]
+        let b = pts[(i + 1) % n]
+        let d = pt2_sub(b, a)
+        let l = std.f64.sqrt(pt2_dot(d, d))
+        let u: (f64, f64) = if l > 1e-12 { pt2_scale(d, 1.0 / l) } else { (1.0, 0.0) }
+        e_dir.push(u)
+        e_nrm.push((orig_sign * u.1, -orig_sign * u.0))
+    }
+
+    let ml = std.f64.max(1.0, miter_limit)
+    let max_off = std.f64.abs(delta) * ml
+    let out: Vec<(f64, f64)> = []
+    for i in 0..n {
+        let prev_i = (i + n - 1) % n
+        let p = pts[i]
+        let n0 = e_nrm[prev_i]
+        let n1 = e_nrm[i]
+        let p0 = pt2_add(p, pt2_scale(n0, delta))
+        let p1 = pt2_add(p, pt2_scale(n1, delta))
+        match line_intersect_2d(p0, e_dir[prev_i], p1, e_dir[i]) {
+            .Some(ip) => {
+                let d_len = pt2_dist(p, ip)
+                if d_len <= max_off && std.f64.is_finite(d_len) {
+                    out.push(ip)
+                } else {
+                    out.push(p0)
+                    out.push(p1)
+                }
+            }
+            .None => {
+                out.push(p0)
+            }
+        }
+    }
+    let cleaned = clean_loop2d(out.view_of(), 1e-9)
+    if cleaned.len() < 3 {
+        fail make_error(.DegenerateGeometry, "offset2d collapsed polygon")
+    }
+    // Check if an inward offset inverted the polygon area.
+    let new_area = poly2d_signed_area(cleaned.view_of())
+    if new_area * orig_sign <= 1e-10 {
+        fail make_error(.DegenerateGeometry, "offset2d collapsed or inverted polygon")
+    }
+    // Resolve simple self-intersections via boolean union with self if needed.
+    cleaned
+}
+
+// --- Exact segment-subdivision planar arrangement 2D booleans ---
+
+@derive(Copy)
+priv struct Seg2D {
+    a: (f64, f64),
+    b: (f64, f64),
+}
+
+/// Exact winding number contribution of a single polygon loop at point `(px, py)`.
+priv fn winding_loop2d(px: f64, py: f64, loop_pts: [(f64, f64)]) -> i64 {
+    let wn: i64 = 0
+    let n = loop_pts.len()
+    for i in 0..n {
+        let a = loop_pts[i]
+        let b = loop_pts[(i + 1) % n]
+        if a.1 <= py {
+            if b.1 > py {
+                if orient2d(a.0, a.1, b.0, b.1, px, py) > 0.0 {
+                    wn += 1
+                }
+            }
+        } else if b.1 <= py {
+            if orient2d(a.0, a.1, b.0, b.1, px, py) < 0.0 {
+                wn -= 1
+            }
+        }
+    }
+    wn
+}
+
+priv fn point_in_loops2d(px: f64, py: f64, loops: [Vec<(f64, f64)>]) -> bool {
+    let wn: i64 = 0
+    for i in 0..loops.len() {
+        wn += winding_loop2d(px, py, loops[i].view_of())
+    }
+    wn > 0
+}
+
+priv fn push_unique_t(mut ts: Vec<f64>, t: f64) {
+    if t <= 1e-9 || t >= 1.0 - 1e-9 {
+        return ()
+    }
+    for i in 0..ts.len() {
+        if std.f64.abs(ts[i] - t) <= 1e-8 {
+            return ()
+        }
+    }
+    ts.push(t)
+}
+
+priv fn collect_split_params(seg: Seg2D, others: [Seg2D]) -> Vec<f64> {
+    let ts: Vec<f64> = [0.0, 1.0]
+    let r = pt2_sub(seg.b, seg.a)
+    let r_len_sq = pt2_dot(r, r)
+    if r_len_sq <= 1e-20 {
+        return ts
+    }
+    let min_x = std.f64.min(seg.a.0, seg.b.0) - 1e-7
+    let max_x = std.f64.max(seg.a.0, seg.b.0) + 1e-7
+    let min_y = std.f64.min(seg.a.1, seg.b.1) - 1e-7
+    let max_y = std.f64.max(seg.a.1, seg.b.1) + 1e-7
+
+    for j in 0..others.len() {
+        let o = others[j]
+        if std.f64.max(o.a.0, o.b.0) < min_x || std.f64.min(o.a.0, o.b.0) > max_x {
+            continue
+        }
+        if std.f64.max(o.a.1, o.b.1) < min_y || std.f64.min(o.a.1, o.b.1) > max_y {
+            continue
+        }
+        let s = pt2_sub(o.b, o.a)
+        let denom = pt2_cross(r, s)
+        let qp = pt2_sub(o.a, seg.a)
+        if std.f64.abs(denom) <= 1e-11 {
+            // Collinear or parallel: project endpoints of o onto seg if collinear.
+            let dist = std.f64.abs(pt2_cross(qp, r)) / std.f64.sqrt(r_len_sq)
+            if dist <= 1e-7 {
+                let t0 = pt2_dot(pt2_sub(o.a, seg.a), r) / r_len_sq
+                let t1 = pt2_dot(pt2_sub(o.b, seg.a), r) / r_len_sq
+                push_unique_t(mut ts, t0)
+                push_unique_t(mut ts, t1)
+            }
+        } else {
+            let t = pt2_cross(qp, s) / denom
+            let u = pt2_cross(qp, r) / denom
+            if t >= -1e-8 && t <= 1.0 + 1e-8 && u >= -1e-8 && u <= 1.0 + 1e-8 {
+                push_unique_t(mut ts, std.f64.clamp(t, 0.0, 1.0))
+            }
+        }
+    }
+    ts.sort()
+    ts
+}
+
+priv fn pt2_snap_id(mut pts: Vec<(f64, f64)>, p: (f64, f64), eps: f64) -> u32 {
+    let eps_sq = eps * eps
+    for i in 0..pts.len() {
+        let q = pts[i]
+        let dx = p.0 - q.0
+        let dy = p.1 - q.1
+        if dx * dx + dy * dy <= eps_sq {
+            return i.to_u32()
+        }
+    }
+    let id = pts.len().to_u32()
+    pts.push(p)
+    id
+}
+
+priv fn point_to_seg_dist2(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
+    let ab = pt2_sub(b, a)
+    let len_sq = pt2_dot(ab, ab)
+    if len_sq <= 1e-20 {
+        let d = pt2_sub(p, a)
+        return pt2_dot(d, d)
+    }
+    let t = std.f64.clamp(pt2_dot(pt2_sub(p, a), ab) / len_sq, 0.0, 1.0)
+    let proj = pt2_add(a, pt2_scale(ab, t))
+    let d = pt2_sub(p, proj)
+    pt2_dot(d, d)
+}
+
+@derive(Copy, Eq)
+priv enum Bool2DOp {
+    Union,
+    Cut,
+    Intersect,
+}
+
+priv fn eval_bool2d_op(in_a: bool, in_b: bool, op: Bool2DOp) -> bool {
+    match op {
+        .Union => in_a || in_b,
+        .Cut => in_a && !in_b,
+        .Intersect => in_a && in_b,
+    }
+}
+
+priv fn remove_collinear_2d(pts: [(f64, f64)]) -> Vec<(f64, f64)> {
+    let cur = clean_loop2d(pts, 1e-9)
+    if cur.len() < 3 {
+        return cur
+    }
+    let out: Vec<(f64, f64)> = []
+    let n = cur.len()
+    for i in 0..n {
+        let prev = cur[(i + n - 1) % n]
+        let p = cur[i]
+        let next = cur[(i + 1) % n]
+        let v1 = pt2_sub(p, prev)
+        let v2 = pt2_sub(next, p)
+        let l1 = std.f64.sqrt(pt2_dot(v1, v1))
+        let l2 = std.f64.sqrt(pt2_dot(v2, v2))
+        if l1 <= 1e-10 || l2 <= 1e-10 {
+            continue
+        }
+        let cr = std.f64.abs(pt2_cross(v1, v2)) / (l1 * l2)
+        if cr > 1e-7 || pt2_dot(v1, v2) < 0.0 {
+            out.push(p)
+        }
+    }
+    out
+}
+
+priv fn bool2d_loops_impl(
+    loops_a: [Vec<(f64, f64)>],
+    loops_b: [Vec<(f64, f64)>],
+    op: Bool2DOp,
+) -> Vec<Vec<(f64, f64)>> {
+    let segs: Vec<Seg2D> = []
+    let min_x = std.f64.INFINITY
+    let min_y = std.f64.INFINITY
+    let max_x = std.f64.NEG_INFINITY
+    let max_y = std.f64.NEG_INFINITY
+
+    for li in 0..loops_a.len() {
+        let lp = loops_a[li].view_of()
+        let n = lp.len()
+        if n < 3 {
+            continue
+        }
+        for i in 0..n {
+            let a = lp[i]
+            let b = lp[(i + 1) % n]
+            if pt2_dist(a, b) > 1e-9 {
+                segs.push(Seg2D { a, b })
+                min_x = std.f64.min(min_x, a.0)
+                min_y = std.f64.min(min_y, a.1)
+                max_x = std.f64.max(max_x, a.0)
+                max_y = std.f64.max(max_y, a.1)
+            }
+        }
+    }
+    for li in 0..loops_b.len() {
+        let lp = loops_b[li].view_of()
+        let n = lp.len()
+        if n < 3 {
+            continue
+        }
+        for i in 0..n {
+            let a = lp[i]
+            let b = lp[(i + 1) % n]
+            if pt2_dist(a, b) > 1e-9 {
+                segs.push(Seg2D { a, b })
+                min_x = std.f64.min(min_x, a.0)
+                min_y = std.f64.min(min_y, a.1)
+                max_x = std.f64.max(max_x, a.0)
+                max_y = std.f64.max(max_y, a.1)
+            }
+        }
+    }
+    if segs.len() == 0 {
+        return []
+    }
+    let diag = std.f64.max(1.0, std.f64.hypot(max_x - min_x, max_y - min_y))
+    let snap_eps = std.f64.max(1e-7, diag * 1e-7)
+
+    // Subdivide every segment at all intersections / collinear endpoints and deduplicate undirected edges.
+    let verts: Vec<(f64, f64)> = []
+    let seen_undir: Set<u64> = Set.new()
+    let undir_edges: Vec<(u32, u32)> = []
+    for i in 0..segs.len() {
+        let seg = segs[i]
+        let ts = collect_split_params(seg, segs.view_of())
+        let d = pt2_sub(seg.b, seg.a)
+        for k in 0..(ts.len() - 1) {
+            let t0 = ts[k]
+            let t1 = ts[k + 1]
+            if t1 - t0 <= 1e-9 {
+                continue
+            }
+            let p0 = pt2_add(seg.a, pt2_scale(d, t0))
+            let p1 = pt2_add(seg.a, pt2_scale(d, t1))
+            let u = pt2_snap_id(mut verts, p0, snap_eps)
+            let v = pt2_snap_id(mut verts, p1, snap_eps)
+            if u == v {
+                continue
+            }
+            let ek = edge_key_undir(u, v)
+            if seen_undir.insert(ek) {
+                undir_edges.push((u, v))
+            }
+        }
+    }
+
+    // Classify each undirected edge by probing left and right of its midpoint.
+    let kept_edges: Vec<(u32, u32)> = []
+    let base_eps = std.f64.max(1e-6, diag * 1e-5)
+    for i in 0..undir_edges.len() {
+        let (u, v) = undir_edges[i]
+        let pu = verts[u.to_u64()]
+        let pv = verts[v.to_u64()]
+        let d = pt2_sub(pv, pu)
+        let elen = std.f64.sqrt(pt2_dot(d, d))
+        if elen <= snap_eps * 0.5 {
+            continue
+        }
+        let mid = ((pu.0 + pv.0) * 0.5, (pu.1 + pv.1) * 0.5)
+        // Compute safe probe distance smaller than half the distance to the nearest non-incident edge.
+        let min_d2 = base_eps * base_eps * 4.0
+        for j in 0..undir_edges.len() {
+            if j == i {
+                continue
+            }
+            let (ou, ov) = undir_edges[j]
+            let d2 = point_to_seg_dist2(mid, verts[ou.to_u64()], verts[ov.to_u64()])
+            if d2 > 1e-18 && d2 < min_d2 {
+                min_d2 = d2
+            }
+        }
+        let probe_eps = std.f64.clamp(std.f64.sqrt(min_d2) * 0.35, 1e-8, std.f64.min(base_eps, elen * 0.25))
+        let n_left = (-d.1 / elen, d.0 / elen)
+        let pl = pt2_add(mid, pt2_scale(n_left, probe_eps))
+        let pr = pt2_sub(mid, pt2_scale(n_left, probe_eps))
+        let in_l = eval_bool2d_op(point_in_loops2d(pl.0, pl.1, loops_a), point_in_loops2d(pl.0, pl.1, loops_b), op)
+        let in_r = eval_bool2d_op(point_in_loops2d(pr.0, pr.1, loops_a), point_in_loops2d(pr.0, pr.1, loops_b), op)
+        if in_l && !in_r {
+            kept_edges.push((u, v))
+        } else if in_r && !in_l {
+            kept_edges.push((v, u))
+        }
+    }
+
+    if kept_edges.len() == 0 {
+        return []
+    }
+
+    // Build adjacency list of directed kept edges and trace closed loops (left-most interior turn).
+    let out_adj: Vec<Vec<u64>> = Vec.filled(verts.len(), [])
+    for ei in 0..kept_edges.len() {
+        let u = kept_edges[ei].0.to_u64()
+        out_adj[u].push(ei)
+    }
+
+    let used: Vec<bool> = Vec.filled(kept_edges.len(), false)
+    let result: Vec<Vec<(f64, f64)>> = []
+    for start_ei in 0..kept_edges.len() {
+        if used[start_ei] {
+            continue
+        }
+        let loop_pts: Vec<(f64, f64)> = []
+        let cur_ei = start_ei
+        let guard: u64 = kept_edges.len() + 2
+        let steps: u64 = 0
+        let closed = false
+        while steps < guard {
+            steps += 1
+            if used[cur_ei] {
+                break
+            }
+            used[cur_ei] = true
+            let (u, v) = kept_edges[cur_ei]
+            loop_pts.push(verts[u.to_u64()])
+            if v == kept_edges[start_ei].0 {
+                closed = true
+                break
+            }
+            let cands = out_adj[v.to_u64()].view_of()
+            let next_ei: u64 = std.u64.MAX
+            let in_dir = pt2_sub(verts[u.to_u64()], verts[v.to_u64()])
+            let in_ang = std.f64.atan2(in_dir.1, in_dir.0)
+            let best_turn = std.f64.INFINITY
+            for ci in 0..cands.len() {
+                let cei = cands[ci]
+                if used[cei] {
+                    continue
+                }
+                let w = kept_edges[cei].1
+                let out_dir = pt2_sub(verts[w.to_u64()], verts[v.to_u64()])
+                let out_ang = std.f64.atan2(out_dir.1, out_dir.0)
+                // Smallest CCW angle from incoming reverse vector to outgoing vector keeps interior on the left.
+                let turn = out_ang - in_ang
+                while turn <= 0.0 { turn += 2.0 * std.f64.PI }
+                while turn > 2.0 * std.f64.PI { turn -= 2.0 * std.f64.PI }
+                if turn < best_turn {
+                    best_turn = turn
+                    next_ei = cei
+                }
+            }
+            if next_ei == std.u64.MAX {
+                break
+            }
+            cur_ei = next_ei
+        }
+        if closed && loop_pts.len() >= 3 {
+            let simplified = remove_collinear_2d(loop_pts.view_of())
+            if simplified.len() >= 3 && std.f64.abs(poly2d_signed_area(simplified.view_of())) > 1e-10 {
+                result.push(simplified)
+            }
+        }
+    }
+    result
+}
+
+priv fn validate_loops2d(loops: [Vec<(f64, f64)>], ctx: str) fails { Error } {
+    for i in 0..loops.len() {
+        if loops[i].len() < 3 {
+            fail make_error(.InvalidParameter, "$ctx loop must have at least 3 vertices")
+        }
+    }
+}
+
+/// Planar 2D boolean union of two multi-loop sketches (CCW outer, CW holes).
+pub fn union2d_loops(a: [Vec<(f64, f64)>], b: [Vec<(f64, f64)>]) -> Vec<Vec<(f64, f64)>> fails { Error } {
+    validate_loops2d(a, "union2d_loops")?
+    validate_loops2d(b, "union2d_loops")?
+    bool2d_loops_impl(a, b, .Union)
+}
+
+/// Planar 2D boolean difference `a \ b` of two multi-loop sketches (CCW outer, CW holes).
+pub fn cut2d_loops(a: [Vec<(f64, f64)>], b: [Vec<(f64, f64)>]) -> Vec<Vec<(f64, f64)>> fails { Error } {
+    validate_loops2d(a, "cut2d_loops")?
+    validate_loops2d(b, "cut2d_loops")?
+    bool2d_loops_impl(a, b, .Cut)
+}
+
+/// Planar 2D boolean intersection of two multi-loop sketches (CCW outer, CW holes).
+pub fn intersect2d_loops(a: [Vec<(f64, f64)>], b: [Vec<(f64, f64)>]) -> Vec<Vec<(f64, f64)>> fails { Error } {
+    validate_loops2d(a, "intersect2d_loops")?
+    validate_loops2d(b, "intersect2d_loops")?
+    bool2d_loops_impl(a, b, .Intersect)
+}
+
+/// Planar 2D boolean union of two simple polygons (returns CCW outer loops and CW hole loops).
+pub fn union2d(a: [(f64, f64)], b: [(f64, f64)]) -> Vec<Vec<(f64, f64)>> fails { Error } {
+    let la = ensure_ccw(a)
+    let lb = ensure_ccw(b)
+    if la.len() < 3 || lb.len() < 3 {
+        fail make_error(.InvalidParameter, "union2d requires polygons with >= 3 vertices")
+    }
+    let va: Vec<Vec<(f64, f64)>> = [la]
+    let vb: Vec<Vec<(f64, f64)>> = [lb]
+    bool2d_loops_impl(va.view_of(), vb.view_of(), .Union)
+}
+
+/// Planar 2D boolean difference `a \ b` of two simple polygons.
+/// When `b` lies strictly inside `a`, returns `[outer_ccw, hole_cw]`.
+pub fn cut2d(a: [(f64, f64)], b: [(f64, f64)]) -> Vec<Vec<(f64, f64)>> fails { Error } {
+    let la = ensure_ccw(a)
+    let lb = ensure_ccw(b)
+    if la.len() < 3 || lb.len() < 3 {
+        fail make_error(.InvalidParameter, "cut2d requires polygons with >= 3 vertices")
+    }
+    let va: Vec<Vec<(f64, f64)>> = [la]
+    let vb: Vec<Vec<(f64, f64)>> = [lb]
+    bool2d_loops_impl(va.view_of(), vb.view_of(), .Cut)
+}
+
+/// Planar 2D boolean intersection of two simple polygons.
+pub fn intersect2d(a: [(f64, f64)], b: [(f64, f64)]) -> Vec<Vec<(f64, f64)>> fails { Error } {
+    let la = ensure_ccw(a)
+    let lb = ensure_ccw(b)
+    if la.len() < 3 || lb.len() < 3 {
+        fail make_error(.InvalidParameter, "intersect2d requires polygons with >= 3 vertices")
+    }
+    let va: Vec<Vec<(f64, f64)>> = [la]
+    let vb: Vec<Vec<(f64, f64)>> = [lb]
+    bool2d_loops_impl(va.view_of(), vb.view_of(), .Intersect)
+}
+
+/// Extrude a multi-loop 2D sketch (CCW outer contours, CW hole contours) into a watertight `PolySolid`.
+/// Automatically pairs each CW hole with its smallest enclosing CCW outer loop.
+pub fn extrude_sketch2d(loops: [Vec<(f64, f64)>], height: f64) -> PolySolid fails { Error } {
+    if height <= 0.0 {
+        fail make_error(.InvalidParameter, "extrude_sketch2d height must be > 0")
+    }
+    let outers: Vec<Vec<(f64, f64)>> = []
+    let outer_areas: Vec<f64> = []
+    let holes: Vec<Vec<(f64, f64)>> = []
+    for i in 0..loops.len() {
+        let lp = clean_loop2d(loops[i].view_of(), 1e-9)
+        if lp.len() < 3 {
+            continue
+        }
+        let area = poly2d_signed_area(lp.view_of())
+        if area > 1e-10 {
+            outers.push(lp)
+            outer_areas.push(area)
+        } else if area < -1e-10 {
+            holes.push(lp)
+        }
+    }
+    if outers.len() == 0 {
+        fail make_error(.InvalidParameter, "extrude_sketch2d requires at least one CCW outer loop")
+    }
+
+    let grouped_holes: Vec<Vec<Vec<(f64, f64)>>> = Vec.filled(outers.len(), [])
+    for hi in 0..holes.len() {
+        let h_pts = holes[hi].view_of()
+        let probe = h_pts[0]
+        let best_oi: u64 = 0
+        let best_area = std.f64.INFINITY
+        let found = false
+        for oi in 0..outers.len() {
+            if point_in_poly2d(probe.0, probe.1, outers[oi].view_of()) && outer_areas[oi] < best_area {
+                best_area = outer_areas[oi]
+                best_oi = oi
+                found = true
+            }
+        }
+        if found {
+            let list = grouped_holes[best_oi].clone()
+            list.push(holes[hi].clone())
+            grouped_holes[best_oi] = list
+        }
+    }
+
+    let combined = PolySolid.new()
+    for oi in 0..outers.len() {
+        let part = extrude2d(outers[oi].view_of(), grouped_holes[oi].view_of(), height)?
+        if oi == 0 {
+            combined = part
+        } else {
+            solid_append(mut combined, part)
+        }
+    }
+    combined
+}

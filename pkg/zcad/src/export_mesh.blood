@@ -11,47 +11,14 @@ pub fn merge_scene_solids(scene: Scene3D) -> PolySolid fails { Error } {
     if scene.parts.is_empty() {
         fail make_error(.InvalidMesh, "no 3D solids to merge")
     }
-    let total_v: u64 = 0
-    let total_f: u64 = 0
+    let out = PolySolid.new()
     for pi in 0..scene.parts.len() {
-        total_v += scene.parts[pi].1.vx.len()
-        total_f += scene.parts[pi].1.fa.len()
+        solid_append(mut out, scene.parts[pi].1)
     }
-    let vx: Vec<f64> = Vec.with_capacity(total_v)
-    let vy: Vec<f64> = Vec.with_capacity(total_v)
-    let vz: Vec<f64> = Vec.with_capacity(total_v)
-    let fa: Vec<u32> = Vec.with_capacity(total_f)
-    let fb: Vec<u32> = Vec.with_capacity(total_f)
-    let fc: Vec<u32> = Vec.with_capacity(total_f)
-    let fmat: Vec<u32> = Vec.with_capacity(total_f)
-    for pi in 0..scene.parts.len() {
-        let p = scene.parts[pi].1
-        let base = vx.len().to_u32()
-        for vi in 0..p.vx.len() {
-            vx.push(p.vx[vi])
-            vy.push(p.vy[vi])
-            vz.push(p.vz[vi])
-        }
-        for fi in 0..p.fa.len() {
-            fa.push(p.fa[fi] + base)
-            fb.push(p.fb[fi] + base)
-            fc.push(p.fc[fi] + base)
-            fmat.push(p.fmat[fi])
-        }
+    if scene.parts.len() == 1 {
+        out.analytic = scene.parts[0].1.analytic
     }
-    let analytic: AnalyticSource = if scene.parts.len() == 1 { scene.parts[0].1.analytic } else { .Faceted }
-    PolySolid {
-        vx,
-        vy,
-        vz,
-        fa,
-        fb,
-        fc,
-        fmat,
-        analytic,
-        extrude_spec: .None,
-        revolve_spec: .None,
-    }
+    out
 }
 
 /// Export a single `PolySolid` to binary STL (`84 + 50 * tri_count` bytes).
@@ -186,6 +153,32 @@ pub fn export_glb(scene: Scene3D) -> Vec<u8> fails { Error } {
 
         let prims_json = std.bytes.Bytes.new()
         let prim_count: u64 = 0
+        let use_smooth = s.smooth_angle_deg > 0.0
+        let cos_crease = if use_smooth {
+            std.f64.cos(deg_to_rad(std.f64.clamp(s.smooth_angle_deg, 0.0, 180.0)))
+        } else {
+            1.0
+        }
+        let has_uv = s.uvs.len() == s.vx.len() && s.vx.len() > 0
+        let has_vc = s.vcolors.len() == s.vx.len() && s.vx.len() > 0
+        let face_raw: Vec<Vec3> = []
+        let face_n: Vec<Vec3> = []
+        let v_faces: Vec<Vec<u64>> = []
+        if use_smooth {
+            v_faces = Vec.filled(s.vx.len(), [])
+            for fi in 0..s.fa.len() {
+                let cr = solid_face_cross(s, fi)
+                face_raw.push(cr)
+                if v3_len_sq(cr) > 1e-18 {
+                    face_n.push(v3_norm(cr))
+                    v_faces[s.fa[fi].to_u64()].push(fi)
+                    v_faces[s.fb[fi].to_u64()].push(fi)
+                    v_faces[s.fc[fi].to_u64()].push(fi)
+                } else {
+                    face_n.push(Vec3.zero())
+                }
+            }
+        }
         for ski in 0..sorted_keys.len() {
             let mi = sorted_keys[ski]
             let .Some(faces) = mat_groups.get_view(mi) else { continue }
@@ -198,7 +191,7 @@ pub fn export_glb(scene: Scene3D) -> Vec<u8> fails { Error } {
             let max_y = std.f64.NEG_INFINITY
             let max_z = std.f64.NEG_INFINITY
 
-            // Expand flat-shaded vertices so face normals stay razor-sharp in glTF viewers.
+            // Expand vertices so flat normals stay crisp and smooth normals split cleanly at creases.
             let pos_off = bin.len()
             for idx in 0..g_nf {
                 let fi = faces[idx]
@@ -220,14 +213,60 @@ pub fn export_glb(scene: Scene3D) -> Vec<u8> fails { Error } {
 
             let nrm_off = bin.len()
             for idx in 0..g_nf {
-                let n = solid_face_normal(s, faces[idx])
-                for _k in 0..3u64 {
-                    push_f32_le(mut bin, n.x.to_f32())
-                    push_f32_le(mut bin, n.y.to_f32())
-                    push_f32_le(mut bin, n.z.to_f32())
+                let fi = faces[idx]
+                if use_smooth {
+                    let fn_n = face_n[fi]
+                    let vs: [u32; 3] = [s.fa[fi], s.fb[fi], s.fc[fi]]
+                    for k in 0..3u64 {
+                        let cn = smooth_corner_normal(vs[k], fn_n, cos_crease, v_faces.view_of(), face_n.view_of(), face_raw.view_of())
+                        push_f32_le(mut bin, cn.x.to_f32())
+                        push_f32_le(mut bin, cn.y.to_f32())
+                        push_f32_le(mut bin, cn.z.to_f32())
+                    }
+                } else {
+                    let n = solid_face_normal(s, fi)
+                    for _k in 0..3u64 {
+                        push_f32_le(mut bin, n.x.to_f32())
+                        push_f32_le(mut bin, n.y.to_f32())
+                        push_f32_le(mut bin, n.z.to_f32())
+                    }
                 }
             }
             let nrm_len = bin.len() - nrm_off
+
+            let uv_off: u64 = 0
+            let uv_len: u64 = 0
+            if has_uv {
+                uv_off = bin.len()
+                for idx in 0..g_nf {
+                    let fi = faces[idx]
+                    let vs: [u32; 3] = [s.fa[fi], s.fb[fi], s.fc[fi]]
+                    for k in 0..3u64 {
+                        let uv = s.uvs[vs[k].to_u64()]
+                        push_f32_le(mut bin, uv.0)
+                        push_f32_le(mut bin, uv.1)
+                    }
+                }
+                uv_len = bin.len() - uv_off
+            }
+
+            let vc_off: u64 = 0
+            let vc_len: u64 = 0
+            if has_vc {
+                vc_off = bin.len()
+                for idx in 0..g_nf {
+                    let fi = faces[idx]
+                    let vs: [u32; 3] = [s.fa[fi], s.fb[fi], s.fc[fi]]
+                    for k in 0..3u64 {
+                        let c = s.vcolors[vs[k].to_u64()]
+                        push_f32_le(mut bin, c[0])
+                        push_f32_le(mut bin, c[1])
+                        push_f32_le(mut bin, c[2])
+                        push_f32_le(mut bin, c[3])
+                    }
+                }
+                vc_len = bin.len() - vc_off
+            }
 
             let idx_off = bin.len()
             for i in 0..g_nv {
@@ -242,9 +281,6 @@ pub fn export_glb(scene: Scene3D) -> Vec<u8> fails { Error } {
             bv_json.push_str(",{\"buffer\":0,\"byteOffset\":${nrm_off},\"byteLength\":${nrm_len},\"target\":34962}")
             let bv_nrm = bv_count
             bv_count += 1
-            bv_json.push_str(",{\"buffer\":0,\"byteOffset\":${idx_off},\"byteLength\":${idx_len},\"target\":34963}")
-            let bv_idx = bv_count
-            bv_count += 1
 
             if acc_count > 0 { acc_json.push_byte(0x2C) }
             acc_json.push_str("{\"bufferView\":${bv_pos},\"componentType\":5126,\"count\":${g_nv},\"type\":\"VEC3\",\"min\":[${min_x},${min_y},${min_z}],\"max\":[${max_x},${max_y},${max_z}]}")
@@ -253,6 +289,30 @@ pub fn export_glb(scene: Scene3D) -> Vec<u8> fails { Error } {
             acc_json.push_str(",{\"bufferView\":${bv_nrm},\"componentType\":5126,\"count\":${g_nv},\"type\":\"VEC3\"}")
             let acc_nrm = acc_count
             acc_count += 1
+
+            let extra_attrs = ""
+            if has_uv {
+                bv_json.push_str(",{\"buffer\":0,\"byteOffset\":${uv_off},\"byteLength\":${uv_len},\"target\":34962}")
+                let bv_uv = bv_count
+                bv_count += 1
+                acc_json.push_str(",{\"bufferView\":${bv_uv},\"componentType\":5126,\"count\":${g_nv},\"type\":\"VEC2\"}")
+                let acc_uv = acc_count
+                acc_count += 1
+                extra_attrs.push(",\"TEXCOORD_0\":${acc_uv}")
+            }
+            if has_vc {
+                bv_json.push_str(",{\"buffer\":0,\"byteOffset\":${vc_off},\"byteLength\":${vc_len},\"target\":34962}")
+                let bv_vc = bv_count
+                bv_count += 1
+                acc_json.push_str(",{\"bufferView\":${bv_vc},\"componentType\":5126,\"count\":${g_nv},\"type\":\"VEC4\"}")
+                let acc_vc = acc_count
+                acc_count += 1
+                extra_attrs.push(",\"COLOR_0\":${acc_vc}")
+            }
+
+            bv_json.push_str(",{\"buffer\":0,\"byteOffset\":${idx_off},\"byteLength\":${idx_len},\"target\":34963}")
+            let bv_idx = bv_count
+            bv_count += 1
             acc_json.push_str(",{\"bufferView\":${bv_idx},\"componentType\":5125,\"count\":${g_nv},\"type\":\"SCALAR\"}")
             let acc_idx = acc_count
             acc_count += 1
@@ -264,7 +324,7 @@ pub fn export_glb(scene: Scene3D) -> Vec<u8> fails { Error } {
                 ""
             }
             if prim_count > 0 { prims_json.push_byte(0x2C) }
-            prims_json.push_str("{\"attributes\":{\"POSITION\":${acc_pos},\"NORMAL\":${acc_nrm}},\"indices\":${acc_idx}${mat_part}}")
+            prims_json.push_str("{\"attributes\":{\"POSITION\":${acc_pos},\"NORMAL\":${acc_nrm}${extra_attrs}},\"indices\":${acc_idx}${mat_part}}")
             prim_count += 1
         }
         if prim_count == 0 {

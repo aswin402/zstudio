@@ -1,0 +1,389 @@
+namespace zcad
+
+// Parametric 2D/3D curves (De Casteljau Bezier, clamped uniform Cox-de Boor B-spline/NURBS)
+// and rotation-minimizing parallel-transport (Bishop frame) 3D sweep solid builder.
+
+priv struct BishopFrame {
+    t: Vec3,
+    n: Vec3,
+    b: Vec3,
+}
+
+/// Compute rotation-minimizing parallel-transport (Bishop) frames along a 3D polyline.
+priv fn compute_bishop_frames(path: [Vec3], closed: bool) -> Vec<BishopFrame> {
+    let n = path.len()
+    let out: Vec<BishopFrame> = Vec.with_capacity(n)
+    if n == 0 {
+        return out
+    }
+    if n == 1 {
+        out.push(BishopFrame {
+            t: Vec3 { x: 0.0, y: 0.0, z: 1.0 },
+            n: Vec3 { x: 1.0, y: 0.0, z: 0.0 },
+            b: Vec3 { x: 0.0, y: 1.0, z: 0.0 },
+        })
+        return out
+    }
+
+    let tangents: Vec<Vec3> = Vec.with_capacity(n)
+    for i in 0..n {
+        let dir = if closed {
+            let prev = path[(i + n - 1) % n]
+            let next = path[(i + 1) % n]
+            v3_sub(next, prev)
+        } else if i == 0 {
+            v3_sub(path[1], path[0])
+        } else if i == n - 1 {
+            v3_sub(path[n - 1], path[n - 2])
+        } else {
+            let d0 = v3_norm(v3_sub(path[i], path[i - 1]))
+            let d1 = v3_norm(v3_sub(path[i + 1], path[i]))
+            let s = v3_add(d0, d1)
+            if v3_len_sq(s) > 1e-12 { s } else { d1 }
+        }
+        let tn = if v3_len_sq(dir) > 1e-18 {
+            v3_norm(dir)
+        } else if i > 0 {
+            tangents[i - 1]
+        } else {
+            Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+        }
+        tangents.push(tn)
+    }
+
+    let t0 = tangents[0]
+    let ref_v = if std.f64.abs(t0.z) < 0.9 {
+        Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+    } else {
+        Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+    }
+    let n0 = v3_norm(v3_cross(ref_v, t0))
+    let b0 = v3_norm(v3_cross(t0, n0))
+    out.push(BishopFrame { t: t0, n: n0, b: b0 })
+
+    // Parallel-transport frame from tangent[i-1] to tangent[i] via Rodrigues rotation (double reflection).
+    for i in 1..n {
+        let pt = out[i - 1].t
+        let pn = out[i - 1].n
+        let ct = tangents[i]
+        let v_cross = v3_cross(pt, ct)
+        let sin_len = v3_len(v_cross)
+        let cos_a = std.f64.clamp(v3_dot(pt, ct), -1.0, 1.0)
+        let nn = if sin_len > 1e-10 {
+            let axis = v3_scale(v_cross, 1.0 / sin_len)
+            // Rodrigues: n' = n cos + (k x n) sin + k (k . n) (1 - cos)
+            let term1 = v3_scale(pn, cos_a)
+            let term2 = v3_scale(v3_cross(axis, pn), sin_len)
+            let term3 = v3_scale(axis, v3_dot(axis, pn) * (1.0 - cos_a))
+            let cand = v3_add(term1, v3_add(term2, term3))
+            // Re-orthogonalize against ct to eliminate floating-point drift.
+            let proj = v3_sub(cand, v3_scale(ct, v3_dot(cand, ct)))
+            if v3_len_sq(proj) > 1e-18 { v3_norm(proj) } else { pn }
+        } else if cos_a < 0.0 {
+            v3_neg(pn)
+        } else {
+            let proj = v3_sub(pn, v3_scale(ct, v3_dot(pn, ct)))
+            if v3_len_sq(proj) > 1e-18 { v3_norm(proj) } else { pn }
+        }
+        let nb = v3_norm(v3_cross(ct, nn))
+        out.push(BishopFrame { t: ct, n: nn, b: nb })
+    }
+
+    // For closed paths, distribute any holonomy twist angle smoothly across all segments.
+    if closed && n >= 3 {
+        let fn_t = out[n - 1].t
+        let fn_n = out[n - 1].n
+        let target_n0 = out[0].n
+        let proj = v3_sub(target_n0, v3_scale(fn_t, v3_dot(target_n0, fn_t)))
+        if v3_len_sq(proj) > 1e-12 {
+            let ref_n = v3_norm(proj)
+            let c_err = std.f64.clamp(v3_dot(fn_n, ref_n), -1.0, 1.0)
+            let s_err = v3_dot(v3_cross(fn_n, ref_n), fn_t)
+            let total_twist = std.f64.atan2(s_err, c_err)
+            if std.f64.abs(total_twist) > 1e-9 {
+                for i in 1..n {
+                    let frac = i.to_f64() / n.to_f64()
+                    let ang = total_twist * frac
+                    let ca = std.f64.cos(ang)
+                    let sa = std.f64.sin(ang)
+                    let fi = out[i]
+                    let rn = v3_add(v3_scale(fi.n, ca), v3_scale(fi.b, sa))
+                    let rb = v3_norm(v3_cross(fi.t, rn))
+                    out[i] = BishopFrame { t: fi.t, n: v3_norm(rn), b: rb }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Evaluate a 2D Bezier curve using De Casteljau's algorithm.
+pub fn bezier2d(pts: [(f64, f64)], segs: u32 = 24) -> Vec<(f64, f64)> fails { Error } {
+    if pts.len() < 2 {
+        fail make_error(.InvalidParameter, "bezier2d requires at least 2 control points")
+    }
+    let n_seg = if segs < 1 { 1u32 } else { segs }
+    let out: Vec<(f64, f64)> = Vec.with_capacity(n_seg.to_u64() + 1)
+    let work: Vec<(f64, f64)> = Vec.with_capacity(pts.len())
+    for step in 0..=n_seg {
+        let t = step.to_f64() / n_seg.to_f64()
+        let omt = 1.0 - t
+        work.clear()
+        for i in 0..pts.len() {
+            work.push(pts[i])
+        }
+        let m = work.len()
+        while m > 1 {
+            for i in 0..(m - 1) {
+                work[i] = (
+                    omt * work[i].0 + t * work[i + 1].0,
+                    omt * work[i].1 + t * work[i + 1].1,
+                )
+            }
+            m -= 1
+        }
+        out.push(work[0])
+    }
+    out
+}
+
+/// Evaluate a 3D Bezier curve using De Casteljau's algorithm.
+pub fn bezier3d(pts: [Vec3], segs: u32 = 24) -> Vec<Vec3> fails { Error } {
+    if pts.len() < 2 {
+        fail make_error(.InvalidParameter, "bezier3d requires at least 2 control points")
+    }
+    let n_seg = if segs < 1 { 1u32 } else { segs }
+    let out: Vec<Vec3> = Vec.with_capacity(n_seg.to_u64() + 1)
+    let work: Vec<Vec3> = Vec.with_capacity(pts.len())
+    for step in 0..=n_seg {
+        let t = step.to_f64() / n_seg.to_f64()
+        let omt = 1.0 - t
+        work.clear()
+        for i in 0..pts.len() {
+            work.push(pts[i])
+        }
+        let m = work.len()
+        while m > 1 {
+            for i in 0..(m - 1) {
+                work[i] = Vec3 {
+                    x: omt * work[i].x + t * work[i + 1].x,
+                    y: omt * work[i].y + t * work[i + 1].y,
+                    z: omt * work[i].z + t * work[i + 1].z,
+                }
+            }
+            m -= 1
+        }
+        out.push(work[0])
+    }
+    out
+}
+
+// Build a clamped uniform knot vector of length `n + p + 1` for `n` control points and degree `p`.
+priv fn clamped_uniform_knots(n: u64, p: u64) -> Vec<f64> {
+    let m = n + p + 1
+    let knots: Vec<f64> = Vec.with_capacity(m)
+    let n_int = n - p
+    for i in 0..m {
+        if i <= p {
+            knots.push(0.0)
+        } else if i >= n {
+            knots.push(1.0)
+        } else {
+            knots.push((i - p).to_f64() / n_int.to_f64())
+        }
+    }
+    knots
+}
+
+// Evaluate Cox-de Boor basis functions N_{i,p}(u) for clamped B-spline at parameter `u in [0, 1]`.
+priv fn bspline_eval_index_and_weights(n: u64, p: u64, knots: [f64], u_in: f64) -> (u64, Vec<f64>) {
+    let u = std.f64.clamp(u_in, 0.0, 1.0)
+    let span: u64 = p
+    if u >= 1.0 {
+        span = n - 1
+    } else {
+        for i in p..n {
+            if u >= knots[i] && u < knots[i + 1] {
+                span = i
+                break
+            }
+        }
+    }
+    let basis: Vec<f64> = Vec.filled(p + 1, 0.0)
+    let left: Vec<f64> = Vec.filled(p + 1, 0.0)
+    let right: Vec<f64> = Vec.filled(p + 1, 0.0)
+    basis[0] = 1.0
+    for j in 1..=p {
+        left[j] = u - knots[span + 1 - j]
+        right[j] = knots[span + j] - u
+        let saved: f64 = 0.0
+        for r in 0..j {
+            let denom = right[r + 1] + left[j - r]
+            let temp = if std.f64.abs(denom) > 1e-15 { basis[r] / denom } else { 0.0 }
+            basis[r] = saved + right[r + 1] * temp
+            saved = left[j - r] * temp
+        }
+        basis[j] = saved
+    }
+    (span, basis)
+}
+
+/// Evaluate a 2D clamped uniform B-spline (NURBS with unit weights) via Cox-de Boor recursion.
+pub fn nurbs2d(pts: [(f64, f64)], degree: u32 = 3, segs: u32 = 32) -> Vec<(f64, f64)> fails { Error } {
+    let n = pts.len()
+    if n < 2 {
+        fail make_error(.InvalidParameter, "nurbs2d requires at least 2 control points")
+    }
+    let p_raw = if degree < 1 { 1u64 } else { degree.to_u64() }
+    let p = if p_raw >= n { n - 1 } else { p_raw }
+    let n_seg = if segs < 1 { 1u32 } else { segs }
+    let knots = clamped_uniform_knots(n, p)
+    let out: Vec<(f64, f64)> = Vec.with_capacity(n_seg.to_u64() + 1)
+    for step in 0..=n_seg {
+        let u = step.to_f64() / n_seg.to_f64()
+        let (span, w) = bspline_eval_index_and_weights(n, p, knots.view_of(), u)
+        let x: f64 = 0.0
+        let y: f64 = 0.0
+        for j in 0..=p {
+            let idx = span - p + j
+            let pt = pts[idx]
+            x += w[j] * pt.0
+            y += w[j] * pt.1
+        }
+        out.push((x, y))
+    }
+    out
+}
+
+/// Evaluate a 3D clamped uniform B-spline (NURBS with unit weights) via Cox-de Boor recursion.
+pub fn nurbs3d(pts: [Vec3], degree: u32 = 3, segs: u32 = 32) -> Vec<Vec3> fails { Error } {
+    let n = pts.len()
+    if n < 2 {
+        fail make_error(.InvalidParameter, "nurbs3d requires at least 2 control points")
+    }
+    let p_raw = if degree < 1 { 1u64 } else { degree.to_u64() }
+    let p = if p_raw >= n { n - 1 } else { p_raw }
+    let n_seg = if segs < 1 { 1u32 } else { segs }
+    let knots = clamped_uniform_knots(n, p)
+    let out: Vec<Vec3> = Vec.with_capacity(n_seg.to_u64() + 1)
+    for step in 0..=n_seg {
+        let u = step.to_f64() / n_seg.to_f64()
+        let (span, w) = bspline_eval_index_and_weights(n, p, knots.view_of(), u)
+        let acc = Vec3.zero()
+        for j in 0..=p {
+            let idx = span - p + j
+            acc = v3_add(acc, v3_scale(pts[idx], w[j]))
+        }
+        out.push(acc)
+    }
+    out
+}
+
+/// Sweep a 2D closed profile along a 3D path using rotation-minimizing parallel-transport frames.
+/// Supports linear end scaling (`scale_end`), cumulative axial twist (`twist_deg`), and closed loops.
+pub fn sweep(
+    profile2d: [(f64, f64)],
+    path3d: [Vec3],
+    scale_end: f64 = 1.0,
+    twist_deg: f64 = 0.0,
+    closed: bool = false,
+) -> PolySolid fails { Error } {
+    let prof = clean_loop2d(profile2d, 1e-9)
+    if prof.len() < 3 {
+        fail make_error(.InvalidParameter, "sweep profile requires at least 3 distinct points")
+    }
+    if scale_end <= 0.0 || !std.f64.is_finite(scale_end) {
+        fail make_error(.InvalidParameter, "sweep scale_end must be > 0")
+    }
+    let area = poly2d_signed_area(prof.view_of())
+    if std.f64.abs(area) <= 1e-12 {
+        fail make_error(.DegenerateGeometry, "sweep profile has zero area")
+    }
+    // Ensure CCW profile winding so swept side walls face outward.
+    if area < 0.0 {
+        prof = reverse_pts2d(prof.view_of())
+    }
+
+    // Deduplicate consecutive coincident path points.
+    let path: Vec<Vec3> = []
+    for i in 0..path3d.len() {
+        let p = path3d[i]
+        if path.len() > 0 && v3_dist_sq(p, path[path.len() - 1]) <= 1e-18 {
+            continue
+        }
+        path.push(p)
+    }
+    if closed && path.len() > 2 && v3_dist_sq(path[0], path[path.len() - 1]) <= 1e-18 {
+        let _: Vec3 = path.pop() catch { NotFound => Vec3.zero() }
+    }
+    let min_pts: u64 = if closed { 3 } else { 2 }
+    if path.len() < min_pts {
+        fail make_error(.InvalidParameter, "sweep path has too few distinct points")
+    }
+
+    let n_path = path.len()
+    let n_prof = prof.len()
+    let frames = compute_bishop_frames(path.view_of(), closed)
+    let twist_rad = deg_to_rad(twist_deg)
+
+    let solid = PolySolid.new()
+    let rings: Vec<Vec<u32>> = Vec.with_capacity(n_path)
+    for si in 0..n_path {
+        let u = if closed {
+            si.to_f64() / n_path.to_f64()
+        } else {
+            si.to_f64() / (n_path - 1).to_f64()
+        }
+        let sc = 1.0 + (scale_end - 1.0) * u
+        let tw = twist_rad * u
+        let ct = std.f64.cos(tw)
+        let st = std.f64.sin(tw)
+        let fr = frames[si]
+        let origin = path[si]
+        let ring: Vec<u32> = Vec.with_capacity(n_prof)
+        for pi in 0..n_prof {
+            let px = prof[pi].0 * sc
+            let py = prof[pi].1 * sc
+            let rx = px * ct - py * st
+            let ry = px * st + py * ct
+            let wp = v3_add(origin, v3_add(v3_scale(fr.n, rx), v3_scale(fr.b, ry)))
+            ring.push(solid_push_v(mut solid, wp))
+        }
+        rings.push(ring)
+    }
+
+    let n_seg = if closed { n_path } else { n_path - 1 }
+    for si in 0..n_seg {
+        let r0 = rings[si].view_of()
+        let r1 = rings[(si + 1) % n_path].view_of()
+        for pi in 0..n_prof {
+            let pj = (pi + 1) % n_prof
+            solid_push_f(mut solid, r0[pi], r0[pj], r1[pj], 0)
+            solid_push_f(mut solid, r0[pi], r1[pj], r1[pi], 0)
+        }
+    }
+
+    if !closed {
+        let start_ids: Vec<u32> = Vec.with_capacity(n_prof)
+        let end_ids: Vec<u32> = Vec.with_capacity(n_prof)
+        let r_start = rings[0].view_of()
+        let r_end = rings[n_path - 1].view_of()
+        for pi in 0..n_prof {
+            start_ids.push(r_start[pi])
+            end_ids.push(r_end[pi])
+        }
+        let start_tris = earcut_2d(prof.view_of(), start_ids.view_of())
+        let end_tris = earcut_2d(prof.view_of(), end_ids.view_of())
+        for i in 0..start_tris.len() {
+            let (a, b, c) = start_tris[i]
+            solid_push_f(mut solid, a, c, b, 0)
+        }
+        for i in 0..end_tris.len() {
+            let (a, b, c) = end_tris[i]
+            solid_push_f(mut solid, a, b, c, 0)
+        }
+    }
+
+    solid_orient_outward(mut solid)
+    solid
+}

@@ -23,6 +23,13 @@ priv fn apply_mat4_solid(s: PolySolid, xf: Mat4, preserve_analytic: bool, flip_w
         out.fmat.push(s.fmat[fi])
     }
     out.analytic = xform_analytic(s.analytic, xf, preserve_analytic)
+    out.smooth_angle_deg = s.smooth_angle_deg
+    if s.uvs.len() == s.vx.len() {
+        out.uvs = s.uvs.clone()
+    }
+    if s.vcolors.len() == s.vx.len() {
+        out.vcolors = s.vcolors.clone()
+    }
     if preserve_analytic {
         if s.extrude_spec is .Some(sp) {
             out.extrude_spec = .Some(ExtrudeSpec {
@@ -1813,11 +1820,360 @@ pub fn deform(s: PolySolid, kind: DeformKind, amount: f64, axis: Axis = .Z) -> P
                     }
                 }
             }
+            .Curve => {
+                fail make_error(.InvalidParameter, "use deform_curve(s, path3d, axis) for curve deformation")
+            }
+            .Lattice => {
+                let sc = std.f64.max(0.05, 1.0 + amount * t)
+                match axis {
+                    .Z => Vec3 { x: p.x * sc, y: p.y * sc, z: p.z },
+                    .Y => Vec3 { x: p.x * sc, y: p.y, z: p.z * sc },
+                    .X => Vec3 { x: p.x, y: p.y * sc, z: p.z * sc },
+                }
+            }
         }
         out.vx[i] = np.x
         out.vy[i] = np.y
         out.vz[i] = np.z
     }
     solid_orient_outward(mut out)
+    out
+}
+
+/// Center `s` on X/Y at origin and align its Z extent (`Min`/`Center`/`Max`) to `z = 0`.
+pub fn pivot(s: PolySolid, mode: AlignMode) -> PolySolid {
+    let bb = s.bbox()
+    if !bb.is_valid() {
+        return s.clone()
+    }
+    let cx = 0.5 * (bb.min.x + bb.max.x)
+    let cy = 0.5 * (bb.min.y + bb.max.y)
+    let cz = match mode {
+        .Min => bb.min.z,
+        .Center => 0.5 * (bb.min.z + bb.max.z),
+        .Max => bb.max.z,
+    }
+    translate(s, Vec3 { x: -cx, y: -cy, z: -cz })
+}
+
+/// Thicken or hollow a watertight solid with directional offset (`-1.0` inward, `0.0` centered, `+1.0` outward).
+pub fn solidify(s: PolySolid, thickness: f64, offset: f64 = -1.0, open_top: bool = false) -> PolySolid fails { Error } {
+    if thickness <= 0.0 || !std.f64.is_finite(thickness) {
+        fail make_error(.InvalidParameter, "solidify thickness must be > 0")
+    }
+    let rep = verify_manifold(s)
+    if !rep.watertight {
+        fail make_error(.NonManifold, "solidify requires a watertight solid")
+    }
+    let bb = rep.bbox
+    let sz = bb.size()
+    let off_clamped = std.f64.clamp(offset, -1.0, 1.0)
+    // Shift outer surface by (off_clamped + 1)*0.5*thickness and inner by (off_clamped - 1)*0.5*thickness.
+    let d_out = (off_clamped + 1.0) * 0.5 * thickness
+    let d_in = (1.0 - off_clamped) * 0.5 * thickness
+    if d_in * 2.0 >= std.f64.min(sz.x, std.f64.min(sz.y, sz.z)) {
+        fail make_error(.InvalidParameter, "solidify inward thickness exceeds half of solid minimum extent")
+    }
+
+    let miter = vertex_miter_normals(s)
+    let top_mask: Vec<bool> = Vec.filled(s.fa.len(), false)
+    let top_count: u64 = 0
+    if open_top {
+        let top_faces = select_faces(s, .Top)
+        for i in 0..top_faces.len() {
+            top_mask[top_faces[i].to_u64()] = true
+            top_count += 1
+        }
+    }
+
+    let out = PolySolid.new()
+    out.smooth_angle_deg = s.smooth_angle_deg
+    let nv = s.vx.len()
+    let rim_v: Vec<bool> = Vec.filled(nv, false)
+    if open_top && top_count > 0 {
+        for fi in 0..s.fa.len() {
+            if top_mask[fi] {
+                rim_v[s.fa[fi].to_u64()] = true
+                rim_v[s.fb[fi].to_u64()] = true
+                rim_v[s.fc[fi].to_u64()] = true
+            }
+        }
+    }
+
+    // Outer vertices: 0..nv
+    for i in 0..nv {
+        let p = solid_v(s, i.to_u32())
+        let op = v3_add(p, v3_scale(miter[i], d_out))
+        if open_top && rim_v[i] {
+            op = Vec3 { x: op.x, y: op.y, z: p.z }
+        }
+        out.vx.push(op.x)
+        out.vy.push(op.y)
+        out.vz.push(op.z)
+    }
+    // Inner vertices: nv..2*nv
+    for i in 0..nv {
+        let p = solid_v(s, i.to_u32())
+        let ip = v3_sub(p, v3_scale(miter[i], d_in))
+        if open_top && rim_v[i] {
+            ip = Vec3 { x: ip.x, y: ip.y, z: p.z }
+        }
+        out.vx.push(ip.x)
+        out.vy.push(ip.y)
+        out.vz.push(ip.z)
+    }
+
+    let nv_u32 = nv.to_u32()
+    for fi in 0..s.fa.len() {
+        if open_top && top_count > 0 && top_mask[fi] {
+            continue
+        }
+        let a = s.fa[fi]
+        let b = s.fb[fi]
+        let c = s.fc[fi]
+        let m = s.fmat[fi]
+        solid_push_f(mut out, a, b, c, m)
+        solid_push_f(mut out, a + nv_u32, c + nv_u32, b + nv_u32, m)
+    }
+
+    if open_top && top_count > 0 {
+        let dir_set: Set<u64> = Set.new()
+        for fi in 0..s.fa.len() {
+            if top_mask[fi] {
+                continue
+            }
+            let a = s.fa[fi]
+            let b = s.fb[fi]
+            let c = s.fc[fi]
+            let _ = dir_set.insert(edge_key_dir(a, b))
+            let _ = dir_set.insert(edge_key_dir(b, c))
+            let _ = dir_set.insert(edge_key_dir(c, a))
+        }
+        let keys = dir_set.items_view()
+        for i in 0..keys.len() {
+            let dk = keys[i]
+            let u = edge_key_a(dk)
+            let v = edge_key_b(dk)
+            if !dir_set.contains(edge_key_dir(v, u)) {
+                solid_push_f(mut out, v, u, u + nv_u32, 0)
+                solid_push_f(mut out, v, u + nv_u32, v + nv_u32, 0)
+            }
+        }
+    }
+
+    let compacted = solid_compact(out)
+    solid_orient_outward(mut compacted)
+    let r2 = verify_manifold(compacted)
+    if !r2.watertight || r2.non_manifold_edges > 0 {
+        fail make_error(.NonManifold, "solidify failed watertight manifold verification")
+    }
+    compacted
+}
+
+/// Deform `s` along a 3D polyline curve `path3d` using rotation-minimizing parallel-transport frames.
+pub fn deform_curve(s: PolySolid, path3d: [Vec3], axis: Axis = .Z) -> PolySolid fails { Error } {
+    if path3d.len() < 2 {
+        fail make_error(.InvalidParameter, "deform_curve requires at least 2 path points")
+    }
+    let bb = s.bbox()
+    if !bb.is_valid() {
+        fail make_error(.DegenerateGeometry, "cannot deform empty solid")
+    }
+    let lo = v3_axis_get(bb.min, axis)
+    let hi = v3_axis_get(bb.max, axis)
+    let span = hi - lo
+    if span <= 1e-12 {
+        return s.clone()
+    }
+
+    let frames = compute_bishop_frames(path3d, false)
+    let n_pts = path3d.len()
+    let arc: Vec<f64> = Vec.with_capacity(n_pts)
+    arc.push(0.0)
+    for i in 1..n_pts {
+        let d = v3_dist(path3d[i], path3d[i - 1])
+        arc.push(arc[i - 1] + d)
+    }
+    let total_len = arc[n_pts - 1]
+    if total_len <= 1e-12 {
+        fail make_error(.DegenerateGeometry, "deform_curve path has zero length")
+    }
+
+    let out = s.clone()
+    solid_clear_analytic(mut out)
+    for i in 0..out.vx.len() {
+        let p = solid_v(out, i.to_u32())
+        let h = v3_axis_get(p, axis)
+        let u_param = std.f64.clamp((h - lo) / span, 0.0, 1.0)
+        let target_s = u_param * total_len
+        // Locate segment along arc length.
+        let seg: u64 = 0
+        for j in 0..(n_pts - 1) {
+            if target_s >= arc[j] && target_s <= arc[j + 1] {
+                seg = j
+                break
+            }
+            seg = j
+        }
+        let seg_len = arc[seg + 1] - arc[seg]
+        let frac = if seg_len > 1e-12 { (target_s - arc[seg]) / seg_len } else { 0.0 }
+        let origin = v3_lerp(path3d[seg], path3d[seg + 1], frac)
+        let f0 = frames[seg]
+        let f1 = frames[seg + 1]
+        let rn = v3_norm(v3_lerp(f0.n, f1.n, frac))
+        let rb = v3_norm(v3_lerp(f0.b, f1.b, frac))
+        let (lx, ly) = match axis {
+            .Z => (p.x, p.y),
+            .Y => (p.x, p.z),
+            .X => (p.y, p.z),
+        }
+        let np = v3_add(origin, v3_add(v3_scale(rn, lx), v3_scale(rb, ly)))
+        out.vx[i] = np.x
+        out.vy[i] = np.y
+        out.vz[i] = np.z
+    }
+    solid_orient_outward(mut out)
+    out
+}
+
+/// Apply a linear 3D lattice taper and shear along Z (`t = 0` at bbox min Z, `t = 1` at bbox max Z).
+pub fn deform_lattice(
+    s: PolySolid,
+    top_sx: f64,
+    top_sy: f64,
+    shear_x: f64 = 0.0,
+    shear_y: f64 = 0.0,
+) -> PolySolid fails { Error } {
+    if top_sx <= 0.0 || top_sy <= 0.0 {
+        fail make_error(.InvalidParameter, "deform_lattice scale factors must be > 0")
+    }
+    let bb = s.bbox()
+    if !bb.is_valid() {
+        fail make_error(.DegenerateGeometry, "cannot deform empty solid")
+    }
+    let span = bb.max.z - bb.min.z
+    if span <= 1e-12 {
+        return s.clone()
+    }
+    let cx = 0.5 * (bb.min.x + bb.max.x)
+    let cy = 0.5 * (bb.min.y + bb.max.y)
+    let out = s.clone()
+    solid_clear_analytic(mut out)
+    for i in 0..out.vx.len() {
+        let p = solid_v(out, i.to_u32())
+        let t = std.f64.clamp((p.z - bb.min.z) / span, 0.0, 1.0)
+        let sx = 1.0 + (top_sx - 1.0) * t
+        let sy = 1.0 + (top_sy - 1.0) * t
+        out.vx[i] = cx + (p.x - cx) * sx + shear_x * t
+        out.vy[i] = cy + (p.y - cy) * sy + shear_y * t
+    }
+    solid_orient_outward(mut out)
+    out
+}
+
+/// Enable crease-angle smooth vertex normal shading (`angle_deg > 0`).
+pub fn set_smooth(s: PolySolid, angle_deg: f64 = 35.0) -> PolySolid {
+    let out = s.clone()
+    out.smooth_angle_deg = std.f64.clamp(angle_deg, 0.0, 180.0)
+    out
+}
+
+/// Force flat face normal shading (`smooth_angle_deg = 0`).
+pub fn set_flat(s: PolySolid) -> PolySolid {
+    let out = s.clone()
+    out.smooth_angle_deg = 0.0
+    out
+}
+
+/// Compute triplanar box-projected UV coordinates for every vertex of `s`.
+pub fn unwrap_box(s: PolySolid, scale: f64 = 1.0) -> PolySolid {
+    let out = s.clone()
+    let nv = out.vx.len()
+    if nv == 0 {
+        return out
+    }
+    let vnorm: Vec<Vec3> = Vec.filled(nv, Vec3.zero())
+    for fi in 0..out.fa.len() {
+        let cr = solid_face_cross(out, fi)
+        let a = out.fa[fi].to_u64()
+        let b = out.fb[fi].to_u64()
+        let c = out.fc[fi].to_u64()
+        vnorm[a] = v3_add(vnorm[a], cr)
+        vnorm[b] = v3_add(vnorm[b], cr)
+        vnorm[c] = v3_add(vnorm[c], cr)
+    }
+    let uvs: Vec<(f32, f32)> = Vec.with_capacity(nv)
+    let sc = if std.f64.abs(scale) > 1e-12 { scale } else { 1.0 }
+    for i in 0..nv {
+        let p = solid_v(out, i.to_u32())
+        let n = vnorm[i]
+        let ax = std.f64.abs(n.x)
+        let ay = std.f64.abs(n.y)
+        let az = std.f64.abs(n.z)
+        let uv = if ax >= ay && ax >= az {
+            ((p.y * sc).to_f32(), (p.z * sc).to_f32())
+        } else if ay >= ax && ay >= az {
+            ((p.x * sc).to_f32(), (p.z * sc).to_f32())
+        } else {
+            ((p.x * sc).to_f32(), (p.y * sc).to_f32())
+        }
+        uvs.push(uv)
+    }
+    out.uvs = uvs
+    out
+}
+
+/// Assign a uniform per-vertex RGBA color across `s`.
+pub fn set_vcolor(s: PolySolid, r: f32, g: f32, b: f32, a: f32 = 1.0) -> PolySolid {
+    let out = s.clone()
+    let nv = out.vx.len()
+    let col: [f32; 4] = [
+        std.f32.clamp(r, 0.0, 1.0),
+        std.f32.clamp(g, 0.0, 1.0),
+        std.f32.clamp(b, 0.0, 1.0),
+        std.f32.clamp(a, 0.0, 1.0),
+    ]
+    out.vcolors = Vec.filled(nv, col)
+    out
+}
+
+/// Assign a smooth linear per-vertex RGBA gradient from `c0` to `c1` along `axis`.
+pub fn set_vcolor_gradient(s: PolySolid, c0: [f32; 4], c1: [f32; 4], axis: Axis = .Z) -> PolySolid {
+    let out = s.clone()
+    let nv = out.vx.len()
+    if nv == 0 {
+        return out
+    }
+    let bb = out.bbox()
+    let lo = v3_axis_get(bb.min, axis)
+    let hi = v3_axis_get(bb.max, axis)
+    let span = hi - lo
+    let cols: Vec<[f32; 4]> = Vec.with_capacity(nv)
+    for i in 0..nv {
+        let p = solid_v(out, i.to_u32())
+        let t = if span > 1e-12 {
+            std.f64.clamp((v3_axis_get(p, axis) - lo) / span, 0.0, 1.0).to_f32()
+        } else {
+            0.0
+        }
+        let inv = 1.0 - t
+        cols.push([
+            std.f32.clamp(c0[0] * inv + c1[0] * t, 0.0, 1.0),
+            std.f32.clamp(c0[1] * inv + c1[1] * t, 0.0, 1.0),
+            std.f32.clamp(c0[2] * inv + c1[2] * t, 0.0, 1.0),
+            std.f32.clamp(c0[3] * inv + c1[3] * t, 0.0, 1.0),
+        ])
+    }
+    out.vcolors = cols
+    out
+}
+
+/// Assign material slot `mat_idx` only to faces matching semantic selector `sel`.
+pub fn assign_face_material(s: PolySolid, sel: Selector, mat_idx: u32) -> PolySolid {
+    let out = s.clone()
+    let faces = select_faces(out, sel)
+    for i in 0..faces.len() {
+        out.fmat[faces[i].to_u64()] = mat_idx
+    }
     out
 }
