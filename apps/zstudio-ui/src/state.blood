@@ -50,6 +50,24 @@ pub enum TimelineDrawer {
     Graph,
 }
 
+/// Active broadcast video scope displayed in Color Lab.
+@derive(Copy, Eq)
+pub enum ScopeMode {
+    Histogram,
+    Parade,
+    Waveform,
+    Vectorscope,
+}
+
+/// Capabilities describing which context-aware export formats apply to the active scene.
+@derive(Copy, Eq)
+pub struct ExportCaps {
+    pub has_3d: bool,
+    pub is_animated: bool,
+    pub has_comp: bool,
+    pub has_captions: bool,
+}
+
 /// Active quick-export output format.
 @derive(Copy, Eq)
 pub enum ExportFormat {
@@ -60,6 +78,9 @@ pub enum ExportFormat {
     Mp4,
     Mkv,
     Gif,
+    Otio,
+    Edl,
+    Srt,
     Glb,
     Step,
     Stl,
@@ -113,6 +134,16 @@ pub enum StudioMsg {
     CycleGradePreset,
     SetGradeField(u64, f32),
     ResetGrade,
+    SetScopeMode(u64),
+    CycleScopeMode,
+    ShuttleReverse,
+    ShuttleStop,
+    ShuttleForward,
+    SetWorkIn,
+    SetWorkOut,
+    ClearWorkArea,
+    ToggleProxy,
+    ToggleWatch,
     ToggleSplitCompare,
     SplitDrag(f32),
     Canvas2DPointerDown(f32, f32),
@@ -257,6 +288,23 @@ pub struct StudioState {
     pub showing_fast_preview: bool,
     // Phase 4: 2D / Photo / Color+ Studio State
     pub cached_histogram: zvector.Histogram,
+    pub scope_mode: ScopeMode,
+    pub cached_scopes: Option<zvector.BroadcastScopes>,
+    pub cached_scopes_rev: u64,
+    pub render_rev: u64,
+    // FilmCraft NLE Ergonomics
+    pub shuttle_speed: f64,
+    pub shuttle_accum: f64,
+    pub work_in_s: f64,
+    pub work_out_s: f64,
+    pub proxy_half: bool,
+    // Live Hot-Reload & Agent Co-Edit Bridge
+    pub watch_enabled: bool,
+    pub last_source_text: str,
+    pub last_overrides_text: str,
+    pub watch_poll_accum_ms: u64,
+    pub bridge_path: Option<str>,
+    pub last_bridge_json: str,
     pub split_compare: bool,
     pub split_ratio: f32,
     pub dragging_split: bool,
@@ -534,28 +582,52 @@ pub fn play_speed_label(idx: u64) -> str {
     }
 }
 
-/// Cycle quick-export format with context awareness for pure 2D, animated video, and 3D/hybrid scenes.
+/// Cycle quick-export format with context awareness for pure 2D, animated video, captions, and 3D/hybrid scenes.
 /// Always includes `Png -> Jpg -> Svg -> Pdf`.
-/// When `is_animated` (`total_frames > 1`): includes `Mp4 -> Mkv -> Gif`.
-/// When `has_3d`: includes `Glb -> Step -> Stl`.
-priv fn next_export_format_for(fmt: ExportFormat, has_3d: bool, is_animated: bool) -> ExportFormat {
+/// When `caps.is_animated` (`total_frames > 1`): includes `Mp4 -> Mkv -> Gif`.
+/// When `caps.has_comp`: includes `Otio -> Edl` (and `Srt` when `caps.has_captions`).
+/// When `caps.has_3d`: includes `Glb -> Step -> Stl`.
+pub fn next_export_format_for(fmt: ExportFormat, caps: ExportCaps) -> ExportFormat {
     match fmt {
         .Png => .Jpg,
         .Jpg => .Svg,
         .Svg => .Pdf,
-        .Pdf => if is_animated { .Mp4 } else if has_3d { .Glb } else { .Png },
+        .Pdf => if caps.is_animated {
+            .Mp4
+        } else if caps.has_comp {
+            .Otio
+        } else if caps.has_3d {
+            .Glb
+        } else {
+            .Png
+        },
         .Mp4 => .Mkv,
         .Mkv => .Gif,
-        .Gif => if has_3d { .Glb } else { .Png },
+        .Gif => if caps.has_comp {
+            .Otio
+        } else if caps.has_3d {
+            .Glb
+        } else {
+            .Png
+        },
+        .Otio => .Edl,
+        .Edl => if caps.has_captions {
+            .Srt
+        } else if caps.has_3d {
+            .Glb
+        } else {
+            .Png
+        },
+        .Srt => if caps.has_3d { .Glb } else { .Png },
         .Glb => .Step,
         .Step => .Stl,
         .Stl => .Png,
     }
 }
 
-/// Cycle quick-export format including animated video and 3D CAD formats.
+/// Cycle quick-export format including animated video, interchange, captions, and 3D CAD formats.
 pub fn next_export_format(fmt: ExportFormat) -> ExportFormat {
-    next_export_format_for(fmt, true, true)
+    next_export_format_for(fmt, ExportCaps { has_3d: true, is_animated: true, has_comp: true, has_captions: true })
 }
 
 /// Short uppercase pill label for `ExportFormat`.
@@ -568,6 +640,9 @@ pub fn export_format_label(fmt: ExportFormat) -> str {
         .Mp4 => "MP4",
         .Mkv => "MKV",
         .Gif => "GIF",
+        .Otio => "OTIO",
+        .Edl => "EDL",
+        .Srt => "SRT",
         .Glb => "GLB",
         .Step => "STEP",
         .Stl => "STL",
@@ -584,6 +659,9 @@ pub fn export_format_ext(fmt: ExportFormat) -> str {
         .Mp4 => ".mp4",
         .Mkv => ".mkv",
         .Gif => ".gif",
+        .Otio => ".otio",
+        .Edl => ".edl",
+        .Srt => ".srt",
         .Glb => ".glb",
         .Step => ".step",
         .Stl => ".stl",
@@ -600,9 +678,91 @@ pub fn export_format_filename(fmt: ExportFormat) -> str {
         .Mp4 => "zstudio_export.mp4",
         .Mkv => "zstudio_export.mkv",
         .Gif => "zstudio_export.gif",
+        .Otio => "zstudio_export.otio",
+        .Edl => "zstudio_export.edl",
+        .Srt => "zstudio_export.srt",
         .Glb => "zstudio_export.glb",
         .Step => "zstudio_export.step",
         .Stl => "zstudio_export.stl",
+    }
+}
+
+/// Cycle broadcast scope mode: `Histogram -> Parade -> Waveform -> Vectorscope -> Histogram`.
+pub fn next_scope_mode(mode: ScopeMode) -> ScopeMode {
+    match mode {
+        .Histogram => .Parade,
+        .Parade => .Waveform,
+        .Waveform => .Vectorscope,
+        .Vectorscope => .Histogram,
+    }
+}
+
+/// Compact display label for `ScopeMode`.
+pub fn scope_mode_label(mode: ScopeMode) -> str {
+    match mode {
+        .Histogram => "Hist",
+        .Parade => "Parade",
+        .Waveform => "Wave",
+        .Vectorscope => "Vec",
+    }
+}
+
+/// Lowercase canonical name for `ScopeMode` (used by bridge JSON).
+pub fn scope_mode_name(mode: ScopeMode) -> str {
+    match mode {
+        .Histogram => "histogram",
+        .Parade => "parade",
+        .Waveform => "waveform",
+        .Vectorscope => "vectorscope",
+    }
+}
+
+/// Convert `ScopeMode` to its segmented switcher index.
+pub fn scope_mode_index(mode: ScopeMode) -> u64 {
+    match mode {
+        .Histogram => 0,
+        .Parade => 1,
+        .Waveform => 2,
+        .Vectorscope => 3,
+    }
+}
+
+/// Convert a segmented switcher index to `ScopeMode`.
+pub fn scope_mode_from_index(idx: u64) -> ScopeMode {
+    if idx == 1 {
+        .Parade
+    } else if idx == 2 {
+        .Waveform
+    } else if idx == 3 {
+        .Vectorscope
+    } else {
+        .Histogram
+    }
+}
+
+/// Parse a CLI `--scope` flag (`histogram|parade|waveform|vectorscope`).
+pub fn scope_mode_from_name(raw: str) -> Option<ScopeMode> {
+    let trimmed = raw.trim()
+    let b = std.bytes.Bytes.with_capacity(trimmed.len())
+    for i in 0..trimmed.len() {
+        let ch = trimmed.byte(i)
+        if ch >= 65 && ch <= 90 {
+            b.push_byte(ch + 32)
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    let key = b.to_str() catch { std.Malformed { .. } => trimmed.clone() }
+    if key == "histogram" || key == "hist" {
+        .Some(.Histogram)
+    } else if key == "parade" || key == "rgb" {
+        .Some(.Parade)
+    } else if key == "waveform" || key == "wave" || key == "luma" {
+        .Some(.Waveform)
+    } else if key == "vectorscope" || key == "vec" || key == "yuv" {
+        .Some(.Vectorscope)
+    } else {
+        .None
     }
 }
 

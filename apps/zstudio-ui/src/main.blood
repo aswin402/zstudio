@@ -6,6 +6,11 @@ priv struct LaunchOpts {
     dopesheet_open: bool,
     graph_open: bool,
     color_tab: bool,
+    scope_mode: Option<ScopeMode>,
+    proxy_half: bool,
+    watch_enabled: bool,
+    bridge_requested: bool,
+    bridge_path: Option<str>,
     split_compare: bool,
     view_mode: Option<ViewportMode>,
     at_seconds: Option<f64>,
@@ -18,7 +23,7 @@ priv fn usage_text() -> str {
     """
     zstudio-ui - live-reloading native desktop Studio & read-only Player
     Usage:
-      zstudio-ui [file.zs] [--player] [--dopesheet] [--graph] [--color] [--split] [--view 2d|iso|quad|top|front|right|bottom] [--at <sec>] [--screenshot <path.png>] [--help]
+      zstudio-ui [file.zs] [--player] [--dopesheet] [--graph] [--color] [--scope histogram|parade|waveform|vectorscope] [--proxy] [--watch] [--bridge [state.json]] [--split] [--view 2d|iso|quad|top|front|right|bottom] [--at <sec>] [--screenshot <path.png>] [--help]
     """
 }
 
@@ -40,6 +45,11 @@ priv fn parse_args(args: [str]) -> LaunchOpts {
         dopesheet_open: false,
         graph_open: false,
         color_tab: false,
+        scope_mode: .None,
+        proxy_half: false,
+        watch_enabled: false,
+        bridge_requested: false,
+        bridge_path: .None,
         split_compare: false,
         view_mode: .None,
         at_seconds: .None,
@@ -61,6 +71,46 @@ priv fn parse_args(args: [str]) -> LaunchOpts {
             opts.graph_open = true
         } else if a == "--color" {
             opts.color_tab = true
+        } else if a == "--scope" && i + 1 < args.len() {
+            i += 1
+            match scope_mode_from_name(args[i]) {
+                .Some(sm) => {
+                    opts.scope_mode = .Some(sm)
+                    opts.color_tab = true
+                }
+                .None => {
+                    opts.error = .Some("unknown scope '${args[i]}' (expected histogram|parade|waveform|vectorscope)")
+                    return opts
+                }
+            }
+        } else if a.starts_with("--scope=") {
+            let raw = a[8..a.len()]
+            match scope_mode_from_name(raw) {
+                .Some(sm) => {
+                    opts.scope_mode = .Some(sm)
+                    opts.color_tab = true
+                }
+                .None => {
+                    opts.error = .Some("unknown scope '$raw' (expected histogram|parade|waveform|vectorscope)")
+                    return opts
+                }
+            }
+        } else if a == "--proxy" {
+            opts.proxy_half = true
+        } else if a == "--watch" {
+            opts.watch_enabled = true
+        } else if a == "--bridge" {
+            opts.bridge_requested = true
+            if i + 1 < args.len() && !args[i + 1].starts_with("--") && !args[i + 1].ends_with(".zs") {
+                i += 1
+                opts.bridge_path = .Some(args[i].clone())
+            }
+        } else if a.starts_with("--bridge=") {
+            opts.bridge_requested = true
+            let raw = a[9..a.len()]
+            if !raw.is_empty() {
+                opts.bridge_path = .Some(raw.clone())
+            }
         } else if a == "--split" {
             opts.split_compare = true
         } else if a == "--view" && i + 1 < args.len() {
@@ -167,6 +217,27 @@ priv fn run_app(opts: LaunchOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
         state.active_tab = .Color
         state.sidebar_open = true
     }
+    if opts.scope_mode is .Some(sm) {
+        state.scope_mode = sm
+        state.active_tab = .Color
+        state.sidebar_open = true
+    }
+    if opts.proxy_half {
+        state.proxy_half = true
+        need_rerender = true
+    }
+    if opts.watch_enabled {
+        state.watch_enabled = true
+    }
+    if opts.bridge_requested {
+        state.bridge_path = match opts.bridge_path {
+            .Some(bp) => .Some(bp.clone()),
+            .None => match state.project_path {
+                .Some(pp) => .Some("${pp}.zstudio-ui.json"),
+                .None => .Some("zstudio-ui.json"),
+            },
+        }
+    }
     if opts.split_compare {
         state.split_compare = true
         need_rerender = true
@@ -192,6 +263,9 @@ priv fn run_app(opts: LaunchOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
     }
     if need_rerender {
         render_viewport_parallel(mut state, false)
+    }
+    if state.active_tab == .Color && state.scope_mode != .Histogram {
+        ensure_broadcast_scopes(mut state)
     }
 
     if opts.screenshot_path is .Some(out_path) {
@@ -275,20 +349,30 @@ priv fn run_app(opts: LaunchOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
         }
         if state.watch_tick_pending {
             state.watch_tick_pending = false
+            let changed = false
             match std.mem.replace(mut watcher_opt, .None) {
                 .Some(pw) => {
-                    let changed = pw.poll_external_change(state.saved_override_hash)
+                    changed = pw.poll_external_change(state.saved_override_hash)
                     match std.mem.replace(mut watcher_opt, .Some(move pw)) {
                         .Some(old_pw) => old_pw.close(),
                         .None => {}
                     }
-                    if changed {
-                        load_project_from_disk_parallel(mut state)
-                        r.invalidate(StudioWin.Main)
-                    }
                 }
                 .None => {}
             }
+            if !changed && state.watch_enabled {
+                changed = poll_hot_reload_tick(mut state, 200)
+            }
+            if changed {
+                load_project_from_disk_parallel(mut state)
+                if state.active_tab == .Color && state.scope_mode != .Histogram {
+                    ensure_broadcast_scopes(mut state)
+                }
+                r.invalidate(StudioWin.Main)
+            }
+        }
+        if state.bridge_path.is_some() {
+            let _ = flush_bridge_state_if_needed(mut state)
         }
         let _did_render = flush_pending_render_parallel(mut state)
         if state.viewport_dirty {
