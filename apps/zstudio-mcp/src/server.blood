@@ -5,6 +5,7 @@ pub struct McpServer {
     pub session: zstudio.ir.TxSession,
     pub journal_path: Option<str>,
     pub stale_outputs: Vec<str>,
+    pub last_exports: Vec<(str, u64)>,
 }
 
 priv fn clone_opt_str(s: Option<str>) -> Option<str> {
@@ -44,6 +45,7 @@ pub fn McpServer.new(journal_path: Option<str>) -> McpServer {
         session: zstudio.ir.TxSession.new(empty_doc()),
         journal_path: clone_opt_str(journal_path),
         stale_outputs: [],
+        last_exports: [],
     }
 }
 
@@ -141,6 +143,45 @@ priv fn push_unique_stale(mut server: McpServer, item: str) {
         }
     }
     server.stale_outputs.push(item.clone())
+}
+
+priv fn record_export_rev(mut server: McpServer, path: str, rev: u64) {
+    for i in 0..server.last_exports.len() {
+        if server.last_exports[i].0 == path {
+            server.last_exports[i] = (path.clone(), rev)
+            return ()
+        }
+    }
+    server.last_exports.push((path.clone(), rev))
+}
+
+priv fn sync_stale_from_exports(mut server: McpServer, cur_rev: u64) {
+    server.stale_outputs.clear()
+    for i in 0..server.last_exports.len() {
+        if server.last_exports[i].1 < cur_rev {
+            push_unique_stale(mut server, server.last_exports[i].0)
+        }
+    }
+}
+
+priv fn contact_kind_tag(k: zcad.ContactKind) -> str {
+    match k {
+        .Intersecting => "INTERSECTING",
+        .Contact => "CONTACT",
+        .NearGap => "NEAR_GAP",
+        .Disjoint => "DISJOINT",
+    }
+}
+
+priv fn parse_render_mode(raw: str) -> zcad.RenderMode {
+    let k = ascii_lower(raw.trim())
+    if k == "wireframe" || k == "wire" {
+        .Wireframe
+    } else if k == "section" {
+        .Section
+    } else {
+        .Shaded
+    }
 }
 
 // --- JSON-RPC response builders ---
@@ -246,6 +287,8 @@ priv fn write_tools_array(mut w: std.json.Writer) {
     write_prop(mut w, "comp", "string", "target comp")
     write_prop(mut w, "at", "number", "time sec")
     write_prop(mut w, "view", "string", "quad|front|back|right|left|top|iso")
+    write_prop(mut w, "mode", "string", "shaded|wireframe|section")
+    write_prop(mut w, "transparent", "boolean", "alpha bg")
     write_prop(mut w, "width", "integer", "width px")
     write_prop(mut w, "height", "integer", "height px")
     write_prop(mut w, "scene", "boolean", "all solids (default true)")
@@ -333,6 +376,8 @@ priv fn write_tools_array(mut w: std.json.Writer) {
     write_prop(mut w, "at", "number", "time sec")
     write_prop(mut w, "frames", "string", "a..b frame range")
     write_prop(mut w, "view", "string", "quad|front|back|right|left|top|iso")
+    write_prop(mut w, "mode", "string", "shaded|wireframe|section")
+    write_prop(mut w, "transparent", "boolean", "alpha bg")
     write_prop(mut w, "width", "integer", "width px")
     write_prop(mut w, "height", "integer", "height px")
     write_prop(mut w, "scene", "boolean", "all solids (default true)")
@@ -547,6 +592,7 @@ priv struct ExportOpts {
     height: u32,
     scene: bool,
     part: Option<str>,
+    render_cfg: zcad.RenderConfig,
 }
 
 priv fn resolve_comp_name(doc: zstudio.ir.Document, comp_opt: Option<str>) -> Option<str> {
@@ -587,7 +633,7 @@ priv fn render_single_rgba(doc: zstudio.ir.Document, opts: ExportOpts) -> zmedia
             fail mcp_err("no 3D solids to render")
         }
         let vp = opts.view ?? .Iso
-        let mrt = zcad.render_studio(scene, opts.width, opts.height, vp) catch {
+        let mrt = zcad.render_studio_with(scene, opts.width, opts.height, vp, opts.render_cfg) catch {
             zcad.Error { detail, .. } => fail mcp_err(detail)
         }
         return mrt.rgba
@@ -614,7 +660,7 @@ priv fn render_single_rgba(doc: zstudio.ir.Document, opts: ExportOpts) -> zmedia
     }
     if doc.solids.parts.len() > 0 {
         let scene = select_scene_for_export(doc, .None, opts.scene)?
-        let mrt = zcad.render_studio(scene, opts.width, opts.height, .Iso) catch {
+        let mrt = zcad.render_studio_with(scene, opts.width, opts.height, .Iso, opts.render_cfg) catch {
             zcad.Error { detail, .. } => fail mcp_err(detail)
         }
         return mrt.rgba
@@ -941,7 +987,16 @@ priv fn parse_export_opts(args: std.json.DocNode) -> ExportOpts {
         .Some(n) => n.as_str(),
         .None => .None,
     }
-    ExportOpts { comp, at_sec, frames, view, width, height, scene, part }
+    let mode: zcad.RenderMode = match args.get("mode") {
+        .Some(n) => parse_render_mode(n.as_str() ?? "shaded"),
+        .None => .Shaded,
+    }
+    let transparent_bg: bool = match args.get("transparent") {
+        .Some(n) => n.as_bool() ?? false,
+        .None => false,
+    }
+    let render_cfg = zcad.RenderConfig { mode, transparent_bg, section_z: .None }
+    ExportOpts { comp, at_sec, frames, view, width, height, scene, part, render_cfg }
 }
 
 // --- Overrides parsing helper ---
@@ -1180,6 +1235,14 @@ priv fn handle_eval(
         zstudio.ir.Error { detail, .. } => return tool_text_response(id_opt, "session snapshot error: $detail", true)
     }
 
+    let prev_doc = server.session.doc_view()
+    let prev_solids: std.OrderedMap<str, (bool, u64, u64, f64)> = std.OrderedMap.new()
+    for i in 0..prev_doc.solids.parts.len() {
+        let pname = prev_doc.solids.parts[i].0
+        let pr = zcad.verify_manifold(prev_doc.solids.parts[i].1)
+        prev_solids.insert(pname.clone(), (pr.watertight, pr.non_manifold_edges, pr.face_count, pr.volume))
+    }
+
     let doc_v = working.doc_view()
     let eff_params = zstudio.ir.resolve_effective_params(doc_v)
     let locked_params = zstudio.ir.resolve_param_overrides(doc_v)
@@ -1322,9 +1385,14 @@ priv fn handle_eval(
     // Commit atomically only after eval, overrides, exports, and journal save all succeed.
     server.session = working
     server.journal_path = target_journal
+    let committed_rev = server.session.doc_view().revision
     if exported.len() > 0 {
-        server.stale_outputs.clear()
-    } else {
+        for i in 0..exported.len() {
+            record_export_rev(mut server, exported[i], committed_rev)
+        }
+    }
+    sync_stale_from_exports(mut server, committed_rev)
+    if exported.len() == 0 {
         for i in 0..delta_stale.len() {
             push_unique_stale(mut server, delta_stale[i])
         }
@@ -1333,12 +1401,49 @@ priv fn handle_eval(
     let doc_v = server.session.doc_view()
     let all_wt = true
     let total_nm: u64 = 0
+    let solid_lines: Vec<str> = []
+    let unchanged_healthy: u64 = 0
     for i in 0..doc_v.solids.parts.len() {
+        let sname = doc_v.solids.parts[i].0
         let r = zcad.verify_manifold(doc_v.solids.parts[i].1)
         if !r.watertight {
             all_wt = false
         }
         total_nm += r.non_manifold_edges
+        let healthy = r.watertight && r.non_manifold_edges == 0
+        let in_changed = for ci in 0..changed_solids.len() {
+            if changed_solids[ci] == sname {
+                break true
+            }
+        } else {
+            false
+        }
+        let prefix = match try prev_solids.get(sname) {
+            .Err(_) => "+",
+            .Ok((p_wt, p_nm, p_f, p_v)) => {
+                let stats_diff = p_wt != r.watertight || p_nm != r.non_manifold_edges || p_f != r.face_count || std.f64.abs(p_v - r.volume) > 1e-6
+                if in_changed || stats_diff {
+                    "~"
+                } else if !healthy {
+                    "!"
+                } else {
+                    ""
+                }
+            }
+        }
+        if !prefix.is_empty() || doc_v.solids.parts.len() <= 2 {
+            let tag = if prefix.is_empty() { "=" } else { prefix }
+            let wt = if r.watertight { "ok" } else { "FAIL" }
+            solid_lines.push("  $tag $sname: WT=$wt NM=${r.non_manifold_edges} g=${r.genus} vol=${fmt_f64_2(r.volume)} bbox=${format_bbox(r.bbox)}")
+        } else {
+            unchanged_healthy += 1
+        }
+    }
+    for i in 0..changed_solids.len() {
+        let sname = changed_solids[i]
+        if find_solid_index(doc_v.solids, sname).is_none() {
+            solid_lines.push("  - $sname: deleted")
+        }
     }
     let findings = zstudio.ir.lint_document(doc_v)
     let warns: u64 = 0
@@ -1350,20 +1455,31 @@ priv fn handle_eval(
             warns += 1
         }
     }
+    let overlaps: Vec<str> = []
+    if doc_v.solids.parts.len() >= 2 {
+        let contacts = zcad.contact_graph_detailed(doc_v.solids, 0.25)
+        for i in 0..contacts.len() {
+            if contacts[i].kind == .Intersecting {
+                overlaps.push("${contacts[i].part_a} <-> ${contacts[i].part_b}")
+            }
+        }
+    }
 
     let wt_str = if all_wt { "ok" } else { "FAIL" }
     let out = "rev=${doc_v.revision} solids=${doc_v.solids.parts.len()} comps=${doc_v.comps.len()} WT=$wt_str NM=$total_nm lint=${errs}e/${warns}w"
-    if changed_solids.len() > 0 {
+    if solid_lines.len() > 0 || unchanged_healthy > 0 {
         out.push("\nsolids:")
-        for i in 0..changed_solids.len() {
-            let sname = changed_solids[i]
-            if find_solid_index(doc_v.solids, sname) is .Some(idx) {
-                out.push("\n")
-                out.push(format_solid_line(sname, doc_v.solids.parts[idx].1))
-            } else {
-                out.push("\n  $sname: deleted")
-            }
+        for i in 0..solid_lines.len() {
+            out.push("\n")
+            out.push(solid_lines[i])
         }
+        if doc_v.solids.parts.len() > 2 && unchanged_healthy > 0 {
+            out.push("\n  (+$unchanged_healthy unchanged healthy parts)")
+        }
+    }
+    if overlaps.len() > 0 {
+        out.push("\noverlap: ")
+        out.push(std.text.join(overlaps, ", "))
     }
     if changed_comps.len() > 0 {
         out.push("\ncomps: ")
@@ -1434,8 +1550,8 @@ priv fn handle_inspect(
         let .Some(bi) = find_solid_index(doc_v.solids, b_name) else {
             return tool_text_response(id_opt, "unknown solid '$b_name'", true)
         }
-        let d = zcad.clearance(doc_v.solids.parts[ai].1, doc_v.solids.parts[bi].1)
-        return tool_text_response(id_opt, "clearance($a_name, $b_name) = ${fmt_f64_2(d)}", false)
+        let (ck, d) = zcad.classify_pair_contact(doc_v.solids.parts[ai].1, doc_v.solids.parts[bi].1, 0.25)
+        return tool_text_response(id_opt, "clearance($a_name, $b_name) = ${fmt_f64_2(d)} [${contact_kind_tag(ck)}]", false)
     }
 
     if args.get("section") is .Some(sn) && sn.is_object() {
@@ -1493,6 +1609,16 @@ priv fn handle_inspect(
     for i in 0..doc_v.solids.parts.len() {
         out.push("\n")
         out.push(format_solid_line(doc_v.solids.parts[i].0, doc_v.solids.parts[i].1))
+    }
+    if doc_v.solids.parts.len() >= 2 {
+        let contacts = zcad.contact_graph_detailed(doc_v.solids, 0.25)
+        if contacts.len() > 0 {
+            out.push("\ncontacts:")
+            for i in 0..contacts.len() {
+                let pc = contacts[i]
+                out.push("\n  ${pc.part_a} <-> ${pc.part_b} [${contact_kind_tag(pc.kind)}] d=${fmt_f64_2(pc.distance)}")
+            }
+        }
     }
     if doc_v.comps.len() > 0 {
         out.push("\ncomps:")
@@ -1573,6 +1699,7 @@ priv fn handle_tx(
     server.journal_path = target_journal
     if clear_stale {
         server.stale_outputs.clear()
+        server.last_exports.clear()
     }
     tool_text_response(id_opt, msg, false)
 }
@@ -1657,7 +1784,11 @@ priv fn handle_export(
             McpErr { detail } => return tool_text_response(id_opt, "export '${paths[i]}' failed: $detail", true)
         }
     }
-    server.stale_outputs.clear()
+    let cur_rev = doc_v.revision
+    for i in 0..paths.len() {
+        record_export_rev(mut server, paths[i], cur_rev)
+    }
+    sync_stale_from_exports(mut server, cur_rev)
     tool_text_response(id_opt, "exported: ${std.text.join(paths, ", ")}", false)
 }
 

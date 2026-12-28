@@ -58,21 +58,927 @@ priv fn step_buf_to_str(b: std.bytes.Bytes) -> str fails { Error } {
     b.to_str() catch { Malformed => fail make_error(.InvalidMesh, "non-UTF-8 content in STEP export") }
 }
 
-priv fn step_emit_faceted_shell(mut w: StepWriter, s: PolySolid) -> u64 fails { Error } {
-    let nv = s.vx.len()
-    let pt_ids: Vec<u64> = Vec.with_capacity(nv)
-    let vp_ids: Vec<u64> = Vec.with_capacity(nv)
-    for i in 0..nv {
-        let p = Vec3 { x: s.vx[i], y: s.vy[i], z: s.vz[i] }
-        let pid = step_pt(mut w, p)
-        pt_ids.push(pid)
-        vp_ids.push(step_ent(mut w, "VERTEX_POINT('',#${pid})"))
+priv struct StepLiftState {
+    pt_map: Map<u32, u64>,
+    vp_map: Map<u32, u64>,
+    edge_curve_map: Map<u64, u64>,
+}
+
+priv fn step_lift_new() -> StepLiftState {
+    StepLiftState {
+        pt_map: Map.new(),
+        vp_map: Map.new(),
+        edge_curve_map: Map.new(),
+    }
+}
+
+priv fn step_get_pt(mut w: StepWriter, mut st: StepLiftState, s: PolySolid, vi: u32) -> u64 {
+    if st.pt_map.lookup(vi) is .Some(existing) {
+        return existing
+    }
+    let pid = step_pt(mut w, solid_v(s, vi))
+    st.pt_map.insert(vi, pid)
+    pid
+}
+
+priv fn step_get_vp(mut w: StepWriter, mut st: StepLiftState, s: PolySolid, vi: u32) -> u64 {
+    if st.vp_map.lookup(vi) is .Some(existing) {
+        return existing
+    }
+    let pid = step_get_pt(mut w, mut st, s, vi)
+    let vp = step_ent(mut w, "VERTEX_POINT('',#${pid})")
+    st.vp_map.insert(vi, vp)
+    vp
+}
+
+priv fn step_get_line_ec(mut w: StepWriter, mut st: StepLiftState, s: PolySolid, u: u32, v: u32) -> u64 {
+    let uk = edge_key_undir(u, v)
+    if st.edge_curve_map.lookup(uk) is .Some(existing) {
+        return existing
+    }
+    let lo = edge_key_a(uk)
+    let hi = edge_key_b(uk)
+    let plo = solid_v(s, lo)
+    let phi = solid_v(s, hi)
+    let lo_pt = step_get_pt(mut w, mut st, s, lo)
+    let lo_vp = step_get_vp(mut w, mut st, s, lo)
+    let hi_vp = step_get_vp(mut w, mut st, s, hi)
+    let d_id = step_dir(mut w, v3_sub(phi, plo))
+    let vec_id = step_ent(mut w, "VECTOR('',#${d_id},1.0)")
+    let line_id = step_ent(mut w, "LINE('',#${lo_pt},#${vec_id})")
+    let created = step_ent(mut w, "EDGE_CURVE('',#${lo_vp},#${hi_vp},#${line_id},.T.)")
+    st.edge_curve_map.insert(uk, created)
+    created
+}
+
+priv fn step_emit_line_loop_bound(
+    mut w: StepWriter,
+    mut st: StepLiftState,
+    s: PolySolid,
+    lp: [u32],
+    is_outer: bool,
+) -> u64 fails { Error } {
+    let n = lp.len()
+    let oe_ids: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n {
+        let u = lp[i]
+        let v = lp[(i + 1) % n]
+        let ec_id = step_get_line_ec(mut w, mut st, s, u, v)
+        let same_sense = if u < v { ".T." } else { ".F." }
+        oe_ids.push(step_ent(mut w, "ORIENTED_EDGE('',*,*,#${ec_id},${same_sense})"))
+    }
+    let loop_id = step_ent(mut w, "EDGE_LOOP('',(${step_join_ids(oe_ids.view_of())?}))")
+    if is_outer {
+        step_ent(mut w, "FACE_OUTER_BOUND('',#${loop_id},.T.)")
+    } else {
+        step_ent(mut w, "FACE_BOUND('',#${loop_id},.T.)")
+    }
+}
+
+priv fn step_emit_single_tri_face(
+    mut w: StepWriter,
+    mut st: StepLiftState,
+    s: PolySolid,
+    fi: u64,
+    n: Vec3,
+) -> Option<u64> fails { Error } {
+    let a = s.fa[fi]
+    let b = s.fb[fi]
+    let c = s.fc[fi]
+    let pa = solid_v(s, a)
+    let pb = solid_v(s, b)
+    if v3_len_sq(n) <= 1e-16 {
+        return .None
+    }
+    let u_dir = v3_norm(v3_sub(pb, pa))
+    if v3_len_sq(u_dir) <= 1e-16 {
+        return .None
+    }
+    let ax = step_axis2(mut w, pa, n, u_dir)
+    let pl = step_ent(mut w, "PLANE('',#${ax})")
+    let lp: [u32; 3] = [a, b, c]
+    let bound_id = step_emit_line_loop_bound(mut w, mut st, s, lp, true)?
+    .Some(step_ent(mut w, "ADVANCED_FACE('',(#${bound_id}),#${pl},.T.)"))
+}
+
+// Gaussian elimination with partial pivoting for 3x3 linear systems.
+priv fn solve_3x3(a_in: [[f64; 3]; 3], b_in: [f64; 3]) -> Option<[f64; 3]> {
+    let a = a_in
+    let b = b_in
+    for col in 0..3u64 {
+        let piv_row = col
+        let piv_abs = std.f64.abs(a[col][col])
+        for r in (col + 1)..3u64 {
+            let v = std.f64.abs(a[r][col])
+            if v > piv_abs {
+                piv_abs = v
+                piv_row = r
+            }
+        }
+        if piv_abs <= 1e-12 {
+            return .None
+        }
+        if piv_row != col {
+            for k in col..3u64 {
+                let tmp = a[col][k]
+                a[col][k] = a[piv_row][k]
+                a[piv_row][k] = tmp
+            }
+            let tb = b[col]
+            b[col] = b[piv_row]
+            b[piv_row] = tb
+        }
+        let diag = a[col][col]
+        for r in (col + 1)..3u64 {
+            let f = a[r][col] / diag
+            a[r][col] = 0.0
+            for k in (col + 1)..3u64 {
+                a[r][k] -= f * a[col][k]
+            }
+            b[r] -= f * b[col]
+        }
+    }
+    let x: [f64; 3] = [0.0; 3]
+    let i: u64 = 3
+    while i > 0 {
+        i -= 1
+        let sum = b[i]
+        for k in (i + 1)..3u64 {
+            sum -= a[i][k] * x[k]
+        }
+        x[i] = sum / a[i][i]
+    }
+    .Some(x)
+}
+
+// Gaussian elimination with partial pivoting for 4x4 linear systems.
+priv fn solve_4x4(a_in: [[f64; 4]; 4], b_in: [f64; 4]) -> Option<[f64; 4]> {
+    let a = a_in
+    let b = b_in
+    for col in 0..4u64 {
+        let piv_row = col
+        let piv_abs = std.f64.abs(a[col][col])
+        for r in (col + 1)..4u64 {
+            let v = std.f64.abs(a[r][col])
+            if v > piv_abs {
+                piv_abs = v
+                piv_row = r
+            }
+        }
+        if piv_abs <= 1e-12 {
+            return .None
+        }
+        if piv_row != col {
+            for k in col..4u64 {
+                let tmp = a[col][k]
+                a[col][k] = a[piv_row][k]
+                a[piv_row][k] = tmp
+            }
+            let tb = b[col]
+            b[col] = b[piv_row]
+            b[piv_row] = tb
+        }
+        let diag = a[col][col]
+        for r in (col + 1)..4u64 {
+            let f = a[r][col] / diag
+            a[r][col] = 0.0
+            for k in (col + 1)..4u64 {
+                a[r][k] -= f * a[col][k]
+            }
+            b[r] -= f * b[col]
+        }
+    }
+    let x: [f64; 4] = [0.0; 4]
+    let i: u64 = 4
+    while i > 0 {
+        i -= 1
+        let sum = b[i]
+        for k in (i + 1)..4u64 {
+            sum -= a[i][k] * x[k]
+        }
+        x[i] = sum / a[i][i]
+    }
+    .Some(x)
+}
+
+// Collect unique vertex indices referenced by `patch_faces`.
+priv fn collect_patch_verts(s: PolySolid, patch_faces: [u64]) -> Vec<u32> {
+    let seen: Set<u32> = Set.new()
+    let out: Vec<u32> = []
+    for i in 0..patch_faces.len() {
+        let fi = patch_faces[i]
+        let vs: [u32; 3] = [s.fa[fi], s.fb[fi], s.fc[fi]]
+        for k in 0..3u64 {
+            if seen.insert(vs[k]) {
+                out.push(vs[k])
+            }
+        }
+    }
+    out
+}
+
+// Trace simple closed directed boundary loops of a face patch.
+// Returns `.None` if the patch contains non-manifold edges or pinch vertices.
+priv fn trace_patch_boundary_loops(s: PolySolid, patch_faces: [u64]) -> Option<Vec<Vec<u32>>> {
+    let dir_counts: Map<u64, u32> = Map.new()
+    for i in 0..patch_faces.len() {
+        let fi = patch_faces[i]
+        let a = s.fa[fi]
+        let b = s.fb[fi]
+        let c = s.fc[fi]
+        let ds: [u64; 3] = [edge_key_dir(a, b), edge_key_dir(b, c), edge_key_dir(c, a)]
+        for k in 0..3u64 {
+            let dk = ds[k]
+            let prev = dir_counts.lookup(dk) ?? 0
+            if prev > 0 {
+                return .None
+            }
+            dir_counts.insert(dk, prev + 1)
+        }
     }
 
-    let edge_curve_map: Map<u64, u64> = Map.new()
-    let face_ids: Vec<u64> = Vec.with_capacity(s.fa.len())
+    let b_edges: Vec<(u32, u32)> = []
+    let out_adj: Map<u32, u64> = Map.new()
+    let in_deg: Map<u32, u32> = Map.new()
+    let dkeys = dir_counts.keys_view()
+    for i in 0..dkeys.len() {
+        let dk = dkeys[i]
+        let u = edge_key_a(dk)
+        let v = edge_key_b(dk)
+        if (dir_counts.lookup(edge_key_dir(v, u)) ?? 0) == 0 {
+            if out_adj.lookup(u) is .Some(_) {
+                // Pinch vertex with out_deg > 1.
+                return .None
+            }
+            let eid = b_edges.len()
+            b_edges.push((u, v))
+            out_adj.insert(u, eid)
+            let prev_in = in_deg.lookup(v) ?? 0
+            if prev_in > 0 {
+                // Pinch vertex with in_deg > 1.
+                return .None
+            }
+            in_deg.insert(v, prev_in + 1)
+        }
+    }
 
-    for fi in 0..s.fa.len() {
+    let nb = b_edges.len()
+    if nb == 0 {
+        return .Some([])
+    }
+    let used: Vec<bool> = Vec.filled(nb, false)
+    let loops: Vec<Vec<u32>> = []
+    let visited: u64 = 0
+    for start_e in 0..nb {
+        if used[start_e] {
+            continue
+        }
+        let lp: Vec<u32> = []
+        let cur_e = start_e
+        let su = b_edges[start_e].0
+        let closed = false
+        let steps: u64 = 0
+        while steps <= nb {
+            if used[cur_e] {
+                break
+            }
+            used[cur_e] = true
+            visited += 1
+            let (u, v) = b_edges[cur_e]
+            lp.push(u)
+            if v == su {
+                closed = true
+                break
+            }
+            let .Some(nxt_e) = out_adj.lookup(v) else {
+                return .None
+            }
+            cur_e = nxt_e
+            steps += 1
+        }
+        if !closed || lp.len() < 3 {
+            return .None
+        }
+        loops.push(lp)
+    }
+    if visited != nb {
+        return .None
+    }
+    .Some(loops)
+}
+
+// Simplify consecutive collinear vertices around a closed 3D boundary loop.
+priv fn simplify_collinear_loop(s: PolySolid, lp: [u32]) -> Option<Vec<u32>> {
+    let cur: Vec<u32> = Vec.with_capacity(lp.len())
+    for i in 0..lp.len() {
+        cur.push(lp[i])
+    }
+    let changed = true
+    while changed && cur.len() > 3 {
+        changed = false
+        let n = cur.len()
+        let next: Vec<u32> = Vec.with_capacity(n)
+        for i in 0..n {
+            let prev = cur[(i + n - 1) % n]
+            let mid = cur[i]
+            let nxt = cur[(i + 1) % n]
+            let p_prev = solid_v(s, prev)
+            let p_mid = solid_v(s, mid)
+            let p_nxt = solid_v(s, nxt)
+            let v1 = v3_sub(p_mid, p_prev)
+            let v2 = v3_sub(p_nxt, p_mid)
+            let l1 = v3_len(v1)
+            let l2 = v3_len(v2)
+            if l1 <= 1e-12 || l2 <= 1e-12 {
+                changed = true
+                continue
+            }
+            let dot = v3_dot(v3_scale(v1, 1.0 / l1), v3_scale(v2, 1.0 / l2))
+            if dot >= 0.999999 && (next.len() + (n - i - 1)) >= 3 {
+                changed = true
+                continue
+            }
+            next.push(mid)
+        }
+        if next.len() < 3 {
+            return .None
+        }
+        if changed {
+            cur = next
+        }
+    }
+    if cur.len() < 3 {
+        .None
+    } else {
+        .Some(cur)
+    }
+}
+
+// Project perpendicular component of `v` with respect to unit axis `u`.
+priv fn v3_perp(v: Vec3, u: Vec3) -> Vec3 {
+    v3_sub(v, v3_scale(u, v3_dot(v, u)))
+}
+
+// Estimate cylinder/cone symmetry axis as the smallest-eigenvalue direction
+// of the centered normal covariance matrix `M = sum (n_i - n_mean)(n_i - n_mean)^T`.
+// Exact for both full and partial cylinders and cones.
+priv fn estimate_patch_axis(patch_faces: [u64], tri_n: [Vec3]) -> Option<Vec3> {
+    let nf = patch_faces.len()
+    if nf < 6 {
+        return .None
+    }
+    let mean = Vec3.zero()
+    for i in 0..nf {
+        mean = v3_add(mean, tri_n[patch_faces[i]])
+    }
+    mean = v3_scale(mean, 1.0 / nf.to_f64())
+
+    let cxx = 0.0
+    let cxy = 0.0
+    let cxz = 0.0
+    let cyy = 0.0
+    let cyz = 0.0
+    let czz = 0.0
+    for i in 0..nf {
+        let d = v3_sub(tri_n[patch_faces[i]], mean)
+        cxx += d.x * d.x
+        cxy += d.x * d.y
+        cxz += d.x * d.z
+        cyy += d.y * d.y
+        cyz += d.y * d.z
+        czz += d.z * d.z
+    }
+    let r0 = Vec3 { x: cxx, y: cxy, z: cxz }
+    let r1 = Vec3 { x: cxy, y: cyy, z: cyz }
+    let r2 = Vec3 { x: cxz, y: cyz, z: czz }
+    let c01 = v3_cross(r0, r1)
+    let c12 = v3_cross(r1, r2)
+    let c20 = v3_cross(r2, r0)
+    let l01 = v3_len_sq(c01)
+    let l12 = v3_len_sq(c12)
+    let l20 = v3_len_sq(c20)
+    let best = if l01 >= l12 && l01 >= l20 {
+        c01
+    } else if l12 >= l20 {
+        c12
+    } else {
+        c20
+    }
+    if v3_len_sq(best) <= 1e-18 {
+        return .None
+    }
+    .Some(v3_norm(best))
+}
+
+// Check if a boundary loop forms a full closed circle in a plane perpendicular to `u`.
+// If `ref_r > 0.0`, verifies radius matches `ref_r`; otherwise verifies constant loop radius.
+// Returns `.Some((center, radius, is_ccw_wrt_u))`.
+priv fn loop_is_full_circle(
+    s: PolySolid,
+    lp: [u32],
+    axis_origin: Vec3,
+    u: Vec3,
+    ref_r: f64,
+    z_tol: f64,
+) -> Option<(Vec3, f64, bool)> {
+    let n = lp.len()
+    if n < 6 {
+        return .None
+    }
+    let z0 = v3_dot(v3_sub(solid_v(s, lp[0]), axis_origin), u)
+    let z_sum = 0.0
+    let r_sum = 0.0
+    let rs: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n {
+        let d = v3_sub(solid_v(s, lp[i]), axis_origin)
+        let zi = v3_dot(d, u)
+        if std.f64.abs(zi - z0) > z_tol {
+            return .None
+        }
+        let rp = v3_len(v3_sub(d, v3_scale(u, zi)))
+        rs.push(rp)
+        z_sum += zi
+        r_sum += rp
+    }
+    let z_mean = z_sum / n.to_f64()
+    let r_use = if ref_r > 0.0 { ref_r } else { r_sum / n.to_f64() }
+    if r_use <= 1e-4 {
+        return .None
+    }
+    let r_tol = std.f64.max(1e-3, 0.02 * r_use)
+    for i in 0..n {
+        if std.f64.abs(rs[i] - r_use) > r_tol {
+            return .None
+        }
+    }
+    let c = v3_add(axis_origin, v3_scale(u, z_mean))
+    let total_ang = 0.0
+    for i in 0..n {
+        let d0 = v3_perp(v3_sub(solid_v(s, lp[i]), c), u)
+        let d1 = v3_perp(v3_sub(solid_v(s, lp[(i + 1) % n]), c), u)
+        let l0 = v3_len(d0)
+        let l1 = v3_len(d1)
+        if l0 <= 1e-9 || l1 <= 1e-9 {
+            return .None
+        }
+        let e0 = v3_scale(d0, 1.0 / l0)
+        let e1 = v3_scale(d1, 1.0 / l1)
+        let sin_a = v3_dot(v3_cross(e0, e1), u)
+        let cos_a = v3_dot(e0, e1)
+        total_ang += std.f64.atan2(sin_a, cos_a)
+    }
+    let two_pi = 2.0 * std.f64.PI
+    if std.f64.abs(std.f64.abs(total_ang) - two_pi) > 0.1 {
+        return .None
+    }
+    .Some((c, r_use, total_ang > 0.0))
+}
+
+priv fn step_emit_curved_loop_bound(
+    mut w: StepWriter,
+    mut st: StepLiftState,
+    s: PolySolid,
+    lp: [u32],
+    axis_origin: Vec3,
+    u: Vec3,
+    ref_r: f64,
+    z_tol: f64,
+    is_outer: bool,
+) -> u64 fails { Error } {
+    if loop_is_full_circle(s, lp, axis_origin, u, ref_r, z_tol) is .Some((c, r_use, ccw)) {
+        let v0 = lp[0]
+        let x_ax = v3_norm(v3_perp(v3_sub(solid_v(s, v0), c), u))
+        if v3_len_sq(x_ax) > 1e-12 {
+            let ax = step_axis2(mut w, c, u, x_ax)
+            let circ = step_ent(mut w, "CIRCLE('',#${ax},${step_f(r_use)})")
+            let vp0 = step_get_vp(mut w, mut st, s, v0)
+            let ec = step_ent(mut w, "EDGE_CURVE('',#${vp0},#${vp0},#${circ},.T.)")
+            let sense = if ccw { ".T." } else { ".F." }
+            let oe = step_ent(mut w, "ORIENTED_EDGE('',*,*,#${ec},${sense})")
+            let loop_id = step_ent(mut w, "EDGE_LOOP('',(#${oe}))")
+            return if is_outer {
+                step_ent(mut w, "FACE_OUTER_BOUND('',#${loop_id},.T.)")
+            } else {
+                step_ent(mut w, "FACE_BOUND('',#${loop_id},.T.)")
+            }
+        }
+    }
+    step_emit_line_loop_bound(mut w, mut st, s, lp, is_outer)?
+}
+
+priv fn try_lift_cylinder(
+    mut w: StepWriter,
+    mut st: StepLiftState,
+    s: PolySolid,
+    patch_faces: [u64],
+    tri_n: [Vec3],
+    tri_ctr: [Vec3],
+    u_raw: Vec3,
+    mut face_ids: Vec<u64>,
+) -> bool fails { Error } {
+    let u = v3_norm(u_raw)
+    let nf = patch_faces.len()
+    for i in 0..nf {
+        if std.f64.abs(v3_dot(tri_n[patch_faces[i]], u)) >= 0.04 {
+            return false
+        }
+    }
+    let uverts = collect_patch_verts(s, patch_faces)
+    let nv = uverts.len()
+    if nv < 6 {
+        return false
+    }
+    let p_ref = Vec3.zero()
+    for i in 0..nv {
+        p_ref = v3_add(p_ref, solid_v(s, uverts[i]))
+    }
+    p_ref = v3_scale(p_ref, 1.0 / nv.to_f64())
+
+    let ex = v3_ortho(u)
+    let ey = v3_norm(v3_cross(u, ex))
+    let ata: [[f64; 3]; 3] = [[0.0; 3]; 3]
+    let atb: [f64; 3] = [0.0; 3]
+    for i in 0..nv {
+        let q = v3_sub(solid_v(s, uverts[i]), p_ref)
+        let x = v3_dot(q, ex)
+        let y = v3_dot(q, ey)
+        let row: [f64; 3] = [2.0 * x, 2.0 * y, 1.0]
+        let rhs = x * x + y * y
+        for r in 0..3u64 {
+            atb[r] += row[r] * rhs
+            for c in 0..3u64 {
+                ata[r][c] += row[r] * row[c]
+            }
+        }
+    }
+    let .Some(sol) = solve_3x3(ata, atb) else {
+        return false
+    }
+    let cx = sol[0]
+    let cy = sol[1]
+    let r_sq = sol[2] + cx * cx + cy * cy
+    if r_sq <= 1e-8 || !std.f64.is_finite(r_sq) {
+        return false
+    }
+    let radius = std.f64.sqrt(r_sq)
+    if radius <= 1e-4 {
+        return false
+    }
+    let axis_origin = v3_add(p_ref, v3_add(v3_scale(ex, cx), v3_scale(ey, cy)))
+    let r_tol = std.f64.max(1e-3, 0.015 * radius)
+    for i in 0..nv {
+        let d = v3_perp(v3_sub(solid_v(s, uverts[i]), axis_origin), u)
+        if std.f64.abs(v3_len(d) - radius) > r_tol {
+            return false
+        }
+    }
+
+    let pos_cnt: u64 = 0
+    let neg_cnt: u64 = 0
+    for i in 0..nf {
+        let fi = patch_faces[i]
+        let rad = v3_norm(v3_perp(v3_sub(tri_ctr[fi], axis_origin), u))
+        if v3_len_sq(rad) <= 1e-12 {
+            return false
+        }
+        let d = v3_dot(tri_n[fi], rad)
+        if std.f64.abs(d) <= 0.985 {
+            return false
+        }
+        if d > 0.0 {
+            pos_cnt += 1
+        } else {
+            neg_cnt += 1
+        }
+    }
+    if pos_cnt > 0 && neg_cnt > 0 {
+        return false
+    }
+    let same_sense = if pos_cnt > 0 { ".T." } else { ".F." }
+
+    let .Some(loops) = trace_patch_boundary_loops(s, patch_faces) else {
+        return false
+    }
+    let z_tol = std.f64.max(1e-3, 0.01 * radius)
+    let bound_ids: Vec<u64> = Vec.with_capacity(loops.len())
+    for i in 0..loops.len() {
+        bound_ids.push(step_emit_curved_loop_bound(mut w, mut st, s, loops[i].view_of(), axis_origin, u, radius, z_tol, false)?)
+    }
+    let ax = step_axis2(mut w, axis_origin, u, ex)
+    let surf = step_ent(mut w, "CYLINDRICAL_SURFACE('',#${ax},${step_f(radius)})")
+    let refs = if bound_ids.len() > 0 { step_join_ids(bound_ids.view_of())? } else { "" }
+    face_ids.push(step_ent(mut w, "ADVANCED_FACE('',(${refs}),#${surf},${same_sense})"))
+    true
+}
+
+priv fn try_lift_cone(
+    mut w: StepWriter,
+    mut st: StepLiftState,
+    s: PolySolid,
+    patch_faces: [u64],
+    tri_n: [Vec3],
+    tri_ctr: [Vec3],
+    u_raw: Vec3,
+    mut face_ids: Vec<u64>,
+) -> bool fails { Error } {
+    let u = v3_norm(u_raw)
+    let nf = patch_faces.len()
+    let min_dot = 2.0
+    let max_dot = -2.0
+    let abs_sum = 0.0
+    for i in 0..nf {
+        let d = v3_dot(tri_n[patch_faces[i]], u)
+        if d < min_dot { min_dot = d }
+        if d > max_dot { max_dot = d }
+        abs_sum += std.f64.abs(d)
+    }
+    let mean_abs = abs_sum / nf.to_f64()
+    if mean_abs < 0.04 || mean_abs > 0.985 {
+        return false
+    }
+    if (max_dot - min_dot) >= 0.04 {
+        return false
+    }
+
+    // Solve 3x3 least-squares for exact 3D cone apex where all tangent planes meet.
+    let ata: [[f64; 3]; 3] = [[0.0; 3]; 3]
+    let atb: [f64; 3] = [0.0; 3]
+    for i in 0..nf {
+        let fi = patch_faces[i]
+        let n = tri_n[fi]
+        let rhs = v3_dot(n, tri_ctr[fi])
+        let row: [f64; 3] = [n.x, n.y, n.z]
+        for r in 0..3u64 {
+            atb[r] += row[r] * rhs
+            for c in 0..3u64 {
+                ata[r][c] += row[r] * row[c]
+            }
+        }
+    }
+    let .Some(ap) = solve_3x3(ata, atb) else {
+        return false
+    }
+    let apex = Vec3 { x: ap[0], y: ap[1], z: ap[2] }
+    if !v3_finite(apex) {
+        return false
+    }
+
+    let uverts = collect_patch_verts(s, patch_faces)
+    let nv = uverts.len()
+    if nv < 6 {
+        return false
+    }
+    let z_sum = 0.0
+    for i in 0..nv {
+        z_sum += v3_dot(v3_sub(solid_v(s, uverts[i]), apex), u)
+    }
+    // Orient +u from apex toward the wider end (ISO 10303-42 convention).
+    if z_sum < 0.0 {
+        u = v3_neg(u)
+    }
+    let zz_sum = 0.0
+    let rz_sum = 0.0
+    let max_r = 0.0
+    let z_min = std.f64.INFINITY
+    for i in 0..nv {
+        let d = v3_sub(solid_v(s, uverts[i]), apex)
+        let zi = v3_dot(d, u)
+        if zi < -1e-2 {
+            return false
+        }
+        let ri = v3_len(v3_sub(d, v3_scale(u, zi)))
+        if ri > max_r { max_r = ri }
+        if zi < z_min { z_min = zi }
+        zz_sum += zi * zi
+        rz_sum += ri * zi
+    }
+    if zz_sum <= 1e-12 || max_r <= 1e-4 {
+        return false
+    }
+    let slope = rz_sum / zz_sum
+    if slope <= 1e-3 || !std.f64.is_finite(slope) {
+        return false
+    }
+    let r_tol = std.f64.max(1e-3, 0.02 * max_r)
+    for i in 0..nv {
+        let d = v3_sub(solid_v(s, uverts[i]), apex)
+        let zi = v3_dot(d, u)
+        let ri = v3_len(v3_sub(d, v3_scale(u, zi)))
+        if std.f64.abs(ri - zi * slope) > r_tol {
+            return false
+        }
+    }
+
+    let half_ang = std.f64.atan(slope)
+    let cos_a = std.f64.cos(half_ang)
+    let sin_a = std.f64.sin(half_ang)
+    let pos_cnt: u64 = 0
+    let neg_cnt: u64 = 0
+    for i in 0..nf {
+        let fi = patch_faces[i]
+        let rad = v3_norm(v3_perp(v3_sub(tri_ctr[fi], apex), u))
+        if v3_len_sq(rad) <= 1e-12 {
+            return false
+        }
+        let cone_n = v3_norm(v3_sub(v3_scale(rad, cos_a), v3_scale(u, sin_a)))
+        let d = v3_dot(tri_n[fi], cone_n)
+        if std.f64.abs(d) <= 0.98 {
+            return false
+        }
+        if d > 0.0 {
+            pos_cnt += 1
+        } else {
+            neg_cnt += 1
+        }
+    }
+    if pos_cnt > 0 && neg_cnt > 0 {
+        return false
+    }
+    let same_sense = if pos_cnt > 0 { ".T." } else { ".F." }
+
+    let .Some(loops) = trace_patch_boundary_loops(s, patch_faces) else {
+        return false
+    }
+    let z_ref = if z_min > 0.0 { z_min } else { 0.0 }
+    let cone_origin = v3_add(apex, v3_scale(u, z_ref))
+    let ref_r = if z_ref * slope < 1e-9 { 0.0 } else { z_ref * slope }
+    let z_tol = std.f64.max(1e-3, 0.01 * max_r)
+    let bound_ids: Vec<u64> = Vec.with_capacity(loops.len())
+    for i in 0..loops.len() {
+        bound_ids.push(step_emit_curved_loop_bound(mut w, mut st, s, loops[i].view_of(), cone_origin, u, -1.0, z_tol, false)?)
+    }
+    let ex = v3_ortho(u)
+    let ax = step_axis2(mut w, cone_origin, u, ex)
+    let surf = step_ent(mut w, "CONICAL_SURFACE('',#${ax},${step_f(ref_r)},${step_f(half_ang)})")
+    let refs = if bound_ids.len() > 0 { step_join_ids(bound_ids.view_of())? } else { "" }
+    face_ids.push(step_ent(mut w, "ADVANCED_FACE('',(${refs}),#${surf},${same_sense})"))
+    true
+}
+
+priv fn try_lift_sphere(
+    mut w: StepWriter,
+    mut st: StepLiftState,
+    s: PolySolid,
+    patch_faces: [u64],
+    tri_n: [Vec3],
+    tri_ctr: [Vec3],
+    mut face_ids: Vec<u64>,
+) -> bool fails { Error } {
+    let nf = patch_faces.len()
+    let uverts = collect_patch_verts(s, patch_faces)
+    let nv = uverts.len()
+    if nv < 6 {
+        return false
+    }
+    let p_ref = Vec3.zero()
+    for i in 0..nv {
+        p_ref = v3_add(p_ref, solid_v(s, uverts[i]))
+    }
+    p_ref = v3_scale(p_ref, 1.0 / nv.to_f64())
+
+    let ata: [[f64; 4]; 4] = [[0.0; 4]; 4]
+    let atb: [f64; 4] = [0.0; 4]
+    for i in 0..nv {
+        let q = v3_sub(solid_v(s, uverts[i]), p_ref)
+        let row: [f64; 4] = [2.0 * q.x, 2.0 * q.y, 2.0 * q.z, 1.0]
+        let rhs = q.x * q.x + q.y * q.y + q.z * q.z
+        for r in 0..4u64 {
+            atb[r] += row[r] * rhs
+            for c in 0..4u64 {
+                ata[r][c] += row[r] * row[c]
+            }
+        }
+    }
+    let .Some(sol) = solve_4x4(ata, atb) else {
+        return false
+    }
+    let cx = sol[0]
+    let cy = sol[1]
+    let cz = sol[2]
+    let r_sq = sol[3] + cx * cx + cy * cy + cz * cz
+    if r_sq <= 1e-8 || !std.f64.is_finite(r_sq) {
+        return false
+    }
+    let radius = std.f64.sqrt(r_sq)
+    if radius <= 1e-4 {
+        return false
+    }
+    let center = v3_add(p_ref, Vec3 { x: cx, y: cy, z: cz })
+    let r_tol = std.f64.max(1e-3, 0.015 * radius)
+    for i in 0..nv {
+        let dist = v3_dist(solid_v(s, uverts[i]), center)
+        if std.f64.abs(dist - radius) > r_tol {
+            return false
+        }
+    }
+
+    let pos_cnt: u64 = 0
+    let neg_cnt: u64 = 0
+    for i in 0..nf {
+        let fi = patch_faces[i]
+        let rad = v3_norm(v3_sub(tri_ctr[fi], center))
+        if v3_len_sq(rad) <= 1e-12 {
+            return false
+        }
+        let d = v3_dot(tri_n[fi], rad)
+        if std.f64.abs(d) <= 0.98 {
+            return false
+        }
+        if d > 0.0 {
+            pos_cnt += 1
+        } else {
+            neg_cnt += 1
+        }
+    }
+    if pos_cnt > 0 && neg_cnt > 0 {
+        return false
+    }
+    let same_sense = if pos_cnt > 0 { ".T." } else { ".F." }
+
+    let .Some(loops) = trace_patch_boundary_loops(s, patch_faces) else {
+        return false
+    }
+    let bound_ids: Vec<u64> = Vec.with_capacity(loops.len())
+    for i in 0..loops.len() {
+        bound_ids.push(step_emit_line_loop_bound(mut w, mut st, s, loops[i].view_of(), false)?)
+    }
+    let ax = step_axis2(mut w, center, Vec3 { x: 0.0, y: 0.0, z: 1.0 }, Vec3 { x: 1.0, y: 0.0, z: 0.0 })
+    let surf = step_ent(mut w, "SPHERICAL_SURFACE('',#${ax},${step_f(radius)})")
+    let refs = if bound_ids.len() > 0 { step_join_ids(bound_ids.view_of())? } else { "" }
+    face_ids.push(step_ent(mut w, "ADVANCED_FACE('',(${refs}),#${surf},${same_sense})"))
+    true
+}
+
+priv fn try_lift_planar_region(
+    mut w: StepWriter,
+    mut st: StepLiftState,
+    s: PolySolid,
+    patch: [u64],
+    seed_p0: Vec3,
+    seed_n: Vec3,
+    mut face_ids: Vec<u64>,
+) -> bool fails { Error } {
+    let .Some(raw_loops) = trace_patch_boundary_loops(s, patch) else {
+        return false
+    }
+    if raw_loops.is_empty() {
+        return false
+    }
+    let loops: Vec<Vec<u32>> = Vec.with_capacity(raw_loops.len())
+    for i in 0..raw_loops.len() {
+        let .Some(simp) = simplify_collinear_loop(s, raw_loops[i].view_of()) else {
+            return false
+        }
+        loops.push(simp)
+    }
+
+    let u_dir = v3_ortho(seed_n)
+    let v_dir = v3_norm(v3_cross(seed_n, u_dir))
+    let outer_idx: u64 = 0
+    let max_abs_area = -1.0
+    let outer_signed = 0.0
+    for i in 0..loops.len() {
+        let lp = loops[i].view_of()
+        let pts2d: Vec<(f64, f64)> = Vec.with_capacity(lp.len())
+        for j in 0..lp.len() {
+            let d = v3_sub(solid_v(s, lp[j]), seed_p0)
+            pts2d.push((v3_dot(d, u_dir), v3_dot(d, v_dir)))
+        }
+        let sa = poly2d_signed_area(pts2d.view_of())
+        let aa = std.f64.abs(sa)
+        if aa > max_abs_area {
+            max_abs_area = aa
+            outer_idx = i
+            outer_signed = sa
+        }
+    }
+    if max_abs_area <= 1e-12 || outer_signed <= 0.0 {
+        return false
+    }
+
+    let bound_ids: Vec<u64> = Vec.with_capacity(loops.len())
+    // Emit outer bound first for readability, followed by inner hole bounds.
+    bound_ids.push(step_emit_line_loop_bound(mut w, mut st, s, loops[outer_idx].view_of(), true)?)
+    for i in 0..loops.len() {
+        if i == outer_idx {
+            continue
+        }
+        bound_ids.push(step_emit_line_loop_bound(mut w, mut st, s, loops[i].view_of(), false)?)
+    }
+    let ax = step_axis2(mut w, seed_p0, seed_n, u_dir)
+    let pl = step_ent(mut w, "PLANE('',#${ax})")
+    face_ids.push(step_ent(mut w, "ADVANCED_FACE('',(${step_join_ids(bound_ids.view_of())?}),#${pl},.T.)"))
+    true
+}
+
+priv fn step_emit_faceted_shell(mut w: StepWriter, s: PolySolid) -> u64 fails { Error } {
+    let nf = s.fa.len()
+    let tri_n: Vec<Vec3> = Vec.with_capacity(nf)
+    let tri_ctr: Vec<Vec3> = Vec.with_capacity(nf)
+    let tri_valid: Vec<bool> = Vec.with_capacity(nf)
+    let edge_tris: Map<u64, Vec<u64>> = Map.new()
+
+    for fi in 0..nf {
         let a = s.fa[fi]
         let b = s.fb[fi]
         let c = s.fc[fi]
@@ -80,46 +986,140 @@ priv fn step_emit_faceted_shell(mut w: StepWriter, s: PolySolid) -> u64 fails { 
         let pb = solid_v(s, b)
         let pc = solid_v(s, c)
         let n = v3_norm(v3_cross(v3_sub(pb, pa), v3_sub(pc, pa)))
-        if v3_len_sq(n) <= 1e-16 {
+        let valid = a != b && b != c && c != a && v3_len_sq(n) > 1e-16
+        tri_n.push(n)
+        tri_ctr.push(v3_scale(v3_add(v3_add(pa, pb), pc), 1.0 / 3.0))
+        tri_valid.push(valid)
+        if valid {
+            let uks: [u64; 3] = [edge_key_undir(a, b), edge_key_undir(b, c), edge_key_undir(c, a)]
+            for k in 0..3u64 {
+                let uk = uks[k]
+                let list = if edge_tris.lookup(uk) is .Some(existing) { existing } else { [] }
+                list.push(fi)
+                edge_tris.insert(uk, list)
+            }
+        }
+    }
+
+    // Build manifold-only triangle adjacency (edges shared by exactly 2 triangles).
+    let adj: Vec<Vec<u64>> = Vec.filled(nf, [])
+    let ekeys = edge_tris.keys_view()
+    for i in 0..ekeys.len() {
+        let uk = ekeys[i]
+        if edge_tris.get_view(uk) is .Some(list) && list.len() == 2 {
+            let f0 = list[0]
+            let f1 = list[1]
+            adj[f0].push(f1)
+            adj[f1].push(f0)
+        }
+    }
+
+    let st = step_lift_new()
+    let face_ids: Vec<u64> = []
+    let face_done: Vec<bool> = Vec.filled(nf, false)
+    let diag = std.f64.max(1e-3, s.bbox().diagonal())
+    let plane_tol = 1e-4 * diag
+
+    // Phase 1: Lift smooth curved patches (cylinder -> cone -> sphere) BEFORE planar merging
+    // so paired coplanar triangles inside tessellated cylinder/cone strips stay intact.
+    let smooth_visited: Vec<bool> = Vec.filled(nf, false)
+    let smooth_cos = 0.743 // cos(42 deg)
+    for seed in 0..nf {
+        if face_done[seed] || smooth_visited[seed] || !tri_valid[seed] {
             continue
         }
-        let u_dir = v3_norm(v3_sub(pb, pa))
-        let ax = step_axis2(mut w, pa, n, u_dir)
-        let pl = step_ent(mut w, "PLANE('',#${ax})")
-
-        let pairs: [(u32, u32); 3] = [(a, b), (b, c), (c, a)]
-        let oe_ids: Vec<u64> = Vec.with_capacity(3)
-        for k in 0..3u64 {
-            let (u, v) = pairs[k]
-            let uk = edge_key_undir(u, v)
-            let ec_id = if edge_curve_map.lookup(uk) is .Some(existing) {
-                existing
-            } else {
-                let lo = edge_key_a(uk)
-                let hi = edge_key_b(uk)
-                let plo = solid_v(s, lo)
-                let phi = solid_v(s, hi)
-                let d_id = step_dir(mut w, v3_sub(phi, plo))
-                let vec_id = step_ent(mut w, "VECTOR('',#${d_id},1.0)")
-                let line_id = step_ent(mut w, "LINE('',#${pt_ids[lo.to_u64()]},#${vec_id})")
-                let created = step_ent(mut w, "EDGE_CURVE('',#${vp_ids[lo.to_u64()]},#${vp_ids[hi.to_u64()]},#${line_id},.T.)")
-                edge_curve_map.insert(uk, created)
-                created
+        let patch: Vec<u64> = []
+        let stack: Vec<u64> = [seed]
+        smooth_visited[seed] = true
+        while stack.len() > 0 {
+            let cur = stack.pop() catch { NotFound => break }
+            patch.push(cur)
+            let cn = tri_n[cur]
+            let nbs = adj[cur].view_of()
+            for j in 0..nbs.len() {
+                let nb = nbs[j]
+                if !face_done[nb] && !smooth_visited[nb] && tri_valid[nb] && v3_dot(cn, tri_n[nb]) > smooth_cos {
+                    smooth_visited[nb] = true
+                    stack.push(nb)
+                }
             }
-            let same_sense = if u < v { ".T." } else { ".F." }
-            oe_ids.push(step_ent(mut w, "ORIENTED_EDGE('',*,*,#${ec_id},${same_sense})"))
         }
-        let loop_id = step_ent(mut w, "EDGE_LOOP('',(#${oe_ids[0]},#${oe_ids[1]},#${oe_ids[2]}))")
-        let bound_id = step_ent(mut w, "FACE_OUTER_BOUND('',#${loop_id},.T.)")
-        face_ids.push(step_ent(mut w, "ADVANCED_FACE('',(#${bound_id}),#${pl},.T.)"))
+        if patch.len() < 6 {
+            continue
+        }
+        let lifted = false
+        if estimate_patch_axis(patch.view_of(), tri_n.view_of()) is .Some(axis) {
+            if try_lift_cylinder(mut w, mut st, s, patch.view_of(), tri_n.view_of(), tri_ctr.view_of(), axis, mut face_ids)? {
+                lifted = true
+            } else if try_lift_cone(mut w, mut st, s, patch.view_of(), tri_n.view_of(), tri_ctr.view_of(), axis, mut face_ids)? {
+                lifted = true
+            }
+        }
+        if !lifted {
+            if try_lift_sphere(mut w, mut st, s, patch.view_of(), tri_n.view_of(), tri_ctr.view_of(), mut face_ids)? {
+                lifted = true
+            }
+        }
+        if lifted {
+            for i in 0..patch.len() {
+                face_done[patch[i]] = true
+            }
+        }
     }
 
-    let list_s = std.bytes.Bytes.new()
-    for i in 0..face_ids.len() {
-        if i > 0 { list_s.push_byte(0x2C) }
-        list_s.push_str("#${face_ids[i]}")
+    // Phase 2: Merge remaining coplanar adjacent triangles into single PLANE faces (with holes).
+    for seed in 0..nf {
+        if face_done[seed] || !tri_valid[seed] {
+            continue
+        }
+        let seed_n = tri_n[seed]
+        let seed_p0 = solid_v(s, s.fa[seed])
+        let patch: Vec<u64> = []
+        let stack: Vec<u64> = [seed]
+        face_done[seed] = true
+        while stack.len() > 0 {
+            let cur = stack.pop() catch { NotFound => break }
+            patch.push(cur)
+            let nbs = adj[cur].view_of()
+            for j in 0..nbs.len() {
+                let nb = nbs[j]
+                if face_done[nb] || !tri_valid[nb] {
+                    continue
+                }
+                if v3_dot(seed_n, tri_n[nb]) < 0.9999 {
+                    continue
+                }
+                if std.f64.abs(v3_dot(v3_sub(tri_ctr[nb], seed_p0), seed_n)) > plane_tol {
+                    continue
+                }
+                let p_a = solid_v(s, s.fa[nb])
+                let p_b = solid_v(s, s.fb[nb])
+                let p_c = solid_v(s, s.fc[nb])
+                if std.f64.abs(v3_dot(v3_sub(p_a, seed_p0), seed_n)) > plane_tol
+                    || std.f64.abs(v3_dot(v3_sub(p_b, seed_p0), seed_n)) > plane_tol
+                    || std.f64.abs(v3_dot(v3_sub(p_c, seed_p0), seed_n)) > plane_tol
+                {
+                    continue
+                }
+                face_done[nb] = true
+                stack.push(nb)
+            }
+        }
+        if patch.len() >= 2 {
+            if try_lift_planar_region(mut w, mut st, s, patch.view_of(), seed_p0, seed_n, mut face_ids)? {
+                continue
+            }
+        }
+        // Fallback: emit individual planar triangle faces so zero faces are ever dropped.
+        for i in 0..patch.len() {
+            let fi = patch[i]
+            if step_emit_single_tri_face(mut w, mut st, s, fi, tri_n[fi])? is .Some(fid) {
+                face_ids.push(fid)
+            }
+        }
     }
-    let refs = step_buf_to_str(list_s)?
+
+    let refs = step_join_ids(face_ids.view_of())?
     step_ent(mut w, "CLOSED_SHELL('',(${refs}))")
 }
 

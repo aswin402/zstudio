@@ -1260,3 +1260,110 @@ test "mesh importer round-trips binary STL OBJ and GLB with matching volume" {
     assert(r_glb.watertight)
     assert(approx_eq(r_glb.volume, orig_vol, 0.1))
 }
+
+priv fn count_substr(haystack: str, needle: str) -> u64 {
+    if needle.len() == 0 || haystack.len() < needle.len() {
+        return 0
+    }
+    let count: u64 = 0
+    let pos: u64 = 0
+    let hlen = haystack.len()
+    let nlen = needle.len()
+    while pos + nlen <= hlen {
+        let slice = haystack[pos..hlen]
+        let found = slice.find(needle) catch { NotFound => break }
+        count += 1
+        pos = pos + found + nlen
+    }
+    count
+}
+
+test "post-boolean STEP AP214 lifts planes cylinders cones and spheres" {
+    // 1. Plain box merges 12 triangles into exactly 6 planar ADVANCED_FACEs.
+    let b = box_solid(20.0, 20.0, 10.0)?
+    let sb = Scene3D { units: "mm", parts: [("b", b.clone())], materials: [Material.default_metal()] }
+    let step_b = export_step(sb)?
+    assert(count_substr(step_b, "ADVANCED_FACE(") == 6)
+
+    // 2. Box cut by cylinder lifts bore to CYLINDRICAL_SURFACE and merges box faces with FACE_BOUND hole loops.
+    let hole = cyl(5.0, 16.0, 32)?
+    let drilled = csg_cut(b, hole)?
+    let drilled_fc = drilled.face_count()
+    let sd = Scene3D { units: "mm", parts: [("drilled", drilled)], materials: [Material.default_metal()] }
+    let step_d = export_step(sd)?
+    assert(step_d.contains("CYLINDRICAL_SURFACE"))
+    assert(step_d.contains("FACE_BOUND("))
+    assert(step_d.contains("CIRCLE("))
+    let faces_d = count_substr(step_d, "ADVANCED_FACE(")
+    assert(faces_d < drilled_fc / 2)
+    assert(faces_d <= 12)
+
+    // 3. Box cut by offset sphere lifts spherical dimple to SPHERICAL_SURFACE.
+    let sp = translate(sphere(7.0, 24, 16)?, Vec3.new(0.0, 0.0, 5.0))
+    let dimpled = csg_cut(b, sp)?
+    let dimpled_fc = dimpled.face_count()
+    let ss = Scene3D { units: "mm", parts: [("dimpled", dimpled)], materials: [Material.default_metal()] }
+    let step_s = export_step(ss)?
+    assert(step_s.contains("SPHERICAL_SURFACE"))
+    assert(count_substr(step_s, "ADVANCED_FACE(") < dimpled_fc / 2)
+
+    // 4. Cone frustum cut by cylinder lifts both CONICAL_SURFACE and CYLINDRICAL_SURFACE.
+    let cn = cone(8.0, 4.0, 10.0, 32)?
+    let bore = cyl(2.0, 14.0, 24)?
+    let nozzle = csg_cut(cn, bore)?
+    let sn = Scene3D { units: "mm", parts: [("nozzle", nozzle)], materials: [Material.default_metal()] }
+    let step_n = export_step(sn)?
+    assert(step_n.contains("CONICAL_SURFACE"))
+    assert(step_n.contains("CYLINDRICAL_SURFACE"))
+    assert(count_substr(step_n, "ADVANCED_FACE(") <= 10)
+}
+
+test "exact 4-state contact classification distinguishes overlap flush cavity near-gap and disjoint" {
+    let a = box_solid(10.0, 10.0, 10.0)?
+
+    // Overlapping boxes -> Intersecting
+    let b_ov = translate(box_solid(10.0, 10.0, 10.0)?, Vec3.new(5.0, 0.0, 0.0))
+    let (k_ov, d_ov) = classify_pair_contact(a, b_ov, 0.25)
+    assert(k_ov == .Intersecting)
+    assert(d_ov == 0.0)
+
+    // Flush stacked boxes -> Contact (NOT Intersecting!)
+    let b_fl = translate(box_solid(6.0, 6.0, 4.0)?, Vec3.new(0.0, 0.0, 7.0))
+    let (k_fl, d_fl) = classify_pair_contact(a, b_fl, 0.25)
+    assert(k_fl == .Contact)
+    assert(d_fl == 0.0)
+
+    // Small cylinder concentric inside hollow pipe bore with 1.0mm radial gap -> Disjoint (NOT Intersecting!)
+    let outer_pipe = pipe(6.0, 4.0, 10.0, 24)?
+    let inner_rod = cyl(3.0, 8.0, 24)?
+    let (k_cav, d_cav) = classify_pair_contact(outer_pipe, inner_rod, 0.25)
+    assert(k_cav == .Disjoint)
+    assert(k_cav != .Intersecting)
+    assert(d_cav > 0.8 && d_cav < 1.2)
+
+    // Small cylinder strictly buried inside solid box -> Intersecting
+    let tiny = sphere(1.5, 16, 12)?
+    let (k_bur, _) = classify_pair_contact(a, tiny, 0.25)
+    assert(k_bur == .Intersecting)
+
+    // Near-miss boxes separated by 0.1mm -> NearGap
+    let b_near = translate(box_solid(10.0, 10.0, 10.0)?, Vec3.new(10.1, 0.0, 0.0))
+    let (k_near, d_near) = classify_pair_contact(a, b_near, 0.25)
+    assert(k_near == .NearGap)
+    assert(approx_eq(d_near, 0.1, 1e-4))
+
+    // Far boxes separated by 15.0mm -> Disjoint (also disjoint from b_near)
+    let b_far = translate(box_solid(10.0, 10.0, 10.0)?, Vec3.new(25.0, 0.0, 0.0))
+    let (k_far, d_far) = classify_pair_contact(a, b_far, 0.25)
+    assert(k_far == .Disjoint)
+    assert(approx_eq(d_far, 15.0, 1e-4))
+
+    // Detailed contact graph excludes Disjoint and preserves Intersecting, Contact, NearGap.
+    let sc = Scene3D {
+        units: "mm",
+        parts: [("base", a), ("cap", b_fl), ("near", b_near), ("far", b_far)],
+        materials: [Material.default_metal()],
+    }
+    let cg = contact_graph_detailed(sc, 0.25)
+    assert(cg.len() == 2)
+}

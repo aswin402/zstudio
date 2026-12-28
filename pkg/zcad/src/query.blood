@@ -655,3 +655,321 @@ pub fn contact_graph(scene: Scene3D) -> Vec<(str, str, f64)> {
     }
     out
 }
+
+/// Exact BVH-accelerated unsigned distance from point `p` to surface of `s`.
+priv fn point_dist_bvh(s: PolySolid, bvh: TriBvh, p: Vec3) -> f64 {
+    if bvh.nodes.len() == 0 {
+        return std.f64.INFINITY
+    }
+    let best_sq = std.f64.INFINITY
+    let pbb = BBox3 { min: p, max: p }
+    let stack: Vec<u32> = [0]
+    while stack.len() > 0 {
+        let nid = stack.pop() catch { NotFound => break }
+        let node = bvh.nodes[nid.to_u64()]
+        if bbox_dist_sq(node.bbox, pbb) >= best_sq {
+            continue
+        }
+        if node.count > 0 {
+            let start = node.start.to_u64()
+            let end = start + node.count.to_u64()
+            for i in start..end {
+                let fi = bvh.order[i].to_u64()
+                let a = solid_v(s, s.fa[fi])
+                let b = solid_v(s, s.fb[fi])
+                let c = solid_v(s, s.fc[fi])
+                let q = closest_pt_tri(p, a, b, c)
+                let d2 = v3_dist_sq(p, q)
+                if d2 < best_sq {
+                    best_sq = d2
+                }
+            }
+        } else {
+            let dl = bbox_dist_sq(bvh.nodes[node.left.to_u64()].bbox, pbb)
+            let dr = bbox_dist_sq(bvh.nodes[node.right.to_u64()].bbox, pbb)
+            if dl <= dr {
+                if dr < best_sq { stack.push(node.right) }
+                if dl < best_sq { stack.push(node.left) }
+            } else {
+                if dl < best_sq { stack.push(node.left) }
+                if dr < best_sq { stack.push(node.right) }
+            }
+        }
+    }
+    std.f64.sqrt(best_sq)
+}
+
+/// BVH-accelerated exact minimum surface-to-surface Euclidean distance between `a` and `b`.
+priv fn min_surface_dist_bvh(a: PolySolid, b: PolySolid, bvh_a: TriBvh, bvh_b: TriBvh) -> f64 {
+    if bvh_a.nodes.len() == 0 || bvh_b.nodes.len() == 0 {
+        return std.f64.INFINITY
+    }
+    let best_sq = std.f64.INFINITY
+    let stack: Vec<(u32, u32)> = [(0, 0)]
+    while stack.len() > 0 {
+        let (ia, ib) = stack.pop() catch { NotFound => break }
+        let na = bvh_a.nodes[ia.to_u64()]
+        let nb = bvh_b.nodes[ib.to_u64()]
+        if bbox_dist_sq(na.bbox, nb.bbox) >= best_sq {
+            continue
+        }
+        if na.count > 0 && nb.count > 0 {
+            let sa = na.start.to_u64()
+            let ea = sa + na.count.to_u64()
+            let sb = nb.start.to_u64()
+            let eb = sb + nb.count.to_u64()
+            for i in sa..ea {
+                let fa = bvh_a.order[i].to_u64()
+                let a0 = solid_v(a, a.fa[fa])
+                let a1 = solid_v(a, a.fb[fa])
+                let a2 = solid_v(a, a.fc[fa])
+                for j in sb..eb {
+                    let fb = bvh_b.order[j].to_u64()
+                    let b0 = solid_v(b, b.fa[fb])
+                    let b1 = solid_v(b, b.fb[fb])
+                    let b2 = solid_v(b, b.fc[fb])
+                    let d2 = tri_tri_dist_sq(a0, a1, a2, b0, b1, b2)
+                    if d2 < best_sq {
+                        best_sq = d2
+                        if best_sq <= 1e-20 {
+                            return 0.0
+                        }
+                    }
+                }
+            }
+        } else if na.count == 0 && (nb.count > 0 || na.bbox.diagonal() >= nb.bbox.diagonal()) {
+            stack.push((na.left, ib))
+            stack.push((na.right, ib))
+        } else {
+            stack.push((ia, nb.left))
+            stack.push((ia, nb.right))
+        }
+    }
+    std.f64.sqrt(best_sq)
+}
+
+/// True if segment `(p0, p1)` strictly pierces the interior of triangle `(a, b, c)`
+/// with signed endpoint distance margin `> eps` on both sides.
+priv fn seg_strictly_pierces_tri(p0: Vec3, p1: Vec3, a: Vec3, b: Vec3, c: Vec3, eps: f64) -> bool {
+    let n = v3_norm(v3_cross(v3_sub(b, a), v3_sub(c, a)))
+    if v3_len_sq(n) <= 1e-16 {
+        return false
+    }
+    let d0 = v3_dot(v3_sub(p0, a), n)
+    let d1 = v3_dot(v3_sub(p1, a), n)
+    if std.f64.abs(d0) <= eps || std.f64.abs(d1) <= eps {
+        return false
+    }
+    if (d0 > 0.0 && d1 > 0.0) || (d0 < 0.0 && d1 < 0.0) {
+        return false
+    }
+    let t = d0 / (d0 - d1)
+    if t <= 1e-5 || t >= 1.0 - 1e-5 {
+        return false
+    }
+    let ip = v3_lerp(p0, p1, t)
+    let v0 = v3_sub(b, a)
+    let v1 = v3_sub(c, a)
+    let v2 = v3_sub(ip, a)
+    let d00 = v3_dot(v0, v0)
+    let d01 = v3_dot(v0, v1)
+    let d11 = v3_dot(v1, v1)
+    let d20 = v3_dot(v2, v0)
+    let d21 = v3_dot(v2, v1)
+    let denom = d00 * d11 - d01 * d01
+    if std.f64.abs(denom) <= 1e-20 {
+        return false
+    }
+    let inv = 1.0 / denom
+    let u = (d11 * d20 - d01 * d21) * inv
+    let v = (d00 * d21 - d01 * d20) * inv
+    let w = 1.0 - u - v
+    u > 1e-4 && v > 1e-4 && w > 1e-4
+}
+
+/// True if two triangles strictly cross through each other's interiors (not mere flush contact).
+priv fn tri_tri_strictly_crosses(
+    a0: Vec3,
+    a1: Vec3,
+    a2: Vec3,
+    b0: Vec3,
+    b1: Vec3,
+    b2: Vec3,
+    eps: f64,
+) -> bool {
+    seg_strictly_pierces_tri(a0, a1, b0, b1, b2, eps)
+        || seg_strictly_pierces_tri(a1, a2, b0, b1, b2, eps)
+        || seg_strictly_pierces_tri(a2, a0, b0, b1, b2, eps)
+        || seg_strictly_pierces_tri(b0, b1, a0, a1, a2, eps)
+        || seg_strictly_pierces_tri(b1, b2, a0, a1, a2, eps)
+        || seg_strictly_pierces_tri(b2, b0, a0, a1, a2, eps)
+}
+
+/// Check if an interior-offset point sample from `src`'s faces inside `dst`'s bbox
+/// lies strictly inside `dst` (immune to hollow cavities via `point_inside_bvh`).
+priv fn interior_samples_inside(
+    src: PolySolid,
+    bvh_src: TriBvh,
+    dst: PolySolid,
+    bvh_dst: TriBvh,
+    pdata_dst: MeshSdfData,
+    bb_dst: BBox3,
+) -> bool {
+    let sz = src.bbox().size()
+    let min_ext = std.f64.min(sz.x, std.f64.min(sz.y, sz.z))
+    if min_ext <= 1e-9 {
+        return false
+    }
+    let eps_in = std.f64.min(1e-3, std.f64.max(1e-5, 0.05 * min_ext))
+    let cands: Vec<u32> = []
+    bvh_query_bbox(bvh_src, bb_dst, 2e-3, mut cands)
+    let nc = cands.len()
+    if nc == 0 {
+        return false
+    }
+    let max_samples: u64 = 128
+    let step: u64 = if nc <= max_samples { 1 } else { nc / max_samples }
+    let i: u64 = 0
+    while i < nc {
+        let fi = cands[i].to_u64()
+        let n = solid_face_normal(src, fi)
+        if v3_len_sq(n) > 1e-16 {
+            let ctr = solid_face_centroid(src, fi)
+            let sample = v3_sub(ctr, v3_scale(n, eps_in))
+            if point_inside_bvh(dst, bvh_dst, pdata_dst, sample)
+                && point_dist_bvh(dst, bvh_dst, sample) > 2e-4
+            {
+                return true
+            }
+        }
+        i += step
+    }
+    false
+}
+
+/// Distinguish volumetric overlap (`.Intersecting`) from flush resting/tangent contact (`.Contact`).
+priv fn solids_strictly_intersect(
+    a: PolySolid,
+    b: PolySolid,
+    bvh_a: TriBvh,
+    bvh_b: TriBvh,
+    ba: BBox3,
+    bb: BBox3,
+) -> bool {
+    let cross_eps: f64 = 2e-4
+    let stack: Vec<(u32, u32)> = [(0, 0)]
+    while stack.len() > 0 {
+        let (ia, ib) = stack.pop() catch { NotFound => break }
+        let na = bvh_a.nodes[ia.to_u64()]
+        let nb = bvh_b.nodes[ib.to_u64()]
+        if !bbox_overlaps(na.bbox, nb.bbox, 0.0) {
+            continue
+        }
+        if na.count > 0 && nb.count > 0 {
+            let sa = na.start.to_u64()
+            let ea = sa + na.count.to_u64()
+            let sb = nb.start.to_u64()
+            let eb = sb + nb.count.to_u64()
+            for i in sa..ea {
+                let fa = bvh_a.order[i].to_u64()
+                let a0 = solid_v(a, a.fa[fa])
+                let a1 = solid_v(a, a.fb[fa])
+                let a2 = solid_v(a, a.fc[fa])
+                for j in sb..eb {
+                    let fb = bvh_b.order[j].to_u64()
+                    let b0 = solid_v(b, b.fa[fb])
+                    let b1 = solid_v(b, b.fb[fb])
+                    let b2 = solid_v(b, b.fc[fb])
+                    if tri_tri_strictly_crosses(a0, a1, a2, b0, b1, b2, cross_eps) {
+                        return true
+                    }
+                }
+            }
+        } else if na.count == 0 && (nb.count > 0 || na.bbox.diagonal() >= nb.bbox.diagonal()) {
+            stack.push((na.left, ib))
+            stack.push((na.right, ib))
+        } else {
+            stack.push((ia, nb.left))
+            stack.push((ia, nb.right))
+        }
+    }
+
+    let pdata_a = build_mesh_sdf_data(a)
+    let pdata_b = build_mesh_sdf_data(b)
+    if interior_samples_inside(a, bvh_a, b, bvh_b, pdata_b, bb) {
+        return true
+    }
+    interior_samples_inside(b, bvh_b, a, bvh_a, pdata_a, ba)
+}
+
+/// Classify the exact 4-state spatial relationship and minimum surface distance between `a` and `b`.
+/// Distinguishes true volumetric overlap (`.Intersecting`), flush surface contact (`.Contact`),
+/// close clearance within `near_gap_tol` (`.NearGap`), and separated solids (`.Disjoint`).
+/// Hollow cavities are handled accurately via ray-parity containment (`point_inside_bvh`).
+pub fn classify_pair_contact(a: PolySolid, b: PolySolid, near_gap_tol: f64 = 0.25) -> (ContactKind, f64) {
+    if a.fa.len() == 0 || b.fa.len() == 0 {
+        return (.Disjoint, std.f64.INFINITY)
+    }
+    let ba = a.bbox()
+    let bb = b.bbox()
+    let bvh_a = build_tri_bvh(a)
+    let bvh_b = build_tri_bvh(b)
+    let d = min_surface_dist_bvh(a, b, bvh_a, bvh_b)
+    if d > 1e-3 {
+        // Check strict nested containment even when surface distance > near_gap_tol
+        // (e.g. a small solid buried deep inside a larger solid). Hollow cavities
+        // return false from point_inside_bvh due to even ray-crossing parity.
+        if bbox_overlaps(ba, bb, 0.0) {
+            let pdata_a = build_mesh_sdf_data(a)
+            let pdata_b = build_mesh_sdf_data(b)
+            let pa = solid_v(a, a.fa[0])
+            if point_inside_bvh(b, bvh_b, pdata_b, pa) {
+                return (.Intersecting, 0.0)
+            }
+            let pb = solid_v(b, b.fa[0])
+            if point_inside_bvh(a, bvh_a, pdata_a, pb) {
+                return (.Intersecting, 0.0)
+            }
+        }
+        if d > near_gap_tol {
+            return (.Disjoint, d)
+        }
+        return (.NearGap, d)
+    }
+    if solids_strictly_intersect(a, b, bvh_a, bvh_b, ba, bb) {
+        return (.Intersecting, 0.0)
+    }
+    (.Contact, 0.0)
+}
+
+/// Return all non-`.Disjoint` pairwise relationships (`Intersecting`, `Contact`, `NearGap`) in `scene`.
+pub fn contact_graph_detailed(scene: Scene3D, near_gap_tol: f64 = 0.25) -> Vec<PairContact> {
+    let out: Vec<PairContact> = []
+    let n = scene.parts.len()
+    let tol_sq = near_gap_tol * near_gap_tol
+    let boxes: Vec<BBox3> = Vec.with_capacity(n)
+    for i in 0..n {
+        boxes.push(scene.parts[i].1.bbox())
+    }
+    for i in 0..n {
+        let sa = scene.parts[i].1
+        if sa.fa.len() == 0 { continue }
+        for j in (i + 1)..n {
+            let sb = scene.parts[j].1
+            if sb.fa.len() == 0 { continue }
+            if bbox_dist_sq(boxes[i], boxes[j]) > tol_sq {
+                continue
+            }
+            let (kind, dist) = classify_pair_contact(sa, sb, near_gap_tol)
+            if kind != .Disjoint {
+                out.push(PairContact {
+                    part_a: scene.parts[i].0.clone(),
+                    part_b: scene.parts[j].0.clone(),
+                    kind,
+                    distance: dist,
+                })
+            }
+        }
+    }
+    out
+}
