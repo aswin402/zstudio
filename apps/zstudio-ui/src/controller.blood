@@ -197,6 +197,238 @@ pub fn active_env_preset(state: StudioState) -> zcad.EnvPreset {
     }
 }
 
+priv fn grade_field_name(field_idx: u64) -> Option<str> {
+    if field_idx == 0 {
+        .Some("exposure")
+    } else if field_idx == 1 {
+        .Some("contrast")
+    } else if field_idx == 2 {
+        .Some("temp")
+    } else if field_idx == 3 {
+        .Some("saturation")
+    } else if field_idx == 4 {
+        .Some("vibrance")
+    } else if field_idx == 5 {
+        .Some("vignette")
+    } else if field_idx == 6 {
+        .Some("grain")
+    } else if field_idx == 7 {
+        .Some("halation")
+    } else {
+        .None
+    }
+}
+
+priv fn clamp_grade_field(field_idx: u64, val: f32) -> f32 {
+    let v = if std.f32.is_finite(val) { val } else { 0.0 }
+    if field_idx == 0 {
+        std.f32.clamp(v, -2.0, 2.0)
+    } else if field_idx == 5 {
+        std.f32.clamp(v, -0.5, 1.0)
+    } else if field_idx == 6 || field_idx == 7 {
+        std.f32.clamp(v, 0.0, 1.0)
+    } else {
+        std.f32.clamp(v, -1.0, 1.0)
+    }
+}
+
+priv fn apply_grade_override_entry(mut g: zvector.ColorGrade, field: str, val: zstudio.ir.ParamValue) {
+    if field == "preset" {
+        if val is .Text(s) {
+            if zvector.parse_grade_preset(s) is .Some(p) {
+                g.preset = p
+            }
+        }
+    } else if val is .Number(n) && std.f64.is_finite(n) {
+        let f = n.to_f32()
+        if field == "exposure" { g.exposure = f }
+        else if field == "contrast" { g.contrast = f }
+        else if field == "temp" { g.temp = f }
+        else if field == "saturation" { g.saturation = f }
+        else if field == "vibrance" { g.vibrance = f }
+        else if field == "vignette" { g.vignette = f }
+        else if field == "grain" { g.grain = f }
+        else if field == "halation" { g.halation = f }
+    }
+}
+
+/// Resolve the active composition's effective LightCraft `ColorGrade`
+/// (base composition grade with non-destructive `comp(<name>).grade.*` overrides applied).
+pub fn active_comp_grade(state: StudioState) -> zvector.ColorGrade {
+    let doc = state.session.doc_view()
+    if doc.comps.len() == 0 {
+        return zvector.ColorGrade {}
+    }
+    let comp = doc.comps[0]
+    let g = match comp.grade {
+        .Some(existing) => zvector.clone_color_grade(existing),
+        .None => zvector.ColorGrade {},
+    }
+    let prefix = "comp(${comp.name}).grade."
+    let entries = doc.overrides.entries
+    for i in 0..entries.len() {
+        let .Some(path) = entries.key_view_at(i) else { continue }
+        let .Some(val) = entries.value_view_at(i) else { continue }
+        if path.starts_with(prefix) {
+            let field = path[prefix.len()..path.len()]
+            apply_grade_override_entry(mut g, field, val)
+        }
+    }
+    g
+}
+
+priv fn comp_has_grade_overrides(doc: zstudio.ir.Document, comp_name: str) -> bool {
+    let prefix = "comp(${comp_name}).grade."
+    let entries = doc.overrides.entries
+    for i in 0..entries.len() {
+        let .Some(path) = entries.key_view_at(i) else { continue }
+        if path.starts_with(prefix) {
+            return true
+        }
+    }
+    false
+}
+
+/// Composite a side-by-side Before/After wipe image from `raw` (left) and `graded` (right)
+/// with a crisp 2px `#fafafa` vertical divider line at `split_ratio`.
+pub fn compose_split_image(raw: zmedia.ImageRgba, graded: zmedia.ImageRgba, split_ratio: f32) -> zmedia.ImageRgba {
+    let w = graded.width
+    let h = graded.height
+    if w == 0 || h == 0 || raw.width != w || raw.height != h {
+        return clone_image_rgba(graded)
+    }
+    let r = std.f32.clamp(if std.f32.is_finite(split_ratio) { split_ratio } else { 0.5 }, 0.05, 0.95)
+    let split_x = std.num.clamp<u32>(std.f32.round(r * w.to_f32()).to_u32(), 0, w - 1)
+    let div_x1 = if split_x + 1 < w { split_x + 1 } else { split_x }
+    let total = w.to_u64() * h.to_u64() * 4u64
+    let out: Vec<u8> = Vec.with_capacity(total)
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let raw_px = raw.pixels.view_of()
+    let grd_px = graded.pixels.view_of()
+    for y in 0..hu {
+        let row = y * wu * 4u64
+        for x in 0..wu {
+            let pi = row + x * 4u64
+            let xu = x.to_u32()
+            if xu == split_x || xu == div_x1 {
+                out.push(250u8)
+                out.push(250u8)
+                out.push(250u8)
+                out.push(255u8)
+            } else if xu < split_x {
+                out.push(raw_px[pi])
+                out.push(raw_px[pi + 1])
+                out.push(raw_px[pi + 2])
+                out.push(raw_px[pi + 3])
+            } else {
+                out.push(grd_px[pi])
+                out.push(grd_px[pi + 1])
+                out.push(grd_px[pi + 2])
+                out.push(grd_px[pi + 3])
+            }
+        }
+    }
+    zmedia.ImageRgba { width: w, height: h, pixels: out }
+}
+
+priv fn is_2d_identity(zoom: f32, pan_x: f32, pan_y: f32) -> bool {
+    zoom <= 1.001 && std.f32.abs(pan_x) < 1e-4 && std.f32.abs(pan_y) < 1e-4
+}
+
+priv fn clamp_2d_pan(pan: f32, zoom: f32) -> f32 {
+    let z = std.f32.clamp(if std.f32.is_finite(zoom) { zoom } else { 1.0 }, 1.0, 6.0)
+    let max_pan = 0.5 * (1.0 - 1.0 / z)
+    std.f32.clamp(if std.f32.is_finite(pan) { pan } else { 0.0 }, -max_pan, max_pan)
+}
+
+/// Instant bilinear crop/resample of a 2D viewport image for zero-latency pan & zoom.
+pub fn resample_2d_viewport(src: zmedia.ImageRgba, zoom: f32, pan_x: f32, pan_y: f32) -> zmedia.ImageRgba {
+    let w = src.width
+    let h = src.height
+    if w < 2 || h < 2 || is_2d_identity(zoom, pan_x, pan_y) {
+        return clone_image_rgba(src)
+    }
+    let z = std.f32.clamp(zoom, 1.0, 6.0)
+    let wf = w.to_f32()
+    let hf = h.to_f32()
+    let vw = wf / z
+    let vh = hf / z
+    let cx = (0.5 + clamp_2d_pan(pan_x, z)) * wf
+    let cy = (0.5 + clamp_2d_pan(pan_y, z)) * hf
+    let x0 = std.f32.clamp(cx - vw * 0.5, 0.0, wf - vw)
+    let y0 = std.f32.clamp(cy - vh * 0.5, 0.0, hf - vh)
+    let step_x = vw / wf
+    let step_y = vh / hf
+    let max_x = (w - 1).to_f32()
+    let max_y = (h - 1).to_f32()
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let spx = src.pixels.view_of()
+    let out: Vec<u8> = Vec.with_capacity(wu * hu * 4u64)
+
+    for oy in 0..hu {
+        let sy = std.f32.clamp(y0 + (oy.to_f32() + 0.5) * step_y - 0.5, 0.0, max_y)
+        let iy0 = std.f32.floor(sy).to_u64()
+        let iy1 = if iy0 + 1 < hu { iy0 + 1 } else { iy0 }
+        let fy = sy - iy0.to_f32()
+        let ify = 1.0 - fy
+        let row0 = iy0 * wu * 4u64
+        let row1 = iy1 * wu * 4u64
+        for ox in 0..wu {
+            let sx = std.f32.clamp(x0 + (ox.to_f32() + 0.5) * step_x - 0.5, 0.0, max_x)
+            let ix0 = std.f32.floor(sx).to_u64()
+            let ix1 = if ix0 + 1 < wu { ix0 + 1 } else { ix0 }
+            let fx = sx - ix0.to_f32()
+            let ifx = 1.0 - fx
+            let w00 = ifx * ify
+            let w10 = fx * ify
+            let w01 = ifx * fy
+            let w11 = fx * fy
+            let p00 = row0 + ix0 * 4u64
+            let p10 = row0 + ix1 * 4u64
+            let p01 = row1 + ix0 * 4u64
+            let p11 = row1 + ix1 * 4u64
+            for ch in 0..4u64 {
+                let v = spx[p00 + ch].to_f32() * w00
+                    + spx[p10 + ch].to_f32() * w10
+                    + spx[p01 + ch].to_f32() * w01
+                    + spx[p11 + ch].to_f32() * w11
+                out.push(std.f32.clamp(std.f32.round(v), 0.0, 255.0).to_u8())
+            }
+        }
+    }
+    zmedia.ImageRgba { width: w, height: h, pixels: out }
+}
+
+priv fn finalize_presented_frame(mut state: StudioState, hist_src: zmedia.ImageRgba, move base_frame: zmedia.ImageRgba) {
+    state.cached_histogram = zvector.compute_histogram(hist_src, 64)
+    if state.viewport_mode == .Comp2D && !is_2d_identity(state.canvas2d_zoom, state.canvas2d_pan_x, state.canvas2d_pan_y) {
+        state.viewport_rgba = resample_2d_viewport(base_frame, state.canvas2d_zoom, state.canvas2d_pan_x, state.canvas2d_pan_y)
+    } else {
+        state.viewport_rgba = clone_image_rgba(base_frame)
+    }
+    state.viewport_base_rgba = .Some(move base_frame)
+}
+
+priv fn reapply_2d_view_from_base(mut state: StudioState) {
+    let base_opt: Option<zmedia.ImageRgba> = match state.viewport_base_rgba {
+        .Some(b) => .Some(clone_image_rgba(b)),
+        .None => .None,
+    }
+    match base_opt {
+        .Some(base) => {
+            if is_2d_identity(state.canvas2d_zoom, state.canvas2d_pan_x, state.canvas2d_pan_y) {
+                state.viewport_rgba = base
+            } else {
+                state.viewport_rgba = resample_2d_viewport(base, state.canvas2d_zoom, state.canvas2d_pan_x, state.canvas2d_pan_y)
+            }
+            state.viewport_dirty = true
+        }
+        .None => {}
+    }
+}
+
 /// Extract ordered numeric parameters from `doc.params` with active overrides applied.
 pub fn numeric_params(doc: zstudio.ir.Document) -> Vec<(str, f64)> {
     let out: Vec<(str, f64)> = []
@@ -640,9 +872,9 @@ pub fn render_viewport_parallel(mut state: StudioState, force_fast: bool) needs 
     let rendered = false
 
     if state.viewport_mode == .Comp2D && doc.comps.len() > 0 {
-        if state.playing {
+        if state.playing && !state.split_compare {
             if state.frame_cache.get_cloned(state.current_frame) is .Some(cached_rgba) {
-                state.viewport_rgba = cached_rgba
+                finalize_presented_frame(mut state, cached_rgba, clone_image_rgba(cached_rgba))
                 state.viewport_dirty = true
                 let dt_ns = std.perf.now_ns().saturating_sub(t0)
                 state.last_render_ms = dt_ns.to_f64() / 1_000_000.0
@@ -685,11 +917,12 @@ pub fn render_viewport_parallel(mut state: StudioState, force_fast: bool) needs 
             cached_env: clone_opt_env(state.cached_env),
             isolate_part: iso_name,
             focus_part: foc_name,
+            skip_comp_grade: false,
         }
         let res = try zstudio.ir.render_frame_parallel(doc, comp.name, tick, opts)
         match res {
             .Ok(r) => {
-                state.viewport_rgba = r.rgba
+                let graded_img = r.rgba
                 state.viewport_stage_rect = r.stage_rect
                 match r.mrt {
                     .Some(m) => {
@@ -704,7 +937,35 @@ pub fn render_viewport_parallel(mut state: StudioState, force_fast: bool) needs 
                     }
                 }
                 if state.total_frames > 1 && state.total_frames <= 180 && (state.playing || !fast) {
-                    state.frame_cache.insert(state.current_frame, clone_image_rgba(state.viewport_rgba))
+                    state.frame_cache.insert(state.current_frame, clone_image_rgba(graded_img))
+                }
+                if state.split_compare {
+                    let raw_opts = zstudio.ir.FrameRenderOptions {
+                        include_svg: false,
+                        fast_preview: fast,
+                        camera_override: cam_ov,
+                        render_mode_override: rm_ov,
+                        section_z_override: sec_z_ov,
+                        env_override: state.env_override,
+                        cached_env: clone_opt_env(state.cached_env),
+                        isolate_part: solid_name_opt(doc, state.isolated_solid),
+                        focus_part: solid_name_opt(doc, state.focus_solid),
+                        skip_comp_grade: true,
+                    }
+                    let raw_img = match try zstudio.ir.render_frame_parallel(doc, comp.name, tick, raw_opts) {
+                        .Ok(rr) => rr.rgba,
+                        .Err(_) => clone_image_rgba(graded_img),
+                    }
+                    let composed = compose_split_image(raw_img, graded_img, state.split_ratio)
+                    let hist_copy = clone_image_rgba(graded_img)
+                    state.viewport_raw_rgba = .Some(raw_img)
+                    state.viewport_graded_rgba = .Some(graded_img)
+                    finalize_presented_frame(mut state, hist_copy, composed)
+                } else {
+                    state.viewport_raw_rgba = .None
+                    state.viewport_graded_rgba = .None
+                    let hist_copy = clone_image_rgba(graded_img)
+                    finalize_presented_frame(mut state, hist_copy, graded_img)
                 }
                 rendered = true
             }
@@ -757,7 +1018,10 @@ pub fn render_viewport_parallel(mut state: StudioState, force_fast: bool) needs 
                     state.viewport_mrt_h = mrt.rgba.height
                     state.viewport_object_id = mrt.object_id
                     state.viewport_stage_rect = .None
-                    state.viewport_rgba = mrt.rgba
+                    state.viewport_raw_rgba = .None
+                    state.viewport_graded_rgba = .None
+                    let hist_copy = clone_image_rgba(mrt.rgba)
+                    finalize_presented_frame(mut state, hist_copy, mrt.rgba)
                     rendered = true
                 }
                 .Err(err) => {
@@ -771,11 +1035,14 @@ pub fn render_viewport_parallel(mut state: StudioState, force_fast: bool) needs 
         let res = try zstudio.ir.render_frame_parallel(doc, comp.name, tick, zstudio.ir.FrameRenderOptions { fast_preview: fast })
         match res {
             .Ok(r) => {
-                state.viewport_rgba = r.rgba
                 state.viewport_stage_rect = r.stage_rect
                 state.viewport_object_id = []
                 state.viewport_mrt_w = 0
                 state.viewport_mrt_h = 0
+                state.viewport_raw_rgba = .None
+                state.viewport_graded_rgba = .None
+                let hist_copy = clone_image_rgba(r.rgba)
+                finalize_presented_frame(mut state, hist_copy, r.rgba)
                 rendered = true
             }
             .Err(err) => {
@@ -815,9 +1082,9 @@ pub fn render_viewport(mut state: StudioState) {
 
     if state.viewport_mode == .Comp2D && doc.comps.len() > 0 {
         // Serve straight from RAM frame cache during active playback!
-        if state.playing {
+        if state.playing && !state.split_compare {
             if state.frame_cache.get_cloned(state.current_frame) is .Some(cached_rgba) {
-                state.viewport_rgba = cached_rgba
+                finalize_presented_frame(mut state, cached_rgba, clone_image_rgba(cached_rgba))
                 state.viewport_dirty = true
                 let dt_ns = std.perf.now_ns().saturating_sub(t0)
                 state.last_render_ms = dt_ns.to_f64() / 1_000_000.0
@@ -860,11 +1127,12 @@ pub fn render_viewport(mut state: StudioState) {
             cached_env: clone_opt_env(state.cached_env),
             isolate_part: iso_name,
             focus_part: foc_name,
+            skip_comp_grade: false,
         }
         let res = try zstudio.ir.render_frame_with(doc, comp.name, tick, opts)
         match res {
             .Ok(r) => {
-                state.viewport_rgba = r.rgba
+                let graded_img = r.rgba
                 state.viewport_stage_rect = r.stage_rect
                 match r.mrt {
                     .Some(m) => {
@@ -879,7 +1147,35 @@ pub fn render_viewport(mut state: StudioState) {
                     }
                 }
                 if state.total_frames > 1 && state.total_frames <= 180 && (state.playing || !fast) {
-                    state.frame_cache.insert(state.current_frame, clone_image_rgba(state.viewport_rgba))
+                    state.frame_cache.insert(state.current_frame, clone_image_rgba(graded_img))
+                }
+                if state.split_compare {
+                    let raw_opts = zstudio.ir.FrameRenderOptions {
+                        include_svg: false,
+                        fast_preview: fast,
+                        camera_override: cam_ov,
+                        render_mode_override: rm_ov,
+                        section_z_override: sec_z_ov,
+                        env_override: state.env_override,
+                        cached_env: clone_opt_env(state.cached_env),
+                        isolate_part: solid_name_opt(doc, state.isolated_solid),
+                        focus_part: solid_name_opt(doc, state.focus_solid),
+                        skip_comp_grade: true,
+                    }
+                    let raw_img = match try zstudio.ir.render_frame_with(doc, comp.name, tick, raw_opts) {
+                        .Ok(rr) => rr.rgba,
+                        .Err(_) => clone_image_rgba(graded_img),
+                    }
+                    let composed = compose_split_image(raw_img, graded_img, state.split_ratio)
+                    let hist_copy = clone_image_rgba(graded_img)
+                    state.viewport_raw_rgba = .Some(raw_img)
+                    state.viewport_graded_rgba = .Some(graded_img)
+                    finalize_presented_frame(mut state, hist_copy, composed)
+                } else {
+                    state.viewport_raw_rgba = .None
+                    state.viewport_graded_rgba = .None
+                    let hist_copy = clone_image_rgba(graded_img)
+                    finalize_presented_frame(mut state, hist_copy, graded_img)
                 }
                 rendered = true
             }
@@ -932,7 +1228,10 @@ pub fn render_viewport(mut state: StudioState) {
                     state.viewport_mrt_h = mrt.rgba.height
                     state.viewport_object_id = mrt.object_id
                     state.viewport_stage_rect = .None
-                    state.viewport_rgba = mrt.rgba
+                    state.viewport_raw_rgba = .None
+                    state.viewport_graded_rgba = .None
+                    let hist_copy = clone_image_rgba(mrt.rgba)
+                    finalize_presented_frame(mut state, hist_copy, mrt.rgba)
                     rendered = true
                 }
                 .Err(err) => {
@@ -946,11 +1245,14 @@ pub fn render_viewport(mut state: StudioState) {
         let res = try zstudio.ir.render_frame_with(doc, comp.name, tick, zstudio.ir.FrameRenderOptions { fast_preview: fast })
         match res {
             .Ok(r) => {
-                state.viewport_rgba = r.rgba
                 state.viewport_stage_rect = r.stage_rect
                 state.viewport_object_id = []
                 state.viewport_mrt_w = 0
                 state.viewport_mrt_h = 0
+                state.viewport_raw_rgba = .None
+                state.viewport_graded_rgba = .None
+                let hist_copy = clone_image_rgba(r.rgba)
+                finalize_presented_frame(mut state, hist_copy, r.rgba)
                 rendered = true
             }
             .Err(err) => {
@@ -1157,6 +1459,19 @@ priv fn init_from_source(source: str, project_path: Option<str>, read_only: bool
         needs_hd_render: false,
         hd_settle_deadline_ns: 0,
         showing_fast_preview: false,
+        cached_histogram: empty_histogram(),
+        split_compare: false,
+        split_ratio: 0.5,
+        dragging_split: false,
+        viewport_raw_rgba: .None,
+        viewport_graded_rgba: .None,
+        canvas2d_zoom: 1.0,
+        canvas2d_pan_x: 0.0,
+        canvas2d_pan_y: 0.0,
+        dragging_2d: false,
+        last_2d_x: 0.0,
+        last_2d_y: 0.0,
+        viewport_base_rgba: .None,
     }
     ensure_doc_caches(mut state)
     refresh_lint(mut state)
@@ -1321,6 +1636,19 @@ priv fn empty_disk_state(zs_path: str, read_only: bool) -> StudioState needs { s
         needs_hd_render: false,
         hd_settle_deadline_ns: 0,
         showing_fast_preview: false,
+        cached_histogram: empty_histogram(),
+        split_compare: false,
+        split_ratio: 0.5,
+        dragging_split: false,
+        viewport_raw_rgba: .None,
+        viewport_graded_rgba: .None,
+        canvas2d_zoom: 1.0,
+        canvas2d_pan_x: 0.0,
+        canvas2d_pan_y: 0.0,
+        dragging_2d: false,
+        last_2d_x: 0.0,
+        last_2d_y: 0.0,
+        viewport_base_rgba: .None,
     }
 }
 
@@ -1408,6 +1736,11 @@ priv fn load_project_from_disk_prepare(mut state: StudioState, select_default_vi
     state.cached_doc_rev = std.u64.MAX
     state.cached_eff_scene_key = 0
     state.cached_eff_scene = .None
+    state.viewport_raw_rgba = .None
+    state.viewport_graded_rgba = .None
+    state.viewport_base_rgba = .None
+    state.dragging_split = false
+    state.dragging_2d = false
 
     let new_doc = state.session.doc_view()
     let (total_frames, fps) = compute_total_frames(new_doc)
@@ -1494,16 +1827,86 @@ pub fn export_viewport_png(state: StudioState, out_path: str) -> bool needs { st
     true
 }
 
-/// Export the active scene in `state.export_format` (`PNG`/`GLB`/`STEP`/`STL`/`SVG`) to `out_path`.
+/// Export the active scene in `state.export_format` (`PNG`/`JPG`/`SVG`/`PDF`/`GLB`/`STEP`/`STL`) to `out_path`.
 pub fn export_active_format_to(state: StudioState, out_path: str) -> (bool, str) needs { std.sys.Fs } {
     let doc = state.session.doc_view()
+    let export_src = match state.viewport_graded_rgba {
+        .Some(g) => g,
+        .None => match state.viewport_base_rgba {
+            .Some(b) => b,
+            .None => state.viewport_rgba,
+        },
+    }
     match state.export_format {
         .Png => {
-            if export_viewport_png(state, out_path) {
-                (true, "Exported $out_path")
-            } else {
-                (false, "PNG export failed")
+            let png = zmedia.encode_png(export_src) catch {
+                zmedia.Error { .. } => return (false, "PNG export failed"),
             }
+            std.sys.Fs.write_atomic(out_path, png.view_of()) catch {
+                std.sys.IoError { .. } => return (false, "PNG write failed"),
+            }
+            (true, "Exported $out_path")
+        }
+        .Jpg => {
+            let jpg = zmedia.encode_jpeg(export_src, 92u8) catch {
+                zmedia.Error { .. } => return (false, "JPG export failed"),
+            }
+            std.sys.Fs.write_atomic(out_path, jpg.view_of()) catch {
+                std.sys.IoError { .. } => return (false, "JPG write failed"),
+            }
+            (true, "Exported $out_path")
+        }
+        .Svg => {
+            if state.viewport_mode == .Comp2D && doc.comps.len() > 0 {
+                let comp = doc.comps[0]
+                let tick = zmotion.Tick.from_frame(state.current_frame, comp.fps)
+                let res = zstudio.ir.render_frame(doc, comp.name, tick, true) catch {
+                    zstudio.ir.Error { detail, .. } => return (false, "SVG error: $detail"),
+                }
+                let .Some(svg_txt) = res.svg else {
+                    return (false, "SVG export produced no output")
+                }
+                let bytes = str_to_bytes(svg_txt)
+                std.sys.Fs.write_atomic(out_path, bytes.view_of()) catch {
+                    std.sys.IoError { .. } => return (false, "SVG write failed"),
+                }
+                return (true, "Exported $out_path")
+            }
+            if doc.solids.parts.is_empty() {
+                return (false, "No 3D solids or 2D comp for SVG export")
+            }
+            let eff = zstudio.ir.resolve_effective_scene(doc) catch {
+                zstudio.ir.Error { detail, .. } => return (false, "SVG error: $detail"),
+            }
+            let svg_txt = zcad.render_blueprint_svg(eff, 800.0, 600.0)
+            let bytes = str_to_bytes(svg_txt)
+            std.sys.Fs.write_atomic(out_path, bytes.view_of()) catch {
+                std.sys.IoError { .. } => return (false, "SVG write failed"),
+            }
+            (true, "Exported $out_path")
+        }
+        .Pdf => {
+            if state.viewport_mode == .Comp2D && doc.comps.len() > 0 {
+                let comp = doc.comps[0]
+                let tick = zmotion.Tick.from_frame(state.current_frame, comp.fps)
+                let res = zstudio.ir.render_frame_with(doc, comp.name, tick, zstudio.ir.FrameRenderOptions { include_pdf: true }) catch {
+                    zstudio.ir.Error { detail, .. } => return (false, "PDF error: $detail"),
+                }
+                let .Some(pdf_bytes) = res.pdf else {
+                    return (false, "PDF export produced no output")
+                }
+                std.sys.Fs.write_atomic(out_path, pdf_bytes.view_of()) catch {
+                    std.sys.IoError { .. } => return (false, "PDF write failed"),
+                }
+                return (true, "Exported $out_path")
+            }
+            let pdf_bytes = zvector.export_pdf_rgba(export_src) catch {
+                zvector.Error { detail, .. } => return (false, "PDF error: $detail"),
+            }
+            std.sys.Fs.write_atomic(out_path, pdf_bytes.view_of()) catch {
+                std.sys.IoError { .. } => return (false, "PDF write failed"),
+            }
+            (true, "Exported $out_path")
         }
         .Glb => {
             if doc.solids.parts.is_empty() {
@@ -1551,20 +1954,6 @@ pub fn export_active_format_to(state: StudioState, out_path: str) -> (bool, str)
             }
             std.sys.Fs.write_atomic(out_path, stl.view_of()) catch {
                 std.sys.IoError { .. } => return (false, "STL write failed"),
-            }
-            (true, "Exported $out_path")
-        }
-        .Svg => {
-            if doc.solids.parts.is_empty() {
-                return (false, "No 3D solids for SVG blueprint")
-            }
-            let eff = zstudio.ir.resolve_effective_scene(doc) catch {
-                zstudio.ir.Error { detail, .. } => return (false, "SVG error: $detail"),
-            }
-            let svg_txt = zcad.render_blueprint_svg(eff, 1280.0, 720.0)
-            let bytes = str_to_bytes(svg_txt)
-            std.sys.Fs.write_atomic(out_path, bytes.view_of()) catch {
-                std.sys.IoError { .. } => return (false, "SVG write failed"),
             }
             (true, "Exported $out_path")
         }
@@ -2313,8 +2702,215 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
             refresh_lint(mut state)
             state.status_text = "${pname} -> ${format_fixed2(num_v)}"
         }
+        .CycleGradePreset => {
+            if state.read_only {
+                return ()
+            }
+            let doc = state.session.doc_view()
+            if doc.comps.len() == 0 {
+                return ()
+            }
+            let cname = doc.comps[0].name.clone()
+            let cur = active_comp_grade(state)
+            let next = next_grade_preset(cur.preset)
+            let path = "comp(${cname}).grade.preset"
+            let _ = state.session.apply(.SetOverride { path, value: .Text(zvector.grade_preset_name(next).clone()) }, false) catch {
+                zstudio.ir.Error { detail, .. } => {
+                    state.status_text = "Grade error: $detail"
+                    return ()
+                }
+            }
+            state.undo_count += 1
+            state.redo_count = 0
+            state.dirty_overrides = true
+            let lbl = grade_preset_short_label(next)
+            state.toast_text = .Some("Grade: $lbl")
+            state.status_text = "Grade preset -> $lbl"
+            ensure_doc_caches(mut state)
+            schedule_interactive_render(mut state, 120)
+        }
+        .SetGradeField(field_idx, val) => {
+            if state.read_only {
+                return ()
+            }
+            let .Some(fname) = grade_field_name(field_idx) else {
+                return ()
+            }
+            let doc = state.session.doc_view()
+            if doc.comps.len() == 0 {
+                return ()
+            }
+            let cname = doc.comps[0].name.clone()
+            let clamped = clamp_grade_field(field_idx, val)
+            let path = "comp(${cname}).grade.${fname}"
+            let _ = state.session.apply(.SetOverride { path, value: .Number(clamped.to_f64()) }, false) catch {
+                zstudio.ir.Error { detail, .. } => {
+                    state.status_text = "Grade error: $detail"
+                    return ()
+                }
+            }
+            state.undo_count += 1
+            state.redo_count = 0
+            state.dirty_overrides = true
+            state.toast_text = .None
+            ensure_doc_caches(mut state)
+            schedule_interactive_render(mut state, 140)
+            state.status_text = "${fname} -> ${format_fixed2(clamped.to_f64())}"
+        }
+        .ResetGrade => {
+            if state.read_only {
+                return ()
+            }
+            let doc = state.session.doc_view()
+            if doc.comps.len() == 0 {
+                return ()
+            }
+            let cname = doc.comps[0].name.clone()
+            let has_ov = comp_has_grade_overrides(doc, cname)
+            let has_base = doc.comps[0].grade.is_some()
+            let cmds: Vec<zstudio.ir.Command> = []
+            if has_ov {
+                let prefix = "comp(${cname}).grade."
+                let entries = doc.overrides.entries
+                for i in 0..entries.len() {
+                    let .Some(path) = entries.key_view_at(i) else { continue }
+                    if path.starts_with(prefix) {
+                        cmds.push(.ClearOverride { path: path.to_owned() })
+                    }
+                }
+            } else if has_base {
+                cmds.push(.SetOverride { path: "comp(${cname}).grade.preset", value: .Text("none") })
+                for fi in 0..8u64 {
+                    if grade_field_name(fi) is .Some(fname) {
+                        cmds.push(.SetOverride { path: "comp(${cname}).grade.${fname}", value: .Number(0.0) })
+                    }
+                }
+            } else {
+                return ()
+            }
+            let _ = state.session.apply_batch(cmds.view_of(), false) catch {
+                zstudio.ir.Error { detail, .. } => {
+                    state.status_text = "Grade reset error: $detail"
+                    return ()
+                }
+            }
+            state.undo_count += 1
+            state.redo_count = 0
+            state.dirty_overrides = true
+            state.toast_text = .Some("Grade reset")
+            state.status_text = "Grade reset"
+            ensure_doc_caches(mut state)
+            schedule_hd_render(mut state)
+        }
+        .ToggleSplitCompare => {
+            let doc = state.session.doc_view()
+            if doc.comps.len() == 0 {
+                return ()
+            }
+            state.split_compare = !state.split_compare
+            state.dragging_split = false
+            if state.split_compare {
+                state.viewport_mode = .Comp2D
+                state.dragging_cam = false
+                state.dragging_2d = false
+                state.toast_text = .Some("Split Compare ON")
+                state.status_text = "Split compare ON"
+                schedule_hd_render(mut state)
+            } else {
+                let restored: Option<zmedia.ImageRgba> = match state.viewport_graded_rgba {
+                    .Some(g) => .Some(clone_image_rgba(g)),
+                    .None => .None,
+                }
+                state.viewport_raw_rgba = .None
+                state.viewport_graded_rgba = .None
+                if restored is .Some(g) {
+                    let hist_copy = clone_image_rgba(g)
+                    finalize_presented_frame(mut state, hist_copy, g)
+                    state.viewport_dirty = true
+                } else {
+                    schedule_hd_render(mut state)
+                }
+                state.toast_text = .Some("Split Compare OFF")
+                state.status_text = "Split compare OFF"
+            }
+        }
+        .SplitDrag(ratio) => {
+            let r = std.f32.clamp(if std.f32.is_finite(ratio) { ratio } else { 0.5 }, 0.05, 0.95)
+            state.split_ratio = r
+            state.dragging_split = true
+            let pair_opt: Option<(zmedia.ImageRgba, zmedia.ImageRgba)> = match (state.viewport_raw_rgba, state.viewport_graded_rgba) {
+                (.Some(raw), .Some(graded)) => .Some((clone_image_rgba(raw), clone_image_rgba(graded))),
+                _ => .None,
+            }
+            if pair_opt is .Some((raw_c, graded_c)) {
+                let composed = compose_split_image(raw_c, graded_c, r)
+                let base_copy = clone_image_rgba(composed)
+                state.viewport_rgba = if !is_2d_identity(state.canvas2d_zoom, state.canvas2d_pan_x, state.canvas2d_pan_y) {
+                    resample_2d_viewport(composed, state.canvas2d_zoom, state.canvas2d_pan_x, state.canvas2d_pan_y)
+                } else {
+                    composed
+                }
+                state.viewport_base_rgba = .Some(base_copy)
+                state.viewport_dirty = true
+            }
+        }
+        .Canvas2DPointerDown(x, y) => {
+            state.dragging_2d = true
+            state.last_2d_x = x
+            state.last_2d_y = y
+        }
+        .Canvas2DPointerMove(x, y) => {
+            if !state.dragging_2d {
+                return ()
+            }
+            let dx = x - state.last_2d_x
+            let dy = y - state.last_2d_y
+            state.last_2d_x = x
+            state.last_2d_y = y
+            if state.canvas2d_zoom <= 1.001 {
+                return ()
+            }
+            let dw = if state.vp_disp_w > 10.0 { state.vp_disp_w } else { 640.0 }
+            let dh = if state.vp_disp_h > 10.0 { state.vp_disp_h } else { 360.0 }
+            state.canvas2d_pan_x = clamp_2d_pan(state.canvas2d_pan_x - dx / dw / state.canvas2d_zoom, state.canvas2d_zoom)
+            state.canvas2d_pan_y = clamp_2d_pan(state.canvas2d_pan_y - dy / dh / state.canvas2d_zoom, state.canvas2d_zoom)
+            reapply_2d_view_from_base(mut state)
+        }
+        .Canvas2DPointerUp => {
+            state.dragging_2d = false
+        }
+        .Canvas2DWheel(dy) => {
+            if !std.f32.is_finite(dy) || std.f32.abs(dy) < 0.01 {
+                return ()
+            }
+            let norm_dy = if std.f32.abs(dy) > 10.0 { dy / 120.0 } else { dy }
+            let clamped_dy = std.f32.clamp(norm_dy, -4.0, 4.0)
+            let scale = std.f32.exp(-clamped_dy * 0.14)
+            let next_z = std.f32.clamp(state.canvas2d_zoom * scale, 1.0, 6.0)
+            state.canvas2d_zoom = next_z
+            if next_z <= 1.001 {
+                state.canvas2d_zoom = 1.0
+                state.canvas2d_pan_x = 0.0
+                state.canvas2d_pan_y = 0.0
+            } else {
+                state.canvas2d_pan_x = clamp_2d_pan(state.canvas2d_pan_x, next_z)
+                state.canvas2d_pan_y = clamp_2d_pan(state.canvas2d_pan_y, next_z)
+            }
+            reapply_2d_view_from_base(mut state)
+            let pct = std.f32.round(state.canvas2d_zoom * 100.0).to_u64()
+            state.status_text = "Zoom ${pct}%"
+        }
+        .ResetCanvas2D => {
+            state.canvas2d_zoom = 1.0
+            state.canvas2d_pan_x = 0.0
+            state.canvas2d_pan_y = 0.0
+            state.dragging_2d = false
+            reapply_2d_view_from_base(mut state)
+            state.status_text = "Zoom 100%"
+        }
         .CycleExportFormat => {
-            state.export_format = next_export_format(state.export_format)
+            let has_3d = state.session.doc_view().solids.parts.len() > 0
+            state.export_format = next_export_format_for(state.export_format, has_3d)
             let lbl = export_format_label(state.export_format)
             state.toast_text = .Some("Export format: $lbl")
             state.status_text = "Export format -> $lbl"

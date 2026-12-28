@@ -10,6 +10,7 @@ pub enum StudioWin {
 @derive(Copy, Eq)
 pub enum StudioTab {
     Inspector,
+    Color,
     Shotbook,
     Lint,
 }
@@ -45,10 +46,12 @@ pub enum PlaybackLoop {
 @derive(Copy, Eq)
 pub enum ExportFormat {
     Png,
+    Jpg,
+    Svg,
+    Pdf,
     Glb,
     Step,
     Stl,
-    Svg,
 }
 
 /// All UI, timeline, inspector, and host-event messages routed through `apply_msg`.
@@ -94,6 +97,16 @@ pub enum StudioMsg {
     SetSolidRoughness(f32),
     SetSolidClearcoat(f32),
     SetParamNumber(u64, f32),
+    CycleGradePreset,
+    SetGradeField(u64, f32),
+    ResetGrade,
+    ToggleSplitCompare,
+    SplitDrag(f32),
+    Canvas2DPointerDown(f32, f32),
+    Canvas2DPointerMove(f32, f32),
+    Canvas2DPointerUp,
+    Canvas2DWheel(f32),
+    ResetCanvas2D,
     CycleExportFormat,
     Undo,
     Redo,
@@ -213,6 +226,20 @@ pub struct StudioState {
     pub needs_hd_render: bool,
     pub hd_settle_deadline_ns: u64,
     pub showing_fast_preview: bool,
+    // Phase 4: 2D / Photo / Color+ Studio State
+    pub cached_histogram: zvector.Histogram,
+    pub split_compare: bool,
+    pub split_ratio: f32,
+    pub dragging_split: bool,
+    pub viewport_raw_rgba: Option<zmedia.ImageRgba>,
+    pub viewport_graded_rgba: Option<zmedia.ImageRgba>,
+    pub canvas2d_zoom: f32,
+    pub canvas2d_pan_x: f32,
+    pub canvas2d_pan_y: f32,
+    pub dragging_2d: bool,
+    pub last_2d_x: f32,
+    pub last_2d_y: f32,
+    pub viewport_base_rgba: Option<zmedia.ImageRgba>,
 }
 
 /// Pure 64-bit FNV-1a content hash used to detect external changes and suppress self-save reload loops.
@@ -478,25 +505,36 @@ pub fn play_speed_label(idx: u64) -> str {
     }
 }
 
-/// Cycle quick-export format: `Png -> Glb -> Step -> Stl -> Svg -> Png`.
-pub fn next_export_format(fmt: ExportFormat) -> ExportFormat {
+/// Cycle quick-export format with context awareness for pure 2D vs 3D/hybrid scenes.
+/// Pure 2D: `Png -> Jpg -> Svg -> Pdf -> Png`.
+/// 3D / hybrid: `Png -> Jpg -> Svg -> Pdf -> Glb -> Step -> Stl -> Png`.
+pub fn next_export_format_for(fmt: ExportFormat, has_3d: bool) -> ExportFormat {
     match fmt {
-        .Png => .Glb,
+        .Png => .Jpg,
+        .Jpg => .Svg,
+        .Svg => .Pdf,
+        .Pdf => if has_3d { .Glb } else { .Png },
         .Glb => .Step,
         .Step => .Stl,
-        .Stl => .Svg,
-        .Svg => .Png,
+        .Stl => .Png,
     }
+}
+
+/// Cycle quick-export format including 3D CAD formats.
+pub fn next_export_format(fmt: ExportFormat) -> ExportFormat {
+    next_export_format_for(fmt, true)
 }
 
 /// Short uppercase pill label for `ExportFormat`.
 pub fn export_format_label(fmt: ExportFormat) -> str {
     match fmt {
         .Png => "PNG",
+        .Jpg => "JPG",
+        .Svg => "SVG",
+        .Pdf => "PDF",
         .Glb => "GLB",
         .Step => "STEP",
         .Stl => "STL",
-        .Svg => "SVG",
     }
 }
 
@@ -504,10 +542,12 @@ pub fn export_format_label(fmt: ExportFormat) -> str {
 pub fn export_format_ext(fmt: ExportFormat) -> str {
     match fmt {
         .Png => ".png",
+        .Jpg => ".jpg",
+        .Svg => ".svg",
+        .Pdf => ".pdf",
         .Glb => ".glb",
         .Step => ".step",
         .Stl => ".stl",
-        .Svg => ".svg",
     }
 }
 
@@ -515,10 +555,53 @@ pub fn export_format_ext(fmt: ExportFormat) -> str {
 pub fn export_format_filename(fmt: ExportFormat) -> str {
     match fmt {
         .Png => "zstudio_preview.png",
+        .Jpg => "zstudio_export.jpg",
+        .Svg => "zstudio_export.svg",
+        .Pdf => "zstudio_export.pdf",
         .Glb => "zstudio_export.glb",
         .Step => "zstudio_export.step",
         .Stl => "zstudio_export.stl",
-        .Svg => "zstudio_blueprint.svg",
+    }
+}
+
+/// Cycle curated LightCraft color grading presets.
+pub fn next_grade_preset(p: zvector.GradePreset) -> zvector.GradePreset {
+    match p {
+        .None => .Cinematic,
+        .Cinematic => .KodakPortra,
+        .KodakPortra => .FujiVelvia,
+        .FujiVelvia => .Noir,
+        .Noir => .Editorial,
+        .Editorial => .CyberGrade,
+        .CyberGrade => .WarmFilm,
+        .WarmFilm => .Matte,
+        .Matte => .None,
+    }
+}
+
+/// Compact pill display label for a `zvector.GradePreset`.
+pub fn grade_preset_short_label(p: zvector.GradePreset) -> str {
+    match p {
+        .None => "None",
+        .Cinematic => "Cinematic",
+        .KodakPortra => "Portra",
+        .FujiVelvia => "Velvia",
+        .Noir => "Noir",
+        .Editorial => "Editorial",
+        .CyberGrade => "Cyber",
+        .WarmFilm => "Warm",
+        .Matte => "Matte",
+    }
+}
+
+/// Empty histogram placeholder before the first rendered frame.
+pub fn empty_histogram() -> zvector.Histogram {
+    zvector.Histogram {
+        r: [],
+        g: [],
+        b: [],
+        luma: [],
+        max_count: 0,
     }
 }
 
@@ -550,16 +633,19 @@ pub fn env_preset_short_label(preset: zcad.EnvPreset) -> str {
 pub fn tab_index(tab: StudioTab) -> u64 {
     match tab {
         .Inspector => 0,
-        .Shotbook => 1,
-        .Lint => 2,
+        .Color => 1,
+        .Shotbook => 2,
+        .Lint => 3,
     }
 }
 
 /// Convert a `ui.kit.tabs` index to `StudioTab`.
 pub fn tab_from_index(idx: u64) -> StudioTab {
     if idx == 1 {
-        .Shotbook
+        .Color
     } else if idx == 2 {
+        .Shotbook
+    } else if idx == 3 {
         .Lint
     } else {
         .Inspector
