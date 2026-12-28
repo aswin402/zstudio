@@ -6,6 +6,41 @@ The format follows user-facing release notes organized by capability, highlighti
 
 ---
 
+## [0.0.4] — 2026-12-28
+
+**Image, SVG & Color+ (`VectorCraft` + `LightCraft`-class 2D Vector, Photo Grading, Image Tracing, Parallel 2D, Vector PDF 1.7 & Live Studio Color Lab)** — still **100% pure native Blood (`0.0.24`)** with zero external runtime binaries and `caps: []` across all library packages.
+
+### ✨ New Features
+
+#### Pure-Blood Image Codecs & VectorCraft-Class 2D Styling (`zmedia`, `zvector`, `zstudio.ir`, `zstudio.dsl`)
+- **Pure-Blood Baseline/Extended JPEG Decoder (`zmedia.decode_jpeg`):** Decodes standard JFIF/EXIF DCT (`SOF0`/`SOF1`) JPEGs (grayscale & YCbCr 4:4:4 / 4:2:2 / 4:2:0, restart markers, 8×8 IDCT) with zero C dependencies.
+- **Real `image()` & `svg()` Layers:** Load PNG, JPEG, and EXR images (`fit="cover"|"contain"|"fill"`, `rx` rounded clip) and external or inline `<svg>` vector artwork seamlessly across CLI, MCP, and Desktop UI via `collect_load_paths`.
+- **Linear-Light Mesh Gradients, Frosted Glass & Glows:** Added bicubic Catmull-Rom **`Paint.MeshGradient`** (`2×2`–`4×4` `mesh_colors`), multi-stop `grad_stops` (`linear`/`radial`/`conic`), **`LayerEffect.BackdropBlur`** (authentic frosted-glass cards), **`OuterGlow`**, **`InnerGlow`**, **`DropShadow`**, **`ClipMask`**, and dashed strokes (`dash`, `cap`, `join`).
+- **Typography & Pathfinder Booleans (`pkg/zvector/src/pathops.blood`):** Added **`text_on_path`**, custom **`.ttf` font loading** (`font="path.ttf"`), **`text_path`** outline extraction, **`star`/`polygon`/`line`**, exact planar 2D curve booleans (**`punite`**, **`psub`**, **`pintersect`**, **`pxor`**), **`poffset`**, **`pexpand`** (stroke-to-fill outline), and **`prepeat_radial` / `prepeat_grid`**.
+- **Showcase 7 (`examples/editorial-vector-poster/editorial.zs`):** `1280×720` editorial vector poster showcasing a `3×3` Catmull-Rom mesh gradient, frosted-glass floating card, inline SVG icon, Pathfinder compass emblem with outer glow, radial starburst, and curved `text_on_path` seal.
+
+#### LightCraft Scene-Referred 32-bit Linear + OkLCh Color Grading (`pkg/zvector/src/grade.blood`, `zstudio.ir`, `zstudio.dsl`)
+- **32-bit Linear & OkLCh Grading Engine (`grade(...)`):** Non-destructive per-layer or full-composition grading in linear float + Björn Ottosson OkLab/OkLCh: `exposure`, `contrast` (pivoted at 18% gray), `highlights`, `shadows`, `whites`, `blacks`, `clarity`, `sharpen`, `temp`, `tint`, skin-safe `vibrance`, `saturation`, **3-way OkLCh color wheels** (`lift`/`gamma`/`gain`), **8-band HSL mixer**, **1,024-entry Fritsch-Carlson monotone cubic tone curves**, **9 curated presets** (`cinematic`, `kodak_portra`, `fuji_velvia`, `noir`, `editorial`, `cyber_grade`, `warm_film`, `matte`), **resolution-independent physical film grain**, **optical halation**, **chromatic aberration**, **vignette**, and pure-Blood **`.cube` 3D LUT** trilinear parsing (`lut="film.cube"`).
+- **Composable Local Masks (`mask_grade(...)`):** Non-destructive `linear`, `radial`, `luma`, and `color` range masks combinable via `add`, `sub`, and `intersect`.
+- **Animated Grades & Non-Destructive Overrides:** Supports `anim("grade", ...)` keyframe tracks and live `comp(<name>).grade.*` overrides in `.zs.overrides.json`.
+- **Showcase 8 (`examples/photo-color-studio/studio.zs`):** Medium-format Kodak Portra 400 editorial studio combining a brushed-brass & sapphire 3D cinema lens, frosted-glass callout card, 3-way OkLCh split-toning, halation, radial spotlight mask, vignette, and film grain.
+
+#### Raster-to-SVG Image Tracing, 16-Core Parallel `zvector` & Vector PDF 1.7 Export
+- **Pure-Blood Image-to-SVG Tracer (`pkg/zvector/src/trace.blood`):** Marching-squares contour extraction, Douglas-Peucker simplification, selective corner-preserving cubic Bezier fitting, and furthest-point k-means color quantization (`trace()` & `svg_trace()`). Directly extrudable into watertight 3D CAD via `VPath | extrude2d(...)`!
+- **16-Core Parallel 2D Rasterization & Color Grading (`zvector.render_rgba_parallel` / `apply_color_grade_parallel`):** Parallelizes scanline AA, gradients, separable Gaussian/backdrop blurs, and 32-bit linear/OkLCh grading across all CPU cores (`editorial.zs` **4.49× faster** `2.47s → 0.55s`, `studio.zs` **2.48× faster** `1.56s → 0.63s`, bit-exact parity).
+- **Pure-Blood Vector PDF 1.7 Export (`pkg/zvector/src/pdf.blood`):** Standards-compliant `%PDF-1.7` exporter with FlateDecode compression, native Bezier vector paths, Type 2/3 gradient shadings, `ClipMask`, vector glyph outlines, and RGB+SMask raster XObjects wired into CLI, MCP, and Desktop UI (18 pure-Blood export formats total).
+
+#### Pro 2D / Photo Studio UI (`apps/zstudio-ui`)
+- **Live GPU RGB + Luminance Histogram & `Color` Lab Tab (`C` / `--color`):** 64-bin overlapping R/G/B + Rec.709 luminance histogram cached per frame, preset switcher, and 8 non-destructive LightCraft sliders (`Exposure`, `Contrast`, `Temp`, `Saturation`, `Vibrance`, `Vignette`, `Film Grain`, `Halation`).
+- **Draggable Before / After Split Compare (`\` / `--split`):** Instant `< 1 ms` live wipe comparing raw (`skip_comp_grade: true`) vs graded output with centered `< >` drag handle and `BEFORE`/`AFTER` badges.
+- **Instant 2D Canvas Pan & Zoom + Expanded Quick Export:** Smooth bilinear 2D scroll-zoom (`1×–6×`), drag-pan, `R`/`Home` reset, pure-2D artboard telemetry pill, and context-aware `PNG` / `JPG` / `SVG` / `PDF` (+ `GLB` / `STEP` / `STL`) export cycler.
+
+### 🔧 Improvements
+
+- Expanded the pure-Blood automated test suite from 160 to **183 passing tests** (`0 failed`) while keeping `blood lint` at zero warnings / zero new advice, `core_spec() <= 2,400` chars, and `zstudio-mcp` 5-tool schema at `3,140` chars (`<= 4,400`).
+
+---
+
 ## [0.0.3] — 2026-12-28
 
 **60 FPS Multi-Core Parallel Rendering, True 360°×360° Free Orbit, Blender + Sculta Pro Studio UX, Per-Part 3D Animation & Interactive Dopesheet** — still **100% pure native Blood (`0.0.24`)** with zero external runtime binaries and `caps: []` across all engine packages.
