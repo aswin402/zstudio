@@ -11,6 +11,7 @@ priv enum Value {
     DurationFrames(f64),
     Color(zvector.Color),
     Vec3(zcad.Vec3),
+    ShaderExpr { graph: zcad.ShaderGraph, root: u32 },
     List(Vec<Value>),
     Solid(zcad.PolySolid),
     Null,
@@ -121,6 +122,7 @@ priv fn clone_value(v: Value) -> Value {
         .DurationFrames(f) => .DurationFrames(f),
         .Color(c) => .Color(c),
         .Vec3(vec) => .Vec3(vec),
+        .ShaderExpr { graph, root } => .ShaderExpr { graph: zcad.clone_shader_graph(graph), root },
         .List(items) => {
             let out: Vec<Value> = Vec.with_capacity(items.len())
             for i in 0..items.len() {
@@ -666,6 +668,140 @@ priv struct PendingTone {
     gain: f32,
 }
 
+priv struct PendingAnim {
+    layer_name: Option<str>,
+    fallback_layer_idx: Option<u64>,
+    seq_name: Option<str>,
+    prop: str,
+    from_val: f64,
+    to_val: f64,
+    ease: zmotion.Easing,
+    rel_start_sec: Option<f64>,
+    dur_sec: Option<f64>,
+}
+
+priv fn parse_easing_name(raw: str, line: u32, col: u32) -> zmotion.Easing fails { Error } {
+    let k = ascii_lower_str(raw.trim())
+    if k == "linear" {
+        .Linear
+    } else if k == "hold" {
+        .Hold
+    } else if k == "in_quad" {
+        .InQuad
+    } else if k == "out_quad" {
+        .OutQuad
+    } else if k == "in_out_quad" {
+        .InOutQuad
+    } else if k == "in_cubic" {
+        .InCubic
+    } else if k == "out_cubic" {
+        .OutCubic
+    } else if k == "in_out_cubic" {
+        .InOutCubic
+    } else if k == "in_quint" {
+        .InQuint
+    } else if k == "out_quint" {
+        .OutQuint
+    } else if k == "in_out_quint" {
+        .InOutQuint
+    } else if k == "in_out_expo" {
+        .InOutExpo
+    } else if k == "spring" {
+        .Spring { stiffness: 180.0, damping: 18.0, mass: 1.0 }
+    } else {
+        fail make_error(.EvalError, line, col, "unknown easing '$raw'")
+    }
+}
+
+priv fn zsl_single_node(node: zcad.ZslNode) -> Value {
+    .ShaderExpr {
+        graph: zcad.ShaderGraph { nodes: [node] },
+        root: 0,
+    }
+}
+
+priv fn merge_shader_graph(mut dst: zcad.ShaderGraph, src: zcad.ShaderGraph, src_root: u32) -> u32 {
+    let offset = dst.nodes.len().to_u32()
+    for i in 0..src.nodes.len() {
+        let nd = src.nodes[i]
+        dst.nodes.push(zcad.ZslNode {
+            kind: nd.kind,
+            in0: nd.in0 + offset,
+            in1: nd.in1 + offset,
+            in2: nd.in2 + offset,
+            a: nd.a,
+            b: nd.b,
+            c: nd.c,
+        })
+    }
+    src_root + offset
+}
+
+priv fn coerce_to_shader_node(mut dst: zcad.ShaderGraph, v: Value, line: u32, col: u32, ctx: str) -> u32 fails { Error } {
+    match v {
+        .ShaderExpr { graph, root } => merge_shader_graph(mut dst, graph, root),
+        .Num(n) => {
+            let idx = dst.nodes.len().to_u32()
+            dst.nodes.push(zcad.ZslNode { kind: .ConstScalar, a: n.to_f32() })
+            idx
+        }
+        .Bool(b) => {
+            let idx = dst.nodes.len().to_u32()
+            dst.nodes.push(zcad.ZslNode { kind: .ConstScalar, a: if b { 1.0 } else { 0.0 } })
+            idx
+        }
+        .Color(c) => {
+            let idx = dst.nodes.len().to_u32()
+            dst.nodes.push(zcad.ZslNode { kind: .ConstColor, a: c.r, b: c.g, c: c.b })
+            idx
+        }
+        .Str(_) => {
+            let c = value_to_color(v, line, col, ctx)?
+            let idx = dst.nodes.len().to_u32()
+            dst.nodes.push(zcad.ZslNode { kind: .ConstColor, a: c.r, b: c.g, c: c.b })
+            idx
+        }
+        .List(_) => {
+            let c = value_to_color(v, line, col, ctx)?
+            let idx = dst.nodes.len().to_u32()
+            dst.nodes.push(zcad.ZslNode { kind: .ConstColor, a: c.r, b: c.g, c: c.b })
+            idx
+        }
+        _ => fail make_error(.TypeMismatch, line, col, "expected shader node, number, or color for $ctx"),
+    }
+}
+
+priv fn parse_zsl_axis(v: Value, line: u32, col: u32, ctx: str) -> f32 fails { Error } {
+    match v {
+        .Num(n) => n.to_f32(),
+        .Str(s) => {
+            let k = ascii_lower_str(s.trim())
+            if k == "x" {
+                0.0
+            } else if k == "y" {
+                1.0
+            } else if k == "z" {
+                2.0
+            } else if k == "r" || k == "radial" {
+                3.0
+            } else {
+                fail make_error(.EvalError, line, col, "unknown axis '$s' in $ctx (expected x|y|z|r)")
+            }
+        }
+        _ => fail make_error(.TypeMismatch, line, col, "expected axis x|y|z|r for $ctx"),
+    }
+}
+
+priv fn smoothstep_f64(e0: f64, e1: f64, x: f64) -> f64 {
+    let span = e1 - e0
+    let t = if std.f64.abs(span) > 1e-12 {
+        std.f64.clamp((x - e0) / span, 0.0, 1.0)
+    } else {
+        if x >= e0 { 1.0 } else { 0.0 }
+    }
+    t * t * (3.0 - 2.0 * t)
+}
+
 priv fn synth_tone_stereo(
     wave: str,
     freq: f64,
@@ -793,6 +929,10 @@ priv fn clone_material(m: zcad.Material) -> zcad.Material {
         texture: m.texture,
         texture_scale: m.texture_scale,
         texture_strength: m.texture_strength,
+        shader: match m.shader {
+            .Some(sg) => .Some(zcad.clone_shader_graph(sg)),
+            .None => .None,
+        },
     }
 }
 
@@ -867,7 +1007,7 @@ priv fn assign_material(mut env: Env, mut solid: zcad.PolySolid, move mat: zcad.
 
 priv fn is_known_sym_keyword(name: str) -> bool {
     let k = ascii_lower_str(name)
-    k == "x" || k == "y" || k == "z"
+    k == "x" || k == "y" || k == "z" || k == "r" || k == "radial"
         || k == "vertical" || k == "horizontal"
         || k == "top" || k == "bottom" || k == "sides"
         || k == "top_rim" || k == "toprim"
@@ -897,12 +1037,18 @@ priv fn is_sym_arg(fn_name: str, arg_name: Option<str>, pos_idx: Option<u64>, ha
             if fn_name == "deform" {
                 return k == "kind" || k == "axis"
             }
+            if fn_name == "grad" || fn_name == "stripes" || fn_name == "wave" {
+                return k == "axis"
+            }
             return false
         }
         .None => {}
     }
     let .Some(raw_pos) = pos_idx else {
         return false
+    }
+    if fn_name == "grad" || fn_name == "stripes" || fn_name == "wave" {
+        return raw_pos == 0
     }
     let off: u64 = if has_pipe { 0 } else { 1 }
     if raw_pos < off {
@@ -1051,6 +1197,14 @@ priv fn parse_selector_arg(sel_str: str, line: u32, col: u32) -> zcad.Selector f
 priv fn call_builtin(mut env: Env, name: str, args: [EvalArg], pipe_in: Option<Value>, line: u32, col: u32) -> Value fails { Error } {
     // --- Math & Scalar helpers ---
     if name == "sin" {
+        let a0 = get_arg(args, 0, "x") ?? .Null
+        if a0 is .ShaderExpr { .. } {
+            let g = zcad.ShaderGraph { nodes: [] }
+            let n0 = coerce_to_shader_node(mut g, a0, line, col, name)?
+            let out_id = g.nodes.len().to_u32()
+            g.nodes.push(zcad.ZslNode { kind: .Sin, in0: n0 })
+            return .ShaderExpr { graph: g, root: out_id }
+        }
         let x = req_num(args, 0, "x", line, col, name)?
         return .Num(std.f64.sin(x))
     }
@@ -1122,9 +1276,114 @@ priv fn call_builtin(mut env: Env, name: str, args: [EvalArg], pipe_in: Option<V
         return .Num(std.f64.clamp(x, lo, hi))
     }
     if name == "pow" {
+        let a0 = get_arg(args, 0, "a") ?? .Null
+        if a0 is .ShaderExpr { .. } {
+            let pw = req_num(args, 1, "b", line, col, name)?.to_f32()
+            let g = zcad.ShaderGraph { nodes: [] }
+            let n0 = coerce_to_shader_node(mut g, a0, line, col, name)?
+            let out_id = g.nodes.len().to_u32()
+            g.nodes.push(zcad.ZslNode { kind: .Pow, in0: n0, a: pw })
+            return .ShaderExpr { graph: g, root: out_id }
+        }
         let a = req_num(args, 0, "a", line, col, name)?
         let b = req_num(args, 1, "b", line, col, name)?
         return .Num(std.f64.pow(a, b))
+    }
+    // --- ZSL Procedural Node Shader Builtins ---
+    if name == "noise3d" {
+        let scale = opt_num(args, 0, "scale", 1.0, line, col, name)?.to_f32()
+        let octaves = opt_num(args, 1, "octaves", 3.0, line, col, name)?.to_f32()
+        return zsl_single_node(zcad.ZslNode { kind: .Noise3D, a: scale, b: octaves })
+    }
+    if name == "voronoi" {
+        let scale = opt_num(args, 0, "scale", 1.0, line, col, name)?.to_f32()
+        let edges = opt_bool(args, 1, "edges", false, line, col, name)?
+        return zsl_single_node(zcad.ZslNode { kind: .Voronoi3D, a: scale, b: if edges { 1.0 } else { 0.0 } })
+    }
+    if name == "fresnel" {
+        let power = opt_num(args, 0, "power", 3.0, line, col, name)?.to_f32()
+        return zsl_single_node(zcad.ZslNode { kind: .Fresnel, a: power })
+    }
+    if name == "grad" {
+        let ax = match get_arg(args, 0, "axis") {
+            .Some(v) => parse_zsl_axis(v, line, col, name)?,
+            .None => 2.0,
+        }
+        let mn = opt_num(args, 1, "min", 0.0, line, col, name)?.to_f32()
+        let mx = opt_num(args, 2, "max", 10.0, line, col, name)?.to_f32()
+        return zsl_single_node(zcad.ZslNode { kind: .AxisGrad, a: ax, b: mn, c: mx })
+    }
+    if name == "stripes" {
+        let ax = match get_arg(args, 0, "axis") {
+            .Some(v) => parse_zsl_axis(v, line, col, name)?,
+            .None => 2.0,
+        }
+        let freq = opt_num(args, 1, "freq", 2.0, line, col, name)?.to_f32()
+        let sharpness = opt_num(args, 2, "sharpness", 0.5, line, col, name)?.to_f32()
+        return zsl_single_node(zcad.ZslNode { kind: .Stripes, a: ax, b: freq, c: sharpness })
+    }
+    if name == "checker" {
+        let scale = opt_num(args, 0, "scale", 1.0, line, col, name)?.to_f32()
+        return zsl_single_node(zcad.ZslNode { kind: .Checker3D, a: scale })
+    }
+    if name == "wave" {
+        let ax = match get_arg(args, 0, "axis") {
+            .Some(v) => parse_zsl_axis(v, line, col, name)?,
+            .None => 2.0,
+        }
+        let freq = opt_num(args, 1, "freq", 1.0, line, col, name)?.to_f32()
+        let speed = opt_num(args, 2, "speed", 2.0, line, col, name)?.to_f32()
+        return zsl_single_node(zcad.ZslNode { kind: .Wave, a: ax, b: freq, c: speed })
+    }
+    if name == "shader_time" {
+        let speed = opt_num(args, 0, "speed", 1.0, line, col, name)?.to_f32()
+        return zsl_single_node(zcad.ZslNode { kind: .Time, a: speed })
+    }
+    if name == "mix" {
+        let tv = get_arg(args, 0, "t") ?? .Null
+        let av = get_arg(args, 1, "a") ?? .Null
+        let bv = get_arg(args, 2, "b") ?? .Null
+        let any_shader = (tv is .ShaderExpr { .. }) || (av is .ShaderExpr { .. }) || (bv is .ShaderExpr { .. })
+            || (av is .Str(_)) || (bv is .Str(_)) || (av is .Color(_)) || (bv is .Color(_))
+        if any_shader {
+            let g = zcad.ShaderGraph { nodes: [] }
+            let nt = coerce_to_shader_node(mut g, tv, line, col, "mix t")?
+            let na = coerce_to_shader_node(mut g, av, line, col, "mix a")?
+            let nb = coerce_to_shader_node(mut g, bv, line, col, "mix b")?
+            let out_id = g.nodes.len().to_u32()
+            g.nodes.push(zcad.ZslNode { kind: .Mix, in0: nt, in1: na, in2: nb })
+            return .ShaderExpr { graph: g, root: out_id }
+        }
+        let t = std.f64.clamp(value_to_num(tv, line, col, "mix t")?, 0.0, 1.0)
+        let a = value_to_num(av, line, col, "mix a")?
+        let b = value_to_num(bv, line, col, "mix b")?
+        return .Num(a + (b - a) * t)
+    }
+    if name == "smoothstep" {
+        let e0 = req_num(args, 0, "e0", line, col, name)?
+        let e1 = req_num(args, 1, "e1", line, col, name)?
+        let xv = get_arg(args, 2, "x") ?? .Null
+        if xv is .ShaderExpr { .. } {
+            let g = zcad.ShaderGraph { nodes: [] }
+            let nx = coerce_to_shader_node(mut g, xv, line, col, "smoothstep x")?
+            let out_id = g.nodes.len().to_u32()
+            g.nodes.push(zcad.ZslNode { kind: .Smoothstep, in0: nx, a: e0.to_f32(), b: e1.to_f32() })
+            return .ShaderExpr { graph: g, root: out_id }
+        }
+        let x = value_to_num(xv, line, col, "smoothstep x")?
+        return .Num(smoothstep_f64(e0, e1, x))
+    }
+    if name == "invert" {
+        let xv = get_arg(args, 0, "x") ?? .Null
+        if xv is .ShaderExpr { .. } {
+            let g = zcad.ShaderGraph { nodes: [] }
+            let nx = coerce_to_shader_node(mut g, xv, line, col, "invert x")?
+            let out_id = g.nodes.len().to_u32()
+            g.nodes.push(zcad.ZslNode { kind: .Invert, in0: nx })
+            return .ShaderExpr { graph: g, root: out_id }
+        }
+        let x = value_to_num(xv, line, col, "invert x")?
+        return .Num(1.0 - x)
     }
     if name == "pi" {
         return .Num(std.f64.PI)
@@ -2497,6 +2756,54 @@ priv fn call_builtin(mut env: Env, name: str, args: [EvalArg], pipe_in: Option<V
         let mat = zcad.Material.matte("color_${env.materials.len()}", col_val.r, col_val.g, col_val.b)
         return .Solid(assign_material(mut env, mut base, mat))
     }
+    if name == "shader" {
+        let base = match base_solid_opt {
+            .Some(s) => s,
+            .None => value_to_solid(get_pos(args, 0) ?? .Null, line, col, name)?,
+        }
+        let sg = zcad.ShaderGraph { nodes: [] }
+        if find_kw(args, "color") is .Some(cv) {
+            sg.color_out = .Some(coerce_to_shader_node(mut sg, cv, line, col, "shader color")?)
+        }
+        if find_kw(args, "roughness") is .Some(rv) {
+            sg.roughness_out = .Some(coerce_to_shader_node(mut sg, rv, line, col, "shader roughness")?)
+        }
+        if find_kw(args, "metallic") is .Some(mv) {
+            sg.metallic_out = .Some(coerce_to_shader_node(mut sg, mv, line, col, "shader metallic")?)
+        }
+        if find_kw(args, "emissive") is .Some(ev) {
+            sg.emissive_out = .Some(coerce_to_shader_node(mut sg, ev, line, col, "shader emissive")?)
+        }
+        sg.emissive_strength = opt_kw_num(args, "emissive_strength", 2.5, line, col, name)?.to_f32()
+        if find_kw(args, "bump") is .Some(bv) {
+            sg.bump_out = .Some(coerce_to_shader_node(mut sg, bv, line, col, "shader bump")?)
+        }
+        sg.bump_strength = opt_kw_num(args, "bump_strength", 0.2, line, col, name)?.to_f32()
+
+        let remap: std.OrderedMap<u32, u32> = std.OrderedMap.new()
+        for fi in 0..base.fmat.len() {
+            let orig_idx = base.fmat[fi]
+            let new_idx = match remap.get_cloned(orig_idx) {
+                .Some(existing) => existing,
+                .None => {
+                    let cloned = if orig_idx.to_u64() < env.materials.len() {
+                        clone_material(env.materials[orig_idx.to_u64()])
+                    } else {
+                        zcad.Material.default_metal()
+                    }
+                    let dedicated = env.materials.len().to_u32()
+                    cloned.name = "shader_${dedicated}"
+                    cloned.shader = .Some(zcad.clone_shader_graph(sg))
+                    env.commands.push(.UpsertMaterial(clone_material(cloned)))
+                    env.materials.push(cloned)
+                    remap.insert(orig_idx, dedicated)
+                    dedicated
+                }
+            }
+            base.fmat[fi] = new_idx
+        }
+        return .Solid(base)
+    }
 
     fail make_error(.UnknownSymbol, line, col, "unknown function '$name'")
 }
@@ -2581,10 +2888,42 @@ priv fn eval_binary(op: BinOp, lhs: Value, rhs: Value, line: u32, col: u32) -> V
                 out.push(b)
                 return .Str(out)
             }
+            if lhs is .ShaderExpr { .. } || rhs is .ShaderExpr { .. } {
+                let g = zcad.ShaderGraph { nodes: [] }
+                let na = coerce_to_shader_node(mut g, lhs, line, col, "+")?
+                let nb = coerce_to_shader_node(mut g, rhs, line, col, "+")?
+                let out_id = g.nodes.len().to_u32()
+                g.nodes.push(zcad.ZslNode { kind: .Add, in0: na, in1: nb })
+                return .ShaderExpr { graph: g, root: out_id }
+            }
             .Num(value_to_num(lhs, line, col, "+")? + value_to_num(rhs, line, col, "+")?)
         }
-        .Sub => .Num(value_to_num(lhs, line, col, "-")? - value_to_num(rhs, line, col, "-")?),
-        .Mul => .Num(value_to_num(lhs, line, col, "*")? * value_to_num(rhs, line, col, "*")?),
+        .Sub => {
+            if lhs is .ShaderExpr { .. } || rhs is .ShaderExpr { .. } {
+                let g = zcad.ShaderGraph { nodes: [] }
+                let na = coerce_to_shader_node(mut g, lhs, line, col, "-")?
+                let nb = coerce_to_shader_node(mut g, rhs, line, col, "-")?
+                let neg_one = g.nodes.len().to_u32()
+                g.nodes.push(zcad.ZslNode { kind: .ConstScalar, a: -1.0 })
+                let neg_b = g.nodes.len().to_u32()
+                g.nodes.push(zcad.ZslNode { kind: .Mul, in0: nb, in1: neg_one })
+                let out_id = g.nodes.len().to_u32()
+                g.nodes.push(zcad.ZslNode { kind: .Add, in0: na, in1: neg_b })
+                return .ShaderExpr { graph: g, root: out_id }
+            }
+            .Num(value_to_num(lhs, line, col, "-")? - value_to_num(rhs, line, col, "-")?)
+        }
+        .Mul => {
+            if lhs is .ShaderExpr { .. } || rhs is .ShaderExpr { .. } {
+                let g = zcad.ShaderGraph { nodes: [] }
+                let na = coerce_to_shader_node(mut g, lhs, line, col, "*")?
+                let nb = coerce_to_shader_node(mut g, rhs, line, col, "*")?
+                let out_id = g.nodes.len().to_u32()
+                g.nodes.push(zcad.ZslNode { kind: .Mul, in0: na, in1: nb })
+                return .ShaderExpr { graph: g, root: out_id }
+            }
+            .Num(value_to_num(lhs, line, col, "*")? * value_to_num(rhs, line, col, "*")?)
+        }
         .Div => {
             let d = value_to_num(rhs, line, col, "/")?
             if d == 0.0 {
@@ -2843,6 +3182,7 @@ priv fn eval_layer_call(
     col: u32,
     mut layer_seq_tags: Vec<Option<str>>,
     mut pending_tones: Vec<PendingTone>,
+    mut pending_anims: Vec<PendingAnim>,
 ) -> bool fails { Error } {
     let evaled = eval_call_args(prog, mut env, name, args, false)?
     let seq_tag: Option<str> = if seq_name.is_empty() { .None } else { .Some(seq_name.clone()) }
@@ -3197,6 +3537,77 @@ priv fn eval_layer_call(
         return true
     }
 
+    if name == "anim" {
+        let pos0 = get_pos(evaled.view_of(), 0)
+        let pos3 = get_pos(evaled.view_of(), 3)
+        let layer_exists = match pos0 {
+            .Some(.Str(s)) => for li in 0..comp.layers.len() {
+                if comp.layers[li].name == s {
+                    break true
+                }
+            } else {
+                false
+            },
+            _ => false,
+        }
+        let has_explicit_layer = (find_kw(evaled.view_of(), "layer") is .Some(_)) || pos3 is .Some(_) || layer_exists
+        let layer_name_opt: Option<str> = if has_explicit_layer {
+            .Some(opt_str(evaled.view_of(), 0, "layer", "", line, col, name)?)
+        } else {
+            .None
+        }
+        let fallback_idx: Option<u64> = if !has_explicit_layer && comp.layers.len() > 0 {
+            .Some(comp.layers.len() - 1)
+        } else {
+            .None
+        }
+        let off: u64 = if has_explicit_layer { 1 } else { 0 }
+        let prop = opt_str(evaled.view_of(), off, "prop", "", line, col, name)?
+        if prop.is_empty() {
+            fail make_error(.EvalError, line, col, "anim requires a property name")
+        }
+        let from_val = match get_arg(evaled.view_of(), off + 1, "from") {
+            .Some(v) => value_to_num(v, line, col, "anim from")?,
+            .None => fail make_error(.EvalError, line, col, "anim missing from value"),
+        }
+        let to_val = match get_arg(evaled.view_of(), off + 2, "to") {
+            .Some(v) => value_to_num(v, line, col, "anim to")?,
+            .None => fail make_error(.EvalError, line, col, "anim missing to value"),
+        }
+        let ease_name = opt_str(evaled.view_of(), 99, "ease", "in_out_cubic", line, col, name)?
+        let ease = parse_easing_name(ease_name, line, col)?
+        let start_arg: Option<Value> = match find_kw(evaled.view_of(), "start") {
+            .Some(v) => .Some(v),
+            .None => find_kw(evaled.view_of(), "at"),
+        }
+        let rel_start_sec: Option<f64> = match start_arg {
+            .Some(.DurationSec(s)) => .Some(s),
+            .Some(.DurationFrames(f)) => .Some(f / comp.fps.to_f64()),
+            .Some(.Num(s)) => .Some(s),
+            .Some(_) => fail make_error(.TypeMismatch, line, col, "anim start must be a duration or number"),
+            .None => .None,
+        }
+        let dur_sec: Option<f64> = match find_kw(evaled.view_of(), "dur") {
+            .Some(.DurationSec(s)) => .Some(s),
+            .Some(.DurationFrames(f)) => .Some(f / comp.fps.to_f64()),
+            .Some(.Num(s)) => .Some(s),
+            .Some(_) => fail make_error(.TypeMismatch, line, col, "anim dur must be a duration or number"),
+            .None => .None,
+        }
+        pending_anims.push(PendingAnim {
+            layer_name: layer_name_opt,
+            fallback_layer_idx: fallback_idx,
+            seq_name: seq_tag,
+            prop,
+            from_val,
+            to_val,
+            ease,
+            rel_start_sec,
+            dur_sec,
+        })
+        return true
+    }
+
     if name == "path" {
         let d = match find_kw(evaled.view_of(), "poly") {
             .Some(pv) => {
@@ -3286,6 +3697,7 @@ priv fn eval_comp_body_stmt(
     mut layer_counter: u64,
     mut layer_seq_tags: Vec<Option<str>>,
     mut pending_tones: Vec<PendingTone>,
+    mut pending_anims: Vec<PendingAnim>,
 ) fails { Error } {
     let idx = sid.index.to_u64()
     if idx >= prog.stmts.len() {
@@ -3303,7 +3715,7 @@ priv fn eval_comp_body_stmt(
                 duration_ticks: dur_ticks,
             })
             for i in 0..body.len() {
-                eval_comp_body_stmt(prog, mut env, mut comp, body[i], name, mut layer_counter, mut layer_seq_tags, mut pending_tones)?
+                eval_comp_body_stmt(prog, mut env, mut comp, body[i], name, mut layer_counter, mut layer_seq_tags, mut pending_tones, mut pending_anims)?
             }
         }
         .Assign { name, value } => {
@@ -3333,6 +3745,7 @@ priv fn eval_comp_body_stmt(
                         enode.col,
                         mut layer_seq_tags,
                         mut pending_tones,
+                        mut pending_anims,
                     )?
                     if handled {
                         layer_counter += 1
@@ -3427,8 +3840,9 @@ priv fn eval_root_stmt(prog: Program, mut env: Env, sid: StmtId) fails { Error }
             let layer_counter: u64 = 0
             let layer_seq_tags: Vec<Option<str>> = []
             let pending_tones: Vec<PendingTone> = []
+            let pending_anims: Vec<PendingAnim> = []
             for i in 0..body.len() {
-                eval_comp_body_stmt(prog, mut env, mut comp, body[i], "", mut layer_counter, mut layer_seq_tags, mut pending_tones)?
+                eval_comp_body_stmt(prog, mut env, mut comp, body[i], "", mut layer_counter, mut layer_seq_tags, mut pending_tones, mut pending_anims)?
             }
             // Attach sequence-scoped Hold opacity tracks and resolve pending audio tone cues.
             let resolved_spans: Vec<zmotion.ResolvedSpan> = if !comp.sequences.is_empty() {
@@ -3483,6 +3897,71 @@ priv fn eval_root_stmt(prog: Program, mut env: Env, sid: StmtId) fails { Error }
                     fade_in_samples: 0,
                     fade_out_samples: 0,
                     buffer: cue.buffer,
+                })
+            }
+            for ai in 0..pending_anims.len() {
+                let pa = pending_anims[ai]
+                let target_idx_opt: Option<u64> = match pa.layer_name {
+                    .Some(tname) => {
+                        let found: Option<u64> = .None
+                        for li in 0..comp.layers.len() {
+                            if comp.layers[li].name == tname {
+                                found = .Some(li)
+                                break
+                            }
+                        }
+                        found
+                    }
+                    .None => pa.fallback_layer_idx,
+                }
+                let .Some(ti) = target_idx_opt else {
+                    fail make_error(.UnknownSymbol, snode.line, snode.col, "anim target layer not found")
+                }
+                if ti >= comp.layers.len() {
+                    fail make_error(.UnknownSymbol, snode.line, snode.col, "anim target layer index out of bounds")
+                }
+                let (win_start, win_end): (u64, u64) = match pa.seq_name {
+                    .Some(sname) => {
+                        let ws: u64 = 0
+                        let we: u64 = comp.duration_ticks
+                        for si in 0..resolved_spans.len() {
+                            if resolved_spans[si].name == sname {
+                                ws = resolved_spans[si].start.value
+                                we = resolved_spans[si].end.value
+                                break
+                            }
+                        }
+                        (ws, we)
+                    }
+                    .None => (0u64, comp.duration_ticks),
+                }
+                let start_offset = match pa.rel_start_sec {
+                    .Some(rs) => zmotion.Tick.from_seconds(std.f64.max(0.0, rs)).value,
+                    .None => 0u64,
+                }
+                let start_tick = win_start + start_offset
+                let end_tick = match pa.dur_sec {
+                    .Some(d) => start_tick + zmotion.Tick.from_seconds(std.f64.max(0.0, d)).value,
+                    .None => win_end,
+                }
+                if end_tick <= start_tick {
+                    end_tick = start_tick + 1
+                }
+                comp.layers[ti].tracks.push(zmotion.Track {
+                    property: pa.prop.clone(),
+                    blend: .Replace,
+                    keyframes: [
+                        zmotion.Keyframe {
+                            tick: zmotion.Tick { value: start_tick },
+                            value: pa.from_val,
+                            easing: pa.ease,
+                        },
+                        zmotion.Keyframe {
+                            tick: zmotion.Tick { value: end_tick },
+                            value: pa.to_val,
+                            easing: .Hold,
+                        },
+                    ],
                 })
             }
             env.commands.push(.UpsertComp(comp))

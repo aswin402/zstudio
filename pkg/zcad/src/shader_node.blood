@@ -1,0 +1,852 @@
+namespace zcad
+
+/// Procedural ZSL shader graph node operation kind.
+@derive(Copy, Eq)
+pub enum ZslNodeKind {
+    ConstScalar,
+    ConstColor,
+    Pos,
+    Normal,
+    Fresnel,
+    AxisGrad,
+    Time,
+    Noise3D,
+    Voronoi3D,
+    Stripes,
+    Checker3D,
+    Wave,
+    Mix,
+    Add,
+    Mul,
+    Smoothstep,
+    Pow,
+    Sin,
+    Invert,
+}
+
+/// Compact 28-byte procedural node stored inside a `ShaderGraph` DAG.
+@derive(Copy)
+pub struct ZslNode {
+    pub kind: ZslNodeKind = .ConstScalar,
+    pub in0: u32 = 0,
+    pub in1: u32 = 0,
+    pub in2: u32 = 0,
+    pub a: f32 = 0.0,
+    pub b: f32 = 0.0,
+    pub c: f32 = 0.0,
+}
+
+/// Composable procedural node shader graph (Three.js TSL-inspired).
+/// Runs per-pixel inside ZStudio's CPU PBR rasterizer and transpiles to WGSL via `zsl_to_wgsl`.
+pub struct ShaderGraph {
+    pub nodes: Vec<ZslNode>,
+    pub color_out: Option<u32> = .None,
+    pub roughness_out: Option<u32> = .None,
+    pub metallic_out: Option<u32> = .None,
+    pub emissive_out: Option<u32> = .None,
+    pub emissive_strength: f32 = 1.0,
+    pub bump_out: Option<u32> = .None,
+    pub bump_strength: f32 = 0.0,
+}
+
+/// Evaluated procedural shader outputs for one shaded surface point.
+@derive(Copy)
+pub struct ZslEval {
+    pub perturbed_n: Vec3,
+    pub color: [f32; 3],
+    pub emissive: [f32; 3],
+    pub roughness: f32,
+    pub metallic: f32,
+    pub has_color: bool,
+    pub has_roughness: bool,
+    pub has_metallic: bool,
+    pub has_emissive: bool,
+}
+
+@derive(Copy)
+priv struct ZslVal {
+    x: f32 = 0.0,
+    y: f32 = 0.0,
+    z: f32 = 0.0,
+}
+
+/// Return a deep owned copy of a `ShaderGraph`.
+pub fn clone_shader_graph(g: ShaderGraph) -> ShaderGraph {
+    let nodes: Vec<ZslNode> = Vec.with_capacity(g.nodes.len())
+    for i in 0..g.nodes.len() {
+        nodes.push(g.nodes[i])
+    }
+    ShaderGraph {
+        nodes,
+        color_out: g.color_out,
+        roughness_out: g.roughness_out,
+        metallic_out: g.metallic_out,
+        emissive_out: g.emissive_out,
+        emissive_strength: g.emissive_strength,
+        bump_out: g.bump_out,
+        bump_strength: g.bump_strength,
+    }
+}
+
+/// Return the canonical lowercase name for a `ZslNodeKind`.
+pub fn zsl_node_kind_name(k: ZslNodeKind) -> str {
+    match k {
+        .ConstScalar => "const_scalar",
+        .ConstColor => "const_color",
+        .Pos => "pos",
+        .Normal => "normal",
+        .Fresnel => "fresnel",
+        .AxisGrad => "axis_grad",
+        .Time => "time",
+        .Noise3D => "noise3d",
+        .Voronoi3D => "voronoi3d",
+        .Stripes => "stripes",
+        .Checker3D => "checker3d",
+        .Wave => "wave",
+        .Mix => "mix",
+        .Add => "add",
+        .Mul => "mul",
+        .Smoothstep => "smoothstep",
+        .Pow => "pow",
+        .Sin => "sin",
+        .Invert => "invert",
+    }
+}
+
+/// Parse a canonical `ZslNodeKind` name, returning `.None` if unrecognized.
+pub fn parse_zsl_node_kind(s: str) -> Option<ZslNodeKind> {
+    if s == "const_scalar" {
+        .Some(.ConstScalar)
+    } else if s == "const_color" {
+        .Some(.ConstColor)
+    } else if s == "pos" {
+        .Some(.Pos)
+    } else if s == "normal" {
+        .Some(.Normal)
+    } else if s == "fresnel" {
+        .Some(.Fresnel)
+    } else if s == "axis_grad" {
+        .Some(.AxisGrad)
+    } else if s == "time" {
+        .Some(.Time)
+    } else if s == "noise3d" {
+        .Some(.Noise3D)
+    } else if s == "voronoi3d" {
+        .Some(.Voronoi3D)
+    } else if s == "stripes" {
+        .Some(.Stripes)
+    } else if s == "checker3d" {
+        .Some(.Checker3D)
+    } else if s == "wave" {
+        .Some(.Wave)
+    } else if s == "mix" {
+        .Some(.Mix)
+    } else if s == "add" {
+        .Some(.Add)
+    } else if s == "mul" {
+        .Some(.Mul)
+    } else if s == "smoothstep" {
+        .Some(.Smoothstep)
+    } else if s == "pow" {
+        .Some(.Pow)
+    } else if s == "sin" {
+        .Some(.Sin)
+    } else if s == "invert" {
+        .Some(.Invert)
+    } else {
+        .None
+    }
+}
+
+/// Extract coordinate along `axis_id` (`0=X`, `1=Y`, `2=Z`, `3=Radial`).
+priv fn zsl_axis_coord(wp: Vec3, axis_id: i32) -> f32 {
+    if axis_id == 0 {
+        wp.x.to_f32()
+    } else if axis_id == 1 {
+        wp.y.to_f32()
+    } else if axis_id == 2 {
+        wp.z.to_f32()
+    } else {
+        let px = wp.x.to_f32()
+        let py = wp.y.to_f32()
+        std.f32.sqrt(px * px + py * py)
+    }
+}
+
+/// Multi-octave 3D FBM value noise (`1..5` octaves) in `[0, 1]`.
+priv fn zsl_fbm3(x: f32, y: f32, z: f32, octaves_raw: f32) -> f32 {
+    let oct = std.f32.clamp(std.f32.round(octaves_raw), 1.0, 5.0).to_i32()
+    let amp: f32 = 0.5
+    let freq: f32 = 1.0
+    let sum: f32 = 0.0
+    let norm: f32 = 0.0
+    let ox: f32 = 0.0
+    let oy: f32 = 0.0
+    let oz: f32 = 0.0
+    for _oi in 0..oct {
+        sum += noise3_f32(x * freq + ox, y * freq + oy, z * freq + oz) * amp
+        norm += amp
+        freq *= 2.03
+        amp *= 0.5
+        ox += 11.7
+        oy += 7.3
+        oz += 3.1
+    }
+    if norm > 1e-6 { sum / norm } else { 0.5 }
+}
+
+/// Deterministic 3D integer hash returning a jitter offset `(ox, oy, oz)` in `[0, 1)^3`.
+@overflow(wrap)
+priv fn zsl_hash3_vec(ix: i32, iy: i32, iz: i32) -> (f32, f32, f32) {
+    let h0 = ix.to_u32() * 374761393 + iy.to_u32() * 668265263 + iz.to_u32() * 2147483647
+    h0 = (h0 ^ (h0 >> 13)) * 1274126177
+    h0 = h0 ^ (h0 >> 16)
+    let h1 = ix.to_u32() * 1442695041 + iy.to_u32() * 1103515245 + iz.to_u32() * 374761393
+    h1 = (h1 ^ (h1 >> 13)) * 2246822519
+    h1 = h1 ^ (h1 >> 16)
+    let h2 = ix.to_u32() * 668265263 + iy.to_u32() * 2147483647 + iz.to_u32() * 1274126177
+    h2 = (h2 ^ (h2 >> 13)) * 3266489917
+    h2 = h2 ^ (h2 >> 16)
+    let inv: f32 = 1.0 / 16777216.0
+    (
+        (h0 & 0x00FFFFFF).to_f32() * inv,
+        (h1 & 0x00FFFFFF).to_f32() * inv,
+        (h2 & 0x00FFFFFF).to_f32() * inv,
+    )
+}
+
+/// True 3D Worley Voronoi cellular noise (`3x3x3` neighbor search).
+/// Returns F1 distance when `edges == false`, or glowing edge ridge `1 - smoothstep(0, 0.14, f2 - f1)`.
+priv fn zsl_voronoi3(x: f32, y: f32, z: f32, edges: bool) -> f32 {
+    let flx = std.f32.floor(x)
+    let fly = std.f32.floor(y)
+    let flz = std.f32.floor(z)
+    let ix = flx.to_i32()
+    let iy = fly.to_i32()
+    let iz = flz.to_i32()
+    let fx = x - flx
+    let fy = y - fly
+    let fz = z - flz
+    let f1: f32 = 8.0
+    let f2: f32 = 8.0
+    for dz_i in 0..3 {
+        let dz = dz_i.to_i32() - 1
+        let fdz = dz.to_f32()
+        for dy_i in 0..3 {
+            let dy = dy_i.to_i32() - 1
+            let fdy = dy.to_f32()
+            for dx_i in 0..3 {
+                let dx = dx_i.to_i32() - 1
+                let (ox, oy, oz) = zsl_hash3_vec(ix + dx, iy + dy, iz + dz)
+                let rx = dx.to_f32() + ox - fx
+                let ry = fdy + oy - fy
+                let rz = fdz + oz - fz
+                let d = std.f32.sqrt(rx * rx + ry * ry + rz * rz)
+                if d < f1 {
+                    f2 = f1
+                    f1 = d
+                } else if d < f2 {
+                    f2 = d
+                }
+            }
+        }
+    }
+    if edges {
+        1.0 - smoothstep_f32(0.0, 0.14, f2 - f1)
+    } else {
+        std.f32.clamp(f1, 0.0, 1.0)
+    }
+}
+
+priv fn zsl_splat(s: f32) -> ZslVal {
+    ZslVal { x: s, y: s, z: s }
+}
+
+priv fn zsl_read_prev(buf: [ZslVal], idx: u32, cur: u64) -> ZslVal {
+    let iu = idx.to_u64()
+    if iu < cur {
+        buf[iu]
+    } else {
+        ZslVal {}
+    }
+}
+
+priv fn zsl_eval_node_op(
+    node: ZslNode,
+    v0: ZslVal,
+    v1: ZslVal,
+    v2: ZslVal,
+    wp: Vec3,
+    n: Vec3,
+    v: Vec3,
+    time_sec: f32,
+) -> ZslVal {
+    match node.kind {
+        .ConstScalar => zsl_splat(node.a),
+        .ConstColor => ZslVal { x: node.a, y: node.b, z: node.c },
+        .Pos => ZslVal { x: wp.x.to_f32(), y: wp.y.to_f32(), z: wp.z.to_f32() },
+        .Normal => ZslVal { x: n.x.to_f32(), y: n.y.to_f32(), z: n.z.to_f32() },
+        .Fresnel => {
+            let ndv = std.f64.clamp(v3_dot(n, v), 0.0, 1.0).to_f32()
+            let pw = std.f32.max(node.a, 0.01)
+            zsl_splat(std.f32.pow(std.f32.max(1.0 - ndv, 0.0), pw))
+        }
+        .AxisGrad => {
+            let ax = std.f32.round(node.a).to_i32()
+            let coord = zsl_axis_coord(wp, ax)
+            let span = node.c - node.b
+            let t = if std.f32.abs(span) > 1e-5 {
+                (coord - node.b) / span
+            } else {
+                0.0
+            }
+            zsl_splat(std.f32.clamp(t, 0.0, 1.0))
+        }
+        .Time => zsl_splat(time_sec * node.a),
+        .Noise3D => {
+            let sc = std.f32.max(node.a, 0.001)
+            let val = zsl_fbm3(wp.x.to_f32() * sc, wp.y.to_f32() * sc, wp.z.to_f32() * sc, node.b)
+            zsl_splat(std.f32.clamp(val, 0.0, 1.0))
+        }
+        .Voronoi3D => {
+            let sc = std.f32.max(node.a, 0.001)
+            let edges = node.b > 0.5
+            let val = zsl_voronoi3(wp.x.to_f32() * sc, wp.y.to_f32() * sc, wp.z.to_f32() * sc, edges)
+            zsl_splat(val)
+        }
+        .Stripes => {
+            let ax = std.f32.round(node.a).to_i32()
+            let coord = zsl_axis_coord(wp, ax)
+            let w = std.f32.sin(coord * node.b * 6.2831853) * 0.5 + 0.5
+            let sh = std.f32.clamp(node.c, 0.0, 0.99)
+            let half = (1.0 - sh) * 0.5
+            zsl_splat(smoothstep_f32(0.5 - half, 0.5 + half, w))
+        }
+        .Checker3D => {
+            let sc = std.f32.max(node.a, 0.001)
+            let ix = std.f32.floor(wp.x.to_f32() * sc).to_i32()
+            let iy = std.f32.floor(wp.y.to_f32() * sc).to_i32()
+            let iz = std.f32.floor(wp.z.to_f32() * sc).to_i32()
+            let par = (ix + iy + iz) & 1
+            zsl_splat(if par == 0 { 1.0 } else { 0.0 })
+        }
+        .Wave => {
+            let ax = std.f32.round(node.a).to_i32()
+            let coord = zsl_axis_coord(wp, ax)
+            zsl_splat(std.f32.sin(coord * node.b + time_sec * node.c) * 0.5 + 0.5)
+        }
+        .Mix => {
+            let t = std.f32.clamp(v0.x, 0.0, 1.0)
+            ZslVal {
+                x: v1.x + (v2.x - v1.x) * t,
+                y: v1.y + (v2.y - v1.y) * t,
+                z: v1.z + (v2.z - v1.z) * t,
+            }
+        }
+        .Add => ZslVal { x: v0.x + v1.x, y: v0.y + v1.y, z: v0.z + v1.z },
+        .Mul => ZslVal { x: v0.x * v1.x, y: v0.y * v1.y, z: v0.z * v1.z },
+        .Smoothstep => ZslVal {
+            x: smoothstep_f32(node.a, node.b, v0.x),
+            y: smoothstep_f32(node.a, node.b, v0.y),
+            z: smoothstep_f32(node.a, node.b, v0.z),
+        },
+        .Pow => {
+            let pw = node.a
+            ZslVal {
+                x: std.f32.pow(std.f32.max(v0.x, 0.0), pw),
+                y: std.f32.pow(std.f32.max(v0.y, 0.0), pw),
+                z: std.f32.pow(std.f32.max(v0.z, 0.0), pw),
+            }
+        }
+        .Sin => ZslVal {
+            x: std.f32.sin(v0.x) * 0.5 + 0.5,
+            y: std.f32.sin(v0.y) * 0.5 + 0.5,
+            z: std.f32.sin(v0.z) * 0.5 + 0.5,
+        },
+        .Invert => ZslVal { x: 1.0 - v0.x, y: 1.0 - v0.y, z: 1.0 - v0.z },
+    }
+}
+
+priv fn zsl_eval_all_into(
+    nodes: [ZslNode],
+    wp: Vec3,
+    n: Vec3,
+    v: Vec3,
+    time_sec: f32,
+    mut vals: [ZslVal],
+) {
+    let count = nodes.len()
+    for i in 0..count {
+        let node = nodes[i]
+        let v0 = zsl_read_prev(vals, node.in0, i)
+        let v1 = zsl_read_prev(vals, node.in1, i)
+        let v2 = zsl_read_prev(vals, node.in2, i)
+        vals[i] = zsl_eval_node_op(node, v0, v1, v2, wp, n, v, time_sec)
+    }
+}
+
+priv fn zsl_eval_scalar_stack(
+    nodes: [ZslNode],
+    target_idx: u64,
+    wp: Vec3,
+    n: Vec3,
+    v: Vec3,
+    time_sec: f32,
+    mut vals: [ZslVal; 64],
+) -> f32 {
+    if target_idx >= nodes.len() || target_idx >= 64 {
+        return 0.0
+    }
+    let count = target_idx + 1
+    for i in 0..count {
+        let node = nodes[i]
+        let i0 = node.in0.to_u64()
+        let i1 = node.in1.to_u64()
+        let i2 = node.in2.to_u64()
+        let v0 = if i0 < i { vals[i0] } else { ZslVal {} }
+        let v1 = if i1 < i { vals[i1] } else { ZslVal {} }
+        let v2 = if i2 < i { vals[i2] } else { ZslVal {} }
+        vals[i] = zsl_eval_node_op(node, v0, v1, v2, wp, n, v, time_sec)
+    }
+    vals[target_idx].x
+}
+
+priv fn zsl_eval_scalar_buf(
+    nodes: [ZslNode],
+    target_id: u32,
+    wp: Vec3,
+    n: Vec3,
+    v: Vec3,
+    time_sec: f32,
+    mut vals: [ZslVal],
+) -> f32 {
+    let ti = target_id.to_u64()
+    if ti >= nodes.len() {
+        return 0.0
+    }
+    let count = ti + 1
+    for i in 0..count {
+        let node = nodes[i]
+        let v0 = zsl_read_prev(vals, node.in0, i)
+        let v1 = zsl_read_prev(vals, node.in1, i)
+        let v2 = zsl_read_prev(vals, node.in2, i)
+        vals[i] = zsl_eval_node_op(node, v0, v1, v2, wp, n, v, time_sec)
+    }
+    vals[ti].x
+}
+
+/// Evaluate a procedural `ShaderGraph` at world position `wp`, shading normal `n`,
+/// view vector `v`, and scene time `time_sec`. Zero heap allocations for graphs `<= 64` nodes.
+pub fn eval_zsl_graph(
+    g: ShaderGraph,
+    wp: Vec3,
+    n: Vec3,
+    v: Vec3,
+    time_sec: f32,
+) -> ZslEval {
+    let count = g.nodes.len()
+    if count == 0 {
+        return ZslEval {
+            perturbed_n: n,
+            color: [0.0, 0.0, 0.0],
+            emissive: [0.0, 0.0, 0.0],
+            roughness: 0.5,
+            metallic: 0.0,
+            has_color: false,
+            has_roughness: false,
+            has_metallic: false,
+            has_emissive: false,
+        }
+    }
+    let nodes = g.nodes.view_of()
+    if count <= 64 {
+        let stack_vals: [ZslVal; 64] = [ZslVal {}; 64]
+        for i in 0..count {
+            let node = nodes[i]
+            let i0 = node.in0.to_u64()
+            let i1 = node.in1.to_u64()
+            let i2 = node.in2.to_u64()
+            let v0 = if i0 < i { stack_vals[i0] } else { ZslVal {} }
+            let v1 = if i1 < i { stack_vals[i1] } else { ZslVal {} }
+            let v2 = if i2 < i { stack_vals[i2] } else { ZslVal {} }
+            stack_vals[i] = zsl_eval_node_op(node, v0, v1, v2, wp, n, v, time_sec)
+        }
+        let color: [f32; 3] = [0.0, 0.0, 0.0]
+        let has_color = false
+        if g.color_out is .Some(cid) && cid.to_u64() < count {
+            let cv = stack_vals[cid.to_u64()]
+            color = [std.f32.clamp(cv.x, 0.0, 1.0), std.f32.clamp(cv.y, 0.0, 1.0), std.f32.clamp(cv.z, 0.0, 1.0)]
+            has_color = true
+        }
+        let roughness: f32 = 0.5
+        let has_roughness = false
+        if g.roughness_out is .Some(rid) && rid.to_u64() < count {
+            roughness = std.f32.clamp(stack_vals[rid.to_u64()].x, 0.04, 1.0)
+            has_roughness = true
+        }
+        let metallic: f32 = 0.0
+        let has_metallic = false
+        if g.metallic_out is .Some(mid) && mid.to_u64() < count {
+            metallic = std.f32.clamp(stack_vals[mid.to_u64()].x, 0.0, 1.0)
+            has_metallic = true
+        }
+        let emissive: [f32; 3] = [0.0, 0.0, 0.0]
+        let has_emissive = false
+        if g.emissive_out is .Some(eid) && eid.to_u64() < count {
+            let ev = stack_vals[eid.to_u64()]
+            let st = std.f32.max(g.emissive_strength, 0.0)
+            emissive = [
+                std.f32.max(ev.x, 0.0) * st,
+                std.f32.max(ev.y, 0.0) * st,
+                std.f32.max(ev.z, 0.0) * st,
+            ]
+            has_emissive = true
+        }
+        let perturbed_n = n
+        if g.bump_out is .Some(bid) && bid.to_u64() < count && g.bump_strength > 1e-4 {
+            let bi = bid.to_u64()
+            let b0 = stack_vals[bi].x
+            let eps: f64 = 0.05
+            let inv_eps: f64 = 20.0
+            let bx = zsl_eval_scalar_stack(nodes, bi, Vec3 { x: wp.x + eps, y: wp.y, z: wp.z }, n, v, time_sec, mut stack_vals)
+            let by = zsl_eval_scalar_stack(nodes, bi, Vec3 { x: wp.x, y: wp.y + eps, z: wp.z }, n, v, time_sec, mut stack_vals)
+            let bz = zsl_eval_scalar_stack(nodes, bi, Vec3 { x: wp.x, y: wp.y, z: wp.z + eps }, n, v, time_sec, mut stack_vals)
+            let grad = Vec3 {
+                x: (bx - b0).to_f64() * inv_eps,
+                y: (by - b0).to_f64() * inv_eps,
+                z: (bz - b0).to_f64() * inv_eps,
+            }
+            let g_t = v3_sub(grad, v3_scale(n, v3_dot(grad, n)))
+            let pn = v3_sub(n, v3_scale(g_t, g.bump_strength.to_f64()))
+            if v3_len_sq(pn) > 1e-12 {
+                perturbed_n = v3_norm(pn)
+            }
+        }
+        return ZslEval {
+            perturbed_n,
+            color,
+            emissive,
+            roughness,
+            metallic,
+            has_color,
+            has_roughness,
+            has_metallic,
+            has_emissive,
+        }
+    }
+
+    // Heap fallback for very large procedural graphs (> 64 nodes).
+    let heap_vals: Vec<ZslVal> = Vec.filled(count, ZslVal {})
+    zsl_eval_all_into(nodes, wp, n, v, time_sec, mut heap_vals.items.slice_mut(0, count))
+    let color: [f32; 3] = [0.0, 0.0, 0.0]
+    let has_color = false
+    if g.color_out is .Some(cid) && cid.to_u64() < count {
+        let cv = heap_vals[cid.to_u64()]
+        color = [std.f32.clamp(cv.x, 0.0, 1.0), std.f32.clamp(cv.y, 0.0, 1.0), std.f32.clamp(cv.z, 0.0, 1.0)]
+        has_color = true
+    }
+    let roughness: f32 = 0.5
+    let has_roughness = false
+    if g.roughness_out is .Some(rid) && rid.to_u64() < count {
+        roughness = std.f32.clamp(heap_vals[rid.to_u64()].x, 0.04, 1.0)
+        has_roughness = true
+    }
+    let metallic: f32 = 0.0
+    let has_metallic = false
+    if g.metallic_out is .Some(mid) && mid.to_u64() < count {
+        metallic = std.f32.clamp(heap_vals[mid.to_u64()].x, 0.0, 1.0)
+        has_metallic = true
+    }
+    let emissive: [f32; 3] = [0.0, 0.0, 0.0]
+    let has_emissive = false
+    if g.emissive_out is .Some(eid) && eid.to_u64() < count {
+        let ev = heap_vals[eid.to_u64()]
+        let st = std.f32.max(g.emissive_strength, 0.0)
+        emissive = [
+            std.f32.max(ev.x, 0.0) * st,
+            std.f32.max(ev.y, 0.0) * st,
+            std.f32.max(ev.z, 0.0) * st,
+        ]
+        has_emissive = true
+    }
+    let perturbed_n = n
+    if g.bump_out is .Some(bid) && bid.to_u64() < count && g.bump_strength > 1e-4 {
+        let b0 = heap_vals[bid.to_u64()].x
+        let eps: f64 = 0.05
+        let inv_eps: f64 = 20.0
+        let bx = zsl_eval_scalar_buf(nodes, bid, Vec3 { x: wp.x + eps, y: wp.y, z: wp.z }, n, v, time_sec, mut heap_vals.items.slice_mut(0, count))
+        let by = zsl_eval_scalar_buf(nodes, bid, Vec3 { x: wp.x, y: wp.y + eps, z: wp.z }, n, v, time_sec, mut heap_vals.items.slice_mut(0, count))
+        let bz = zsl_eval_scalar_buf(nodes, bid, Vec3 { x: wp.x, y: wp.y, z: wp.z + eps }, n, v, time_sec, mut heap_vals.items.slice_mut(0, count))
+        let grad = Vec3 {
+            x: (bx - b0).to_f64() * inv_eps,
+            y: (by - b0).to_f64() * inv_eps,
+            z: (bz - b0).to_f64() * inv_eps,
+        }
+        let g_t = v3_sub(grad, v3_scale(n, v3_dot(grad, n)))
+        let pn = v3_sub(n, v3_scale(g_t, g.bump_strength.to_f64()))
+        if v3_len_sq(pn) > 1e-12 {
+            perturbed_n = v3_norm(pn)
+        }
+    }
+    ZslEval {
+        perturbed_n,
+        color,
+        emissive,
+        roughness,
+        metallic,
+        has_color,
+        has_roughness,
+        has_metallic,
+        has_emissive,
+    }
+}
+
+priv fn wgsl_f32(v: f32) -> str {
+    let val = if std.f32.is_finite(v) { v } else { 0.0 }
+    let s = "$val"
+    if s.contains(".") || s.contains("e") || s.contains("E") {
+        s
+    } else {
+        s.push(".0")
+        s
+    }
+}
+
+priv fn wgsl_axis_expr(axis_id: i32) -> str {
+    if axis_id == 0 {
+        "wp.x"
+    } else if axis_id == 1 {
+        "wp.y"
+    } else if axis_id == 2 {
+        "wp.z"
+    } else {
+        "length(wp.xy)"
+    }
+}
+
+priv fn push_wgsl_node_body(mut out: str, nodes: [ZslNode], count: u64, indent: str) {
+    for i in 0..count {
+        let nd = nodes[i]
+        let i0 = if nd.in0.to_u64() < i { nd.in0 } else { 0 }
+        let i1 = if nd.in1.to_u64() < i { nd.in1 } else { 0 }
+        let i2 = if nd.in2.to_u64() < i { nd.in2 } else { 0 }
+        out.push(indent)
+        out.push("let n$i: vec3<f32> = ")
+        match nd.kind {
+            .ConstScalar => {
+                let s = wgsl_f32(nd.a)
+                out.push("vec3<f32>($s);\n")
+            }
+            .ConstColor => {
+                let r = wgsl_f32(nd.a)
+                let g = wgsl_f32(nd.b)
+                let b = wgsl_f32(nd.c)
+                out.push("vec3<f32>($r, $g, $b);\n")
+            }
+            .Pos => out.push("wp;\n"),
+            .Normal => out.push("n;\n"),
+            .Fresnel => {
+                let pw = wgsl_f32(std.f32.max(nd.a, 0.01))
+                out.push("vec3<f32>(pow(max(1.0 - clamp(dot(n, v), 0.0, 1.0), 0.0), $pw));\n")
+            }
+            .AxisGrad => {
+                let coord = wgsl_axis_expr(std.f32.round(nd.a).to_i32())
+                let mn = wgsl_f32(nd.b)
+                let span = nd.c - nd.b
+                let sp = wgsl_f32(if std.f32.abs(span) > 1e-5 { span } else { 1.0 })
+                out.push("vec3<f32>(clamp(($coord - $mn) / $sp, 0.0, 1.0));\n")
+            }
+            .Time => {
+                let sp = wgsl_f32(nd.a)
+                out.push("vec3<f32>(time * $sp);\n")
+            }
+            .Noise3D => {
+                let sc = wgsl_f32(std.f32.max(nd.a, 0.001))
+                let oct = std.f32.clamp(std.f32.round(nd.b), 1.0, 5.0).to_i32()
+                out.push("vec3<f32>(zsl_fbm3d(wp * $sc, $oct));\n")
+            }
+            .Voronoi3D => {
+                let sc = wgsl_f32(std.f32.max(nd.a, 0.001))
+                let edges = if nd.b > 0.5 { "true" } else { "false" }
+                out.push("vec3<f32>(zsl_voronoi3d(wp * $sc, $edges));\n")
+            }
+            .Stripes => {
+                let coord = wgsl_axis_expr(std.f32.round(nd.a).to_i32())
+                let freq = wgsl_f32(nd.b)
+                let sh = std.f32.clamp(nd.c, 0.0, 0.99)
+                let half = (1.0 - sh) * 0.5
+                let e0 = wgsl_f32(0.5 - half)
+                let e1 = wgsl_f32(0.5 + half)
+                out.push("vec3<f32>(smoothstep($e0, $e1, sin($coord * $freq * 6.2831853) * 0.5 + 0.5));\n")
+            }
+            .Checker3D => {
+                let sc = wgsl_f32(std.f32.max(nd.a, 0.001))
+                out.push("vec3<f32>(select(0.0, 1.0, (i32(floor(wp.x * $sc)) + i32(floor(wp.y * $sc)) + i32(floor(wp.z * $sc))) % 2 == 0));\n")
+            }
+            .Wave => {
+                let coord = wgsl_axis_expr(std.f32.round(nd.a).to_i32())
+                let freq = wgsl_f32(nd.b)
+                let speed = wgsl_f32(nd.c)
+                out.push("vec3<f32>(sin($coord * $freq + time * $speed) * 0.5 + 0.5);\n")
+            }
+            .Mix => out.push("mix(n$i1, n$i2, clamp(n$i0.x, 0.0, 1.0));\n"),
+            .Add => out.push("n$i0 + n$i1;\n"),
+            .Mul => out.push("n$i0 * n$i1;\n"),
+            .Smoothstep => {
+                let e0 = wgsl_f32(nd.a)
+                let e1 = wgsl_f32(nd.b)
+                out.push("smoothstep(vec3<f32>($e0), vec3<f32>($e1), n$i0);\n")
+            }
+            .Pow => {
+                let pw = wgsl_f32(nd.a)
+                out.push("pow(max(n$i0, vec3<f32>(0.0)), vec3<f32>($pw));\n")
+            }
+            .Sin => out.push("sin(n$i0) * 0.5 + 0.5;\n"),
+            .Invert => out.push("vec3<f32>(1.0) - n$i0;\n"),
+        }
+    }
+}
+
+/// Transpile a `ShaderGraph` into self-contained WGSL source code.
+pub fn zsl_to_wgsl(g: ShaderGraph) -> str {
+    let nodes = g.nodes.view_of()
+    let uses_noise = false
+    let uses_voronoi = false
+    for i in 0..nodes.len() {
+        if nodes[i].kind == .Noise3D {
+            uses_noise = true
+        } else if nodes[i].kind == .Voronoi3D {
+            uses_voronoi = true
+        }
+    }
+
+    let out = ""
+    out.push("struct ZslOut {\n")
+    out.push("    color: vec3<f32>,\n")
+    out.push("    roughness: f32,\n")
+    out.push("    metallic: f32,\n")
+    out.push("    emissive: vec3<f32>,\n")
+    out.push("    normal: vec3<f32>,\n")
+    out.push("};\n\n")
+
+    if uses_noise {
+        out.push("fn zsl_hash3(p: vec3<i32>) -> f32 {\n")
+        out.push("    var h: u32 = u32(p.x) * 374761393u + u32(p.y) * 668265263u + u32(p.z) * 2147483647u;\n")
+        out.push("    h = (h ^ (h >> 13u)) * 1274126177u;\n")
+        out.push("    h = h ^ (h >> 16u);\n")
+        out.push("    return f32(h & 0x00FFFFFFu) / 16777216.0;\n")
+        out.push("}\n\n")
+        out.push("fn zsl_noise3d(p: vec3<f32>) -> f32 {\n")
+        out.push("    let f = floor(p);\n")
+        out.push("    let i = vec3<i32>(f);\n")
+        out.push("    let t = p - f;\n")
+        out.push("    let u = t * t * (vec3<f32>(3.0) - 2.0 * t);\n")
+        out.push("    let c000 = zsl_hash3(i + vec3<i32>(0, 0, 0));\n")
+        out.push("    let c100 = zsl_hash3(i + vec3<i32>(1, 0, 0));\n")
+        out.push("    let c010 = zsl_hash3(i + vec3<i32>(0, 1, 0));\n")
+        out.push("    let c110 = zsl_hash3(i + vec3<i32>(1, 1, 0));\n")
+        out.push("    let c001 = zsl_hash3(i + vec3<i32>(0, 0, 1));\n")
+        out.push("    let c101 = zsl_hash3(i + vec3<i32>(1, 0, 1));\n")
+        out.push("    let c011 = zsl_hash3(i + vec3<i32>(0, 1, 1));\n")
+        out.push("    let c111 = zsl_hash3(i + vec3<i32>(1, 1, 1));\n")
+        out.push("    let x00 = mix(c000, c100, u.x);\n")
+        out.push("    let x10 = mix(c010, c110, u.x);\n")
+        out.push("    let x01 = mix(c001, c101, u.x);\n")
+        out.push("    let x11 = mix(c011, c111, u.x);\n")
+        out.push("    return mix(mix(x00, x10, u.y), mix(x01, x11, u.y), u.z);\n")
+        out.push("}\n\n")
+        out.push("fn zsl_fbm3d(p: vec3<f32>, octaves: i32) -> f32 {\n")
+        out.push("    var amp: f32 = 0.5;\n")
+        out.push("    var freq: f32 = 1.0;\n")
+        out.push("    var sum: f32 = 0.0;\n")
+        out.push("    var norm: f32 = 0.0;\n")
+        out.push("    var off = vec3<f32>(0.0);\n")
+        out.push("    for (var oi: i32 = 0; oi < octaves; oi = oi + 1) {\n")
+        out.push("        sum = sum + zsl_noise3d(p * freq + off) * amp;\n")
+        out.push("        norm = norm + amp;\n")
+        out.push("        freq = freq * 2.03;\n")
+        out.push("        amp = amp * 0.5;\n")
+        out.push("        off = off + vec3<f32>(11.7, 7.3, 3.1);\n")
+        out.push("    }\n")
+        out.push("    return select(0.5, sum / norm, norm > 1e-6);\n")
+        out.push("}\n\n")
+    }
+
+    if uses_voronoi {
+        out.push("fn zsl_hash3_vec(p: vec3<i32>) -> vec3<f32> {\n")
+        out.push("    var h0: u32 = u32(p.x) * 374761393u + u32(p.y) * 668265263u + u32(p.z) * 2147483647u;\n")
+        out.push("    h0 = (h0 ^ (h0 >> 13u)) * 1274126177u; h0 = h0 ^ (h0 >> 16u);\n")
+        out.push("    var h1: u32 = u32(p.x) * 1442695041u + u32(p.y) * 1103515245u + u32(p.z) * 374761393u;\n")
+        out.push("    h1 = (h1 ^ (h1 >> 13u)) * 2246822519u; h1 = h1 ^ (h1 >> 16u);\n")
+        out.push("    var h2: u32 = u32(p.x) * 668265263u + u32(p.y) * 2147483647u + u32(p.z) * 1274126177u;\n")
+        out.push("    h2 = (h2 ^ (h2 >> 13u)) * 3266489917u; h2 = h2 ^ (h2 >> 16u);\n")
+        out.push("    return vec3<f32>(f32(h0 & 0x00FFFFFFu), f32(h1 & 0x00FFFFFFu), f32(h2 & 0x00FFFFFFu)) / 16777216.0;\n")
+        out.push("}\n\n")
+        out.push("fn zsl_voronoi3d(p: vec3<f32>, edges: bool) -> f32 {\n")
+        out.push("    let fl = floor(p);\n")
+        out.push("    let ip = vec3<i32>(fl);\n")
+        out.push("    let fp = p - fl;\n")
+        out.push("    var f1: f32 = 8.0;\n")
+        out.push("    var f2: f32 = 8.0;\n")
+        out.push("    for (var dz: i32 = -1; dz <= 1; dz = dz + 1) {\n")
+        out.push("        for (var dy: i32 = -1; dy <= 1; dy = dy + 1) {\n")
+        out.push("            for (var dx: i32 = -1; dx <= 1; dx = dx + 1) {\n")
+        out.push("                let dvec = vec3<i32>(dx, dy, dz);\n")
+        out.push("                let r = vec3<f32>(dvec) + zsl_hash3_vec(ip + dvec) - fp;\n")
+        out.push("                let d = length(r);\n")
+        out.push("                if (d < f1) { f2 = f1; f1 = d; } else if (d < f2) { f2 = d; }\n")
+        out.push("            }\n")
+        out.push("        }\n")
+        out.push("    }\n")
+        out.push("    if (edges) { return 1.0 - smoothstep(0.0, 0.14, f2 - f1); }\n")
+        out.push("    return clamp(f1, 0.0, 1.0);\n")
+        out.push("}\n\n")
+    }
+
+    if g.bump_out is .Some(bid) && bid.to_u64() < nodes.len() && g.bump_strength > 1e-4 {
+        out.push("fn zsl_eval_bump(wp: vec3<f32>, n: vec3<f32>, v: vec3<f32>, time: f32) -> f32 {\n")
+        push_wgsl_node_body(mut out, nodes, bid.to_u64() + 1, "    ")
+        out.push("    return n$bid.x;\n")
+        out.push("}\n\n")
+    }
+
+    out.push("fn eval_zsl(wp: vec3<f32>, n: vec3<f32>, v: vec3<f32>, time: f32) -> ZslOut {\n")
+    push_wgsl_node_body(mut out, nodes, nodes.len(), "    ")
+    out.push("    var out: ZslOut;\n")
+    if g.color_out is .Some(cid) && cid.to_u64() < nodes.len() {
+        out.push("    out.color = clamp(n$cid, vec3<f32>(0.0), vec3<f32>(1.0));\n")
+    } else {
+        out.push("    out.color = vec3<f32>(0.8);\n")
+    }
+    if g.roughness_out is .Some(rid) && rid.to_u64() < nodes.len() {
+        out.push("    out.roughness = clamp(n$rid.x, 0.04, 1.0);\n")
+    } else {
+        out.push("    out.roughness = 0.5;\n")
+    }
+    if g.metallic_out is .Some(mid) && mid.to_u64() < nodes.len() {
+        out.push("    out.metallic = clamp(n$mid.x, 0.0, 1.0);\n")
+    } else {
+        out.push("    out.metallic = 0.0;\n")
+    }
+    if g.emissive_out is .Some(eid) && eid.to_u64() < nodes.len() {
+        let es = wgsl_f32(std.f32.max(g.emissive_strength, 0.0))
+        out.push("    out.emissive = max(n$eid, vec3<f32>(0.0)) * $es;\n")
+    } else {
+        out.push("    out.emissive = vec3<f32>(0.0);\n")
+    }
+    if g.bump_out is .Some(bid) && bid.to_u64() < nodes.len() && g.bump_strength > 1e-4 {
+        let bs = wgsl_f32(g.bump_strength)
+        out.push("    let b0 = n$bid.x;\n")
+        out.push("    let bx = zsl_eval_bump(wp + vec3<f32>(0.05, 0.0, 0.0), n, v, time);\n")
+        out.push("    let by = zsl_eval_bump(wp + vec3<f32>(0.0, 0.05, 0.0), n, v, time);\n")
+        out.push("    let bz = zsl_eval_bump(wp + vec3<f32>(0.0, 0.0, 0.05), n, v, time);\n")
+        out.push("    let grad = (vec3<f32>(bx, by, bz) - vec3<f32>(b0)) * 20.0;\n")
+        out.push("    let gt = grad - n * dot(grad, n);\n")
+        out.push("    out.normal = normalize(n - gt * $bs);\n")
+    } else {
+        out.push("    out.normal = n;\n")
+    }
+    out.push("    return out;\n")
+    out.push("}\n")
+    out
+}
