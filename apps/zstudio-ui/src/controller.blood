@@ -443,6 +443,27 @@ pub fn numeric_params(doc: zstudio.ir.Document) -> Vec<(str, f64)> {
     out
 }
 
+priv fn format_track_label(layer_name: str, property: str) -> str {
+    if property.starts_with("part.") {
+        let rest = property[5..property.len()]
+        match try rest.find(".") {
+            .Ok(dot_i) => "${rest[0..dot_i]} · ${rest[dot_i + 1..rest.len()]}",
+            .Err(_) => "${layer_name} · ${property}",
+        }
+    } else {
+        "${layer_name} · ${property}"
+    }
+}
+
+priv fn is_hold_visibility_wrapper(tr: zmotion.Track) -> bool {
+    if tr.property == "opacity" && tr.keyframes.len() == 2 {
+        let e0 = tr.keyframes[0].easing
+        let e1 = tr.keyframes[1].easing
+        return (e0 is .Hold) && (e1 is .Hold)
+    }
+    false
+}
+
 /// Extract real animated tracks from `doc.comps[0].layers` (skipping Hold visibility wrappers).
 pub fn extract_dopesheet_tracks(doc: zstudio.ir.Document) -> Vec<DopesheetTrack> {
     let out: Vec<DopesheetTrack> = []
@@ -456,16 +477,8 @@ pub fn extract_dopesheet_tracks(doc: zstudio.ir.Document) -> Vec<DopesheetTrack>
         let layer = comp.layers[li]
         for ti in 0..layer.tracks.len() {
             let tr = layer.tracks[ti]
-            if tr.keyframes.is_empty() {
+            if tr.keyframes.is_empty() || is_hold_visibility_wrapper(tr) {
                 continue
-            }
-            // Skip 2-keyframe Hold sequence visibility wrappers on opacity.
-            if tr.property == "opacity" && tr.keyframes.len() == 2 {
-                let e0 = tr.keyframes[0].easing
-                let e1 = tr.keyframes[1].easing
-                if (e0 is .Hold) && (e1 is .Hold) {
-                    continue
-                }
             }
             let frames: Vec<u64> = []
             let min_f = max_fr
@@ -487,20 +500,101 @@ pub fn extract_dopesheet_tracks(doc: zstudio.ir.Document) -> Vec<DopesheetTrack>
                 }
             }
             frames.sort()
-            let ds_label = if tr.property.starts_with("part.") {
-                let rest = tr.property[5..tr.property.len()]
-                match try rest.find(".") {
-                    .Ok(dot_i) => "${rest[0..dot_i]} · ${rest[dot_i + 1..rest.len()]}",
-                    .Err(_) => "${layer.name} · ${tr.property}",
-                }
-            } else {
-                "${layer.name} · ${tr.property}"
-            }
             out.push(DopesheetTrack {
-                label: ds_label,
+                label: format_track_label(layer.name, tr.property),
                 key_frames: frames,
                 start_frame: min_f,
                 end_frame: max_f,
+            })
+        }
+    }
+    out
+}
+
+/// Sample up to 5 real animated tracks (96 samples each) via `zmotion.evaluate_tracks`
+/// for the interactive Bezier Graph Editor drawer.
+pub fn extract_graph_curves(doc: zstudio.ir.Document) -> Vec<GraphCurveData> {
+    let out: Vec<GraphCurveData> = []
+    if doc.comps.len() == 0 {
+        return out
+    }
+    let comp = doc.comps[0]
+    let dur = comp.duration_ticks
+    let n_samples: u64 = 96
+    let denom_f: f64 = (n_samples - 1).to_f64()
+
+    for li in 0..comp.layers.len() {
+        let layer = comp.layers[li]
+        for ti in 0..layer.tracks.len() {
+            if out.len() >= 5 {
+                return out
+            }
+            let tr = layer.tracks[ti]
+            if tr.keyframes.is_empty() || is_hold_visibility_wrapper(tr) {
+                continue
+            }
+            let single_slice = layer.tracks.view_of()[ti..ti + 1]
+            let raw_samples: Vec<f32> = Vec.with_capacity(n_samples)
+            let min_v: f32 = 0.0
+            let max_v: f32 = 0.0
+            let has_val = false
+            for si in 0..n_samples {
+                let frac = si.to_f64() / denom_f
+                let tick_val = if dur == 0 { 0u64 } else { std.f64.round(frac * dur.to_f64()).to_u64() }
+                let ev = zmotion.evaluate_tracks(single_slice, zmotion.Tick { value: tick_val }, 0.0)
+                let rf = if std.f64.is_finite(ev) { ev.to_f32() } else { 0.0 }
+                if !has_val {
+                    min_v = rf
+                    max_v = rf
+                    has_val = true
+                } else {
+                    if rf < min_v { min_v = rf }
+                    if rf > max_v { max_v = rf }
+                }
+                raw_samples.push(rf)
+            }
+            // Include evaluated keyframe points in bounds so amber dots never clip.
+            let kf_raw: Vec<(f32, f32)> = Vec.with_capacity(tr.keyframes.len())
+            for ki in 0..tr.keyframes.len() {
+                let kt = tr.keyframes[ki].tick
+                let ev = zmotion.evaluate_tracks(single_slice, kt, 0.0)
+                let rf = if std.f64.is_finite(ev) { ev.to_f32() } else { 0.0 }
+                if !has_val {
+                    min_v = rf
+                    max_v = rf
+                    has_val = true
+                } else {
+                    if rf < min_v { min_v = rf }
+                    if rf > max_v { max_v = rf }
+                }
+                let x_frac: f32 = if dur > 0 {
+                    std.f64.clamp(kt.value.to_f64() / dur.to_f64(), 0.0, 1.0).to_f32()
+                } else {
+                    0.0
+                }
+                kf_raw.push((x_frac, rf))
+            }
+            if max_v - min_v < 1e-4 {
+                min_v -= 0.5
+                max_v += 0.5
+            }
+            let span = max_v - min_v
+            let samples: Vec<f32> = Vec.with_capacity(n_samples)
+            for si in 0..n_samples {
+                samples.push(std.f32.clamp((raw_samples[si] - min_v) / span, 0.0, 1.0))
+            }
+            let kf_pts: Vec<(f32, f32)> = Vec.with_capacity(kf_raw.len())
+            for ki in 0..kf_raw.len() {
+                let (xf, rf) = kf_raw[ki]
+                kf_pts.push((xf, std.f32.clamp((rf - min_v) / span, 0.0, 1.0)))
+            }
+            out.push(GraphCurveData {
+                label: format_track_label(layer.name, tr.property),
+                samples,
+                raw_samples,
+                kf_pts,
+                min_val: min_v,
+                max_val: max_v,
             })
         }
     }
@@ -602,8 +696,63 @@ pub fn ensure_doc_caches(mut state: StudioState) {
     }
     kfs.sort()
     state.cached_dopesheet_tracks = tracks
+    state.cached_graph_curves = extract_graph_curves(doc)
     state.cached_kf_frames = kfs
     state.cached_seq_frames = resolve_seq_frames(doc)
+    if state.selected_graph_track is .Some(gi) && gi >= state.cached_graph_curves.len() {
+        state.selected_graph_track = .None
+    }
+    if doc.comps.len() > 0 && !doc.comps[0].audio_tracks.is_empty() {
+        let comp = doc.comps[0]
+        match try zstudio.ir.render_audio(doc, comp.name) {
+            .Ok(audio) => {
+                let peaks = zmedia.compute_waveform_peaks(audio, 160)
+                state.cached_waveform_peaks = peaks.buckets
+                let beat_frames: Vec<u64> = []
+                let bpm_val: f64 = 0.0
+                match try zmedia.detect_beats(audio) {
+                    .Ok(analysis) => {
+                        bpm_val = if std.f64.is_finite(analysis.bpm) { analysis.bpm } else { 0.0 }
+                        let total_fr = zmotion.Tick.to_frame(zmotion.Tick { value: comp.duration_ticks }, comp.fps)
+                        let max_fr = if total_fr > 0 { total_fr } else { 1 }
+                        for bi in 0..analysis.beat_seconds.len() {
+                            let bs = analysis.beat_seconds[bi]
+                            if !std.f64.is_finite(bs) || bs < 0.0 {
+                                continue
+                            }
+                            let bf = zmotion.Tick.to_frame(zmotion.Tick.from_seconds(bs), comp.fps)
+                            if bf >= max_fr {
+                                continue
+                            }
+                            let dup = for oi in 0..beat_frames.len() {
+                                if beat_frames[oi] == bf {
+                                    break true
+                                }
+                            } else {
+                                false
+                            }
+                            if !dup {
+                                beat_frames.push(bf)
+                            }
+                        }
+                        beat_frames.sort()
+                    }
+                    .Err(_) => {}
+                }
+                state.cached_beat_frames = beat_frames
+                state.cached_audio_bpm = bpm_val
+            }
+            .Err(_) => {
+                state.cached_waveform_peaks = []
+                state.cached_beat_frames = []
+                state.cached_audio_bpm = 0.0
+            }
+        }
+    } else {
+        state.cached_waveform_peaks = []
+        state.cached_beat_frames = []
+        state.cached_audio_bpm = 0.0
+    }
     state.cached_doc_rev = doc.revision
 }
 
@@ -1394,6 +1543,8 @@ priv fn init_from_source(source: str, project_path: Option<str>, read_only: bool
         turntable_playing: false,
         hud_visible: true,
         dopesheet_open: false,
+        graph_open: false,
+        selected_graph_track: .None,
         loop_mode: .Loop,
         play_forward: true,
         play_speed_idx: 1,
@@ -1441,6 +1592,10 @@ priv fn init_from_source(source: str, project_path: Option<str>, read_only: bool
         cached_scene_dim_text: "0.0×0.0×0.0 mm",
         cached_scene_faces: 0,
         cached_dopesheet_tracks: [],
+        cached_graph_curves: [],
+        cached_waveform_peaks: [],
+        cached_beat_frames: [],
+        cached_audio_bpm: 0.0,
         cached_kf_frames: [],
         cached_seq_frames: [],
         cached_env: .None,
@@ -1571,6 +1726,8 @@ priv fn empty_disk_state(zs_path: str, read_only: bool) -> StudioState needs { s
         turntable_playing: false,
         hud_visible: true,
         dopesheet_open: false,
+        graph_open: false,
+        selected_graph_track: .None,
         loop_mode: .Loop,
         play_forward: true,
         play_speed_idx: 1,
@@ -1618,6 +1775,10 @@ priv fn empty_disk_state(zs_path: str, read_only: bool) -> StudioState needs { s
         cached_scene_dim_text: "0.0×0.0×0.0 mm",
         cached_scene_faces: 0,
         cached_dopesheet_tracks: [],
+        cached_graph_curves: [],
+        cached_waveform_peaks: [],
+        cached_beat_frames: [],
+        cached_audio_bpm: 0.0,
         cached_kf_frames: [],
         cached_seq_frames: [],
         cached_env: .None,
@@ -1827,7 +1988,151 @@ pub fn export_viewport_png(state: StudioState, out_path: str) -> bool needs { st
     true
 }
 
-/// Export the active scene in `state.export_format` (`PNG`/`JPG`/`SVG`/`PDF`/`GLB`/`STEP`/`STL`) to `out_path`.
+priv fn build_export_frame_opts(state: StudioState, doc: zstudio.ir.Document) -> zstudio.ir.FrameRenderOptions {
+    let cam_ov: Option<zstudio.ir.OrbitCamOverride> = if state.orbit_active {
+        .Some(zstudio.ir.OrbitCamOverride {
+            yaw_deg: state.orbit_yaw,
+            pitch_deg: state.orbit_pitch,
+            zoom: state.orbit_zoom,
+            pan_x: state.orbit_pan_x,
+            pan_y: state.orbit_pan_y,
+        })
+    } else {
+        .None
+    }
+    let rm_ov: Option<zcad.RenderMode> = if state.render_mode != .Shaded {
+        .Some(state.render_mode)
+    } else {
+        .None
+    }
+    let sec_z_ov: Option<f64> = if state.render_mode == .Section && doc.solids.parts.len() > 0 {
+        let bb = state.cached_scene_bb
+        let r = std.f32.clamp(state.section_ratio, 0.05, 0.95).to_f64()
+        .Some(bb.min.z + (bb.max.z - bb.min.z) * r)
+    } else {
+        .None
+    }
+    zstudio.ir.FrameRenderOptions {
+        include_svg: false,
+        fast_preview: false,
+        camera_override: cam_ov,
+        render_mode_override: rm_ov,
+        section_z_override: sec_z_ov,
+        env_override: state.env_override,
+        cached_env: clone_opt_env(state.cached_env),
+        isolate_part: solid_name_opt(doc, state.isolated_solid),
+        focus_part: solid_name_opt(doc, state.focus_solid),
+        skip_comp_grade: false,
+    }
+}
+
+priv fn encode_and_write_video(
+    fmt: ExportFormat,
+    comp: zstudio.ir.Composition,
+    frames: [zmedia.ImageRgba],
+    audio_opt: Option<zmedia.AudioBuffer>,
+    out_path: str,
+) -> (bool, str) needs { std.sys.Fs } {
+    let encoded: Vec<u8> = match fmt {
+        .Mp4 => {
+            zmedia.encode_mp4_mjpeg(
+                frames,
+                audio_opt,
+                zmedia.Mp4Options {
+                    fps_num: comp.fps.num,
+                    fps_den: comp.fps.den,
+                    jpeg_quality: 88u8,
+                },
+            ) catch {
+                zmedia.Error { detail, .. } => return (false, "MP4 export error: $detail"),
+            }
+        }
+        .Mkv => {
+            zmedia.encode_mkv_ffv1(
+                frames,
+                audio_opt,
+                zmedia.MkvOptions {
+                    fps_num: comp.fps.num,
+                    fps_den: comp.fps.den,
+                },
+            ) catch {
+                zmedia.Error { detail, .. } => return (false, "MKV export error: $detail"),
+            }
+        }
+        .Gif => {
+            let fps_f = comp.fps.to_f64()
+            let delay_cs: u16 = if fps_f > 0.0 && std.f64.is_finite(fps_f) {
+                std.num.clamp<u64>(std.f64.round(100.0 / fps_f).to_u64(), 1, 65535).to_u16()
+            } else {
+                4u16
+            }
+            zmedia.encode_gif(frames, delay_cs, 0u16) catch {
+                zmedia.Error { detail, .. } => return (false, "GIF export error: $detail"),
+            }
+        }
+        _ => return (false, "Unsupported video export format"),
+    }
+    std.sys.Fs.write_atomic(out_path, encoded.view_of()) catch {
+        std.sys.IoError { .. } => return (false, "Video write failed"),
+    }
+    (true, "Exported $out_path (${frames.len()}f)")
+}
+
+priv fn export_video_to(state: StudioState, out_path: str) -> (bool, str) needs { std.sys.Fs } {
+    let doc = state.session.doc_view()
+    if doc.comps.len() == 0 {
+        return (false, "No composition for video export")
+    }
+    let comp = doc.comps[0]
+    let (total_frames, fps) = compute_total_frames(doc)
+    let frames: Vec<zmedia.ImageRgba> = Vec.with_capacity(total_frames)
+    let opts = build_export_frame_opts(state, doc)
+    for fi in 0..total_frames {
+        let tick = zmotion.Tick.from_frame(fi, fps)
+        let r = zstudio.ir.render_frame_with(doc, comp.name, tick, opts) catch {
+            zstudio.ir.Error { detail, .. } => return (false, "Video render error at f$fi: $detail"),
+        }
+        frames.push(r.rgba)
+    }
+    let audio_opt: Option<zmedia.AudioBuffer> = if !comp.audio_tracks.is_empty() {
+        match try zstudio.ir.render_audio(doc, comp.name) {
+            .Ok(a) => .Some(a),
+            .Err(_) => .None,
+        }
+    } else {
+        .None
+    }
+    encode_and_write_video(state.export_format, comp, frames.view_of(), audio_opt, out_path)
+}
+
+priv fn export_video_parallel_to(state: StudioState, out_path: str) -> (bool, str) needs { std.sys.Fs, std.tasks.Tasks } {
+    let doc = state.session.doc_view()
+    if doc.comps.len() == 0 {
+        return (false, "No composition for video export")
+    }
+    let comp = doc.comps[0]
+    let (total_frames, fps) = compute_total_frames(doc)
+    let frames: Vec<zmedia.ImageRgba> = Vec.with_capacity(total_frames)
+    let opts = build_export_frame_opts(state, doc)
+    for fi in 0..total_frames {
+        let tick = zmotion.Tick.from_frame(fi, fps)
+        let r = zstudio.ir.render_frame_parallel(doc, comp.name, tick, opts) catch {
+            zstudio.ir.Error { detail, .. } => return (false, "Video render error at f$fi: $detail"),
+        }
+        frames.push(r.rgba)
+    }
+    let audio_opt: Option<zmedia.AudioBuffer> = if !comp.audio_tracks.is_empty() {
+        match try zstudio.ir.render_audio(doc, comp.name) {
+            .Ok(a) => .Some(a),
+            .Err(_) => .None,
+        }
+    } else {
+        .None
+    }
+    encode_and_write_video(state.export_format, comp, frames.view_of(), audio_opt, out_path)
+}
+
+/// Export the active scene in `state.export_format` (`PNG`/`JPG`/`SVG`/`PDF`/`MP4`/`MKV`/`GIF`/`GLB`/`STEP`/`STL`) to `out_path`.
 pub fn export_active_format_to(state: StudioState, out_path: str) -> (bool, str) needs { std.sys.Fs } {
     let doc = state.session.doc_view()
     let export_src = match state.viewport_graded_rgba {
@@ -1838,6 +2143,7 @@ pub fn export_active_format_to(state: StudioState, out_path: str) -> (bool, str)
         },
     }
     match state.export_format {
+        .Mp4 | .Mkv | .Gif => return export_video_to(state, out_path),
         .Png => {
             let png = zmedia.encode_png(export_src) catch {
                 zmedia.Error { .. } => return (false, "PNG export failed"),
@@ -1960,9 +2266,22 @@ pub fn export_active_format_to(state: StudioState, out_path: str) -> (bool, str)
     }
 }
 
-/// Export using the active format's default output filename.
+/// Multi-core export using `zstudio.ir.render_frame_parallel` for animated video formats.
+pub fn export_active_format_parallel_to(state: StudioState, out_path: str) -> (bool, str) needs { std.sys.Fs, std.tasks.Tasks } {
+    match state.export_format {
+        .Mp4 | .Mkv | .Gif => export_video_parallel_to(state, out_path),
+        _ => export_active_format_to(state, out_path),
+    }
+}
+
+/// Export using the active format's default output filename (single-threaded helper).
 pub fn export_active_format(state: StudioState) -> (bool, str) needs { std.sys.Fs } {
     export_active_format_to(state, export_format_filename(state.export_format))
+}
+
+/// Export using the active format's default output filename on all available CPU cores.
+pub fn export_active_format_parallel(state: StudioState) -> (bool, str) needs { std.sys.Fs, std.tasks.Tasks } {
+    export_active_format_parallel_to(state, export_format_filename(state.export_format))
 }
 
 priv fn scrub_frame_from_ratio(total_frames: u64, ratio: f32) -> u64 {
@@ -2465,7 +2784,26 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
         .ToggleDopesheet => {
             if state.total_frames > 1 {
                 state.dopesheet_open = !state.dopesheet_open
+                if state.dopesheet_open {
+                    state.graph_open = false
+                }
                 state.status_text = if state.dopesheet_open { "Dopesheet open" } else { "Dopesheet closed" }
+            }
+        }
+        .ToggleGraph => {
+            if state.total_frames > 1 {
+                state.graph_open = !state.graph_open
+                if state.graph_open {
+                    state.dopesheet_open = false
+                }
+                state.status_text = if state.graph_open { "Graph Editor open" } else { "Graph Editor closed" }
+            }
+        }
+        .SelectGraphTrack(idx) => {
+            if state.selected_graph_track is .Some(cur) && cur == idx {
+                state.selected_graph_track = .None
+            } else {
+                state.selected_graph_track = .Some(idx)
             }
         }
         .CycleLoopMode => {
@@ -2910,7 +3248,8 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
         }
         .CycleExportFormat => {
             let has_3d = state.session.doc_view().solids.parts.len() > 0
-            state.export_format = next_export_format_for(state.export_format, has_3d)
+            let is_anim = state.total_frames > 1
+            state.export_format = next_export_format_for(state.export_format, has_3d, is_anim)
             let lbl = export_format_label(state.export_format)
             state.toast_text = .Some("Export format: $lbl")
             state.status_text = "Export format -> $lbl"
