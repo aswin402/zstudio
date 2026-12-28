@@ -33,11 +33,11 @@ comp "studio_poster" 640x360 @30fps 2s {
     circle(name="sw4", cx=108, cy=278, r=7, fill="#34d399", z=6)
     text("ZSTUDIO PURE BLOOD", name="foot_l", size=11, x=40, y=302, w=230, h=16, color="#94a3b8", z=6)
 
-    // Right 3D sculpture showcase card
-    rect(name="right_frame", x=314, y=22, w=304, h=316, rx=14, fill="#1b212c", stroke="#334155", stroke_w=1.5, z=2)
-    stage3d(["outer_gimbal", "mid_gimbal", "inner_gimbal", "core_orb"], view="iso", x=322, y=30, w=288, h=256, z=4)
+    // Right 3D sculpture showcase card (alpha-transparent 3D stage over gradient card)
+    rect(name="right_frame", x=314, y=22, w=304, h=316, rx=14, fill="#0d1526", fill_to="#1d2b44", grad_dir="d", stroke="#334155", stroke_w=1.5, z=2)
+    stage3d(["outer_gimbal", "mid_gimbal", "inner_gimbal", "core_orb"], view="iso", transparent=true, x=322, y=30, w=288, h=256, z=4)
     rect(name="cap_bar", x=328, y=296, w=276, h=28, rx=8, fill="#0f172a", stroke="#f59e0b", stroke_w=1, z=6)
-    text("3-AXIS PBR GIMBAL  ·  2×2 SSAA", name="cap_t", size=11, x=328, y=303, w=276, h=16, align="center", color="#fbbf24", z=7)
+    text("3-AXIS PBR GIMBAL  ·  STUDIO IBL", name="cap_t", size=11, x=328, y=303, w=276, h=16, align="center", color="#fbbf24", z=7)
 
     // Warm ambient triad chord
     tone(freq=220.0, dur=1.8s, at=0.0s, wave="sine", gain=0.14, attack=0.15, release=0.4)

@@ -1,38 +1,34 @@
 // Real-World Showcase 3: Parametric Quadcopter CNC Unibody Frame + Motors
+// Built with 2D Parametric Sketch Booleans + Inline Placement + Curved Polyhedral Bevels
 // Open in GUI: ./target/zstudio-ui examples/drone-frame-cad/drone.zs
 units("mm")
 
-def hole_loop(cx, cy, r, n=16) = [[cx + r * cos(rad(i * 360 / n)), cy + r * sin(rad(i * 360 / n))] for i in range(n)]
+// CNC-milled unibody titanium X-frame plate (z = 0..3.6mm) built via 2D sketch booleans
+_arm_len = 80.5
+_pad_d = 36.0 * cos(rad(45))
 
-// CNC-milled unibody carbon/titanium X-frame plate (z = 0..3.6mm) with flared motor pads + 5 machined cutouts
-_frame_outer = [
-  [15.0, 7.5],
-  [23.2, 18.6], [29.0, 19.2], [32.4, 24.0], [31.8, 29.0], [29.0, 31.8], [24.0, 32.4], [19.2, 29.0], [18.6, 23.2],
-  [7.5, 13.0], [-7.5, 13.0],
-  [-18.6, 23.2], [-19.2, 29.0], [-24.0, 32.4], [-29.0, 31.8], [-31.8, 29.0], [-32.4, 24.0], [-29.0, 19.2], [-23.2, 18.6],
-  [-15.0, 7.5], [-15.0, -7.5],
-  [-23.2, -18.6], [-29.0, -19.2], [-32.4, -24.0], [-31.8, -29.0], [-29.0, -31.8], [-24.0, -32.4], [-19.2, -29.0], [-18.6, -23.2],
-  [-7.5, -13.0], [7.5, -13.0],
-  [18.6, -23.2], [19.2, -29.0], [24.0, -32.4], [29.0, -31.8], [31.8, -29.0], [32.4, -24.0], [29.0, -19.2], [23.2, -18.6],
-  [15.0, -7.5]
-]
-_frame_holes = [
-  hole_loop(0, 0, 4.6, 24),
-  hole_loop(-10, -8, 1.2, 14),
-  hole_loop(10, -8, 1.2, 14),
-  hole_loop(-10, 8, 1.2, 14),
-  hole_loop(10, 8, 1.2, 14)
-]
+_frame_sketch = rect2d(30.0, 24.0, r=5.0)
+  | union2d(slot2d(_arm_len, 8.8, 16) | rot2d(45))
+  | union2d(slot2d(_arm_len, 8.8, 16) | rot2d(-45))
+  | union2d(circle2d(8.4, 24) | move2d(_pad_d, _pad_d))
+  | union2d(circle2d(8.4, 24) | move2d(-_pad_d, _pad_d))
+  | union2d(circle2d(8.4, 24) | move2d(-_pad_d, -_pad_d))
+  | union2d(circle2d(8.4, 24) | move2d(_pad_d, -_pad_d))
+  | cut2d(circle2d(4.6, 24))
+  | cut2d(circle2d(1.2, 14) | move2d(-10, -8))
+  | cut2d(circle2d(1.2, 14) | move2d(10, -8))
+  | cut2d(circle2d(1.2, 14) | move2d(-10, 8))
+  | cut2d(circle2d(1.2, 14) | move2d(10, 8))
 
-frame_deck = extrude2d(_frame_outer, 3.6, _frame_holes)
-  | align_z0(0)
+frame_deck = _frame_sketch
+  | extrude2d(3.6, z0=0)
   | mat("titanium", metallic=0.88, roughness=0.30)
 
 // 4 hollow brass M3 FC standoffs seated flush on top of frame_deck (z = 3.6..8.2mm)
-standoff_fl = pipe(2.1, 1.2, 4.6, 16) | align_z0(3.6) | move(-10, 8, 0) | mat("brass", metallic=0.92, roughness=0.22)
-standoff_fr = pipe(2.1, 1.2, 4.6, 16) | align_z0(3.6) | move(10, 8, 0) | mat("brass", metallic=0.92, roughness=0.22)
-standoff_rl = pipe(2.1, 1.2, 4.6, 16) | align_z0(3.6) | move(-10, -8, 0) | mat("brass", metallic=0.92, roughness=0.22)
-standoff_rr = pipe(2.1, 1.2, 4.6, 16) | align_z0(3.6) | move(10, -8, 0) | mat("brass", metallic=0.92, roughness=0.22)
+standoff_fl = pipe(2.1, 1.2, 4.6, 16, z0=3.6, at=[-10, 8, 0]) | mat("brass", metallic=0.92, roughness=0.22)
+standoff_fr = pipe(2.1, 1.2, 4.6, 16, z0=3.6, at=[10, 8, 0]) | mat("brass", metallic=0.92, roughness=0.22)
+standoff_rl = pipe(2.1, 1.2, 4.6, 16, z0=3.6, at=[-10, -8, 0]) | mat("brass", metallic=0.92, roughness=0.22)
+standoff_rr = pipe(2.1, 1.2, 4.6, 16, z0=3.6, at=[10, -8, 0]) | mat("brass", metallic=0.92, roughness=0.22)
 
 // Closed-top hollow aerodynamic canopy hood seated flush on the 4 standoffs (z = 8.2..14.6mm)
 canopy = box(24, 18, 6.4)
@@ -43,10 +39,10 @@ canopy = box(24, 18, 6.4)
   | mat("steel", metallic=0.84, roughness=0.26)
 
 // 4 brushless motors seated flush on the 4 motor pads (z = 3.6mm) + protective torus guards
-def motor_stator(deg) = cyl(5.0, 4.2, 24) | align_z0(3.6) | move(cos(rad(deg)) * 36.0, sin(rad(deg)) * 36.0, 0)
-def motor_bell(deg) = pipe(6.4, 5.2, 4.6, 28) | align_z0(3.6) | move(cos(rad(deg)) * 36.0, sin(rad(deg)) * 36.0, 0)
-def prop_nut(deg) = cone(2.2, 0.7, 3.2, 20) | align_z0(7.8) | move(cos(rad(deg)) * 36.0, sin(rad(deg)) * 36.0, 0)
-def prop_guard(deg) = torus(14.5, 1.1, 32, 12) | move(cos(rad(deg)) * 36.0, sin(rad(deg)) * 36.0, 8.8)
+def motor_stator(deg) = cyl(5.0, 4.2, 24, z0=3.6, at=[cos(rad(deg)) * 36.0, sin(rad(deg)) * 36.0, 0])
+def motor_bell(deg) = pipe(6.4, 5.2, 4.6, 28, z0=3.6, at=[cos(rad(deg)) * 36.0, sin(rad(deg)) * 36.0, 0])
+def prop_nut(deg) = cone(2.2, 0.7, 3.2, 20, z0=7.8, at=[cos(rad(deg)) * 36.0, sin(rad(deg)) * 36.0, 0])
+def prop_guard(deg) = torus(14.5, 1.1, 32, 12, at=[cos(rad(deg)) * 36.0, sin(rad(deg)) * 36.0, 8.8])
 
 stator_1 = motor_stator(45) | mat("copper", metallic=0.94, roughness=0.20)
 stator_2 = motor_stator(135) | mat("copper", metallic=0.94, roughness=0.20)
