@@ -1,0 +1,280 @@
+namespace zmedia
+
+// Pure-Blood broadcast audio channel strip:
+//   - sidechain ducker (`duck_sidechain`)
+//   - soft-knee stereo-linked dynamics compressor (`apply_compressor`)
+//   - 3-band Audio EQ Cookbook biquad EQ (`apply_eq3`)
+
+priv fn db_to_lin(db: f64) -> f64 {
+    std.f64.pow(10.0, db / 20.0)
+}
+
+priv fn lin_to_db(lin: f64) -> f64 {
+    20.0 * std.f64.log10(std.f64.max(lin, 1e-12))
+}
+
+priv fn env_coeff(time_s: f64, sample_rate: f64) -> f64 {
+    let safe_t = std.f64.max(if time_s == time_s { time_s } else { 0.01 }, 1e-5)
+    std.f64.exp(-1.0 / (safe_t * sample_rate))
+}
+
+priv fn trigger_peak_at(trigger: AudioBuffer, trig_frames: u64, src_pos: f64) -> f64 {
+    if trig_frames == 0 || src_pos < 0.0 {
+        return 0.0
+    }
+    let idx = std.f64.floor(src_pos).to_u64()
+    if idx >= trig_frames {
+        return 0.0
+    }
+    let ch = trigger.channels.to_u64()
+    let peak: f64 = 0.0
+    for c in 0..ch {
+        let v = std.f64.abs(sanitize_f64(trigger.samples[idx * ch + c].to_f64()))
+        if v > peak {
+            peak = v
+        }
+    }
+    peak
+}
+
+/// Sidechain-duck `bed` whenever `trigger` exceeds `threshold_db`, smoothly attenuating up to
+/// `depth_db` with exponential `attack_s` and `release_s` ballistics.
+/// Gracefully handles mono/stereo, sample-rate, and length mismatches.
+pub fn duck_sidechain(
+    bed: AudioBuffer,
+    trigger: AudioBuffer,
+    threshold_db: f64,
+    depth_db: f64,
+    attack_s: f64,
+    release_s: f64,
+) -> AudioBuffer fails { Error } {
+    validate_audio(bed)?
+    validate_audio(trigger)?
+    let ch = bed.channels.to_u64()
+    let bed_frames = bed.samples.len() / ch
+    let trig_ch = trigger.channels.to_u64()
+    let trig_frames = trigger.samples.len() / trig_ch
+    if bed_frames == 0 {
+        return AudioBuffer { sample_rate: bed.sample_rate, channels: bed.channels, samples: [] }
+    }
+
+    let sr = bed.sample_rate.to_f64()
+    let rate_ratio = trigger.sample_rate.to_f64() / sr
+    let thresh_lin = db_to_lin(threshold_db)
+    let atten_db = if depth_db < 0.0 { depth_db } else { -depth_db }
+    let min_gain = db_to_lin(std.f64.clamp(atten_db, -60.0, 0.0))
+    let att_c = env_coeff(attack_s, sr)
+    let rel_c = env_coeff(release_s, sr)
+
+    let out: Vec<f32> = Vec.with_capacity(bed.samples.len())
+    let env: f64 = 0.0
+    let gain_smooth: f64 = 1.0
+
+    for i in 0..bed_frames {
+        let det = trigger_peak_at(trigger, trig_frames, i.to_f64() * rate_ratio)
+        if det > env {
+            env = att_c * env + (1.0 - att_c) * det
+        } else {
+            env = rel_c * env + (1.0 - rel_c) * det
+        }
+        let target_gain: f64 = if env > thresh_lin {
+            let over_db = lin_to_db(env) - threshold_db
+            let duck_frac = std.f64.clamp(over_db / 12.0, 0.0, 1.0)
+            1.0 + (min_gain - 1.0) * duck_frac
+        } else {
+            1.0
+        }
+        if target_gain < gain_smooth {
+            gain_smooth = att_c * gain_smooth + (1.0 - att_c) * target_gain
+        } else {
+            gain_smooth = rel_c * gain_smooth + (1.0 - rel_c) * target_gain
+        }
+        for c in 0..ch {
+            let s = sanitize_f64(bed.samples[i * ch + c].to_f64())
+            out.push((s * gain_smooth).to_f32())
+        }
+    }
+
+    AudioBuffer { sample_rate: bed.sample_rate, channels: bed.channels, samples: out }
+}
+
+/// Apply a stereo-linked soft-knee dynamics compressor with exponential attack/release ballistics
+/// and output `makeup_db` gain.
+pub fn apply_compressor(
+    audio: AudioBuffer,
+    threshold_db: f64,
+    ratio: f64,
+    knee_db: f64,
+    attack_s: f64,
+    release_s: f64,
+    makeup_db: f64,
+) -> AudioBuffer fails { Error } {
+    validate_audio(audio)?
+    let ch = audio.channels.to_u64()
+    let frames = audio.samples.len() / ch
+    if frames == 0 {
+        return AudioBuffer { sample_rate: audio.sample_rate, channels: audio.channels, samples: [] }
+    }
+
+    let sr = audio.sample_rate.to_f64()
+    let eff_ratio = std.f64.clamp(if ratio == ratio { ratio } else { 4.0 }, 1.0, 40.0)
+    let eff_knee = std.f64.clamp(if knee_db == knee_db { knee_db } else { 6.0 }, 0.0, 24.0)
+    let half_knee = eff_knee * 0.5
+    let att_c = env_coeff(attack_s, sr)
+    let rel_c = env_coeff(release_s, sr)
+    let makeup_lin = db_to_lin(std.f64.clamp(makeup_db, -24.0, 36.0))
+    let slope = (1.0 / eff_ratio) - 1.0
+
+    let out: Vec<f32> = Vec.with_capacity(audio.samples.len())
+    let gr_db_smooth: f64 = 0.0
+
+    for i in 0..frames {
+        let peak: f64 = 0.0
+        for c in 0..ch {
+            let v = std.f64.abs(sanitize_f64(audio.samples[i * ch + c].to_f64()))
+            if v > peak {
+                peak = v
+            }
+        }
+        let level_db = lin_to_db(peak)
+        let over = level_db - threshold_db
+        let target_gr_db: f64 = if eff_knee > 0.0 && over > -half_knee && over < half_knee {
+            let x = over + half_knee
+            slope * (x * x) / (2.0 * eff_knee)
+        } else if over >= half_knee {
+            slope * over
+        } else {
+            0.0
+        }
+
+        // target_gr_db is <= 0; more negative means stronger compression (attack).
+        if target_gr_db < gr_db_smooth {
+            gr_db_smooth = att_c * gr_db_smooth + (1.0 - att_c) * target_gr_db
+        } else {
+            gr_db_smooth = rel_c * gr_db_smooth + (1.0 - rel_c) * target_gr_db
+        }
+        let total_gain = db_to_lin(gr_db_smooth) * makeup_lin
+        for c in 0..ch {
+            let s = sanitize_f64(audio.samples[i * ch + c].to_f64())
+            out.push((s * total_gain).to_f32())
+        }
+    }
+
+    AudioBuffer { sample_rate: audio.sample_rate, channels: audio.channels, samples: out }
+}
+
+priv fn make_low_shelf(freq_hz: f64, gain_db: f64, sample_rate: f64) -> Biquad {
+    let a = std.f64.pow(10.0, gain_db / 40.0)
+    let fc = std.f64.clamp(freq_hz, 20.0, sample_rate * 0.45)
+    let w0 = std.f64.TAU * fc / sample_rate
+    let cos_w0 = std.f64.cos(w0)
+    let sin_w0 = std.f64.sin(w0)
+    let alpha = sin_w0 * 0.5 * std.f64.sqrt(2.0) // S = 1.0
+    let two_sqrt_a_alpha = 2.0 * std.f64.sqrt(a) * alpha
+    let b0 = a * ((a + 1.0) - (a - 1.0) * cos_w0 + two_sqrt_a_alpha)
+    let b1 = 2.0 * a * ((a - 1.0) - (a + 1.0) * cos_w0)
+    let b2 = a * ((a + 1.0) - (a - 1.0) * cos_w0 - two_sqrt_a_alpha)
+    let a0 = (a + 1.0) + (a - 1.0) * cos_w0 + two_sqrt_a_alpha
+    let a1 = -2.0 * ((a - 1.0) + (a + 1.0) * cos_w0)
+    let a2 = (a + 1.0) + (a - 1.0) * cos_w0 - two_sqrt_a_alpha
+    Biquad {
+        b0: b0 / a0,
+        b1: b1 / a0,
+        b2: b2 / a0,
+        a1: a1 / a0,
+        a2: a2 / a0,
+        x1: 0.0,
+        x2: 0.0,
+        y1: 0.0,
+        y2: 0.0,
+    }
+}
+
+priv fn make_peaking_eq(freq_hz: f64, q: f64, gain_db: f64, sample_rate: f64) -> Biquad {
+    let a = std.f64.pow(10.0, gain_db / 40.0)
+    let fc = std.f64.clamp(freq_hz, 20.0, sample_rate * 0.45)
+    let w0 = std.f64.TAU * fc / sample_rate
+    let cos_w0 = std.f64.cos(w0)
+    let sin_w0 = std.f64.sin(w0)
+    let alpha = sin_w0 / (2.0 * std.f64.clamp(q, 0.1, 20.0))
+    let b0 = 1.0 + alpha * a
+    let b1 = -2.0 * cos_w0
+    let b2 = 1.0 - alpha * a
+    let a0 = 1.0 + alpha / a
+    let a1 = -2.0 * cos_w0
+    let a2 = 1.0 - alpha / a
+    Biquad {
+        b0: b0 / a0,
+        b1: b1 / a0,
+        b2: b2 / a0,
+        a1: a1 / a0,
+        a2: a2 / a0,
+        x1: 0.0,
+        x2: 0.0,
+        y1: 0.0,
+        y2: 0.0,
+    }
+}
+
+priv fn make_high_shelf(freq_hz: f64, gain_db: f64, sample_rate: f64) -> Biquad {
+    let a = std.f64.pow(10.0, gain_db / 40.0)
+    let fc = std.f64.clamp(freq_hz, 20.0, sample_rate * 0.45)
+    let w0 = std.f64.TAU * fc / sample_rate
+    let cos_w0 = std.f64.cos(w0)
+    let sin_w0 = std.f64.sin(w0)
+    let alpha = sin_w0 * 0.5 * std.f64.sqrt(2.0) // S = 1.0
+    let two_sqrt_a_alpha = 2.0 * std.f64.sqrt(a) * alpha
+    let b0 = a * ((a + 1.0) + (a - 1.0) * cos_w0 + two_sqrt_a_alpha)
+    let b1 = -2.0 * a * ((a - 1.0) + (a + 1.0) * cos_w0)
+    let b2 = a * ((a + 1.0) + (a - 1.0) * cos_w0 - two_sqrt_a_alpha)
+    let a0 = (a + 1.0) - (a - 1.0) * cos_w0 + two_sqrt_a_alpha
+    let a1 = 2.0 * ((a - 1.0) - (a + 1.0) * cos_w0)
+    let a2 = (a + 1.0) - (a - 1.0) * cos_w0 - two_sqrt_a_alpha
+    Biquad {
+        b0: b0 / a0,
+        b1: b1 / a0,
+        b2: b2 / a0,
+        a1: a1 / a0,
+        a2: a2 / a0,
+        x1: 0.0,
+        x2: 0.0,
+        y1: 0.0,
+        y2: 0.0,
+    }
+}
+
+/// Apply a 3-band Audio EQ Cookbook biquad equalizer:
+/// Low Shelf (120 Hz), Mid Peaking Bell (1200 Hz, Q = 0.9), and High Shelf (8000 Hz).
+pub fn apply_eq3(
+    audio: AudioBuffer,
+    low_db: f64,
+    mid_db: f64,
+    high_db: f64,
+) -> AudioBuffer fails { Error } {
+    validate_audio(audio)?
+    let ch = audio.channels.to_u64()
+    let frames = audio.samples.len() / ch
+    if frames == 0 {
+        return AudioBuffer { sample_rate: audio.sample_rate, channels: audio.channels, samples: [] }
+    }
+    let sr = audio.sample_rate.to_f64()
+    let l_gain = std.f64.clamp(if low_db == low_db { low_db } else { 0.0 }, -24.0, 24.0)
+    let m_gain = std.f64.clamp(if mid_db == mid_db { mid_db } else { 0.0 }, -24.0, 24.0)
+    let h_gain = std.f64.clamp(if high_db == high_db { high_db } else { 0.0 }, -24.0, 24.0)
+
+    let out: Vec<f32> = Vec.filled(audio.samples.len(), 0.0)
+    for c in 0..ch {
+        let low_bq = make_low_shelf(120.0, l_gain, sr)
+        let mid_bq = make_peaking_eq(1200.0, 0.9, m_gain, sr)
+        let high_bq = make_high_shelf(8000.0, h_gain, sr)
+        for i in 0..frames {
+            let idx = i * ch + c
+            let x = sanitize_f64(audio.samples[idx].to_f64())
+            let y1 = biquad_step(mut low_bq, x)
+            let y2 = biquad_step(mut mid_bq, y1)
+            let y3 = biquad_step(mut high_bq, y2)
+            out[idx] = sanitize_f64(y3).to_f32()
+        }
+    }
+    AudioBuffer { sample_rate: audio.sample_rate, channels: audio.channels, samples: out }
+}

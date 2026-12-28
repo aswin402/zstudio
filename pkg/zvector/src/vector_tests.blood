@@ -1371,3 +1371,276 @@ test "vfx stack passes execute cleanly with exact parallel parity" {
         assert imgs_equal_exact(apply_vfx_parallel(base, fl_s, 0.0), o_fl)
     }
 }
+
+test "compositing accumulate_linear_frames and composite_echo_frames" {
+    let black = make_solid_img(16, 16, 0, 0, 0, 255)
+    let black2 = make_solid_img(16, 16, 0, 0, 0, 255)
+    let white = make_solid_img(16, 16, 255, 255, 255, 255)
+    let red = make_solid_img(16, 16, 255, 0, 0, 255)
+    let blue = make_solid_img(16, 16, 0, 0, 255, 255)
+    let echo_frames: Vec<zmedia.ImageRgba> = [
+        make_solid_img(16, 16, 255, 0, 0, 255),
+        make_solid_img(16, 16, 0, 0, 200, 128),
+    ]
+
+    provide { std.tasks.PoolTasks } {
+        // Equal-weight linear average of black (0.0) and white (1.0) -> linear 0.5 -> sRGB ~188 (not 128!).
+        let avg = accumulate_linear_frames([black, white], [])?
+        let (ar, ag, ab, aa) = px_rgba(avg, 8, 8)
+        assert ar >= 184 && ar <= 192
+        assert ag == ar && ab == ar && aa == 255
+
+        // Weighted blend heavily favoring red.
+        let wt = accumulate_linear_frames([red, blue], [0.75, 0.25])?
+        let (wr, _wg, wb, wa) = px_rgba(wt, 4, 4)
+        assert wr > wb && wa == 255
+
+        // Mismatched dimensions must fail cleanly.
+        let tiny = make_solid_img(8, 8, 10, 20, 30, 255)
+        let bad = accumulate_linear_frames([black2, tiny], []) catch {
+            Error { .. } => make_solid_img(1, 1, 0, 0, 0, 0),
+        }
+        assert bad.width == 1
+
+        // Temporal echo: oldest red trail + newest semi-transparent blue frame.
+        let ef_v = echo_frames.view_of()
+        let e_norm = composite_echo_frames(ef_v, 0.5, .Normal)?
+        let e_scr = composite_echo_frames(ef_v, 0.5, .Screen)?
+        let e_add = composite_echo_frames(ef_v, 0.5, .Add)?
+        let (enr, _, enb, ena) = px_rgba(e_norm, 8, 8)
+        let (esr, _, esb, esa) = px_rgba(e_scr, 8, 8)
+        let (ear, _, eab, eaa) = px_rgba(e_add, 8, 8)
+        assert enr > 0 && enb > 0 && ena > 128
+        assert esr >= enr && esb >= enb && esa == ena
+        // Compare total premultiplied energy so Add (higher alpha) is strictly brighter than Normal.
+        let norm_e = (enr.to_u32() + enb.to_u32()) * ena.to_u32()
+        let add_e = (ear.to_u32() + eab.to_u32()) * eaa.to_u32()
+        assert ear > enr && eaa >= ena && add_e > norm_e
+    }
+}
+
+test "compositing apply_track_matte_parallel covers all modes" {
+    assert parse_track_matte_mode("alpha") == .Some(.Alpha)
+    assert parse_track_matte_mode("ALPHA_INV") == .Some(.AlphaInv)
+    assert parse_track_matte_mode("luma") == .Some(.Luma)
+    assert parse_track_matte_mode("luma-inv") == .Some(.LumaInv)
+    assert parse_track_matte_mode("bogus") == .None
+
+    let src = make_solid_img(16, 16, 220, 80, 40, 255)
+    // Matte: left half transparent black, right half opaque white.
+    let mpx: Vec<u8> = Vec.filled(16 * 16 * 4, 0)
+    for y in 0..16u64 {
+        for x in 0..16u64 {
+            let off = (y * 16 + x) * 4
+            if x >= 8 {
+                mpx[off] = 255
+                mpx[off + 1] = 255
+                mpx[off + 2] = 255
+                mpx[off + 3] = 255
+            }
+        }
+    }
+    let matte = zmedia.ImageRgba { width: 16, height: 16, pixels: mpx }
+
+    provide { std.tasks.PoolTasks } {
+        let m_a = apply_track_matte_parallel(src, matte, .Alpha)
+        assert px_rgba(m_a, 2, 8).3 == 0
+        assert px_rgba(m_a, 12, 8).3 == 255
+
+        let m_ai = apply_track_matte_parallel(src, matte, .AlphaInv)
+        assert px_rgba(m_ai, 2, 8).3 == 255
+        assert px_rgba(m_ai, 12, 8).3 == 0
+
+        let m_l = apply_track_matte_parallel(src, matte, .Luma)
+        assert px_rgba(m_l, 2, 8).3 == 0
+        assert px_rgba(m_l, 12, 8).3 == 255
+
+        let m_li = apply_track_matte_parallel(src, matte, .LumaInv)
+        assert px_rgba(m_li, 2, 8).3 == 255
+        assert px_rgba(m_li, 12, 8).3 == 0
+    }
+}
+
+test "compositing apply_chroma_key_parallel keys green and suppresses spill" {
+    let w: u32 = 32
+    let h: u32 = 16
+    let px: Vec<u8> = Vec.filled(w.to_u64() * h.to_u64() * 4, 255)
+    for y in 0..h.to_u64() {
+        for x in 0..w.to_u64() {
+            let off = (y * w.to_u64() + x) * 4
+            if x < 12 {
+                // Pure green screen background
+                px[off] = 0
+                px[off + 1] = 204
+                px[off + 2] = 0
+                px[off + 3] = 255
+            } else if x < 20 {
+                // Green-spilled neutral fringe edge
+                px[off] = 90
+                px[off + 1] = 190
+                px[off + 2] = 90
+                px[off + 3] = 255
+            } else {
+                // Red foreground subject
+                px[off] = 230
+                px[off + 1] = 30
+                px[off + 2] = 30
+                px[off + 3] = 255
+            }
+        }
+    }
+    let img = zmedia.ImageRgba { width: w, height: h, pixels: px }
+    provide { std.tasks.PoolTasks } {
+        let keyed = apply_chroma_key_parallel(img, ChromaKeyParams {})
+        // Green background becomes transparent
+        assert px_rgba(keyed, 4, 8).3 < 10
+        // Spill-suppressed fringe has substantially reduced green channel
+        let (fr, fg, fb, _) = px_rgba(keyed, 16, 8)
+        assert fg < 190
+        assert fg >= fr && fg >= fb || fg <= 130
+        // Red subject stays opaque and red
+        let (sr, sg, sb, sa) = px_rgba(keyed, 26, 8)
+        assert sa == 255 && sr > 210 && sg < 50 && sb < 50
+    }
+}
+
+test "compositing turbulent displace and fractal noise" {
+    let base = make_test_scene_img(48, 32, 0)
+    provide { std.tasks.PoolTasks } {
+        let zero_d = apply_turbulent_displace_parallel(base, TurbulentDisplaceParams { amount: 0.0 })
+        assert imgs_equal_exact(zero_d, base)
+
+        let disp = apply_turbulent_displace_parallel(base, TurbulentDisplaceParams { amount: 14.0, size: 18.0, evolution: 0.5, octaves: 3, seed: 7 })
+        assert imgs_diff_count(disp, base) > 100
+
+        let fbm = render_fractal_noise_parallel(48, 32, FractalNoiseParams { kind: .Fbm, scale: 16.0, evolution: 0.0, seed: 3 })
+        let fbm2 = render_fractal_noise_parallel(48, 32, FractalNoiseParams { kind: .Fbm, scale: 16.0, evolution: 1.5, seed: 3 })
+        let ridged = render_fractal_noise_parallel(48, 32, FractalNoiseParams { kind: .Ridged, scale: 16.0, evolution: 0.0, seed: 3 })
+        let turb = render_fractal_noise_parallel(48, 32, FractalNoiseParams { kind: .Turbulent, scale: 16.0, evolution: 0.0, seed: 3 })
+
+        assert imgs_diff_count(fbm, fbm2) > 100
+        assert imgs_diff_count(fbm, ridged) > 100
+        assert imgs_diff_count(fbm, turb) > 100
+        // Deterministic repeat
+        let fbm_rep = render_fractal_noise_parallel(48, 32, FractalNoiseParams { kind: .Fbm, scale: 16.0, evolution: 0.0, seed: 3 })
+        assert imgs_equal_exact(fbm, fbm_rep)
+    }
+}
+
+test "compositing apply_corner_pin_parallel warps perspective quad and rejects degenerate" {
+    let src = make_solid_img(32, 32, 240, 120, 40, 255)
+    let pin = CornerPinParams {
+        tl_x: 20.0, tl_y: 12.0,
+        tr_x: 44.0, tr_y: 16.0,
+        br_x: 52.0, br_y: 50.0,
+        bl_x: 10.0, bl_y: 48.0,
+    }
+    provide { std.tasks.PoolTasks } {
+        let out = apply_corner_pin_parallel(src, 64, 64, pin)
+        // Center of quad must be opaque orange
+        let (cr, cg, cb, ca) = px_rgba(out, 32, 32)
+        assert ca == 255 && cr > 220 && cg > 100 && cb < 60
+        // Outside corners must remain transparent
+        assert px_rgba(out, 0, 0).3 == 0
+        assert px_rgba(out, 63, 0).3 == 0
+        assert px_rgba(out, 0, 63).3 == 0
+        assert px_rgba(out, 63, 63).3 == 0
+
+        // Degenerate collinear quad must produce transparent frame without panic/NaN
+        let degen = CornerPinParams {
+            tl_x: 10.0, tl_y: 10.0,
+            tr_x: 20.0, tr_y: 10.0,
+            br_x: 30.0, br_y: 10.0,
+            bl_x: 40.0, bl_y: 10.0,
+        }
+        let empty_out = apply_corner_pin_parallel(src, 32, 32, degen)
+        assert px_rgba(empty_out, 16, 16).3 == 0
+    }
+}
+
+test "compositing render_particles is deterministic and preset-distinct" {
+    assert parse_particle_preset("sparks") == .Some(.Sparks)
+    assert parse_particle_preset("Confetti") == .Some(.Confetti)
+    assert parse_particle_preset("bokeh") == .Some(.Bokeh)
+    assert parse_particle_preset("snow") == .Some(.Snow)
+    assert parse_particle_preset("smoke") == .Some(.Smoke)
+    assert parse_particle_preset("embers") == .Some(.Embers)
+    assert parse_particle_preset("unknown") == .None
+
+    let p_sparks = ParticleParams { preset: .Sparks, count: 40, seed: 99, size: 6.0 }
+    let s0 = render_particles(64, 64, 0.5, p_sparks)
+    let s0_rep = render_particles(64, 64, 0.5, p_sparks)
+    assert imgs_equal_exact(s0, s0_rep)
+
+    let s1 = render_particles(64, 64, 1.1, p_sparks)
+    assert imgs_diff_count(s0, s1) > 20
+
+    let p_confetti = ParticleParams { preset: .Confetti, count: 40, seed: 99, size: 6.0 }
+    let c0 = render_particles(64, 64, 0.5, p_confetti)
+    assert imgs_diff_count(s0, c0) > 20
+
+    let p_smoke = ParticleParams { preset: .Smoke, count: 30, seed: 99, size: 8.0 }
+    let p_snow = ParticleParams { preset: .Snow, count: 30, seed: 99, size: 6.0 }
+    let p_bokeh = ParticleParams { preset: .Bokeh, count: 24, seed: 99, size: 6.0 }
+    let p_embers = ParticleParams { preset: .Embers, count: 30, seed: 99, size: 6.0 }
+    assert imgs_diff_count(render_particles(64, 64, 0.5, p_smoke), s0) > 20
+    assert imgs_diff_count(render_particles(64, 64, 0.5, p_snow), s0) > 20
+    assert imgs_diff_count(render_particles(64, 64, 0.5, p_bokeh), s0) > 20
+    assert imgs_diff_count(render_particles(64, 64, 0.5, p_embers), s0) > 20
+    // Negative timestamp scrubbing must work cleanly via Euclidean modulo.
+    let s_neg = render_particles(64, 64, -0.75, p_sparks)
+    assert s_neg.width == 64 && s_neg.height == 64
+}
+
+test "scopes compute_broadcast_scopes parade vectorscope and clipping" {
+    let cols: u32 = 16
+    let rows: u32 = 16
+    let vs: u32 = 33
+
+    // Pure red image: R parade concentrates at top row (15), G/B at bottom row (0).
+    let red = make_solid_img(32, 32, 255, 0, 0, 255)
+    let rs = compute_broadcast_scopes(red, cols, rows, vs)
+    assert rs.parade_max > 0 && rs.luma_max > 0 && rs.vec_max > 0
+    assert rs.parade_r[15 * cols.to_u64() + 4] > 0
+    assert rs.parade_g[0 * cols.to_u64() + 4] > 0
+    assert rs.parade_b[0 * cols.to_u64() + 4] > 0
+    // Red target in Rec.709 YUV vectorscope: Cb = -0.1146, Cr = +0.5 -> upper-left quadrant.
+    let max_vx: u64 = 0
+    let max_vy: u64 = 0
+    let best_v: u32 = 0
+    for y in 0..vs.to_u64() {
+        for x in 0..vs.to_u64() {
+            let v = rs.vec_grid[y * vs.to_u64() + x]
+            if v > best_v {
+                best_v = v
+                max_vx = x
+                max_vy = y
+            }
+        }
+    }
+    assert max_vx < (vs / 2).to_u64()
+    assert max_vy < (vs / 2).to_u64()
+
+    // Pure mid-gray image sits at exact vectorscope center (16, 16).
+    let gray = make_solid_img(32, 32, 128, 128, 128, 255)
+    let gs = compute_broadcast_scopes(gray, cols, rows, vs)
+    assert gs.vec_grid[16 * vs.to_u64() + 16] == 32 * 32
+    assert gs.clipped_hi_pct == 0.0 && gs.clipped_lo_pct == 0.0
+
+    // Pure white and pure black report 100% clipped hi/lo respectively.
+    let white = make_solid_img(16, 16, 255, 255, 255, 255)
+    let ws = compute_broadcast_scopes(white, cols, rows, vs)
+    assert ws.clipped_hi_pct > 99.9
+    assert ws.avg_luma > 0.99
+
+    let black = make_solid_img(16, 16, 0, 0, 0, 255)
+    let bs = compute_broadcast_scopes(black, cols, rows, vs)
+    assert bs.clipped_lo_pct > 99.9
+    assert bs.peak_luma < 0.01
+
+    // Rec.709 targets helper contains 6 primaries/secondaries + I-line.
+    let tgts = vectorscope_rec709_targets()
+    assert tgts.len() == 7
+    assert tgts[0].0 == "R"
+    assert tgts[6].0 == "I"
+}

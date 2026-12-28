@@ -1,0 +1,631 @@
+namespace zmotion
+
+pub struct InterchangeClip {
+    pub name: str,
+    pub source: str,
+    pub start_frame: u64,
+    pub duration_frames: u64,
+    pub source_in_frame: u64 = 0,
+    pub transition_in: str = "",
+    pub transition_frames: u64 = 0,
+}
+
+pub struct InterchangeTrack {
+    pub name: str,
+    pub kind: str,
+    pub clips: Vec<InterchangeClip>,
+}
+
+pub struct InterchangeTimeline {
+    pub name: str,
+    pub fps: FrameRate,
+    pub tracks: Vec<InterchangeTrack>,
+}
+
+priv fn write_rational_time(mut w: std.json.Writer, key: str, value: f64, rate: f64) {
+    w.field_object(key) { mut ow =>
+        ow.field_str("OTIO_SCHEMA", "RationalTime.1")
+        ow.field_f64("value", value)
+        ow.field_f64("rate", rate)
+    }
+}
+
+priv fn write_time_range(mut w: std.json.Writer, key: str, start_frames: u64, duration_frames: u64, rate: f64) {
+    w.field_object(key) { mut rw =>
+        rw.field_str("OTIO_SCHEMA", "TimeRange.1")
+        write_rational_time(mut rw, "start_time", start_frames.to_f64(), rate)
+        write_rational_time(mut rw, "duration", duration_frames.to_f64(), rate)
+    }
+}
+
+pub fn export_otio(tl: InterchangeTimeline) -> str {
+    let fps_val = tl.fps.to_f64()
+    let w = std.json.Writer.new()
+    w.object() { mut root =>
+        root.field_str("OTIO_SCHEMA", "Timeline.1")
+        root.field_str("name", tl.name)
+        write_rational_time(mut root, "global_start_time", 0.0, fps_val)
+        root.field_object("metadata") { mut mw =>
+            mw.field_object("zstudio") { mut zw =>
+                zw.field_u64("fps_num", tl.fps.num.to_u64())
+                zw.field_u64("fps_den", tl.fps.den.to_u64())
+            }
+        }
+        root.field_object("tracks") { mut st =>
+            st.field_str("OTIO_SCHEMA", "Stack.1")
+            st.field_str("name", "tracks")
+            st.field_array("children") { mut tarr =>
+                for ti in 0..tl.tracks.len() {
+                    let trk_kind = if tl.tracks[ti].kind.is_empty() { "Video" } else { tl.tracks[ti].kind }
+                    tarr.object() { mut tw =>
+                        tw.field_str("OTIO_SCHEMA", "Track.1")
+                        tw.field_str("name", tl.tracks[ti].name)
+                        tw.field_str("kind", trk_kind)
+                        tw.field_array("children") { mut carr =>
+                            let cursor: u64 = 0
+                            for ci in 0..tl.tracks[ti].clips.len() {
+                                let clip_start = tl.tracks[ti].clips[ci].start_frame
+                                let clip_dur = tl.tracks[ti].clips[ci].duration_frames
+                                let clip_src_in = tl.tracks[ti].clips[ci].source_in_frame
+                                let trans_frames = tl.tracks[ti].clips[ci].transition_frames
+                                let trans_name = if tl.tracks[ti].clips[ci].transition_in.is_empty() {
+                                    "SMPTE_Dissolve"
+                                } else {
+                                    tl.tracks[ti].clips[ci].transition_in
+                                }
+
+                                if clip_start > cursor {
+                                    let gap_frames = clip_start - cursor
+                                    carr.object() { mut gw =>
+                                        gw.field_str("OTIO_SCHEMA", "Gap.1")
+                                        gw.field_str("name", "")
+                                        write_time_range(mut gw, "source_range", 0, gap_frames, fps_val)
+                                    }
+                                }
+
+                                if trans_frames > 0 {
+                                    carr.object() { mut trw =>
+                                        trw.field_str("OTIO_SCHEMA", "Transition.1")
+                                        trw.field_str("name", trans_name)
+                                        trw.field_str("transition_type", trans_name)
+                                        write_rational_time(mut trw, "in_offset", trans_frames.to_f64(), fps_val)
+                                        write_rational_time(mut trw, "out_offset", 0.0, fps_val)
+                                    }
+                                }
+
+                                carr.object() { mut cw =>
+                                    cw.field_str("OTIO_SCHEMA", "Clip.1")
+                                    cw.field_str("name", tl.tracks[ti].clips[ci].name)
+                                    cw.field_object("media_reference") { mut mrw =>
+                                        mrw.field_str("OTIO_SCHEMA", "ExternalReference.1")
+                                        mrw.field_str("target_url", tl.tracks[ti].clips[ci].source)
+                                        write_time_range(mut mrw, "available_range", 0, clip_src_in + clip_dur, fps_val)
+                                    }
+                                    write_time_range(mut cw, "source_range", clip_src_in, clip_dur, fps_val)
+                                }
+
+                                if clip_start + clip_dur > cursor {
+                                    cursor = clip_start + clip_dur
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    w.finish()
+}
+
+priv fn infer_fps_from_rate(rate: f64) -> FrameRate {
+    if !std.f64.is_finite(rate) || rate <= 0.0 {
+        return FrameRate.fps_30()
+    }
+    if std.f64.abs(rate - (24000.0 / 1001.0)) < 0.01 {
+        return FrameRate.fps_23976()
+    }
+    if std.f64.abs(rate - (30000.0 / 1001.0)) < 0.01 {
+        return FrameRate.fps_2997()
+    }
+    if std.f64.abs(rate - (60000.0 / 1001.0)) < 0.01 {
+        return FrameRate.fps_5994()
+    }
+    let rounded = std.f64.round(rate).to_u32()
+    if rounded == 0 {
+        return FrameRate.fps_30()
+    }
+    FrameRate { num: rounded, den: 1 }
+}
+
+priv fn json_u64_field(obj: std.json.Value, key: str) -> Option<u64> {
+    let .Some(v) = obj.get_view(key) else { return .None }
+    match v.as_u64() {
+        .Some(u) => .Some(u),
+        .None => match v.as_f64() {
+            .Some(f) => {
+                if !std.f64.is_finite(f) || f < 0.0 {
+                    .None
+                } else {
+                    .Some(std.f64.round(f).to_u64())
+                }
+            }
+            .None => .None,
+        },
+    }
+}
+
+priv fn json_f64_field(obj: std.json.Value, key: str) -> Option<f64> {
+    let .Some(v) = obj.get_view(key) else { return .None }
+    v.as_f64()
+}
+
+priv fn json_str_field(obj: std.json.Value, key: str) -> str {
+    let .Some(v) = obj.get_view(key) else { return "" }
+    match v.as_str() {
+        .Some(s) => s,
+        .None => "",
+    }
+}
+
+priv fn extract_range_frames(node: std.json.Value, range_key: str) -> (u64, u64, f64) {
+    let .Some(tr) = node.get_view(range_key) else { return (0, 0, 0.0) }
+    let start_f: u64 = 0
+    let dur_f: u64 = 0
+    let rate = 0.0
+    if tr.get_view("start_time") is .Some(st) {
+        if json_u64_field(st, "value") is .Some(v) {
+            start_f = v
+        }
+        if json_f64_field(st, "rate") is .Some(r) && r > 0.0 {
+            rate = r
+        }
+    }
+    if tr.get_view("duration") is .Some(dv) {
+        if json_u64_field(dv, "value") is .Some(v) {
+            dur_f = v
+        }
+        if rate == 0.0 {
+            if json_f64_field(dv, "rate") is .Some(r) && r > 0.0 {
+                rate = r
+            }
+        }
+    }
+    (start_f, dur_f, rate)
+}
+
+pub fn import_otio(json_text: str) -> InterchangeTimeline fails { Error } {
+    let parsed = try std.json.Value.parse(json_text)
+    let root = match parsed {
+        .Ok(v) => v,
+        .Err(b) => fail make_error(.InvalidInterchange, b.format()),
+    }
+    if !root.is_object() {
+        fail make_error(.InvalidInterchange, "OTIO root must be a JSON object")
+    }
+    let schema = json_str_field(root, "OTIO_SCHEMA")
+    if !schema.is_empty() && !schema.starts_with("Timeline") {
+        fail make_error(.InvalidInterchange, "expected OTIO Timeline schema")
+    }
+    let name = json_str_field(root, "name")
+    let fps = FrameRate.fps_30()
+    let fps_resolved = false
+
+    // Exact rational fps from zstudio metadata if present
+    if root.get_view("metadata") is .Some(meta) {
+        if meta.get_view("zstudio") is .Some(zmeta) {
+            if json_u64_field(zmeta, "fps_num") is .Some(fn_u64) {
+                if json_u64_field(zmeta, "fps_den") is .Some(fd_u64) {
+                    if fn_u64 > 0 && fd_u64 > 0 && fn_u64 <= std.u32.MAX.to_u64() && fd_u64 <= std.u32.MAX.to_u64() {
+                        fps = FrameRate { num: fn_u64.to_u32(), den: fd_u64.to_u32() }
+                        fps_resolved = true
+                    }
+                }
+            }
+        }
+    }
+
+    if !fps_resolved {
+        if root.get_view("global_start_time") is .Some(gst) {
+            if json_f64_field(gst, "rate") is .Some(r) && r > 0.0 {
+                fps = infer_fps_from_rate(r)
+                fps_resolved = true
+            }
+        }
+    }
+
+    let .Some(stack) = root.get_view("tracks") else {
+        fail make_error(.InvalidInterchange, "OTIO timeline missing 'tracks' stack")
+    }
+    let .Some(track_arr) = stack.get_view("children") else {
+        fail make_error(.InvalidInterchange, "OTIO tracks stack missing 'children' array")
+    }
+    if !track_arr.is_array() {
+        fail make_error(.InvalidInterchange, "OTIO tracks children must be an array")
+    }
+
+    let tracks: Vec<InterchangeTrack> = []
+    for ti in 0..track_arr.len() {
+        let .Some(tobj) = track_arr.at_view(ti) else { continue }
+        let tname = json_str_field(tobj, "name")
+        let tkind = json_str_field(tobj, "kind")
+        if tkind.is_empty() {
+            tkind = "Video"
+        }
+        let clips: Vec<InterchangeClip> = []
+        let cursor: u64 = 0
+        let pending_trans_name = ""
+        let pending_trans_frames: u64 = 0
+
+        if tobj.get_view("children") is .Some(children) {
+            if children.is_array() {
+                for ci in 0..children.len() {
+                    let .Some(item) = children.at_view(ci) else { continue }
+                    let ischema = json_str_field(item, "OTIO_SCHEMA")
+                    if ischema.starts_with("Gap") {
+                        let (_, gdur, grate) = extract_range_frames(item, "source_range")
+                        if !fps_resolved && grate > 0.0 {
+                            fps = infer_fps_from_rate(grate)
+                            fps_resolved = true
+                        }
+                        cursor += gdur
+                    } else if ischema.starts_with("Transition") {
+                        let ttype = json_str_field(item, "transition_type")
+                        if ttype.is_empty() {
+                            ttype = json_str_field(item, "name")
+                        }
+                        if ttype.is_empty() {
+                            ttype = "SMPTE_Dissolve"
+                        }
+                        let in_off: u64 = 0
+                        let out_off: u64 = 0
+                        if item.get_view("in_offset") is .Some(io) {
+                            if json_u64_field(io, "value") is .Some(v) {
+                                in_off = v
+                            }
+                        }
+                        if item.get_view("out_offset") is .Some(oo) {
+                            if json_u64_field(oo, "value") is .Some(v) {
+                                out_off = v
+                            }
+                        }
+                        pending_trans_name = ttype
+                        pending_trans_frames = in_off + out_off
+                    } else if ischema.starts_with("Clip") {
+                        let cname = json_str_field(item, "name")
+                        let csource = ""
+                        if item.get_view("media_reference") is .Some(mr) {
+                            csource = json_str_field(mr, "target_url")
+                        }
+                        let (src_in, cdur, crate) = extract_range_frames(item, "source_range")
+                        if !fps_resolved && crate > 0.0 {
+                            fps = infer_fps_from_rate(crate)
+                            fps_resolved = true
+                        }
+                        clips.push(InterchangeClip {
+                            name: move cname,
+                            source: move csource,
+                            start_frame: cursor,
+                            duration_frames: cdur,
+                            source_in_frame: src_in,
+                            transition_in: move pending_trans_name,
+                            transition_frames: pending_trans_frames,
+                        })
+                        pending_trans_name = ""
+                        pending_trans_frames = 0
+                        cursor += cdur
+                    }
+                }
+            }
+        }
+        tracks.push(InterchangeTrack { name: move tname, kind: move tkind, clips: move clips })
+    }
+
+    InterchangeTimeline { name: move name, fps: fps, tracks: move tracks }
+}
+
+priv fn nominal_fps_int(fps: FrameRate) -> u64 {
+    let n = std.f64.round(fps.to_f64()).to_u64()
+    if n == 0 { 30 } else { n }
+}
+
+priv fn push_padded_u64(mut b: std.text.Builder, val: u64, width: u64) {
+    let digits = std.text.show(val)
+    if digits.len() < width {
+        let pad = width - digits.len()
+        for _ in 0..pad {
+            b.push_byte(48)
+        }
+    }
+    b.push_str(digits)
+}
+
+priv fn format_smpte(frame: u64, fps: FrameRate) -> str {
+    let base = nominal_fps_int(fps)
+    let ff = frame % base
+    let total_sec = frame / base
+    let ss = total_sec % 60
+    let mm = (total_sec / 60) % 60
+    let hh = total_sec / 3600
+    let b = std.text.Builder.new()
+    push_padded_u64(mut b, hh, 2)
+    b.push_byte(58)
+    push_padded_u64(mut b, mm, 2)
+    b.push_byte(58)
+    push_padded_u64(mut b, ss, 2)
+    b.push_byte(58)
+    push_padded_u64(mut b, ff, 2)
+    b.finish()
+}
+
+priv fn derive_reel_name(source: str) -> str {
+    let b = std.text.Builder.new()
+    let len: u64 = 0
+    for i in 0..source.len() {
+        let ch = source.byte(i)
+        if ch == 47 || ch == 92 {
+            // Reset to basename
+            b = std.text.Builder.new()
+            len = 0
+            continue
+        }
+        if ch == 46 && len > 0 {
+            break
+        }
+        if (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) {
+            if len < 8 {
+                b.push_byte(ch)
+                len += 1
+            }
+        } else if ch >= 97 && ch <= 122 {
+            if len < 8 {
+                b.push_byte(ch - 32)
+                len += 1
+            }
+        }
+    }
+    if len == 0 {
+        return "AX"
+    }
+    b.finish()
+}
+
+priv fn push_padded_str(mut b: std.text.Builder, s: str, width: u64) {
+    b.push_str(s)
+    if s.len() < width {
+        let pad = width - s.len()
+        for _ in 0..pad {
+            b.push_byte(32)
+        }
+    }
+}
+
+pub fn export_edl(tl: InterchangeTimeline) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("TITLE: ")
+    b.push_str(if tl.name.is_empty() { "UNTITLED" } else { tl.name })
+    b.push_byte(10)
+    b.push_str("FCM: NON-DROP FRAME\n\n")
+
+    let event_num: u64 = 1
+    for ti in 0..tl.tracks.len() {
+        let track_code = if tl.tracks[ti].kind == "Audio" { "A" } else { "V" }
+        for ci in 0..tl.tracks[ti].clips.len() {
+            let clip_name = tl.tracks[ti].clips[ci].name
+            let clip_src = tl.tracks[ti].clips[ci].source
+            let start_f = tl.tracks[ti].clips[ci].start_frame
+            let dur_f = tl.tracks[ti].clips[ci].duration_frames
+            let src_in_f = tl.tracks[ti].clips[ci].source_in_frame
+            let trans_f = tl.tracks[ti].clips[ci].transition_frames
+            let reel = derive_reel_name(clip_src)
+
+            push_padded_u64(mut b, event_num, 3)
+            b.push_str("  ")
+            push_padded_str(mut b, reel, 8)
+            b.push_byte(32)
+            push_padded_str(mut b, track_code, 5)
+            b.push_byte(32)
+            if trans_f > 0 {
+                b.push_str("D    ")
+                push_padded_u64(mut b, trans_f, 3)
+            } else {
+                b.push_str("C       ")
+            }
+            b.push_byte(32)
+            b.push_str(format_smpte(src_in_f, tl.fps))
+            b.push_byte(32)
+            b.push_str(format_smpte(src_in_f + dur_f, tl.fps))
+            b.push_byte(32)
+            b.push_str(format_smpte(start_f, tl.fps))
+            b.push_byte(32)
+            b.push_str(format_smpte(start_f + dur_f, tl.fps))
+            b.push_byte(10)
+
+            if !clip_name.is_empty() {
+                b.push_str("* FROM CLIP NAME: ")
+                b.push_str(clip_name)
+                b.push_byte(10)
+            }
+            if !clip_src.is_empty() {
+                b.push_str("* SOURCE FILE: ")
+                b.push_str(clip_src)
+                b.push_byte(10)
+            }
+            b.push_byte(10)
+            event_num += 1
+        }
+    }
+    b.finish()
+}
+
+priv fn split_ascii_ws(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = line.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && (line.byte(i) == 32 || line.byte(i) == 9 || line.byte(i) == 13) {
+            i += 1
+        }
+        let start = i
+        while i < n && line.byte(i) != 32 && line.byte(i) != 9 && line.byte(i) != 13 {
+            i += 1
+        }
+        if i > start {
+            out.push(line[start..i].clone())
+        }
+    }
+    out
+}
+
+priv fn is_all_digits(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if ch < 48 || ch > 57 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_u64_strict(s: str, msg: str) -> u64 fails { Error } {
+    let r: Option<u64> = try std.num.parse_u64(s)
+    match r {
+        .Some(v) => v,
+        .None => fail make_error(.InvalidInterchange, msg),
+    }
+}
+
+priv fn parse_smpte(tc: str, fps: FrameRate) -> u64 fails { Error } {
+    let parts: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..tc.len() {
+        let ch = tc.byte(i)
+        if ch == 58 || ch == 59 {
+            parts.push(tc[start..i].clone())
+            start = i + 1
+        }
+    }
+    parts.push(tc[start..tc.len()].clone())
+    if parts.len() != 4 {
+        fail make_error(.InvalidInterchange, "invalid SMPTE timecode '$tc'")
+    }
+    let hh = parse_u64_strict(parts[0], "invalid hours in timecode")?
+    let mm = parse_u64_strict(parts[1], "invalid minutes in timecode")?
+    let ss = parse_u64_strict(parts[2], "invalid seconds in timecode")?
+    let ff = parse_u64_strict(parts[3], "invalid frames in timecode")?
+    let base = nominal_fps_int(fps)
+    ((hh * 3600 + mm * 60 + ss) * base) + ff
+}
+
+pub fn import_edl(edl_text: str, fps: FrameRate) -> InterchangeTimeline fails { Error } {
+    if fps.num == 0 || fps.den == 0 {
+        fail make_error(.InvalidParameter, "frame rate numerator and denominator must be > 0")
+    }
+    let title = "UNTITLED"
+    let video_clips: Vec<InterchangeClip> = []
+    let audio_clips: Vec<InterchangeClip> = []
+
+    let last_is_audio = false
+    let has_last = false
+
+    let lines = edl_text.lines()
+    for li in 0..lines.len() {
+        let line = lines[li].trim()
+        if line.is_empty() {
+            continue
+        }
+        if line.starts_with("TITLE:") {
+            title = line[6..line.len()].trim()
+            continue
+        }
+        if line.starts_with("FCM:") {
+            continue
+        }
+        if line.starts_with("* FROM CLIP NAME:") {
+            let cname = line[17..line.len()].trim()
+            if has_last {
+                if last_is_audio {
+                    let idx = audio_clips.len() - 1
+                    audio_clips[idx].name = cname
+                } else {
+                    let idx = video_clips.len() - 1
+                    video_clips[idx].name = cname
+                }
+            }
+            continue
+        }
+        if line.starts_with("* SOURCE FILE:") {
+            let sname = line[14..line.len()].trim()
+            if has_last {
+                if last_is_audio {
+                    let idx = audio_clips.len() - 1
+                    audio_clips[idx].source = sname
+                } else {
+                    let idx = video_clips.len() - 1
+                    video_clips[idx].source = sname
+                }
+            }
+            continue
+        }
+        if line.starts_with("*") {
+            continue
+        }
+
+        let toks = split_ascii_ws(line)
+        if toks.len() < 8 || !is_all_digits(toks[0]) {
+            continue
+        }
+        let reel = toks[1].clone()
+        let track_tok = toks[2]
+        let edit_tok = toks[3]
+        let tc_start: u64 = 4
+        let trans_name = ""
+        let trans_frames: u64 = 0
+        if (edit_tok.starts_with("D") || edit_tok.starts_with("W")) && tc_start < toks.len() && is_all_digits(toks[tc_start]) {
+            trans_frames = parse_u64_strict(toks[tc_start], "invalid EDL transition duration")?
+            trans_name = if edit_tok.starts_with("D") { "SMPTE_Dissolve" } else { "Wipe" }
+            tc_start += 1
+        }
+        if toks.len() < tc_start + 4 {
+            fail make_error(.InvalidInterchange, "EDL event missing timecode columns")
+        }
+        let src_in = parse_smpte(toks[tc_start], fps)?
+        let _src_out = parse_smpte(toks[tc_start + 1], fps)?
+        let rec_in = parse_smpte(toks[tc_start + 2], fps)?
+        let rec_out = parse_smpte(toks[tc_start + 3], fps)?
+        let dur = if rec_out >= rec_in { rec_out - rec_in } else { 0 }
+
+        let clip = InterchangeClip {
+            name: reel.clone(),
+            source: move reel,
+            start_frame: rec_in,
+            duration_frames: dur,
+            source_in_frame: src_in,
+            transition_in: move trans_name,
+            transition_frames: trans_frames,
+        }
+        let is_audio = track_tok.starts_with("A")
+        if is_audio {
+            audio_clips.push(move clip)
+        } else {
+            video_clips.push(move clip)
+        }
+        last_is_audio = is_audio
+        has_last = true
+    }
+
+    if !has_last {
+        fail make_error(.InvalidInterchange, "EDL contains no edit events")
+    }
+
+    let tracks: Vec<InterchangeTrack> = []
+    if !video_clips.is_empty() {
+        tracks.push(InterchangeTrack { name: "V1", kind: "Video", clips: move video_clips })
+    }
+    if !audio_clips.is_empty() {
+        tracks.push(InterchangeTrack { name: "A1", kind: "Audio", clips: move audio_clips })
+    }
+    InterchangeTimeline { name: move title, fps: fps, tracks: move tracks }
+}

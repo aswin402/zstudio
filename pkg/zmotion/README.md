@@ -4,10 +4,12 @@ Pure-Blood (`caps: []`) rational timeline, anchored DAG solver, easing and sprin
 
 ## Modules
 
-- `time.blood` — Exact `141_120_000` ticks/sec rational timebase, `Tick`, `FrameRate`, overflow-safe 128-bit frame/tick conversion, and `zmedia.BeatAnalysis` beat-to-tick helpers.
+- `time.blood` — Exact `254_016_000_000` ticks/sec broadcast rational timebase (FilmCraft exact integer timebase), `Tick`, `FrameRate` (`24`, `25`, `30`, `50`, `60`, `120`, `23.976`, `29.97`, `59.94`), overflow-safe 128-bit frame/sample/tick conversion (`from_sample`/`to_sample`), and `zmedia.BeatAnalysis` beat-to-tick helpers.
 - `easing.blood` — Standard easing curves, Newton-Raphson `CubicBezier`, damped harmonic oscillator `Spring`, `Steps`, `Keyframe`, `TrackBlend`, and `evaluate_tracks`.
 - `timeline.blood` — `Anchor`, `SequenceSpec`, `ResolvedSpan`, and Kahn topological DAG resolver with cycle, unknown anchor, negative start underflow, and zero-duration guards.
 - `stagger.blood` — `StaggerFrom` and 1D/2D/3D stagger delay calculators.
 - `noise.blood` — Deterministic SplitMix64 hash-based 1D/2D gradient noise and `wiggle`.
+- `expr.blood` — Pure-Blood safe motion expression engine (`ExprContext`, `Expr`, `parse_expr`, `validate_expr`, `eval_expr`) with arithmetic, comparisons, ternary/if, pick-whip `@layer.prop` references, deterministic fBm `wiggle`, `loop_cycle`/`loop_pingpong`, and audio-reactive variables.
+- `interchange.blood` — OpenTimelineIO (`.otio`) JSON and CMX 3600 (`.edl`) timeline interchange (`export_otio`, `import_otio`, `export_edl`, `import_edl`).
 - `brand.blood` — Structured Markdown `BRAND.md`/`MOTION.md` parser using `std.OrderedMap`.
 - `recipes.blood` — 16+ built-in `SHOTBOOK` shot recipes (`list_recipes`, `expand_recipe`).

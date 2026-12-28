@@ -1,0 +1,1607 @@
+namespace zmedia
+
+// Pure-Blood native video decoders & deterministic frame sampler (caps: [], zero FFI):
+//   - decode_mp4_mjpeg  (ISOBMFF moov/trak/stbl + decode_jpeg)
+//   - decode_gif        (GIF87a/GIF89a + GCT/LCT + GCE + LZW + interlace + disposal)
+//   - decode_apng       (PNG/APNG acTL/fcTL/IDAT/fdAT + blend/dispose + decode_png)
+//   - decode_mkv_ffv1   (EBML Matroska + V_FFV1 RFC 9043 v3 lossless slice decoder)
+//   - decode_video_auto (magic-byte sniffing + extension fallback)
+
+/// Decoded sequence of RGBA8 video frames with nominal frame rate.
+pub struct VideoClip {
+    pub width: u32,
+    pub height: u32,
+    pub fps: f64,
+    pub frames: Vec<ImageRgba>,
+}
+
+/// Playback boundary behavior for `VideoClip.sample_at`.
+@derive(Copy, Eq)
+pub enum ClipLoopMode {
+    Clamp,
+    Loop,
+    PingPong,
+}
+
+priv fn clone_image_rgba(img: ImageRgba) -> ImageRgba {
+    let pixels: Vec<u8> = Vec.with_capacity(img.pixels.len())
+    for i in 0..img.pixels.len() {
+        pixels.push(img.pixels[i])
+    }
+    ImageRgba { width: img.width, height: img.height, pixels }
+}
+
+/// Total duration of a `VideoClip` in seconds.
+pub fn VideoClip.duration_sec(c: VideoClip) -> f64 {
+    if c.frames.is_empty() {
+        return 0.0
+    }
+    let eff_fps = if c.fps > 0.0 && c.fps == c.fps { c.fps } else { 30.0 }
+    c.frames.len().to_f64() / eff_fps
+}
+
+/// Deterministic frame lookup at `t_sec` with `trim_in`, `trim_out` (`0` = full duration),
+/// playback `speed`, and `Clamp` / `Loop` / `PingPong` loop mode.
+pub fn VideoClip.sample_at(
+    c: VideoClip,
+    t_sec: f64,
+    trim_in: f64,
+    trim_out: f64,
+    speed: f64,
+    loop_mode: ClipLoopMode,
+) -> Option<ImageRgba> {
+    if c.frames.is_empty() {
+        return .None
+    }
+    let eff_fps = if c.fps > 0.0 && c.fps == c.fps { c.fps } else { 30.0 }
+    let dur = c.duration_sec()
+    let safe_in = if trim_in == trim_in { trim_in } else { 0.0 }
+    let eff_in = std.f64.clamp(safe_in, 0.0, dur)
+    let eff_out = if trim_out > 0.0 && trim_out == trim_out {
+        std.f64.clamp(trim_out, eff_in, dur)
+    } else {
+        dur
+    }
+    let span = eff_out - eff_in
+    let max_idx = c.frames.len() - 1
+    if span <= 0.0 {
+        let base_idx = std.num.clamp(std.f64.floor(eff_in * eff_fps).to_i64(), 0, max_idx.to_i64()).to_u64()
+        return .Some(clone_image_rgba(c.frames[base_idx]))
+    }
+
+    let safe_t = if t_sec == t_sec { t_sec } else { 0.0 }
+    let safe_speed = if speed == speed { speed } else { 1.0 }
+    let local = safe_t * safe_speed
+
+    let mapped: f64 = match loop_mode {
+        .Clamp => std.f64.clamp(local, 0.0, span),
+        .Loop => {
+            let m = local - std.f64.floor(local / span) * span
+            std.f64.clamp(m, 0.0, span)
+        }
+        .PingPong => {
+            let period = 2.0 * span
+            let p = local - std.f64.floor(local / period) * period
+            if p <= span { p } else { period - p }
+        }
+    }
+
+    let src_t = eff_in + mapped
+    // For Loop at exact end, modulo wraps to 0; for Clamp/PingPong at end, clamp to last frame in trim window.
+    let trim_max_idx = if eff_out > eff_in {
+        let end_frame = std.f64.ceil(eff_out * eff_fps).to_i64() - 1
+        std.num.clamp(end_frame, 0, max_idx.to_i64()).to_u64()
+    } else {
+        max_idx
+    }
+    let raw_idx = std.f64.floor(src_t * eff_fps).to_i64()
+    let idx = std.num.clamp(raw_idx, 0, trim_max_idx.to_i64()).to_u64()
+    .Some(clone_image_rgba(c.frames[idx]))
+}
+
+// ============================================================================
+// Binary read helpers
+// ============================================================================
+
+priv fn dv_u16_le(data: [u8], pos: u64) -> u16 fails { Error } {
+    if pos + 2 > data.len() {
+        fail make_error(.Truncated, "unexpected EOF reading u16 LE")
+    }
+    data[pos].to_u16() | (data[pos + 1].to_u16() << 8)
+}
+
+priv fn dv_u32_be(data: [u8], pos: u64) -> u32 fails { Error } {
+    if pos + 4 > data.len() {
+        fail make_error(.Truncated, "unexpected EOF reading u32 BE")
+    }
+    (data[pos].to_u32() << 24)
+        | (data[pos + 1].to_u32() << 16)
+        | (data[pos + 2].to_u32() << 8)
+        | data[pos + 3].to_u32()
+}
+
+priv fn dv_u64_be(data: [u8], pos: u64) -> u64 fails { Error } {
+    let hi = dv_u32_be(data, pos)?.to_u64()
+    let lo = dv_u32_be(data, pos + 4)?.to_u64()
+    (hi << 32) | lo
+}
+
+priv fn dv_fourcc(a: u8, b: u8, c: u8, d: u8) -> u32 {
+    (a.to_u32() << 24) | (b.to_u32() << 16) | (c.to_u32() << 8) | d.to_u32()
+}
+
+// ============================================================================
+// 1. Pure-Blood ISOBMFF MJPEG-in-MP4 Decoder
+// ============================================================================
+
+@derive(Copy)
+priv struct Mp4Box {
+    box_type: u32,
+    payload_start: u64,
+    box_end: u64,
+}
+
+@derive(Copy)
+priv struct StscEntry {
+    first_chunk: u32,
+    samples_per_chunk: u32,
+    desc_idx: u32,
+}
+
+priv fn mp4_next_box(data: [u8], pos: u64, end: u64) -> Option<Mp4Box> fails { Error } {
+    if pos >= end {
+        return .None
+    }
+    if pos + 8 > end {
+        fail make_error(.Truncated, "truncated MP4 box header")
+    }
+    let raw_size = dv_u32_be(data, pos)?.to_u64()
+    let box_type = dv_u32_be(data, pos + 4)?
+    let header_size: u64 = 8
+    let box_size: u64 = raw_size
+    if raw_size == 1 {
+        if pos + 16 > end {
+            fail make_error(.Truncated, "truncated MP4 64-bit box header")
+        }
+        box_size = dv_u64_be(data, pos + 8)?
+        header_size = 16
+    } else if raw_size == 0 {
+        box_size = end - pos
+    }
+    if box_size < header_size || pos + box_size > end {
+        fail make_error(.BadHeader, "invalid MP4 box size")
+    }
+    .Some(Mp4Box {
+        box_type,
+        payload_start: pos + header_size,
+        box_end: pos + box_size,
+    })
+}
+
+priv struct Mp4VideoTrack {
+    is_video: bool,
+    codec_fourcc: u32,
+    timescale: u32,
+    total_ticks: u64,
+    stts_samples: u64,
+    const_sample_size: u32,
+    sample_count: u32,
+    sample_sizes: Vec<u32>,
+    chunk_offsets: Vec<u64>,
+    stsc: Vec<StscEntry>,
+}
+
+priv fn empty_mp4_video_track() -> Mp4VideoTrack {
+    Mp4VideoTrack {
+        is_video: false,
+        codec_fourcc: 0,
+        timescale: 0,
+        total_ticks: 0,
+        stts_samples: 0,
+        const_sample_size: 0,
+        sample_count: 0,
+        sample_sizes: [],
+        chunk_offsets: [],
+        stsc: [],
+    }
+}
+
+priv fn mp4_parse_stbl(data: [u8], start: u64, end: u64, mut track: Mp4VideoTrack) fails { Error } {
+    let t_stsd = dv_fourcc('s', 't', 's', 'd')
+    let t_stts = dv_fourcc('s', 't', 't', 's')
+    let t_stsz = dv_fourcc('s', 't', 's', 'z')
+    let t_stco = dv_fourcc('s', 't', 'c', 'o')
+    let t_co64 = dv_fourcc('c', 'o', '6', '4')
+    let t_stsc = dv_fourcc('s', 't', 's', 'c')
+
+    let pos = start
+    while pos < end {
+        let .Some(b) = mp4_next_box(data, pos, end)? else { break }
+        let p = b.payload_start
+        if b.box_type == t_stsd {
+            if p + 16 <= b.box_end {
+                let entry_count = dv_u32_be(data, p + 4)?
+                if entry_count >= 1 {
+                    track.codec_fourcc = dv_u32_be(data, p + 12)?
+                }
+            }
+        } else if b.box_type == t_stts {
+            if p + 8 > b.box_end {
+                fail make_error(.Truncated, "truncated MP4 stts box")
+            }
+            let entry_count = dv_u32_be(data, p + 4)?.to_u64()
+            let cur = p + 8
+            for _ in 0..entry_count {
+                if cur + 8 > b.box_end {
+                    fail make_error(.Truncated, "truncated MP4 stts entry")
+                }
+                let cnt = dv_u32_be(data, cur)?.to_u64()
+                let delta = dv_u32_be(data, cur + 4)?.to_u64()
+                track.stts_samples += cnt
+                track.total_ticks += cnt * delta
+                cur += 8
+            }
+        } else if b.box_type == t_stsz {
+            if p + 12 > b.box_end {
+                fail make_error(.Truncated, "truncated MP4 stsz box")
+            }
+            let sample_size = dv_u32_be(data, p + 4)?
+            let sample_count = dv_u32_be(data, p + 8)?
+            track.const_sample_size = sample_size
+            track.sample_count = sample_count
+            if sample_size == 0 {
+                let cur = p + 12
+                let n = sample_count.to_u64()
+                if cur + n * 4 > b.box_end {
+                    fail make_error(.Truncated, "truncated MP4 stsz table")
+                }
+                track.sample_sizes = Vec.with_capacity(n)
+                for _ in 0..n {
+                    track.sample_sizes.push(dv_u32_be(data, cur)?)
+                    cur += 4
+                }
+            }
+        } else if b.box_type == t_stco {
+            if p + 8 > b.box_end {
+                fail make_error(.Truncated, "truncated MP4 stco box")
+            }
+            let entry_count = dv_u32_be(data, p + 4)?.to_u64()
+            let cur = p + 8
+            if cur + entry_count * 4 > b.box_end {
+                fail make_error(.Truncated, "truncated MP4 stco table")
+            }
+            track.chunk_offsets = Vec.with_capacity(entry_count)
+            for _ in 0..entry_count {
+                track.chunk_offsets.push(dv_u32_be(data, cur)?.to_u64())
+                cur += 4
+            }
+        } else if b.box_type == t_co64 {
+            if p + 8 > b.box_end {
+                fail make_error(.Truncated, "truncated MP4 co64 box")
+            }
+            let entry_count = dv_u32_be(data, p + 4)?.to_u64()
+            let cur = p + 8
+            if cur + entry_count * 8 > b.box_end {
+                fail make_error(.Truncated, "truncated MP4 co64 table")
+            }
+            track.chunk_offsets = Vec.with_capacity(entry_count)
+            for _ in 0..entry_count {
+                track.chunk_offsets.push(dv_u64_be(data, cur)?)
+                cur += 8
+            }
+        } else if b.box_type == t_stsc {
+            if p + 8 > b.box_end {
+                fail make_error(.Truncated, "truncated MP4 stsc box")
+            }
+            let entry_count = dv_u32_be(data, p + 4)?.to_u64()
+            let cur = p + 8
+            if cur + entry_count * 12 > b.box_end {
+                fail make_error(.Truncated, "truncated MP4 stsc table")
+            }
+            track.stsc = Vec.with_capacity(entry_count)
+            for _ in 0..entry_count {
+                let first_chunk = dv_u32_be(data, cur)?
+                let spc = dv_u32_be(data, cur + 4)?
+                let didx = dv_u32_be(data, cur + 8)?
+                track.stsc.push(StscEntry { first_chunk, samples_per_chunk: spc, desc_idx: didx })
+                cur += 12
+            }
+        }
+        pos = b.box_end
+    }
+}
+
+priv fn mp4_parse_trak(data: [u8], start: u64, end: u64) -> Mp4VideoTrack fails { Error } {
+    let t_mdia = dv_fourcc('m', 'd', 'i', 'a')
+    let t_mdhd = dv_fourcc('m', 'd', 'h', 'd')
+    let t_hdlr = dv_fourcc('h', 'd', 'l', 'r')
+    let t_minf = dv_fourcc('m', 'i', 'n', 'f')
+    let t_stbl = dv_fourcc('s', 't', 'b', 'l')
+    let t_vide = dv_fourcc('v', 'i', 'd', 'e')
+
+    let track = empty_mp4_video_track()
+    let pos = start
+    while pos < end {
+        let .Some(b) = mp4_next_box(data, pos, end)? else { break }
+        if b.box_type == t_mdia {
+            let mp = b.payload_start
+            while mp < b.box_end {
+                let .Some(mb) = mp4_next_box(data, mp, b.box_end)? else { break }
+                if mb.box_type == t_mdhd {
+                    let p = mb.payload_start
+                    if p + 4 <= mb.box_end {
+                        let ver = data[p]
+                        if ver == 0 && p + 20 <= mb.box_end {
+                            track.timescale = dv_u32_be(data, p + 12)?
+                        } else if ver == 1 && p + 28 <= mb.box_end {
+                            track.timescale = dv_u32_be(data, p + 20)?
+                        }
+                    }
+                } else if mb.box_type == t_hdlr {
+                    let p = mb.payload_start
+                    if p + 12 <= mb.box_end {
+                        let handler = dv_u32_be(data, p + 8)?
+                        if handler == t_vide {
+                            track.is_video = true
+                        }
+                    }
+                } else if mb.box_type == t_minf {
+                    let np = mb.payload_start
+                    while np < mb.box_end {
+                        let .Some(nb) = mp4_next_box(data, np, mb.box_end)? else { break }
+                        if nb.box_type == t_stbl {
+                            mp4_parse_stbl(data, nb.payload_start, nb.box_end, mut track)?
+                        }
+                        np = nb.box_end
+                    }
+                }
+                mp = mb.box_end
+            }
+        }
+        pos = b.box_end
+    }
+    track
+}
+
+/// Decode an ISOBMFF MJPEG-in-MP4 container into a `VideoClip` using pure-Blood `decode_jpeg`.
+pub fn decode_mp4_mjpeg(data: [u8]) -> VideoClip fails { Error } {
+    if data.len() < 16 {
+        fail make_error(.Truncated, "MP4 data too short")
+    }
+    let t_moov = dv_fourcc('m', 'o', 'o', 'v')
+    let t_trak = dv_fourcc('t', 'r', 'a', 'k')
+    let t_jpeg = dv_fourcc('j', 'p', 'e', 'g')
+    let t_mjpg = dv_fourcc('m', 'j', 'p', 'g')
+    let t_mjpg_up = dv_fourcc('M', 'J', 'P', 'G')
+    let t_dmb1 = dv_fourcc('d', 'm', 'b', '1')
+
+    let moov_opt: Option<Mp4Box> = .None
+    let pos: u64 = 0
+    while pos < data.len() {
+        let .Some(b) = mp4_next_box(data, pos, data.len())? else { break }
+        if b.box_type == t_moov {
+            moov_opt = .Some(b)
+        }
+        pos = b.box_end
+    }
+    let .Some(moov) = moov_opt else {
+        fail make_error(.BadHeader, "MP4 missing moov box")
+    }
+
+    let video_opt: Option<Mp4VideoTrack> = .None
+    let tp = moov.payload_start
+    while tp < moov.box_end {
+        let .Some(tb) = mp4_next_box(data, tp, moov.box_end)? else { break }
+        if tb.box_type == t_trak {
+            let parsed = mp4_parse_trak(data, tb.payload_start, tb.box_end)?
+            if parsed.is_video {
+                video_opt = .Some(parsed)
+                break
+            }
+        }
+        tp = tb.box_end
+    }
+    let .Some(vt) = video_opt else {
+        fail make_error(.UnsupportedFormat, "MP4 contains no video track")
+    }
+    if vt.codec_fourcc != 0
+        && vt.codec_fourcc != t_jpeg
+        && vt.codec_fourcc != t_mjpg
+        && vt.codec_fourcc != t_mjpg_up
+        && vt.codec_fourcc != t_dmb1 {
+        fail make_error(.UnsupportedFormat, "MP4 video track is not MJPEG/jpeg")
+    }
+    if vt.sample_count == 0 || vt.chunk_offsets.is_empty() || vt.stsc.is_empty() {
+        fail make_error(.EmptySequence, "MP4 video track has no samples")
+    }
+
+    let frames: Vec<ImageRgba> = Vec.with_capacity(vt.sample_count.to_u64())
+    let sample_idx: u64 = 0
+    let total_samples = vt.sample_count.to_u64()
+    let stsc_idx: u64 = 0
+    let width: u32 = 0
+    let height: u32 = 0
+
+    for chunk_i in 0..vt.chunk_offsets.len() {
+        if sample_idx >= total_samples {
+            break
+        }
+        let chunk_num = (chunk_i + 1).to_u32()
+        while stsc_idx + 1 < vt.stsc.len() && chunk_num >= vt.stsc[stsc_idx + 1].first_chunk {
+            stsc_idx += 1
+        }
+        let spc = vt.stsc[stsc_idx].samples_per_chunk.to_u64()
+        if spc == 0 {
+            continue
+        }
+        let cur_off = vt.chunk_offsets[chunk_i]
+        for _ in 0..spc {
+            if sample_idx >= total_samples {
+                break
+            }
+            let sz: u64 = if vt.const_sample_size > 0 {
+                vt.const_sample_size.to_u64()
+            } else {
+                vt.sample_sizes[sample_idx].to_u64()
+            }
+            if cur_off > data.len() || sz > data.len() - cur_off {
+                fail make_error(.Truncated, "MP4 MJPEG sample exceeds container size")
+            }
+            let img = decode_jpeg(data[cur_off..(cur_off + sz)])?
+            if width == 0 && height == 0 {
+                width = img.width
+                height = img.height
+            }
+            frames.push(img)
+            cur_off += sz
+            sample_idx += 1
+        }
+    }
+
+    if frames.is_empty() {
+        fail make_error(.EmptySequence, "MP4 decoded zero video frames")
+    }
+
+    let fps: f64 = if vt.timescale > 0 && vt.total_ticks > 0 && vt.stts_samples > 0 {
+        (vt.timescale.to_f64() * vt.stts_samples.to_f64()) / vt.total_ticks.to_f64()
+    } else {
+        30.0
+    }
+    VideoClip { width, height, fps, frames }
+}
+
+// ============================================================================
+// 2. Pure-Blood GIF87a / GIF89a Decoder
+// ============================================================================
+
+@derive(Copy)
+priv struct GifBitReader {
+    pos: u64,
+    bit_buf: u32,
+    bit_count: u32,
+}
+
+priv fn gif_read_bits(mut br: GifBitReader, data: [u8], nbits: u32) -> Option<u32> {
+    while br.bit_count < nbits {
+        if br.pos >= data.len() {
+            return .None
+        }
+        br.bit_buf = br.bit_buf | (data[br.pos].to_u32() << br.bit_count)
+        br.pos += 1
+        br.bit_count += 8
+    }
+    let mask = (1u32 << nbits) - 1
+    let val = br.bit_buf & mask
+    br.bit_buf = br.bit_buf >> nbits
+    br.bit_count -= nbits
+    .Some(val)
+}
+
+priv fn gif_skip_sub_blocks(data: [u8], start: u64) -> u64 fails { Error } {
+    let pos = start
+    loop {
+        if pos >= data.len() {
+            fail make_error(.Truncated, "truncated GIF sub-block chain")
+        }
+        let sz = data[pos].to_u64()
+        pos += 1
+        if sz == 0 {
+            return pos
+        }
+        if pos + sz > data.len() {
+            fail make_error(.Truncated, "truncated GIF sub-block payload")
+        }
+        pos += sz
+    }
+}
+
+priv fn gif_read_sub_blocks(data: [u8], start: u64) -> (Vec<u8>, u64) fails { Error } {
+    let out: Vec<u8> = []
+    let pos = start
+    loop {
+        if pos >= data.len() {
+            fail make_error(.Truncated, "truncated GIF LZW sub-block")
+        }
+        let sz = data[pos].to_u64()
+        pos += 1
+        if sz == 0 {
+            return (out, pos)
+        }
+        if pos + sz > data.len() {
+            fail make_error(.Truncated, "truncated GIF LZW sub-block payload")
+        }
+        for i in 0..sz {
+            out.push(data[pos + i])
+        }
+        pos += sz
+    }
+}
+
+priv fn lzw_decode_gif(data: [u8], min_code_size: u32, expected_pixels: u64) -> Vec<u8> fails { Error } {
+    if min_code_size < 1 || min_code_size > 8 {
+        fail make_error(.BadHeader, "invalid GIF LZW minimum code size")
+    }
+    let clear_code: u32 = 1 << min_code_size
+    let eoi_code: u32 = clear_code + 1
+    let init_code_size: u32 = min_code_size + 1
+
+    let prev_code: Vec<i32> = Vec.filled(4096, -1)
+    let suffix: Vec<u8> = Vec.filled(4096, 0)
+    let first_byte: Vec<u8> = Vec.filled(4096, 0)
+    for i in 0..clear_code.to_u64() {
+        prev_code[i] = -1
+        suffix[i] = i.to_u8()
+        first_byte[i] = i.to_u8()
+    }
+
+    let code_size = init_code_size
+    let next_code = eoi_code + 1
+    let max_code: u32 = 1 << code_size
+    let old_code: i32 = -1
+
+    let br = GifBitReader { pos: 0, bit_buf: 0, bit_count: 0 }
+    let out: Vec<u8> = Vec.with_capacity(expected_pixels)
+    let stack: Vec<u8> = Vec.with_capacity(4096)
+
+    loop {
+        let .Some(code) = gif_read_bits(mut br, data, code_size) else { break }
+        if code == clear_code {
+            code_size = init_code_size
+            next_code = eoi_code + 1
+            max_code = 1 << code_size
+            old_code = -1
+            continue
+        }
+        if code == eoi_code {
+            break
+        }
+        if old_code < 0 {
+            if code >= clear_code {
+                fail make_error(.BadHeader, "invalid first LZW code in GIF")
+            }
+            if out.len() < expected_pixels {
+                out.push(code.to_u8())
+            }
+            old_code = code.to_i32()
+            continue
+        }
+
+        let cur_first: u8 = 0
+        let walk: i32 = -1
+        stack.clear()
+
+        if code < next_code {
+            walk = code.to_i32()
+        } else if code == next_code {
+            // Special KwKwK case
+            let oc = old_code.to_u64()
+            cur_first = first_byte[oc]
+            stack.push(cur_first)
+            walk = old_code
+        } else {
+            fail make_error(.BadHeader, "out-of-range LZW code in GIF")
+        }
+
+        while walk >= 0 {
+            let wu = walk.to_u64()
+            stack.push(suffix[wu])
+            if prev_code[wu] < 0 {
+                cur_first = first_byte[wu]
+                break
+            }
+            walk = prev_code[wu]
+            if stack.len() > 4096 {
+                fail make_error(.BadHeader, "corrupt LZW chain depth in GIF")
+            }
+        }
+
+        let si = stack.len()
+        while si > 0 {
+            si -= 1
+            if out.len() < expected_pixels {
+                out.push(stack[si])
+            }
+        }
+
+        if next_code < 4096 {
+            let nu = next_code.to_u64()
+            prev_code[nu] = old_code
+            suffix[nu] = cur_first
+            first_byte[nu] = first_byte[old_code.to_u64()]
+            next_code += 1
+            if next_code >= max_code && code_size < 12 {
+                code_size += 1
+                max_code = 1 << code_size
+            }
+        }
+        old_code = code.to_i32()
+    }
+
+    if out.len() < expected_pixels {
+        out.resize_u8(expected_pixels, 0)
+    }
+    out
+}
+
+priv fn gif_build_interlace_rows(h: u64) -> Vec<u64> {
+    let rows: Vec<u64> = Vec.with_capacity(h)
+    let starts: [u64; 4] = [0, 4, 2, 1]
+    let steps: [u64; 4] = [8, 8, 4, 2]
+    for pass in 0..4u64 {
+        let y = starts[pass]
+        while y < h {
+            rows.push(y)
+            y += steps[pass]
+        }
+    }
+    rows
+}
+
+/// Decode a GIF87a or GIF89a image/animation into a `VideoClip`.
+/// Supports global/local color tables, Graphic Control Extension transparency & delays,
+/// disposal methods 0/1/2/3, LZW decompression, and 4-pass interlacing.
+pub fn decode_gif(data: [u8]) -> VideoClip fails { Error } {
+    if data.len() < 14 {
+        fail make_error(.Truncated, "GIF data too short")
+    }
+    let is_87a = data[0] == 71 && data[1] == 73 && data[2] == 70 && data[3] == 56 && data[4] == 55 && data[5] == 97
+    let is_89a = data[0] == 71 && data[1] == 73 && data[2] == 70 && data[3] == 56 && data[4] == 57 && data[5] == 97
+    if !is_87a && !is_89a {
+        fail make_error(.BadHeader, "invalid GIF87a/GIF89a header")
+    }
+
+    let canvas_w = dv_u16_le(data, 6)?.to_u32()
+    let canvas_h = dv_u16_le(data, 8)?.to_u32()
+    if canvas_w == 0 || canvas_h == 0 {
+        fail make_error(.InvalidDimensions, "GIF dimensions must be > 0")
+    }
+    let cw = canvas_w.to_u64()
+    let ch = canvas_h.to_u64()
+    if cw * ch > std.u64.MAX / 4 {
+        fail make_error(.InvalidDimensions, "GIF dimensions overflow canvas buffer")
+    }
+
+    let lsd_packed = data[10]
+    let has_gct = (lsd_packed & 0x80) != 0
+    let gct_count: u64 = if has_gct { 1u64 << ((lsd_packed & 0x07).to_u64() + 1) } else { 0 }
+
+    let pos: u64 = 13
+    let gct: Vec<u8> = []
+    if has_gct {
+        let gct_bytes = gct_count * 3
+        if pos + gct_bytes > data.len() {
+            fail make_error(.Truncated, "truncated GIF global color table")
+        }
+        gct = Vec.with_capacity(gct_bytes)
+        for i in 0..gct_bytes {
+            gct.push(data[pos + i])
+        }
+        pos += gct_bytes
+    }
+
+    let canvas: Vec<u8> = Vec.filled(cw * ch * 4, 0)
+    let frames: Vec<ImageRgba> = []
+    let total_delay_cs: u64 = 0
+
+    // Pending Graphic Control Extension state
+    let disposal: u8 = 0
+    let delay_cs: u16 = 10
+    let has_trans = false
+    let trans_idx: u8 = 0
+
+    while pos < data.len() {
+        let intro = data[pos]
+        pos += 1
+        if intro == 0x3B {
+            break // Trailer
+        } else if intro == 0x21 {
+            if pos >= data.len() {
+                fail make_error(.Truncated, "truncated GIF extension label")
+            }
+            let label = data[pos]
+            pos += 1
+            if label == 0xF9 {
+                // Graphic Control Extension
+                if pos + 6 > data.len() {
+                    fail make_error(.Truncated, "truncated GIF GCE block")
+                }
+                let block_sz = data[pos]
+                if block_sz >= 4 {
+                    let gce_packed = data[pos + 1]
+                    disposal = (gce_packed >> 2) & 0x07
+                    has_trans = (gce_packed & 0x01) != 0
+                    delay_cs = dv_u16_le(data, pos + 2)?
+                    trans_idx = data[pos + 4]
+                }
+                pos += 1 + block_sz.to_u64()
+                pos = gif_skip_sub_blocks(data, pos)?
+            } else {
+                pos = gif_skip_sub_blocks(data, pos)?
+            }
+        } else if intro == 0x2C {
+            // Image Descriptor
+            if pos + 9 > data.len() {
+                fail make_error(.Truncated, "truncated GIF image descriptor")
+            }
+            let left = dv_u16_le(data, pos)?.to_u64()
+            let top = dv_u16_le(data, pos + 2)?.to_u64()
+            let img_w = dv_u16_le(data, pos + 4)?.to_u64()
+            let img_h = dv_u16_le(data, pos + 6)?.to_u64()
+            let img_packed = data[pos + 8]
+            pos += 9
+
+            let has_lct = (img_packed & 0x80) != 0
+            let interlaced = (img_packed & 0x40) != 0
+            let lct: Vec<u8> = []
+            if has_lct {
+                let lct_count = 1u64 << ((img_packed & 0x07).to_u64() + 1)
+                let lct_bytes = lct_count * 3
+                if pos + lct_bytes > data.len() {
+                    fail make_error(.Truncated, "truncated GIF local color table")
+                }
+                lct = Vec.with_capacity(lct_bytes)
+                for i in 0..lct_bytes {
+                    lct.push(data[pos + i])
+                }
+                pos += lct_bytes
+            }
+            if pos >= data.len() {
+                fail make_error(.Truncated, "missing GIF LZW min code size")
+            }
+            let min_code_size = data[pos].to_u32()
+            pos += 1
+            let (lzw_data, next_pos) = gif_read_sub_blocks(data, pos)?
+            pos = next_pos
+
+            let expected_px = img_w * img_h
+            let indices = lzw_decode_gif(lzw_data, min_code_size, expected_px)?
+
+            let prev_snapshot: Vec<u8> = if disposal == 3 {
+                let snap: Vec<u8> = Vec.with_capacity(canvas.len())
+                for i in 0..canvas.len() {
+                    snap.push(canvas[i])
+                }
+                snap
+            } else {
+                []
+            }
+
+            let row_map = if interlaced { gif_build_interlace_rows(img_h) } else { [] }
+            let pal = if has_lct { lct } else { gct }
+            let pal_entries = pal.len() / 3
+
+            for src_y in 0..img_h {
+                let local_y = if interlaced { row_map[src_y] } else { src_y }
+                let dst_y = top + local_y
+                if dst_y >= ch {
+                    continue
+                }
+                for src_x in 0..img_w {
+                    let dst_x = left + src_x
+                    if dst_x >= cw {
+                        continue
+                    }
+                    let cidx = indices[src_y * img_w + src_x]
+                    if has_trans && cidx == trans_idx {
+                        continue
+                    }
+                    let cu = cidx.to_u64()
+                    if cu < pal_entries {
+                        let off = (dst_y * cw + dst_x) * 4
+                        canvas[off] = pal[cu * 3]
+                        canvas[off + 1] = pal[cu * 3 + 1]
+                        canvas[off + 2] = pal[cu * 3 + 2]
+                        canvas[off + 3] = 255
+                    }
+                }
+            }
+
+            let frame_px: Vec<u8> = Vec.with_capacity(canvas.len())
+            for i in 0..canvas.len() {
+                frame_px.push(canvas[i])
+            }
+            frames.push(ImageRgba { width: canvas_w, height: canvas_h, pixels: frame_px })
+            total_delay_cs += if delay_cs > 0 { delay_cs.to_u64() } else { 10 }
+
+            // Apply disposal method for subsequent frame
+            if disposal == 2 {
+                for sy in 0..img_h {
+                    let dy = top + sy
+                    if dy >= ch { continue }
+                    for sx in 0..img_w {
+                        let dx = left + sx
+                        if dx >= cw { continue }
+                        let off = (dy * cw + dx) * 4
+                        canvas[off] = 0
+                        canvas[off + 1] = 0
+                        canvas[off + 2] = 0
+                        canvas[off + 3] = 0
+                    }
+                }
+            } else if disposal == 3 && prev_snapshot.len() == canvas.len() {
+                for i in 0..canvas.len() {
+                    canvas[i] = prev_snapshot[i]
+                }
+            }
+
+            // Reset GCE state for next frame
+            disposal = 0
+            delay_cs = 10
+            has_trans = false
+            trans_idx = 0
+        } else {
+            // Skip stray filler bytes (or abort cleanly on invalid marker)
+            break
+        }
+    }
+
+    if frames.is_empty() {
+        fail make_error(.EmptySequence, "GIF contains no image frames")
+    }
+    let avg_delay_cs = total_delay_cs.to_f64() / frames.len().to_f64()
+    let fps = if avg_delay_cs > 0.0 { 100.0 / avg_delay_cs } else { 10.0 }
+    VideoClip { width: canvas_w, height: canvas_h, fps, frames }
+}
+
+// ============================================================================
+// 3. Pure-Blood APNG Decoder
+// ============================================================================
+
+priv struct ApngFrameSpec {
+    width: u32,
+    height: u32,
+    x_off: u32,
+    y_off: u32,
+    delay_num: u16,
+    delay_den: u16,
+    dispose_op: u8,
+    blend_op: u8,
+    data: Vec<u8>,
+}
+
+priv fn apng_build_subframe_png(
+    w: u32,
+    h: u32,
+    bit_depth: u8,
+    color_type: u8,
+    comp: u8,
+    filt: u8,
+    intl: u8,
+    idat_payload: [u8],
+) -> Vec<u8> {
+    let out = std.bytes.Writer.with_capacity(64 + idat_payload.len())
+    out.push_bytes(b"\x89PNG\r\n\x1a\n")
+    let ihdr = std.bytes.Writer.with_capacity(13)
+    ihdr.push_u32_be(w)
+    ihdr.push_u32_be(h)
+    ihdr.push_u8(bit_depth)
+    ihdr.push_u8(color_type)
+    ihdr.push_u8(comp)
+    ihdr.push_u8(filt)
+    ihdr.push_u8(intl)
+    write_png_chunk(mut out, b"IHDR", ihdr.view_of())
+    write_png_chunk(mut out, b"IDAT", idat_payload)
+    write_png_chunk(mut out, b"IEND", b"")
+    out.into_vec()
+}
+
+priv fn apng_blend_frame(
+    mut canvas: Vec<u8>,
+    cw: u64,
+    ch: u64,
+    sub: ImageRgba,
+    x_off: u64,
+    y_off: u64,
+    blend_op: u8,
+) {
+    let sw = sub.width.to_u64()
+    let sh = sub.height.to_u64()
+    for sy in 0..sh {
+        let dy = y_off + sy
+        if dy >= ch { continue }
+        for sx in 0..sw {
+            let dx = x_off + sx
+            if dx >= cw { continue }
+            let soff = (sy * sw + sx) * 4
+            let doff = (dy * cw + dx) * 4
+            let sr = sub.pixels[soff]
+            let sg = sub.pixels[soff + 1]
+            let sb = sub.pixels[soff + 2]
+            let sa = sub.pixels[soff + 3]
+            if blend_op == 0 {
+                // APNG_BLEND_OP_SOURCE
+                canvas[doff] = sr
+                canvas[doff + 1] = sg
+                canvas[doff + 2] = sb
+                canvas[doff + 3] = sa
+            } else {
+                // APNG_BLEND_OP_OVER (Porter-Duff source-over)
+                let src_a = sa.to_f64() / 255.0
+                let dst_a = canvas[doff + 3].to_f64() / 255.0
+                let out_a = src_a + dst_a * (1.0 - src_a)
+                if out_a <= 1e-9 {
+                    canvas[doff] = 0
+                    canvas[doff + 1] = 0
+                    canvas[doff + 2] = 0
+                    canvas[doff + 3] = 0
+                } else {
+                    let dr = canvas[doff].to_f64()
+                    let dg = canvas[doff + 1].to_f64()
+                    let db = canvas[doff + 2].to_f64()
+                    let out_r = (sr.to_f64() * src_a + dr * dst_a * (1.0 - src_a)) / out_a
+                    let out_g = (sg.to_f64() * src_a + dg * dst_a * (1.0 - src_a)) / out_a
+                    let out_b = (sb.to_f64() * src_a + db * dst_a * (1.0 - src_a)) / out_a
+                    canvas[doff] = std.num.clamp(std.f64.round(out_r), 0.0, 255.0).to_u8()
+                    canvas[doff + 1] = std.num.clamp(std.f64.round(out_g), 0.0, 255.0).to_u8()
+                    canvas[doff + 2] = std.num.clamp(std.f64.round(out_b), 0.0, 255.0).to_u8()
+                    canvas[doff + 3] = std.num.clamp(std.f64.round(out_a * 255.0), 0.0, 255.0).to_u8()
+                }
+            }
+        }
+    }
+}
+
+/// Decode an APNG (or static PNG) into a `VideoClip` using pure-Blood `decode_png`.
+/// Supports `acTL`, `fcTL`, `IDAT`, `fdAT`, `APNG_BLEND_OP_SOURCE`/`OVER`, and disposal `NONE`/`BACKGROUND`/`PREVIOUS`.
+pub fn decode_apng(data: [u8]) -> VideoClip fails { Error } {
+    if data.len() < 8 {
+        fail make_error(.Truncated, "APNG shorter than 8-byte signature")
+    }
+    let sig: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+    for i in 0..8u64 {
+        if data[i] != sig[i] {
+            fail make_error(.BadHeader, "invalid APNG signature")
+        }
+    }
+
+    let pos: u64 = 8
+    let saw_ihdr = false
+    let saw_actl = false
+    let saw_iend = false
+    let canvas_w: u32 = 0
+    let canvas_h: u32 = 0
+    let bit_depth: u8 = 8
+    let color_type: u8 = 6
+    let comp_m: u8 = 0
+    let filt_m: u8 = 0
+    let intl_m: u8 = 0
+
+    let frame_specs: Vec<ApngFrameSpec> = []
+    let has_pending_fctl = false
+    let pending_spec = ApngFrameSpec {
+        width: 0,
+        height: 0,
+        x_off: 0,
+        y_off: 0,
+        delay_num: 1,
+        delay_den: 10,
+        dispose_op: 0,
+        blend_op: 0,
+        data: [],
+    }
+    let active_idx: Option<u64> = .None
+
+    let t_ihdr = dv_fourcc('I', 'H', 'D', 'R')
+    let t_actl = dv_fourcc('a', 'c', 'T', 'L')
+    let t_fctl = dv_fourcc('f', 'c', 'T', 'L')
+    let t_idat = dv_fourcc('I', 'D', 'A', 'T')
+    let t_fdat = dv_fourcc('f', 'd', 'A', 'T')
+    let t_iend = dv_fourcc('I', 'E', 'N', 'D')
+
+    while pos < data.len() {
+        if pos + 12 > data.len() {
+            fail make_error(.Truncated, "truncated APNG chunk header")
+        }
+        let chunk_len = dv_u32_be(data, pos)?.to_u64()
+        let type_start = pos + 4
+        let data_start = pos + 8
+        let data_end = data_start + chunk_len
+        if data_end + 4 > data.len() {
+            fail make_error(.Truncated, "truncated APNG chunk payload")
+        }
+        let ctype = dv_u32_be(data, type_start)?
+        let stored_crc = dv_u32_be(data, data_end)?
+        if std.hash.crc32(data[type_start..data_end]) != stored_crc {
+            fail make_error(.BadHeader, "APNG chunk CRC mismatch")
+        }
+
+        if ctype == t_ihdr {
+            if chunk_len != 13 {
+                fail make_error(.BadHeader, "APNG IHDR must be 13 bytes")
+            }
+            canvas_w = dv_u32_be(data, data_start)?
+            canvas_h = dv_u32_be(data, data_start + 4)?
+            bit_depth = data[data_start + 8]
+            color_type = data[data_start + 9]
+            comp_m = data[data_start + 10]
+            filt_m = data[data_start + 11]
+            intl_m = data[data_start + 12]
+            if canvas_w == 0 || canvas_h == 0 || canvas_w.to_u64() * canvas_h.to_u64() > std.u64.MAX / 4 {
+                fail make_error(.InvalidDimensions, "invalid APNG canvas dimensions")
+            }
+            saw_ihdr = true
+        } else if ctype == t_actl {
+            if chunk_len != 8 {
+                fail make_error(.BadHeader, "APNG acTL must be 8 bytes")
+            }
+            saw_actl = true
+        } else if ctype == t_fctl {
+            if chunk_len != 26 {
+                fail make_error(.BadHeader, "APNG fcTL must be 26 bytes")
+            }
+            let fw = dv_u32_be(data, data_start + 4)?
+            let fh = dv_u32_be(data, data_start + 8)?
+            let fx = dv_u32_be(data, data_start + 12)?
+            let fy = dv_u32_be(data, data_start + 16)?
+            let dnum = (data[data_start + 20].to_u16() << 8) | data[data_start + 21].to_u16()
+            let dden = (data[data_start + 22].to_u16() << 8) | data[data_start + 23].to_u16()
+            let dispose_op = data[data_start + 24]
+            let blend_op = data[data_start + 25]
+            if fw == 0 || fh == 0 {
+                fail make_error(.InvalidDimensions, "APNG frame dimensions must be > 0")
+            }
+            pending_spec = ApngFrameSpec {
+                width: fw,
+                height: fh,
+                x_off: fx,
+                y_off: fy,
+                delay_num: dnum,
+                delay_den: dden,
+                dispose_op,
+                blend_op,
+                data: [],
+            }
+            has_pending_fctl = true
+            active_idx = .None
+        } else if ctype == t_idat {
+            if has_pending_fctl {
+                let d: Vec<u8> = Vec.with_capacity(chunk_len)
+                for i in data_start..data_end {
+                    d.push(data[i])
+                }
+                pending_spec.data = d
+                frame_specs.push(pending_spec)
+                active_idx = .Some(frame_specs.len() - 1)
+                has_pending_fctl = false
+                pending_spec = ApngFrameSpec {
+                    width: 0,
+                    height: 0,
+                    x_off: 0,
+                    y_off: 0,
+                    delay_num: 1,
+                    delay_den: 10,
+                    dispose_op: 0,
+                    blend_op: 0,
+                    data: [],
+                }
+            } else if active_idx is .Some(ai) {
+                for i in data_start..data_end {
+                    frame_specs[ai].data.push(data[i])
+                }
+            }
+        } else if ctype == t_fdat {
+            if chunk_len < 4 {
+                fail make_error(.Truncated, "APNG fdAT missing sequence number")
+            }
+            if has_pending_fctl {
+                let d: Vec<u8> = Vec.with_capacity(chunk_len - 4)
+                for i in (data_start + 4)..data_end {
+                    d.push(data[i])
+                }
+                pending_spec.data = d
+                frame_specs.push(pending_spec)
+                active_idx = .Some(frame_specs.len() - 1)
+                has_pending_fctl = false
+                pending_spec = ApngFrameSpec {
+                    width: 0,
+                    height: 0,
+                    x_off: 0,
+                    y_off: 0,
+                    delay_num: 1,
+                    delay_den: 10,
+                    dispose_op: 0,
+                    blend_op: 0,
+                    data: [],
+                }
+            } else if active_idx is .Some(ai) {
+                for i in (data_start + 4)..data_end {
+                    frame_specs[ai].data.push(data[i])
+                }
+            }
+        } else if ctype == t_iend {
+            saw_iend = true
+            break
+        }
+        pos = data_end + 4
+    }
+
+    if !saw_ihdr || !saw_iend {
+        fail make_error(.Truncated, "APNG missing IHDR or IEND chunk")
+    }
+
+    if !saw_actl || frame_specs.is_empty() {
+        let single = decode_png(data)?
+        return VideoClip {
+            width: single.width,
+            height: single.height,
+            fps: 30.0,
+            frames: [single],
+        }
+    }
+
+    let cw = canvas_w.to_u64()
+    let ch = canvas_h.to_u64()
+    let canvas: Vec<u8> = Vec.filled(cw * ch * 4, 0)
+    let frames: Vec<ImageRgba> = Vec.with_capacity(frame_specs.len())
+    let total_dur_s: f64 = 0.0
+
+    for i in 0..frame_specs.len() {
+        let spec = frame_specs[i]
+        let sub_png = apng_build_subframe_png(
+            spec.width,
+            spec.height,
+            bit_depth,
+            color_type,
+            comp_m,
+            filt_m,
+            intl_m,
+            spec.data,
+        )
+        let sub = decode_png(sub_png)?
+
+        let prev_canvas: Vec<u8> = if spec.dispose_op == 2 {
+            let snap: Vec<u8> = Vec.with_capacity(canvas.len())
+            for k in 0..canvas.len() {
+                snap.push(canvas[k])
+            }
+            snap
+        } else {
+            []
+        }
+
+        apng_blend_frame(
+            mut canvas,
+            cw,
+            ch,
+            sub,
+            spec.x_off.to_u64(),
+            spec.y_off.to_u64(),
+            spec.blend_op,
+        )
+
+        let out_px: Vec<u8> = Vec.with_capacity(canvas.len())
+        for k in 0..canvas.len() {
+            out_px.push(canvas[k])
+        }
+        frames.push(ImageRgba { width: canvas_w, height: canvas_h, pixels: out_px })
+
+        let dden = if spec.delay_den == 0 { 100.0 } else { spec.delay_den.to_f64() }
+        total_dur_s += spec.delay_num.to_f64() / dden
+
+        if spec.dispose_op == 1 {
+            // APNG_DISPOSE_OP_BACKGROUND
+            let x0 = spec.x_off.to_u64()
+            let y0 = spec.y_off.to_u64()
+            let fw = spec.width.to_u64()
+            let fh = spec.height.to_u64()
+            for sy in 0..fh {
+                let dy = y0 + sy
+                if dy >= ch { continue }
+                for sx in 0..fw {
+                    let dx = x0 + sx
+                    if dx >= cw { continue }
+                    let off = (dy * cw + dx) * 4
+                    canvas[off] = 0
+                    canvas[off + 1] = 0
+                    canvas[off + 2] = 0
+                    canvas[off + 3] = 0
+                }
+            }
+        } else if spec.dispose_op == 2 && prev_canvas.len() == canvas.len() {
+            // APNG_DISPOSE_OP_PREVIOUS
+            for k in 0..canvas.len() {
+                canvas[k] = prev_canvas[k]
+            }
+        }
+    }
+
+    let fps = if total_dur_s > 0.0 {
+        frames.len().to_f64() / total_dur_s
+    } else {
+        30.0
+    }
+    VideoClip { width: canvas_w, height: canvas_h, fps, frames }
+}
+
+// ============================================================================
+// 4. Pure-Blood EBML Matroska + FFV1 Lossless Decoder
+// ============================================================================
+
+priv fn ebml_read_elem_id(data: [u8], pos: u64, end: u64) -> (u32, u64) fails { Error } {
+    if pos >= end {
+        fail make_error(.Truncated, "unexpected EOF reading EBML element ID")
+    }
+    let b0 = data[pos]
+    let len: u64 = if (b0 & 0x80) != 0 {
+        1
+    } else if (b0 & 0x40) != 0 {
+        2
+    } else if (b0 & 0x20) != 0 {
+        3
+    } else if (b0 & 0x10) != 0 {
+        4
+    } else {
+        fail make_error(.BadHeader, "invalid EBML element ID VINT")
+    }
+    if pos + len > end {
+        fail make_error(.Truncated, "truncated EBML element ID")
+    }
+    let val: u32 = 0
+    for i in 0..len {
+        val = (val << 8) | data[pos + i].to_u32()
+    }
+    (val, len)
+}
+
+priv fn ebml_read_elem_size(data: [u8], pos: u64, end: u64) -> (Option<u64>, u64) fails { Error } {
+    if pos >= end {
+        fail make_error(.Truncated, "unexpected EOF reading EBML VINT size")
+    }
+    let b0 = data[pos]
+    let mask: u8 = 0x80
+    let len: u64 = 1
+    while len <= 8 && (b0 & mask) == 0 {
+        mask = mask >> 1
+        len += 1
+    }
+    if len > 8 || pos + len > end {
+        fail make_error(.BadHeader, "invalid or truncated EBML VINT size")
+    }
+    let val = (b0 & (mask - 1)).to_u64()
+    let unknown_mask = (mask - 1).to_u64()
+    for i in 1..len {
+        val = (val << 8) | data[pos + i].to_u64()
+        unknown_mask = (unknown_mask << 8) | 0xFF
+    }
+    if val == unknown_mask {
+        (.None, len)
+    } else {
+        (.Some(val), len)
+    }
+}
+
+priv fn ebml_read_u64_val(data: [u8], start: u64, end: u64) -> u64 {
+    let val: u64 = 0
+    for i in start..end {
+        val = (val << 8) | data[i].to_u64()
+    }
+    val
+}
+
+priv fn ebml_read_f64_val(data: [u8], start: u64, end: u64) -> f64 {
+    let sz = end - start
+    if sz == 8 {
+        let bits = ebml_read_u64_val(data, start, end)
+        std.f64.from_bits(bits)
+    } else if sz == 4 {
+        let bits = ebml_read_u64_val(data, start, end).to_u32()
+        std.f32.from_bits(bits).to_f64()
+    } else {
+        0.0
+    }
+}
+
+priv fn ebml_matches_ascii(data: [u8], start: u64, end: u64, target: [u8]) -> bool {
+    if end - start != target.len() {
+        return false
+    }
+    for i in 0..target.len() {
+        if data[start + i] != target[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ebml_decode_block_payload(
+    data: [u8],
+    blk_start: u64,
+    blk_end: u64,
+    target_track: u64,
+    width: u32,
+    height: u32,
+) -> Option<ImageRgba> fails { Error } {
+    let (track_opt, tlen) = ebml_read_elem_size(data, blk_start, blk_end)?
+    let .Some(track_num) = track_opt else { return .None }
+    if track_num != target_track {
+        return .None
+    }
+    let header_end = blk_start + tlen + 3 // rel_ts (2B) + flags (1B)
+    if header_end > blk_end {
+        fail make_error(.Truncated, "truncated Matroska block header")
+    }
+    let flags = data[blk_start + tlen + 2]
+    let lacing = (flags >> 1) & 0x03
+    if lacing != 0 {
+        fail make_error(.UnsupportedFormat, "laced Matroska FFV1 blocks are not supported")
+    }
+    let img = ffv1_decode_slice_packet(data[header_end..blk_end], width, height)?
+    .Some(img)
+}
+
+/// Decode a Matroska (`.mkv`) container with a `V_FFV1` video track (RFC 9043 v3 intra slices)
+/// into a bit-exact lossless `VideoClip`.
+pub fn decode_mkv_ffv1(data: [u8]) -> VideoClip fails { Error } {
+    if data.len() < 12 {
+        fail make_error(.Truncated, "MKV data too short")
+    }
+    let (hdr_id, hdr_id_len) = ebml_read_elem_id(data, 0, data.len())?
+    if hdr_id != 0x1A45DFA3 {
+        fail make_error(.BadHeader, "invalid EBML magic header")
+    }
+    let (hdr_sz_opt, hdr_sz_len) = ebml_read_elem_size(data, hdr_id_len, data.len())?
+    let .Some(hdr_sz) = hdr_sz_opt else {
+        fail make_error(.BadHeader, "EBML header size must be known")
+    }
+    let pos = hdr_id_len + hdr_sz_len + hdr_sz
+    if pos >= data.len() {
+        fail make_error(.Truncated, "MKV missing Segment element")
+    }
+
+    let (seg_id, seg_id_len) = ebml_read_elem_id(data, pos, data.len())?
+    if seg_id != 0x18538067 {
+        fail make_error(.BadHeader, "expected Matroska Segment element")
+    }
+    let (seg_sz_opt, seg_sz_len) = ebml_read_elem_size(data, pos + seg_id_len, data.len())?
+    let seg_start = pos + seg_id_len + seg_sz_len
+    let seg_end = match seg_sz_opt {
+        .Some(sz) => std.num.min(seg_start + sz, data.len()),
+        .None => data.len(),
+    }
+
+    let ts_scale_ns: u64 = 1000000
+    let duration_ticks: f64 = 0.0
+    let video_track_num: u64 = 0
+    let width: u32 = 0
+    let height: u32 = 0
+    let default_duration_ns: u64 = 0
+    let frames: Vec<ImageRgba> = []
+
+    let ep = seg_start
+    while ep < seg_end {
+        let (eid, elen) = ebml_read_elem_id(data, ep, seg_end)?
+        let (esz_opt, esz_len) = ebml_read_elem_size(data, ep + elen, seg_end)?
+        let e_start = ep + elen + esz_len
+        let e_end = match esz_opt {
+            .Some(sz) => {
+                if e_start + sz > seg_end {
+                    fail make_error(.Truncated, "truncated Matroska element")
+                }
+                e_start + sz
+            }
+            .None => seg_end,
+        }
+
+        if eid == 0x1549A966 {
+            // Info
+            let ip = e_start
+            while ip < e_end {
+                let (iid, ilen) = ebml_read_elem_id(data, ip, e_end)?
+                let (isz_opt, isz_len) = ebml_read_elem_size(data, ip + ilen, e_end)?
+                let .Some(isz) = isz_opt else { break }
+                let id_s = ip + ilen + isz_len
+                let id_e = id_s + isz
+                if id_e > e_end { break }
+                if iid == 0x2AD7B1 {
+                    ts_scale_ns = ebml_read_u64_val(data, id_s, id_e)
+                } else if iid == 0x4489 {
+                    duration_ticks = ebml_read_f64_val(data, id_s, id_e)
+                }
+                ip = id_e
+            }
+        } else if eid == 0x1654AE6B {
+            // Tracks
+            let tp = e_start
+            while tp < e_end {
+                let (tid, tlen) = ebml_read_elem_id(data, tp, e_end)?
+                let (tsz_opt, tsz_len) = ebml_read_elem_size(data, tp + tlen, e_end)?
+                let .Some(tsz) = tsz_opt else { break }
+                let td_s = tp + tlen + tsz_len
+                let td_e = td_s + tsz
+                if td_e > e_end { break }
+                if tid == 0xAE {
+                    // TrackEntry
+                    let t_num: u64 = 0
+                    let t_type: u64 = 0
+                    let is_ffv1 = false
+                    let t_w: u32 = 0
+                    let t_h: u32 = 0
+                    let t_def_dur: u64 = 0
+                    let cfg_start: u64 = 0
+                    let cfg_end: u64 = 0
+
+                    let kp = td_s
+                    while kp < td_e {
+                        let (kid, klen) = ebml_read_elem_id(data, kp, td_e)?
+                        let (ksz_opt, ksz_len) = ebml_read_elem_size(data, kp + klen, td_e)?
+                        let .Some(ksz) = ksz_opt else { break }
+                        let kd_s = kp + klen + ksz_len
+                        let kd_e = kd_s + ksz
+                        if kd_e > td_e { break }
+                        if kid == 0xD7 {
+                            t_num = ebml_read_u64_val(data, kd_s, kd_e)
+                        } else if kid == 0x83 {
+                            t_type = ebml_read_u64_val(data, kd_s, kd_e)
+                        } else if kid == 0x23E383 {
+                            t_def_dur = ebml_read_u64_val(data, kd_s, kd_e)
+                        } else if kid == 0x86 {
+                            is_ffv1 = ebml_matches_ascii(data, kd_s, kd_e, b"V_FFV1")
+                        } else if kid == 0x63A2 {
+                            cfg_start = kd_s
+                            cfg_end = kd_e
+                        } else if kid == 0xE0 {
+                            // Video sub-element
+                            let vp = kd_s
+                            while vp < kd_e {
+                                let (vid, vlen) = ebml_read_elem_id(data, vp, kd_e)?
+                                let (vsz_opt, vsz_len) = ebml_read_elem_size(data, vp + vlen, kd_e)?
+                                let .Some(vsz) = vsz_opt else { break }
+                                let vd_s = vp + vlen + vsz_len
+                                let vd_e = vd_s + vsz
+                                if vd_e > kd_e { break }
+                                if vid == 0xB0 {
+                                    t_w = ebml_read_u64_val(data, vd_s, vd_e).to_u32()
+                                } else if vid == 0xBA {
+                                    t_h = ebml_read_u64_val(data, vd_s, vd_e).to_u32()
+                                }
+                                vp = vd_e
+                            }
+                        }
+                        kp = kd_e
+                    }
+
+                    if (t_type == 1 || is_ffv1) && video_track_num == 0 {
+                        if !is_ffv1 {
+                            fail make_error(.UnsupportedFormat, "MKV video track is not V_FFV1")
+                        }
+                        if cfg_end > cfg_start {
+                            ffv1_validate_config_record(data[cfg_start..cfg_end])?
+                        }
+                        video_track_num = t_num
+                        width = t_w
+                        height = t_h
+                        default_duration_ns = t_def_dur
+                    }
+                }
+                tp = td_e
+            }
+        } else if eid == 0x1F43B675 {
+            // Cluster
+            if video_track_num == 0 || width == 0 || height == 0 {
+                fail make_error(.BadHeader, "MKV Cluster appeared before valid V_FFV1 video track")
+            }
+            let cp = e_start
+            while cp < e_end {
+                let (cid, clen) = ebml_read_elem_id(data, cp, e_end)?
+                let (csz_opt, csz_len) = ebml_read_elem_size(data, cp + clen, e_end)?
+                let .Some(csz) = csz_opt else { break }
+                let cd_s = cp + clen + csz_len
+                let cd_e = cd_s + csz
+                if cd_e > e_end {
+                    fail make_error(.Truncated, "truncated Matroska Cluster child")
+                }
+                if cid == 0xA3 {
+                    // SimpleBlock
+                    if ebml_decode_block_payload(data, cd_s, cd_e, video_track_num, width, height)? is .Some(img) {
+                        frames.push(img)
+                    }
+                } else if cid == 0xA0 {
+                    // BlockGroup
+                    let gp = cd_s
+                    while gp < cd_e {
+                        let (gid, glen) = ebml_read_elem_id(data, gp, cd_e)?
+                        let (gsz_opt, gsz_len) = ebml_read_elem_size(data, gp + glen, cd_e)?
+                        let .Some(gsz) = gsz_opt else { break }
+                        let gd_s = gp + glen + gsz_len
+                        let gd_e = gd_s + gsz
+                        if gd_e > cd_e { break }
+                        if gid == 0xA1 {
+                            if ebml_decode_block_payload(data, gd_s, gd_e, video_track_num, width, height)? is .Some(img) {
+                                frames.push(img)
+                            }
+                        }
+                        gp = gd_e
+                    }
+                }
+                cp = cd_e
+            }
+        }
+        ep = e_end
+    }
+
+    if frames.is_empty() {
+        fail make_error(.EmptySequence, "MKV decoded zero V_FFV1 frames")
+    }
+
+    let fps: f64 = if default_duration_ns > 0 {
+        1000000000.0 / default_duration_ns.to_f64()
+    } else if duration_ticks > 0.0 && ts_scale_ns > 0 {
+        let dur_s = (duration_ticks * ts_scale_ns.to_f64()) / 1000000000.0
+        if dur_s > 0.0 { frames.len().to_f64() / dur_s } else { 30.0 }
+    } else {
+        30.0
+    }
+    VideoClip { width, height, fps, frames }
+}
+
+// ============================================================================
+// 5. Auto-dispatching Video/Image Container Decoder
+// ============================================================================
+
+priv fn ascii_lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b >= 65 && b <= 90 { b + 32 } else { b })
+    }
+    out.to_str() catch { std.Malformed => s.clone() }
+}
+
+/// Sniff magic bytes (falling back to `path_hint` extension) and dispatch to the matching
+/// pure-Blood decoder (`GIF`, `APNG`/`PNG`, `MKV`/`FFV1`, `MP4`/`MJPEG`, or single-frame `JPEG`).
+pub fn decode_video_auto(data: [u8], path_hint: str) -> VideoClip fails { Error } {
+    if data.len() >= 6 && data[0] == 71 && data[1] == 73 && data[2] == 70 && data[3] == 56
+        && (data[4] == 55 || data[4] == 57) && data[5] == 97 {
+        return decode_gif(data)?
+    }
+    if data.len() >= 8 && data[0] == 0x89 && data[1] == 0x50 && data[2] == 0x4E && data[3] == 0x47
+        && data[4] == 0x0D && data[5] == 0x0A && data[6] == 0x1A && data[7] == 0x0A {
+        return decode_apng(data)?
+    }
+    if data.len() >= 4 && data[0] == 0x1A && data[1] == 0x45 && data[2] == 0xDF && data[3] == 0xA3 {
+        return decode_mkv_ffv1(data)?
+    }
+    if data.len() >= 8 && data[4] == 102 && data[5] == 116 && data[6] == 121 && data[7] == 112 {
+        return decode_mp4_mjpeg(data)?
+    }
+    if data.len() >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF {
+        let img = decode_jpeg(data)?
+        return VideoClip { width: img.width, height: img.height, fps: 30.0, frames: [img] }
+    }
+
+    let hint = ascii_lower_str(path_hint.trim())
+    if hint.ends_with(".gif") {
+        decode_gif(data)?
+    } else if hint.ends_with(".apng") || hint.ends_with(".png") {
+        decode_apng(data)?
+    } else if hint.ends_with(".mkv") {
+        decode_mkv_ffv1(data)?
+    } else if hint.ends_with(".mp4") || hint.ends_with(".mov") {
+        decode_mp4_mjpeg(data)?
+    } else if hint.ends_with(".jpg") || hint.ends_with(".jpeg") {
+        let img = decode_jpeg(data)?
+        VideoClip { width: img.width, height: img.height, fps: 30.0, frames: [img] }
+    } else {
+        fail make_error(.UnsupportedFormat, "unrecognized video or image format")
+    }
+}

@@ -364,3 +364,258 @@ pub fn encode_ffv1_frame(img: ImageRgba) -> Vec<u8> fails { Error } {
     out.push_bytes(slice_packet)
     out.into_vec()
 }
+
+// --- Pure-Blood RFC 9043 v3 FFV1 intra-frame decoder (exact inverse of encoder above) ---
+
+@derive(Copy)
+priv struct Ffv1RangeDecoder {
+    low: u32,
+    range: u32,
+    pos: u64,
+}
+
+priv fn rd_new(data: [u8]) -> Ffv1RangeDecoder {
+    let b0: u32 = if data.len() > 0 { data[0].to_u32() } else { 0 }
+    let b1: u32 = if data.len() > 1 { data[1].to_u32() } else { 0 }
+    Ffv1RangeDecoder {
+        low: (b0 << 8) | b1,
+        range: 0xFF00,
+        pos: 2,
+    }
+}
+
+priv fn rd_get_rac(mut rd: Ffv1RangeDecoder, data: [u8], mut states: Vec<u8>, state_idx: u64) -> bool {
+    let s = states[state_idx]
+    let range1 = (rd.range * s.to_u32()) >> 8
+    let clamped_r1 = if range1 == 0 {
+        1u32
+    } else if range1 >= rd.range {
+        rd.range - 1
+    } else {
+        range1
+    }
+    rd.range -= clamped_r1
+    let bit = if rd.low < rd.range {
+        states[state_idx] = rc_zero_state(s)
+        false
+    } else {
+        rd.low -= rd.range
+        rd.range = clamped_r1
+        states[state_idx] = rc_one_state(s)
+        true
+    }
+    if rd.range < 0x100 {
+        rd.range = rd.range << 8
+        let next_b: u32 = if rd.pos < data.len() { data[rd.pos].to_u32() } else { 0 }
+        rd.pos += 1
+        rd.low = (rd.low << 8) | next_b
+    }
+    bit
+}
+
+priv fn rd_get_symbol(
+    mut rd: Ffv1RangeDecoder,
+    data: [u8],
+    mut states: Vec<u8>,
+    base: u64,
+    is_signed: bool,
+) -> i32 fails { Error } {
+    if rd_get_rac(mut rd, data, mut states, base) {
+        return 0
+    }
+    let e: u32 = 0
+    while rd_get_rac(mut rd, data, mut states, base + std.num.min(1 + e.to_u64(), 9)) {
+        e += 1
+        if e > 24 {
+            fail make_error(.BadHeader, "FFV1 symbol exponent out of range")
+        }
+    }
+    let a: u32 = 1
+    let rem = e
+    while rem > 0 {
+        rem -= 1
+        let bidx = base + 22 + std.num.min(rem.to_u64(), 9)
+        let b: u32 = if rd_get_rac(mut rd, data, mut states, bidx) { 1 } else { 0 }
+        a = (a << 1) | b
+    }
+    if is_signed {
+        let sidx = base + 11 + std.num.min(e.to_u64(), 10)
+        if rd_get_rac(mut rd, data, mut states, sidx) {
+            -(a.to_i32())
+        } else {
+            a.to_i32()
+        }
+    } else {
+        a.to_i32()
+    }
+}
+
+priv fn ffv1_get_uint(mut rd: Ffv1RangeDecoder, data: [u8], mut states: Vec<u8>, base: u64) -> u32 fails { Error } {
+    let v = rd_get_symbol(mut rd, data, mut states, base, false)?
+    if v < 0 {
+        fail make_error(.BadHeader, "FFV1 unsigned symbol decoded negative")
+    }
+    v.to_u32()
+}
+
+priv fn ffv1_validate_config_record(cfg: [u8]) fails { Error } {
+    if cfg.len() < 8 {
+        fail make_error(.Truncated, "FFV1 config record too short")
+    }
+    if ffv1_crc32(cfg) != 0 {
+        fail make_error(.BadHeader, "FFV1 config record CRC-32 mismatch")
+    }
+    let payload = cfg[0..(cfg.len() - 4)]
+    let rd = rd_new(payload)
+    let cfg_state: Vec<u8> = Vec.filled(32, 128)
+    let version = ffv1_get_uint(mut rd, payload, mut cfg_state, 0)?
+    if version != 3 {
+        fail make_error(.UnsupportedFormat, "only FFV1 version 3 is supported")
+    }
+    let _micro = ffv1_get_uint(mut rd, payload, mut cfg_state, 0)?
+    let coder_type = ffv1_get_uint(mut rd, payload, mut cfg_state, 0)?
+    if coder_type != 1 {
+        fail make_error(.UnsupportedFormat, "only FFV1 default range coder is supported")
+    }
+    let colorspace = ffv1_get_uint(mut rd, payload, mut cfg_state, 0)?
+    if colorspace != 1 {
+        fail make_error(.UnsupportedFormat, "only FFV1 RGB/RCT colorspace is supported")
+    }
+    let bits = ffv1_get_uint(mut rd, payload, mut cfg_state, 0)?
+    if bits != 8 {
+        fail make_error(.UnsupportedFormat, "only 8-bit FFV1 is supported")
+    }
+    let chroma = rd_get_rac(mut rd, payload, mut cfg_state, 0)
+    let _hsub = ffv1_get_uint(mut rd, payload, mut cfg_state, 0)?
+    let _vsub = ffv1_get_uint(mut rd, payload, mut cfg_state, 0)?
+    let alpha = rd_get_rac(mut rd, payload, mut cfg_state, 0)
+    let h_slices_m1 = ffv1_get_uint(mut rd, payload, mut cfg_state, 0)?
+    let v_slices_m1 = ffv1_get_uint(mut rd, payload, mut cfg_state, 0)?
+    if !chroma || !alpha || h_slices_m1 != 0 || v_slices_m1 != 0 {
+        fail make_error(.UnsupportedFormat, "unsupported FFV1 slice/plane configuration")
+    }
+}
+
+priv fn ffv1_decode_slice_packet(packet: [u8], width: u32, height: u32) -> ImageRgba fails { Error } {
+    if width == 0 || height == 0 {
+        fail make_error(.InvalidDimensions, "FFV1 dimensions must be > 0")
+    }
+    let w = width.to_u64()
+    let h = height.to_u64()
+    if w * h > std.u64.MAX / 4 {
+        fail make_error(.InvalidDimensions, "FFV1 dimensions overflow pixel buffer")
+    }
+    if packet.len() < 10 {
+        fail make_error(.Truncated, "FFV1 slice packet too short")
+    }
+    let footer_start = packet.len() - 8
+    let slice_size = (packet[footer_start].to_u64() << 16)
+        | (packet[footer_start + 1].to_u64() << 8)
+        | packet[footer_start + 2].to_u64()
+    if slice_size != footer_start {
+        fail make_error(.BadHeader, "FFV1 slice_size footer mismatch")
+    }
+    if packet[footer_start + 3] != 0 {
+        fail make_error(.BadHeader, "FFV1 slice error_status is non-zero")
+    }
+    if ffv1_crc32(packet) != 0 {
+        fail make_error(.BadHeader, "FFV1 slice CRC-32 mismatch")
+    }
+
+    let payload = packet[0..footer_start]
+    let rd = rd_new(payload)
+    if rd.low >= rd.range {
+        fail make_error(.BadHeader, "FFV1 range coder initial state invalid")
+    }
+
+    let kf_state: Vec<u8> = Vec.filled(1, 128)
+    let is_kf = rd_get_rac(mut rd, payload, mut kf_state, 0)
+    if !is_kf {
+        fail make_error(.UnsupportedFormat, "only FFV1 intra keyframes are supported")
+    }
+
+    let hdr_state: Vec<u8> = Vec.filled(32, 128)
+    let _slice_x = ffv1_get_uint(mut rd, payload, mut hdr_state, 0)?
+    let _slice_y = ffv1_get_uint(mut rd, payload, mut hdr_state, 0)?
+    let _slice_w_m1 = ffv1_get_uint(mut rd, payload, mut hdr_state, 0)?
+    let _slice_h_m1 = ffv1_get_uint(mut rd, payload, mut hdr_state, 0)?
+    let _qt0 = ffv1_get_uint(mut rd, payload, mut hdr_state, 0)?
+    let _qt1 = ffv1_get_uint(mut rd, payload, mut hdr_state, 0)?
+    let _qt2 = ffv1_get_uint(mut rd, payload, mut hdr_state, 0)?
+    let _pic_struct = ffv1_get_uint(mut rd, payload, mut hdr_state, 0)?
+    let _sar_num = ffv1_get_uint(mut rd, payload, mut hdr_state, 0)?
+    let _sar_den = ffv1_get_uint(mut rd, payload, mut hdr_state, 0)?
+
+    let planes: Vec<Vec<i32>> = [
+        Vec.filled(w * h, 0),
+        Vec.filled(w * h, 0),
+        Vec.filled(w * h, 0),
+        Vec.filled(w * h, 0),
+    ]
+
+    let plane_states: Vec<u8> = Vec.filled(96, 128)
+    for y in 0..h {
+        for p in 0..4u64 {
+            let state_base: u64 = if p == 0 {
+                0
+            } else if p < 3 {
+                32
+            } else {
+                64
+            }
+            for x in 0..w {
+                let idx = y * w + x
+                let top = if y > 0 { planes[p][(y - 1) * w + x] } else { 0 }
+                let left = if x > 0 {
+                    planes[p][y * w + (x - 1)]
+                } else if y > 0 {
+                    planes[p][(y - 1) * w]
+                } else {
+                    0
+                }
+                let tl = if x > 0 && y > 0 {
+                    planes[p][(y - 1) * w + (x - 1)]
+                } else if y > 1 && x == 0 {
+                    planes[p][(y - 2) * w]
+                } else {
+                    0
+                }
+                let pred = med_predict(left, top, tl)
+                let diff = rd_get_symbol(mut rd, payload, mut plane_states, state_base, true)?
+                planes[p][idx] = (pred + diff) & 511
+            }
+        }
+    }
+
+    let pixels: Vec<u8> = Vec.with_capacity(w * h * 4)
+    for i in 0..(w * h) {
+        let y_val = planes[0][i]
+        let cb = planes[1][i] - 256
+        let cr = planes[2][i] - 256
+        let a_val = planes[3][i]
+        let g = y_val - ((cb + cr) >> 2)
+        let r = cr + g
+        let b = cb + g
+        pixels.push(std.num.clamp(r, 0, 255).to_u8())
+        pixels.push(std.num.clamp(g, 0, 255).to_u8())
+        pixels.push(std.num.clamp(b, 0, 255).to_u8())
+        pixels.push(std.num.clamp(a_val, 0, 255).to_u8())
+    }
+    ImageRgba { width, height, pixels }
+}
+
+/// Decode a self-contained RFC 9043 v3 FFV1 intra keyframe packet produced by `encode_ffv1_frame`.
+pub fn decode_ffv1_frame(packet: [u8], width: u32, height: u32) -> ImageRgba fails { Error } {
+    if packet.len() < 12 {
+        fail make_error(.Truncated, "FFV1 frame packet too short")
+    }
+    let cfg_len = (packet[0].to_u64() << 24)
+        | (packet[1].to_u64() << 16)
+        | (packet[2].to_u64() << 8)
+        | packet[3].to_u64()
+    if 4 + cfg_len >= packet.len() {
+        fail make_error(.Truncated, "FFV1 config record length exceeds packet size")
+    }
+    ffv1_validate_config_record(packet[4..(4 + cfg_len)])?
+    ffv1_decode_slice_packet(packet[(4 + cfg_len)..packet.len()], width, height)?
+}

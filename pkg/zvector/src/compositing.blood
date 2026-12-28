@@ -1,0 +1,1248 @@
+namespace zvector
+
+// Pure-Blood EffectCraft-grade compositing, procedural generators, perspective warp,
+// and deterministic particle engine. Hot per-pixel passes run in parallel via
+// `std.tasks.par_for_chunks_mut` with zero FFI and zero package capabilities.
+
+// --- 1. Linear-Light Temporal Accumulation & Echo ---
+
+/// Blend mode used when compositing temporal echo trails onto the newest frame.
+@derive(Copy, Eq)
+pub enum EchoBlend {
+    Normal,
+    Screen,
+    Add,
+}
+
+priv fn check_matching_frames(frames: [zmedia.ImageRgba], op: str) -> (u32, u32) fails { Error } {
+    if frames.is_empty() {
+        fail make_error(.InvalidNode, "$op requires at least one frame")
+    }
+    let w = frames[0].width
+    let h = frames[0].height
+    let min_bytes = w.to_u64() * h.to_u64() * 4
+    for i in 0..frames.len() {
+        if frames[i].width != w || frames[i].height != h {
+            fail make_error(.InvalidNode, "$op frame $i dimensions do not match frame 0")
+        }
+        if frames[i].pixels.len() < min_bytes {
+            fail make_error(.InvalidNode, "$op frame $i pixel buffer is truncated")
+        }
+    }
+    (w, h)
+}
+
+/// Accumulate multiple sRGB RGBA frames in premultiplied linear light for shutter-angle
+/// motion blur and temporal supersampling. If `weights` is empty, equal weights are used.
+pub fn accumulate_linear_frames(
+    frames: [zmedia.ImageRgba],
+    weights: [f32],
+) -> zmedia.ImageRgba needs { std.tasks.Tasks } fails { Error } {
+    let (w, h) = check_matching_frames(frames, "accumulate_linear_frames")?
+    if w == 0 || h == 0 {
+        return zmedia.ImageRgba { width: w, height: h, pixels: [] }
+    }
+    let n = frames.len()
+    let norm_w: Vec<f32> = Vec.with_capacity(n)
+    if weights.is_empty() {
+        let eq = 1.0 / n.to_f32()
+        for _i in 0..n {
+            norm_w.push(eq)
+        }
+    } else {
+        if weights.len() != n {
+            fail make_error(.InvalidNode, "accumulate_linear_frames weights length mismatch")
+        }
+        let wsum: f32 = 0.0
+        for i in 0..n {
+            wsum += max_f32(weights[i], 0.0)
+        }
+        if wsum <= 1e-6 {
+            fail make_error(.InvalidNode, "accumulate_linear_frames weight sum must be positive")
+        }
+        let inv = 1.0 / wsum
+        for i in 0..n {
+            norm_w.push(max_f32(weights[i], 0.0) * inv)
+        }
+    }
+
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let stride = wu * 4
+    let total = stride * hu
+    let chunk_rows = vfx_chunk_rows(h)
+    let chunk_len = stride * chunk_rows
+    let out_px: Vec<u8> = Vec.filled(total, 0)
+    let nw_v = norm_w.view_of()
+    let inv255: f32 = 1.0 / 255.0
+
+    std.tasks.par_for_chunks_mut(mut out_px.items.slice_mut(0, total), chunk_len, { ci, mut chunk =>
+        let y0 = ci * chunk_rows
+        let nrows = chunk.len() / stride
+        for ly in 0..nrows {
+            let src_row = (y0 + ly) * stride
+            let dst_row = ly * stride
+            for x in 0..wu {
+                let off = x * 4
+                let soff = src_row + off
+                let acc_r: f32 = 0.0
+                let acc_g: f32 = 0.0
+                let acc_b: f32 = 0.0
+                let acc_a: f32 = 0.0
+                for fi in 0..n {
+                    let wt = nw_v[fi]
+                    if wt <= 0.0 {
+                        continue
+                    }
+                    let px = frames[fi].pixels.view_of()
+                    let a = px[soff + 3].to_f32() * inv255
+                    let aw = a * wt
+                    acc_r += srgb_to_linear(px[soff].to_f32() * inv255) * aw
+                    acc_g += srgb_to_linear(px[soff + 1].to_f32() * inv255) * aw
+                    acc_b += srgb_to_linear(px[soff + 2].to_f32() * inv255) * aw
+                    acc_a += aw
+                }
+                let (out_r, out_g, out_b): (f32, f32, f32) = if acc_a > 1e-5 {
+                    let inv_a = 1.0 / acc_a
+                    (acc_r * inv_a, acc_g * inv_a, acc_b * inv_a)
+                } else {
+                    (0.0, 0.0, 0.0)
+                }
+                let (r8, g8, b8, a8) = vfx_linear_to_rgba8(out_r, out_g, out_b, acc_a)
+                let doff = dst_row + off
+                chunk[doff] = r8
+                chunk[doff + 1] = g8
+                chunk[doff + 2] = b8
+                chunk[doff + 3] = a8
+            }
+        }
+    })
+    zmedia.ImageRgba { width: w, height: h, pixels: out_px }
+}
+
+/// Composite temporal echo trail frames ordered `[oldest..newest]` with exponential `decay`
+/// onto the newest frame in linear light.
+pub fn composite_echo_frames(
+    frames: [zmedia.ImageRgba],
+    decay: f32,
+    blend: EchoBlend,
+) -> zmedia.ImageRgba needs { std.tasks.Tasks } fails { Error } {
+    let (w, h) = check_matching_frames(frames, "composite_echo_frames")?
+    if w == 0 || h == 0 {
+        return zmedia.ImageRgba { width: w, height: h, pixels: [] }
+    }
+    let n = frames.len()
+    if n == 1 {
+        return vfx_clone_img(frames[0])
+    }
+    let d = clamp_f32(decay, 0.0, 1.0)
+    let weights: Vec<f32> = Vec.with_capacity(n)
+    for fi in 0..n {
+        let age = (n - 1 - fi).to_f32()
+        weights.push(std.f32.pow(d, age))
+    }
+
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let stride = wu * 4
+    let total = stride * hu
+    let chunk_rows = vfx_chunk_rows(h)
+    let chunk_len = stride * chunk_rows
+    let out_px: Vec<u8> = Vec.filled(total, 0)
+    let wt_v = weights.view_of()
+    let inv255: f32 = 1.0 / 255.0
+
+    std.tasks.par_for_chunks_mut(mut out_px.items.slice_mut(0, total), chunk_len, { ci, mut chunk =>
+        let y0 = ci * chunk_rows
+        let nrows = chunk.len() / stride
+        for ly in 0..nrows {
+            let src_row = (y0 + ly) * stride
+            let dst_row = ly * stride
+            for x in 0..wu {
+                let off = x * 4
+                let soff = src_row + off
+                let pr: f32 = 0.0
+                let pg: f32 = 0.0
+                let pb: f32 = 0.0
+                let pa: f32 = 0.0
+                for fi in 0..n {
+                    let wt = wt_v[fi]
+                    if wt <= 1e-5 {
+                        continue
+                    }
+                    let px = frames[fi].pixels.view_of()
+                    let sa = px[soff + 3].to_f32() * inv255 * wt
+                    if sa <= 1e-5 {
+                        continue
+                    }
+                    let sr = srgb_to_linear(px[soff].to_f32() * inv255) * sa
+                    let sg = srgb_to_linear(px[soff + 1].to_f32() * inv255) * sa
+                    let sb = srgb_to_linear(px[soff + 2].to_f32() * inv255) * sa
+                    match blend {
+                        .Normal => {
+                            let inv = 1.0 - sa
+                            pr = sr + pr * inv
+                            pg = sg + pg * inv
+                            pb = sb + pb * inv
+                            pa = sa + pa * inv
+                        }
+                        .Screen => {
+                            pr = sr + pr - sr * pr
+                            pg = sg + pg - sg * pg
+                            pb = sb + pb - sb * pb
+                            pa = sa + pa * (1.0 - sa)
+                        }
+                        .Add => {
+                            pr = pr + sr
+                            pg = pg + sg
+                            pb = pb + sb
+                            pa = min_f32(1.0, pa + sa)
+                        }
+                    }
+                }
+                let (out_r, out_g, out_b): (f32, f32, f32) = if pa > 1e-5 {
+                    let inv_a = 1.0 / pa
+                    (pr * inv_a, pg * inv_a, pb * inv_a)
+                } else {
+                    (0.0, 0.0, 0.0)
+                }
+                let (r8, g8, b8, a8) = vfx_linear_to_rgba8(out_r, out_g, out_b, pa)
+                let doff = dst_row + off
+                chunk[doff] = r8
+                chunk[doff + 1] = g8
+                chunk[doff + 2] = b8
+                chunk[doff + 3] = a8
+            }
+        }
+    })
+    zmedia.ImageRgba { width: w, height: h, pixels: out_px }
+}
+
+// --- 2. Track Matte Compositing ---
+
+/// Track matte channel evaluation mode.
+@derive(Copy, Eq)
+pub enum TrackMatteMode {
+    Alpha,
+    AlphaInv,
+    Luma,
+    LumaInv,
+}
+
+priv fn norm_ident_ascii(s: str) -> str {
+    let t = s.trim()
+    let b = std.text.Builder.new()
+    for i in 0..t.len() {
+        let ch = t.byte(i)
+        if ch >= 65 && ch <= 90 {
+            b.push_byte(ch + 32)
+        } else if ch == 45 || ch == 32 {
+            b.push_byte(95)
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    b.finish()
+}
+
+/// Parse a track matte mode name (case-insensitive, accepts snake_case/kebab-case/compact).
+pub fn parse_track_matte_mode(s: str) -> Option<TrackMatteMode> {
+    let k = norm_ident_ascii(s)
+    if k == "alpha" {
+        .Some(.Alpha)
+    } else if k == "alpha_inv" || k == "alphainv" || k == "alpha_inverted" {
+        .Some(.AlphaInv)
+    } else if k == "luma" || k == "luminance" {
+        .Some(.Luma)
+    } else if k == "luma_inv" || k == "lumainv" || k == "luma_inverted" || k == "luminance_inv" {
+        .Some(.LumaInv)
+    } else {
+        .None
+    }
+}
+
+/// Multiply `src`'s alpha channel by `matte`'s alpha or Rec.709 luminance (or inverted `1 - m`).
+/// Supports mismatched matte sizes via normalized bilinear resampling.
+pub fn apply_track_matte_parallel(
+    src: zmedia.ImageRgba,
+    matte: zmedia.ImageRgba,
+    mode: TrackMatteMode,
+) -> zmedia.ImageRgba needs { std.tasks.Tasks } {
+    if src.width == 0 || src.height == 0 {
+        return vfx_clone_img(src)
+    }
+    let w = src.width
+    let h = src.height
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let stride = wu * 4
+    let total = stride * hu
+    let chunk_rows = vfx_chunk_rows(h)
+    let chunk_len = stride * chunk_rows
+    let out_px: Vec<u8> = Vec.filled(total, 0)
+    let src_v = src.pixels.view_of()
+    let mat_v = matte.pixels.view_of()
+    let mw = matte.width
+    let mh = matte.height
+    let same_size = mw == w && mh == h
+    let has_matte = mw > 0 && mh > 0 && mat_v.len() >= mw.to_u64() * mh.to_u64() * 4
+    let inv255: f32 = 1.0 / 255.0
+    let wf = max_f32(w.to_f32(), 1.0)
+    let hf = max_f32(h.to_f32(), 1.0)
+    let mwf = mw.to_f32()
+    let mhf = mh.to_f32()
+
+    std.tasks.par_for_chunks_mut(mut out_px.items.slice_mut(0, total), chunk_len, { ci, mut chunk =>
+        let y0 = ci * chunk_rows
+        let nrows = chunk.len() / stride
+        for ly in 0..nrows {
+            let y = y0 + ly
+            let srow = y * stride
+            let drow = ly * stride
+            for x in 0..wu {
+                let off = x * 4
+                let soff = srow + off
+                let (mr, mg, mb, ma): (f32, f32, f32, f32) = if !has_matte {
+                    (0.0, 0.0, 0.0, 0.0)
+                } else if same_size {
+                    (
+                        mat_v[soff].to_f32() * inv255,
+                        mat_v[soff + 1].to_f32() * inv255,
+                        mat_v[soff + 2].to_f32() * inv255,
+                        mat_v[soff + 3].to_f32() * inv255,
+                    )
+                } else {
+                    let fx = ((x.to_f32() + 0.5) / wf) * mwf - 0.5
+                    let fy = ((y.to_f32() + 0.5) / hf) * mhf - 0.5
+                    vfx_sample_bilinear(mat_v, mw, mh, fx, fy)
+                }
+                let raw_m = match mode {
+                    .Alpha => ma,
+                    .AlphaInv => 1.0 - ma,
+                    .Luma => 0.2126 * mr + 0.7152 * mg + 0.0722 * mb,
+                    .LumaInv => 1.0 - (0.2126 * mr + 0.7152 * mg + 0.0722 * mb),
+                }
+                let m = clamp_f32(raw_m, 0.0, 1.0)
+                let doff = drow + off
+                chunk[doff] = src_v[soff]
+                chunk[doff + 1] = src_v[soff + 1]
+                chunk[doff + 2] = src_v[soff + 2]
+                chunk[doff + 3] = f32_to_u8(src_v[soff + 3].to_f32() * inv255 * m)
+            }
+        }
+    })
+    zmedia.ImageRgba { width: w, height: h, pixels: out_px }
+}
+
+// --- 3. Chroma Keyer (YCbCr + Spill Suppression) ---
+
+/// Parameters controlling YCbCr chroma keying and edge spill suppression.
+@derive(Copy)
+pub struct ChromaKeyParams {
+    pub key_color: Color = Color { r: 0.0, g: 0.8, b: 0.0, a: 1.0 },
+    pub tolerance: f32 = 0.25,
+    pub softness: f32 = 0.12,
+    pub spill: f32 = 0.65,
+}
+
+priv fn rgb_to_cbcr_709(r: f32, g: f32, b: f32) -> (f32, f32) {
+    let cb = -0.1146 * r - 0.3854 * g + 0.5 * b
+    let cr = 0.5 * r - 0.4542 * g - 0.0458 * b
+    (cb, cr)
+}
+
+/// Remove pixels matching `params.key_color` in Rec.709 `(Cb, Cr)` chroma space with smoothstep
+/// edge feathering and dominant-hue spill suppression.
+pub fn apply_chroma_key_parallel(
+    img: zmedia.ImageRgba,
+    params: ChromaKeyParams,
+) -> zmedia.ImageRgba needs { std.tasks.Tasks } {
+    if img.width == 0 || img.height == 0 {
+        return vfx_clone_img(img)
+    }
+    let w = img.width
+    let h = img.height
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let stride = wu * 4
+    let total = stride * hu
+    let chunk_rows = vfx_chunk_rows(h)
+    let chunk_len = stride * chunk_rows
+    let out_px: Vec<u8> = Vec.filled(total, 0)
+    let src_v = img.pixels.view_of()
+
+    let kr = clamp_f32(params.key_color.r, 0.0, 1.0)
+    let kg = clamp_f32(params.key_color.g, 0.0, 1.0)
+    let kb = clamp_f32(params.key_color.b, 0.0, 1.0)
+    let (kcb, kcr) = rgb_to_cbcr_709(kr, kg, kb)
+    // 0 = red key, 1 = green key, 2 = blue key.
+    let key_axis: u8 = if kg >= kr && kg >= kb {
+        1
+    } else if kb >= kr && kb >= kg {
+        2
+    } else {
+        0
+    }
+    let tol = max_f32(params.tolerance, 0.0)
+    let soft = max_f32(params.softness, 1e-4)
+    let spill_amt = clamp_f32(params.spill, 0.0, 1.0)
+    let inv255: f32 = 1.0 / 255.0
+
+    std.tasks.par_for_chunks_mut(mut out_px.items.slice_mut(0, total), chunk_len, { ci, mut chunk =>
+        let y0 = ci * chunk_rows
+        let nrows = chunk.len() / stride
+        for ly in 0..nrows {
+            let srow = (y0 + ly) * stride
+            let drow = ly * stride
+            for x in 0..wu {
+                let off = x * 4
+                let soff = srow + off
+                let r = src_v[soff].to_f32() * inv255
+                let g = src_v[soff + 1].to_f32() * inv255
+                let b = src_v[soff + 2].to_f32() * inv255
+                let a = src_v[soff + 3].to_f32() * inv255
+
+                let (pcb, pcr) = rgb_to_cbcr_709(r, g, b)
+                let dcb = pcb - kcb
+                let dcr = pcr - kcr
+                let dist = std.f32.sqrt(dcb * dcb + dcr * dcr)
+                let matte = smoothstep_f32(tol, tol + soft, dist)
+
+                if spill_amt > 1e-4 {
+                    if key_axis == 1 {
+                        let lim = max_f32(r, b)
+                        if g > lim {
+                            g = lerp_f32(g, lim, spill_amt)
+                        }
+                    } else if key_axis == 2 {
+                        let lim = max_f32(r, g)
+                        if b > lim {
+                            b = lerp_f32(b, lim, spill_amt)
+                        }
+                    } else {
+                        let lim = max_f32(g, b)
+                        if r > lim {
+                            r = lerp_f32(r, lim, spill_amt)
+                        }
+                    }
+                }
+
+                let doff = drow + off
+                chunk[doff] = f32_to_u8(r)
+                chunk[doff + 1] = f32_to_u8(g)
+                chunk[doff + 2] = f32_to_u8(b)
+                chunk[doff + 3] = f32_to_u8(a * matte)
+            }
+        }
+    })
+    zmedia.ImageRgba { width: w, height: h, pixels: out_px }
+}
+
+// --- Shared Deterministic 3D Gradient Noise & fBm ---
+
+priv fn noise_fade(t: f32) -> f32 {
+    t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+}
+
+@overflow(wrap)
+priv fn noise_hash3(ix: i32, iy: i32, iz: i32, seed: u32) -> u32 {
+    let h = seed ^ (ix.to_u32() * 374761393u32) ^ (iy.to_u32() * 668265263u32) ^ (iz.to_u32() * 2147483647u32)
+    vfx_hash_u32(h)
+}
+
+priv fn noise_grad3(h: u32, x: f32, y: f32, z: f32) -> f32 {
+    let k = h & 15u32
+    let u = if k < 8u32 { x } else { y }
+    let v = if k < 4u32 {
+        y
+    } else if k == 12u32 || k == 14u32 {
+        x
+    } else {
+        z
+    }
+    let su = if (k & 1u32) == 0u32 { u } else { -u }
+    let sv = if (k & 2u32) == 0u32 { v } else { -v }
+    su + sv
+}
+
+priv fn gradient_noise_3d(x: f32, y: f32, z: f32, seed: u32) -> f32 {
+    let fx0 = std.f32.floor(x)
+    let fy0 = std.f32.floor(y)
+    let fz0 = std.f32.floor(z)
+    let ix = fx0.to_i32()
+    let iy = fy0.to_i32()
+    let iz = fz0.to_i32()
+    let rx = x - fx0
+    let ry = y - fy0
+    let rz = z - fz0
+    let u = noise_fade(rx)
+    let v = noise_fade(ry)
+    let w = noise_fade(rz)
+
+    let g000 = noise_grad3(noise_hash3(ix, iy, iz, seed), rx, ry, rz)
+    let g100 = noise_grad3(noise_hash3(ix + 1, iy, iz, seed), rx - 1.0, ry, rz)
+    let g010 = noise_grad3(noise_hash3(ix, iy + 1, iz, seed), rx, ry - 1.0, rz)
+    let g110 = noise_grad3(noise_hash3(ix + 1, iy + 1, iz, seed), rx - 1.0, ry - 1.0, rz)
+    let g001 = noise_grad3(noise_hash3(ix, iy, iz + 1, seed), rx, ry, rz - 1.0)
+    let g101 = noise_grad3(noise_hash3(ix + 1, iy, iz + 1, seed), rx - 1.0, ry, rz - 1.0)
+    let g011 = noise_grad3(noise_hash3(ix, iy + 1, iz + 1, seed), rx, ry - 1.0, rz - 1.0)
+    let g111 = noise_grad3(noise_hash3(ix + 1, iy + 1, iz + 1, seed), rx - 1.0, ry - 1.0, rz - 1.0)
+
+    let x00 = lerp_f32(g000, g100, u)
+    let x10 = lerp_f32(g010, g110, u)
+    let x01 = lerp_f32(g001, g101, u)
+    let x11 = lerp_f32(g011, g111, u)
+    let y0 = lerp_f32(x00, x10, v)
+    let y1 = lerp_f32(x01, x11, v)
+    lerp_f32(y0, y1, w)
+}
+
+priv fn eval_fbm_3d(x: f32, y: f32, z: f32, octaves: u32, seed: u32) -> f32 {
+    let oct = if octaves < 1u32 { 1u32 } else if octaves > 8u32 { 8u32 } else { octaves }
+    let sum: f32 = 0.0
+    let amp: f32 = 0.5
+    let norm: f32 = 0.0
+    let freq: f32 = 1.0
+    for oi in 0u32..oct {
+        sum += gradient_noise_3d(x * freq, y * freq, z * freq, seed + oi * 197u32) * amp
+        norm += amp
+        freq *= 2.02
+        amp *= 0.5
+    }
+    if norm > 1e-5 { sum / norm } else { 0.0 }
+}
+
+priv fn eval_ridged_3d(x: f32, y: f32, z: f32, octaves: u32, seed: u32) -> f32 {
+    let oct = if octaves < 1u32 { 1u32 } else if octaves > 8u32 { 8u32 } else { octaves }
+    let sum: f32 = 0.0
+    let amp: f32 = 0.5
+    let norm: f32 = 0.0
+    let freq: f32 = 1.0
+    for oi in 0u32..oct {
+        let n = 1.0 - abs_f32(gradient_noise_3d(x * freq, y * freq, z * freq, seed + oi * 251u32))
+        let r = n * n
+        sum += r * amp
+        norm += amp
+        freq *= 2.07
+        amp *= 0.5
+    }
+    if norm > 1e-5 { clamp_f32(sum / norm, 0.0, 1.0) } else { 0.0 }
+}
+
+priv fn eval_turbulent_3d(x: f32, y: f32, z: f32, octaves: u32, seed: u32) -> f32 {
+    let oct = if octaves < 1u32 { 1u32 } else if octaves > 8u32 { 8u32 } else { octaves }
+    let sum: f32 = 0.0
+    let amp: f32 = 0.5
+    let norm: f32 = 0.0
+    let freq: f32 = 1.0
+    for oi in 0u32..oct {
+        sum += abs_f32(gradient_noise_3d(x * freq, y * freq, z * freq, seed + oi * 313u32)) * amp
+        norm += amp
+        freq *= 2.03
+        amp *= 0.5
+    }
+    if norm > 1e-5 { clamp_f32(sum / norm, 0.0, 1.0) } else { 0.0 }
+}
+
+// --- 4. Turbulent Displace ---
+
+/// Parameters controlling animated 3D gradient fBm displacement warp.
+@derive(Copy)
+pub struct TurbulentDisplaceParams {
+    pub amount: f32 = 18.0,
+    pub size: f32 = 64.0,
+    pub evolution: f32 = 0.0,
+    pub octaves: u32 = 3,
+    pub seed: u32 = 1,
+}
+
+/// Displace pixels of `img` with a deterministic 3D gradient fBm vector field and bilinear resampling.
+pub fn apply_turbulent_displace_parallel(
+    img: zmedia.ImageRgba,
+    params: TurbulentDisplaceParams,
+) -> zmedia.ImageRgba needs { std.tasks.Tasks } {
+    if img.width == 0 || img.height == 0 || abs_f32(params.amount) < 1e-4 {
+        return vfx_clone_img(img)
+    }
+    let w = img.width
+    let h = img.height
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let stride = wu * 4
+    let total = stride * hu
+    let chunk_rows = vfx_chunk_rows(h)
+    let chunk_len = stride * chunk_rows
+    let out_px: Vec<u8> = Vec.filled(total, 0)
+    let src_v = img.pixels.view_of()
+    let inv_size = 1.0 / max_f32(params.size, 1.0)
+    let amt = params.amount
+    let evo = params.evolution
+    let oct = params.octaves
+    let seed = params.seed
+
+    std.tasks.par_for_chunks_mut(mut out_px.items.slice_mut(0, total), chunk_len, { ci, mut chunk =>
+        let y0 = ci * chunk_rows
+        let nrows = chunk.len() / stride
+        for ly in 0..nrows {
+            let y = y0 + ly
+            let fy = y.to_f32()
+            let ny = fy * inv_size
+            let drow = ly * stride
+            for x in 0..wu {
+                let fx = x.to_f32()
+                let nx = fx * inv_size
+                let dx = eval_fbm_3d(nx, ny, evo, oct, seed) * amt
+                let dy = eval_fbm_3d(nx + 37.1, ny + 19.7, evo + 11.3, oct, seed + 1013u32) * amt
+                let (r, g, b, a) = vfx_sample_bilinear(src_v, w, h, fx + dx, fy + dy)
+                let doff = drow + x * 4
+                chunk[doff] = f32_to_u8(r)
+                chunk[doff + 1] = f32_to_u8(g)
+                chunk[doff + 2] = f32_to_u8(b)
+                chunk[doff + 3] = f32_to_u8(a)
+            }
+        }
+    })
+    zmedia.ImageRgba { width: w, height: h, pixels: out_px }
+}
+
+// --- 5. Fractal Noise Generator ---
+
+/// Noise synthesis curve for procedural textures, clouds, and plasma backgrounds.
+@derive(Copy, Eq)
+pub enum FractalKind {
+    Fbm,
+    Ridged,
+    Turbulent,
+}
+
+/// Parameters controlling procedural fractal noise rendering.
+@derive(Copy)
+pub struct FractalNoiseParams {
+    pub kind: FractalKind = .Fbm,
+    pub scale: f32 = 96.0,
+    pub octaves: u32 = 4,
+    pub evolution: f32 = 0.0,
+    pub contrast: f32 = 1.15,
+    pub brightness: f32 = 0.0,
+    pub color_a: Color = Color { r: 0.04, g: 0.06, b: 0.12, a: 1.0 },
+    pub color_b: Color = Color { r: 0.22, g: 0.78, b: 1.0, a: 1.0 },
+    pub seed: u32 = 1,
+}
+
+/// Render a procedural fractal noise image in parallel across 16 row chunks.
+pub fn render_fractal_noise_parallel(
+    width: u32,
+    height: u32,
+    params: FractalNoiseParams,
+) -> zmedia.ImageRgba needs { std.tasks.Tasks } {
+    if width == 0 || height == 0 {
+        return zmedia.ImageRgba { width, height, pixels: [] }
+    }
+    let wu = width.to_u64()
+    let hu = height.to_u64()
+    let stride = wu * 4
+    let total = stride * hu
+    let chunk_rows = vfx_chunk_rows(height)
+    let chunk_len = stride * chunk_rows
+    let out_px: Vec<u8> = Vec.filled(total, 0)
+
+    let inv_scale = 1.0 / max_f32(params.scale, 1.0)
+    let kind = params.kind
+    let oct = params.octaves
+    let evo = params.evolution
+    let contrast = params.contrast
+    let brightness = params.brightness
+    let seed = params.seed
+
+    let ar = srgb_to_linear(params.color_a.r)
+    let ag = srgb_to_linear(params.color_a.g)
+    let ab = srgb_to_linear(params.color_a.b)
+    let aa = clamp_f32(params.color_a.a, 0.0, 1.0)
+    let br = srgb_to_linear(params.color_b.r)
+    let bg = srgb_to_linear(params.color_b.g)
+    let bb = srgb_to_linear(params.color_b.b)
+    let ba = clamp_f32(params.color_b.a, 0.0, 1.0)
+
+    std.tasks.par_for_chunks_mut(mut out_px.items.slice_mut(0, total), chunk_len, { ci, mut chunk =>
+        let y0 = ci * chunk_rows
+        let nrows = chunk.len() / stride
+        for ly in 0..nrows {
+            let y = y0 + ly
+            let ny = y.to_f32() * inv_scale
+            let drow = ly * stride
+            for x in 0..wu {
+                let nx = x.to_f32() * inv_scale
+                let raw = match kind {
+                    .Fbm => eval_fbm_3d(nx, ny, evo, oct, seed) * 0.5 + 0.5,
+                    .Ridged => eval_ridged_3d(nx, ny, evo, oct, seed),
+                    .Turbulent => eval_turbulent_3d(nx, ny, evo, oct, seed),
+                }
+                let t = clamp_f32((raw - 0.5) * contrast + 0.5 + brightness, 0.0, 1.0)
+                let (r8, g8, b8, a8) = vfx_linear_to_rgba8(
+                    lerp_f32(ar, br, t),
+                    lerp_f32(ag, bg, t),
+                    lerp_f32(ab, bb, t),
+                    lerp_f32(aa, ba, t),
+                )
+                let doff = drow + x * 4
+                chunk[doff] = r8
+                chunk[doff + 1] = g8
+                chunk[doff + 2] = b8
+                chunk[doff + 3] = a8
+            }
+        }
+    })
+    zmedia.ImageRgba { width, height, pixels: out_px }
+}
+
+// --- 6. 4-Point Perspective Corner Pin ---
+
+/// Destination pixel coordinates of the four pinned corners `(TL, TR, BR, BL)`.
+@derive(Copy)
+pub struct CornerPinParams {
+    pub tl_x: f32,
+    pub tl_y: f32,
+    pub tr_x: f32,
+    pub tr_y: f32,
+    pub br_x: f32,
+    pub br_y: f32,
+    pub bl_x: f32,
+    pub bl_y: f32,
+}
+
+@derive(Copy)
+priv struct Mat3 {
+    m00: f32,
+    m01: f32,
+    m02: f32,
+    m10: f32,
+    m11: f32,
+    m12: f32,
+    m20: f32,
+    m21: f32,
+    m22: f32,
+}
+
+// Exact inverse projective homography mapping destination pixel (x, y) to unit-square (u, v).
+// Returns .None for degenerate/collinear/collapsed quads.
+priv fn solve_inv_corner_pin(pin: CornerPinParams) -> Option<Mat3> {
+    let dx1 = pin.tr_x - pin.br_x
+    let dx2 = pin.bl_x - pin.br_x
+    let dx3 = pin.tl_x - pin.tr_x + pin.br_x - pin.bl_x
+    let dy1 = pin.tr_y - pin.br_y
+    let dy2 = pin.bl_y - pin.br_y
+    let dy3 = pin.tl_y - pin.tr_y + pin.br_y - pin.bl_y
+
+    let det_g = dx1 * dy2 - dx2 * dy1
+    if abs_f32(det_g) < 1e-5 {
+        return .None
+    }
+    let inv_det_g = 1.0 / det_g
+    let g = (dx3 * dy2 - dx2 * dy3) * inv_det_g
+    let h = (dx1 * dy3 - dx3 * dy1) * inv_det_g
+
+    let a = pin.tr_x - pin.tl_x + g * pin.tr_x
+    let b = pin.bl_x - pin.tl_x + h * pin.bl_x
+    let c = pin.tl_x
+    let d = pin.tr_y - pin.tl_y + g * pin.tr_y
+    let e = pin.bl_y - pin.tl_y + h * pin.bl_y
+    let f = pin.tl_y
+
+    // Reject self-intersecting / negative projective denominators at unit square corners.
+    if 1.0 + g <= 1e-4 || 1.0 + h <= 1e-4 || 1.0 + g + h <= 1e-4 {
+        return .None
+    }
+
+    let c00 = e - f * h
+    let c01 = c * h - b
+    let c02 = b * f - c * e
+    let c10 = f * g - d
+    let c11 = a - c * g
+    let c12 = c * d - a * f
+    let c20 = d * h - e * g
+    let c21 = b * g - a * h
+    let c22 = a * e - b * d
+
+    let h_det = a * c00 + b * c10 + c * c20
+    if abs_f32(h_det) < 1e-6 {
+        return .None
+    }
+    let inv_det = 1.0 / h_det
+    .Some(Mat3 {
+        m00: c00 * inv_det, m01: c01 * inv_det, m02: c02 * inv_det,
+        m10: c10 * inv_det, m11: c11 * inv_det, m12: c12 * inv_det,
+        m20: c20 * inv_det, m21: c21 * inv_det, m22: c22 * inv_det,
+    })
+}
+
+/// Warp `src` into an `(out_w, out_h)` image using an exact 3x3 inverse projective homography
+/// with bilinear filtering and Jacobian-aware anti-aliased edge feathering.
+pub fn apply_corner_pin_parallel(
+    src: zmedia.ImageRgba,
+    out_w: u32,
+    out_h: u32,
+    pin: CornerPinParams,
+) -> zmedia.ImageRgba needs { std.tasks.Tasks } {
+    if out_w == 0 || out_h == 0 {
+        return zmedia.ImageRgba { width: out_w, height: out_h, pixels: [] }
+    }
+    let wu = out_w.to_u64()
+    let hu = out_h.to_u64()
+    let stride = wu * 4
+    let total = stride * hu
+    let out_px: Vec<u8> = Vec.filled(total, 0)
+    if src.width == 0 || src.height == 0 {
+        return zmedia.ImageRgba { width: out_w, height: out_h, pixels: out_px }
+    }
+    let .Some(inv_h) = solve_inv_corner_pin(pin) else {
+        return zmedia.ImageRgba { width: out_w, height: out_h, pixels: out_px }
+    }
+
+    let chunk_rows = vfx_chunk_rows(out_h)
+    let chunk_len = stride * chunk_rows
+    let src_v = src.pixels.view_of()
+    let sw = src.width
+    let sh = src.height
+    let swf = sw.to_f32()
+    let shf = sh.to_f32()
+
+    std.tasks.par_for_chunks_mut(mut out_px.items.slice_mut(0, total), chunk_len, { ci, mut chunk =>
+        let y0 = ci * chunk_rows
+        let nrows = chunk.len() / stride
+        for ly in 0..nrows {
+            let py = (y0 + ly).to_f32() + 0.5
+            let drow = ly * stride
+            for x in 0..wu {
+                let px = x.to_f32() + 0.5
+                let q = inv_h.m20 * px + inv_h.m21 * py + inv_h.m22
+                if q <= 1e-6 {
+                    continue
+                }
+                let inv_q = 1.0 / q
+                let nu = inv_h.m00 * px + inv_h.m01 * py + inv_h.m02
+                let nv = inv_h.m10 * px + inv_h.m11 * py + inv_h.m12
+                let u = nu * inv_q
+                let v = nv * inv_q
+
+                // Quick reject well outside the quad border.
+                if u < -0.15 || u > 1.15 || v < -0.15 || v > 1.15 {
+                    continue
+                }
+                // Analytical Jacobian footprint in (u, v) per destination pixel for 1px AA.
+                let dux = (inv_h.m00 - u * inv_h.m20) * inv_q
+                let duy = (inv_h.m01 - u * inv_h.m21) * inv_q
+                let dvx = (inv_h.m10 - v * inv_h.m20) * inv_q
+                let dvy = (inv_h.m11 - v * inv_h.m21) * inv_q
+                let du_px = max_f32(std.f32.sqrt(dux * dux + duy * duy), 1e-4)
+                let dv_px = max_f32(std.f32.sqrt(dvx * dvx + dvy * dvy), 1e-4)
+
+                let cov_u = clamp_f32(min_f32(u, 1.0 - u) / du_px + 0.5, 0.0, 1.0)
+                let cov_v = clamp_f32(min_f32(v, 1.0 - v) / dv_px + 0.5, 0.0, 1.0)
+                let cov = cov_u * cov_v
+                if cov <= 1e-4 {
+                    continue
+                }
+
+                let (r, g, b, a) = vfx_sample_bilinear(src_v, sw, sh, u * swf - 0.5, v * shf - 0.5)
+                let doff = drow + x * 4
+                chunk[doff] = f32_to_u8(r)
+                chunk[doff + 1] = f32_to_u8(g)
+                chunk[doff + 2] = f32_to_u8(b)
+                chunk[doff + 3] = f32_to_u8(a * cov)
+            }
+        }
+    })
+    zmedia.ImageRgba { width: out_w, height: out_h, pixels: out_px }
+}
+
+// --- 7. Deterministic 2D/Pseudo-3D Particle Emitter ---
+
+/// Built-in particle simulation and rendering presets.
+@derive(Copy, Eq)
+pub enum ParticlePreset {
+    Sparks,
+    Confetti,
+    Bokeh,
+    Snow,
+    Smoke,
+    Embers,
+}
+
+/// Parse a particle preset name (case-insensitive).
+pub fn parse_particle_preset(s: str) -> Option<ParticlePreset> {
+    let k = norm_ident_ascii(s)
+    if k == "sparks" || k == "spark" {
+        .Some(.Sparks)
+    } else if k == "confetti" {
+        .Some(.Confetti)
+    } else if k == "bokeh" {
+        .Some(.Bokeh)
+    } else if k == "snow" || k == "snowfall" {
+        .Some(.Snow)
+    } else if k == "smoke" || k == "mist" {
+        .Some(.Smoke)
+    } else if k == "embers" || k == "ember" {
+        .Some(.Embers)
+    } else {
+        .None
+    }
+}
+
+/// Parameters controlling deterministic stateless/looping particle emission.
+pub struct ParticleParams {
+    pub preset: ParticlePreset = .Sparks,
+    pub count: u32 = 120,
+    pub seed: u64 = 42,
+    pub origin_x: f32 = 0.5,
+    pub origin_y: f32 = 0.5,
+    pub spread_x: f32 = 0.4,
+    pub spread_y: f32 = 0.3,
+    pub speed: f32 = 220.0,
+    pub gravity: f32 = 180.0,
+    pub drag: f32 = 0.85,
+    pub turbulence: f32 = 35.0,
+    pub size: f32 = 8.0,
+    pub color_a: Color = Color { r: 1.0, g: 0.72, b: 0.2, a: 1.0 },
+    pub color_b: Color = Color { r: 0.22, g: 0.78, b: 1.0, a: 1.0 },
+    pub burst_boost: f32 = 0.0,
+    pub trail_len: f32 = 0.0,
+}
+
+priv fn euclid_mod_f32(x: f32, period: f32) -> f32 {
+    if period <= 1e-6 {
+        return 0.0
+    }
+    let m = x - std.f32.floor(x / period) * period
+    if m < 0.0 { m + period } else { m }
+}
+
+@overflow(wrap)
+priv fn pt_hash_u32(seed: u64, idx: u32, salt: u32) -> u32 {
+    let lo = seed.to_u32()
+    let hi = (seed >> 32).to_u32()
+    let h = lo ^ (hi * 0x9E3779B9u32) ^ (idx * 73856093u32) ^ (salt * 19349663u32)
+    vfx_hash_u32(h)
+}
+
+priv fn pt_rand01(seed: u64, idx: u32, salt: u32) -> f32 {
+    (pt_hash_u32(seed, idx, salt) & 0x00FFFFFFu32).to_f32() / 16777215.0
+}
+
+priv fn pt_rand_signed(seed: u64, idx: u32, salt: u32) -> f32 {
+    pt_rand01(seed, idx, salt) * 2.0 - 1.0
+}
+
+priv fn blend_px_add(
+    mut buf: [f32],
+    w: u64,
+    x: u64,
+    y: u64,
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+) {
+    if a <= 1e-5 {
+        return
+    }
+    let idx = (y * w + x) * 4
+    buf[idx] += r * a
+    buf[idx + 1] += g * a
+    buf[idx + 2] += b * a
+    buf[idx + 3] = min_f32(1.0, buf[idx + 3] + a)
+}
+
+priv fn blend_px_over(
+    mut buf: [f32],
+    w: u64,
+    x: u64,
+    y: u64,
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+) {
+    if a <= 1e-5 {
+        return
+    }
+    let idx = (y * w + x) * 4
+    let sa = clamp_f32(a, 0.0, 1.0)
+    let inv = 1.0 - sa
+    buf[idx] = r * sa + buf[idx] * inv
+    buf[idx + 1] = g * sa + buf[idx + 1] * inv
+    buf[idx + 2] = b * sa + buf[idx + 2] * inv
+    buf[idx + 3] = sa + buf[idx + 3] * inv
+}
+
+/// Evaluate deterministic looping particle physics at `t_sec` and render glowing sparks,
+/// embers, bokeh discs, rotating confetti quads, snow, or drifting smoke puffs.
+pub fn render_particles(
+    width: u32,
+    height: u32,
+    t_sec: f32,
+    params: ParticleParams,
+) -> zmedia.ImageRgba {
+    if width == 0 || height == 0 {
+        return zmedia.ImageRgba { width, height, pixels: [] }
+    }
+    let wu = width.to_u64()
+    let hu = height.to_u64()
+    let wf = width.to_f32()
+    let hf = height.to_f32()
+    let npix = wu * hu
+    let buf: Vec<f32> = Vec.filled(npix * 4, 0.0)
+    let count = if params.count > 4096u32 { 4096u32 } else { params.count }
+
+    let ar = srgb_to_linear(params.color_a.r)
+    let ag = srgb_to_linear(params.color_a.g)
+    let ab = srgb_to_linear(params.color_a.b)
+    let aa = clamp_f32(params.color_a.a, 0.0, 1.0)
+    let br = srgb_to_linear(params.color_b.r)
+    let bg = srgb_to_linear(params.color_b.g)
+    let bb = srgb_to_linear(params.color_b.b)
+    let ba = clamp_f32(params.color_b.a, 0.0, 1.0)
+
+    let boost = 1.0 + max_f32(params.burst_boost, 0.0)
+    let ox_base = params.origin_x * wf
+    let oy_base = params.origin_y * hf
+    let spx = params.spread_x * wf
+    let spy = params.spread_y * hf
+    let base_sz = max_f32(params.size, 1.0)
+    let drag_k = max_f32(params.drag, 0.0)
+    let two_pi: f32 = 2.0 * std.f32.PI
+
+    for i in 0u32..count {
+        let r0 = pt_rand01(params.seed, i, 1)
+        let r1 = pt_rand01(params.seed, i, 2)
+        let r2 = pt_rand01(params.seed, i, 3)
+        let r3 = pt_rand01(params.seed, i, 4)
+        let r4 = pt_rand_signed(params.seed, i, 5)
+        let r5 = pt_rand_signed(params.seed, i, 6)
+        let r6 = pt_rand_signed(params.seed, i, 7)
+
+        let life = match params.preset {
+            .Sparks => 0.9 + r0 * 1.1,
+            .Embers => 2.0 + r0 * 1.8,
+            .Confetti => 2.4 + r0 * 2.2,
+            .Bokeh => 4.0 + r0 * 3.0,
+            .Snow => 4.5 + r0 * 3.5,
+            .Smoke => 2.2 + r0 * 2.0,
+        }
+        let age = euclid_mod_f32(t_sec + r1 * life, life)
+        let u = age / life
+
+        let sx0 = ox_base + r4 * spx * 0.5
+        let sy0 = oy_base + r5 * spy * 0.5
+
+        let angle = r2 * two_pi
+        let spd = params.speed * boost * (0.45 + 0.75 * r3)
+        let (vx0, vy0, g_eff): (f32, f32, f32) = match params.preset {
+            .Sparks => (std.f32.cos(angle) * spd, std.f32.sin(angle) * spd - spd * 0.35, params.gravity),
+            .Embers => (r6 * spd * 0.28, -abs_f32(spd) * (0.35 + 0.45 * r3), -abs_f32(params.gravity) * 0.2),
+            .Confetti => (r6 * spd * 0.65, -abs_f32(spd) * (0.35 + 0.35 * r3), params.gravity * 0.65),
+            .Bokeh => (std.f32.cos(angle) * spd * 0.14, std.f32.sin(angle) * spd * 0.14, 0.0),
+            .Snow => (r6 * spd * 0.18, abs_f32(spd) * (0.28 + 0.32 * r3), params.gravity * 0.12),
+            .Smoke => (r6 * spd * 0.22, -abs_f32(spd) * (0.32 + 0.25 * r3), -abs_f32(params.gravity) * 0.18),
+        }
+
+        let (drag_t, grav_t) = if drag_k > 1e-4 {
+            let e = std.f32.exp(-drag_k * age)
+            let dt = (1.0 - e) / drag_k
+            let gt = (age - dt) / drag_k
+            (dt, gt)
+        } else {
+            (age, 0.5 * age * age)
+        }
+
+        let freq = 1.6 + r3 * 2.2
+        let turb_x = std.f32.sin(age * freq + r0 * two_pi) * params.turbulence * (0.3 + 0.7 * u)
+        let turb_y = std.f32.cos(age * freq * 0.87 + r2 * two_pi) * params.turbulence * 0.45 * u
+
+        let px = sx0 + vx0 * drag_t + turb_x
+        let py = sy0 + vy0 * drag_t + g_eff * grav_t + turb_y
+
+        // Approximate instantaneous velocity for spark motion streaks.
+        let e_v = if drag_k > 1e-4 { std.f32.exp(-drag_k * age) } else { 1.0 }
+        let vix = vx0 * e_v
+        let viy = vy0 * e_v + (if drag_k > 1e-4 { g_eff * (1.0 - e_v) / drag_k } else { g_eff * age })
+
+        let col_t = r2
+        let cr = lerp_f32(ar, br, col_t)
+        let cg = lerp_f32(ag, bg, col_t)
+        let cb = lerp_f32(ab, bb, col_t)
+        let ca = lerp_f32(aa, ba, col_t)
+
+        let env_in = smoothstep_f32(0.0, 0.10, u)
+        let env_out = 1.0 - smoothstep_f32(0.55, 1.0, u)
+        let alpha_life = env_in * env_out * ca
+
+        match params.preset {
+            .Sparks => {
+                let rad = max_f32(base_sz * (0.38 + 0.45 * r3) * (1.0 - 0.35 * u), 1.5)
+                let streak_scale = if params.trail_len > 1e-4 { params.trail_len * 0.14 } else { 0.045 }
+                let tx = clamp_f32(vix * streak_scale, -80.0, 80.0)
+                let ty = clamp_f32(viy * streak_scale, -80.0, 80.0)
+                let x0 = px - tx
+                let y0 = py - ty
+                let min_x = clamp_f32(min_f32(x0, px) - rad - 1.0, 0.0, wf - 1.0).to_u64()
+                let max_x = clamp_f32(max_f32(x0, px) + rad + 1.0, 0.0, wf - 1.0).to_u64()
+                let min_y = clamp_f32(min_f32(y0, py) - rad - 1.0, 0.0, hf - 1.0).to_u64()
+                let max_y = clamp_f32(max_f32(y0, py) + rad + 1.0, 0.0, hf - 1.0).to_u64()
+                let sx = px - x0
+                let sy = py - y0
+                let s2 = sx * sx + sy * sy
+                let inv_r = 1.0 / rad
+                let gain = alpha_life * 1.15
+                for y in min_y..=max_y {
+                    let yf = y.to_f32() + 0.5
+                    for x in min_x..=max_x {
+                        let xf = x.to_f32() + 0.5
+                        let proj = if s2 > 1e-4 {
+                            clamp_f32(((xf - x0) * sx + (yf - y0) * sy) / s2, 0.0, 1.0)
+                        } else {
+                            1.0
+                        }
+                        let qx = xf - (x0 + sx * proj)
+                        let qy = yf - (y0 + sy * proj)
+                        let d = std.f32.sqrt(qx * qx + qy * qy) * inv_r
+                        if d < 1.0 {
+                            let glow = (1.0 - d) * (1.0 - d) * (0.35 + 0.65 * proj)
+                            blend_px_add(mut buf.items.slice_mut(0, npix * 4), wu, x, y, cr + 0.35 * proj, cg + 0.35 * proj, cb + 0.35 * proj, glow * gain)
+                        }
+                    }
+                }
+            }
+            .Embers => {
+                let flicker = 0.72 + 0.28 * std.f32.sin(age * 9.5 + r0 * 21.0)
+                let rad = max_f32(base_sz * (0.45 + 0.55 * r3) * (1.0 - 0.25 * u), 1.5)
+                let min_x = clamp_f32(px - rad - 1.0, 0.0, wf - 1.0).to_u64()
+                let max_x = clamp_f32(px + rad + 1.0, 0.0, wf - 1.0).to_u64()
+                let min_y = clamp_f32(py - rad - 1.0, 0.0, hf - 1.0).to_u64()
+                let max_y = clamp_f32(py + rad + 1.0, 0.0, hf - 1.0).to_u64()
+                let inv_r = 1.0 / rad
+                let gain = alpha_life * flicker
+                for y in min_y..=max_y {
+                    let dy = y.to_f32() + 0.5 - py
+                    for x in min_x..=max_x {
+                        let dx = x.to_f32() + 0.5 - px
+                        let d = std.f32.sqrt(dx * dx + dy * dy) * inv_r
+                        if d < 1.0 {
+                            let g = std.f32.exp(-d * d * 3.8) * (1.0 - d)
+                            blend_px_add(mut buf.items.slice_mut(0, npix * 4), wu, x, y, cr, cg, cb, g * gain)
+                        }
+                    }
+                }
+            }
+            .Bokeh => {
+                let rad = max_f32(base_sz * (1.6 + 2.2 * r3), 4.0)
+                let min_x = clamp_f32(px - rad - 1.0, 0.0, wf - 1.0).to_u64()
+                let max_x = clamp_f32(px + rad + 1.0, 0.0, wf - 1.0).to_u64()
+                let min_y = clamp_f32(py - rad - 1.0, 0.0, hf - 1.0).to_u64()
+                let max_y = clamp_f32(py + rad + 1.0, 0.0, hf - 1.0).to_u64()
+                let inv_r = 1.0 / rad
+                let gain = alpha_life * 0.24
+                for y in min_y..=max_y {
+                    let dy = y.to_f32() + 0.5 - py
+                    for x in min_x..=max_x {
+                        let dx = x.to_f32() + 0.5 - px
+                        let d = std.f32.sqrt(dx * dx + dy * dy) * inv_r
+                        if d < 1.0 {
+                            let disc = 1.0 - smoothstep_f32(0.82, 1.0, d)
+                            let rim = smoothstep_f32(0.68, 0.88, d) * 0.65
+                            blend_px_add(mut buf.items.slice_mut(0, npix * 4), wu, x, y, cr, cg, cb, disc * (0.45 + rim) * gain)
+                        }
+                    }
+                }
+            }
+            .Confetti => {
+                let hw = max_f32(base_sz * (0.55 + 0.45 * r3), 2.0)
+                let hh_full = hw * 0.55
+                let spin_z = age * (3.2 + r4 * 4.5) + r0 * two_pi
+                let flip = std.f32.cos(age * (5.0 + r5 * 5.0) + r1 * two_pi)
+                let hh = max_f32(hh_full * abs_f32(flip), 0.75)
+                let cs = std.f32.cos(spin_z)
+                let sn = std.f32.sin(spin_z)
+                let bound = hw + hh + 1.5
+                let min_x = clamp_f32(px - bound, 0.0, wf - 1.0).to_u64()
+                let max_x = clamp_f32(px + bound, 0.0, wf - 1.0).to_u64()
+                let min_y = clamp_f32(py - bound, 0.0, hf - 1.0).to_u64()
+                let max_y = clamp_f32(py + bound, 0.0, hf - 1.0).to_u64()
+                let shade = 0.72 + 0.28 * abs_f32(flip)
+                for y in min_y..=max_y {
+                    let dy = y.to_f32() + 0.5 - py
+                    for x in min_x..=max_x {
+                        let dx = x.to_f32() + 0.5 - px
+                        let lx = abs_f32(dx * cs + dy * sn)
+                        let ly = abs_f32(-dx * sn + dy * cs)
+                        let ax = clamp_f32(hw - lx + 0.5, 0.0, 1.0)
+                        let ay = clamp_f32(hh - ly + 0.5, 0.0, 1.0)
+                        let cov = ax * ay
+                        if cov > 1e-4 {
+                            blend_px_over(mut buf.items.slice_mut(0, npix * 4), wu, x, y, cr * shade, cg * shade, cb * shade, cov * alpha_life)
+                        }
+                    }
+                }
+            }
+            .Snow => {
+                let rad = max_f32(base_sz * (0.35 + 0.55 * r3), 1.5)
+                let min_x = clamp_f32(px - rad - 1.0, 0.0, wf - 1.0).to_u64()
+                let max_x = clamp_f32(px + rad + 1.0, 0.0, wf - 1.0).to_u64()
+                let min_y = clamp_f32(py - rad - 1.0, 0.0, hf - 1.0).to_u64()
+                let max_y = clamp_f32(py + rad + 1.0, 0.0, hf - 1.0).to_u64()
+                let inv_r = 1.0 / rad
+                let sr = lerp_f32(0.88, cr, 0.25)
+                let sg = lerp_f32(0.92, cg, 0.25)
+                let sb = lerp_f32(0.98, cb, 0.25)
+                for y in min_y..=max_y {
+                    let dy = y.to_f32() + 0.5 - py
+                    for x in min_x..=max_x {
+                        let dx = x.to_f32() + 0.5 - px
+                        let d = std.f32.sqrt(dx * dx + dy * dy) * inv_r
+                        if d < 1.0 {
+                            let cov = 1.0 - smoothstep_f32(0.35, 1.0, d)
+                            blend_px_over(mut buf.items.slice_mut(0, npix * 4), wu, x, y, sr, sg, sb, cov * alpha_life * 0.85)
+                        }
+                    }
+                }
+            }
+            .Smoke => {
+                let rad = max_f32(base_sz * (1.8 + 2.8 * u) * (0.7 + 0.6 * r3), 4.0)
+                let min_x = clamp_f32(px - rad - 1.0, 0.0, wf - 1.0).to_u64()
+                let max_x = clamp_f32(px + rad + 1.0, 0.0, wf - 1.0).to_u64()
+                let min_y = clamp_f32(py - rad - 1.0, 0.0, hf - 1.0).to_u64()
+                let max_y = clamp_f32(py + rad + 1.0, 0.0, hf - 1.0).to_u64()
+                let inv_r = 1.0 / rad
+                let gain = alpha_life * 0.22
+                for y in min_y..=max_y {
+                    let dy = y.to_f32() + 0.5 - py
+                    for x in min_x..=max_x {
+                        let dx = x.to_f32() + 0.5 - px
+                        let d = std.f32.sqrt(dx * dx + dy * dy) * inv_r
+                        if d < 1.0 {
+                            let puff = (1.0 - smoothstep_f32(0.0, 1.0, d)) * (1.0 - d * 0.35)
+                            blend_px_over(mut buf.items.slice_mut(0, npix * 4), wu, x, y, cr, cg, cb, puff * gain)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let out_px: Vec<u8> = Vec.filled(npix * 4, 0)
+    for i in 0..npix {
+        let idx = i * 4
+        let pa = clamp_f32(buf[idx + 3], 0.0, 1.0)
+        let (r, g, b): (f32, f32, f32) = if pa > 1e-5 {
+            let inv_a = 1.0 / pa
+            (buf[idx] * inv_a, buf[idx + 1] * inv_a, buf[idx + 2] * inv_a)
+        } else {
+            (0.0, 0.0, 0.0)
+        }
+        let (r8, g8, b8, a8) = vfx_linear_to_rgba8(r, g, b, pa)
+        out_px[idx] = r8
+        out_px[idx + 1] = g8
+        out_px[idx + 2] = b8
+        out_px[idx + 3] = a8
+    }
+    zmedia.ImageRgba { width, height, pixels: out_px }
+}

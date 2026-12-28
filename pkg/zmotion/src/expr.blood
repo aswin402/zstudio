@@ -1,0 +1,813 @@
+namespace zmotion
+
+pub struct ExprContext {
+    pub time: f64 = 0.0,
+    pub frame: f64 = 0.0,
+    pub duration: f64 = 0.0,
+    pub bpm: f64 = 120.0,
+    pub beat: f64 = 0.0,
+    pub value: f64 = 0.0,
+    pub bass: f64 = 0.0,
+    pub mid: f64 = 0.0,
+    pub high: f64 = 0.0,
+    pub energy: f64 = 0.0,
+    pub seed: u64 = 1,
+    pub props: std.OrderedMap<str, f64>,
+}
+
+pub fn ExprContext.new() -> ExprContext {
+    ExprContext { props: std.OrderedMap.new() }
+}
+
+@derive(Copy, Eq)
+priv enum TokKind {
+    Number,
+    Ident,
+    Prop,
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Percent,
+    LParen,
+    RParen,
+    Comma,
+    Question,
+    Colon,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    EqEq,
+    BangEq,
+    Eof,
+}
+
+priv struct Token {
+    kind: TokKind,
+    text: str,
+    num: f64,
+}
+
+@derive(Copy, Eq)
+priv enum VarKind {
+    Time,
+    Frame,
+    Duration,
+    Bpm,
+    Beat,
+    Value,
+    Bass,
+    Mid,
+    High,
+    Energy,
+    Pi,
+    Tau,
+}
+
+@derive(Copy, Eq)
+priv enum BinOpKind {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Eq,
+    Ne,
+}
+
+@derive(Copy, Eq)
+priv enum FuncKind {
+    If,
+    Wiggle,
+    LoopCycle,
+    LoopPingPong,
+    Sin,
+    Cos,
+    Tan,
+    Abs,
+    Sqrt,
+    Pow,
+    Floor,
+    Ceil,
+    Round,
+    Min,
+    Max,
+    Clamp,
+    Lerp,
+    Smoothstep,
+    Remap,
+    Noise,
+    Pulse,
+    Step,
+}
+
+priv enum ExprNode {
+    Num(f64),
+    Var(VarKind),
+    Prop(str),
+    Neg(u64),
+    BinOp { op: BinOpKind, left: u64, right: u64 },
+    Ternary { cond: u64, then_idx: u64, else_idx: u64 },
+    Call { func: FuncKind, args_start: u64, args_len: u64 },
+}
+
+pub struct Expr {
+    priv nodes: Vec<ExprNode>,
+    priv args: Vec<u64>,
+    priv root: u64,
+}
+
+priv const MAX_EXPR_DEPTH: u64 = 64
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+}
+
+priv fn is_ident_cont(b: u8) -> bool {
+    is_ident_start(b) || is_ascii_digit(b)
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13
+}
+
+priv fn tokenize(src: str) -> Vec<Token> fails { Error } {
+    let toks: Vec<Token> = []
+    let n = src.len()
+    let i: u64 = 0
+
+    while i < n {
+        let ch = src.byte(i)
+        if is_ws(ch) {
+            i += 1
+            continue
+        }
+
+        if is_ascii_digit(ch) || (ch == 46 && i + 1 < n && is_ascii_digit(src.byte(i + 1))) {
+            let start = i
+            while i < n && is_ascii_digit(src.byte(i)) {
+                i += 1
+            }
+            if i < n && src.byte(i) == 46 {
+                i += 1
+                while i < n && is_ascii_digit(src.byte(i)) {
+                    i += 1
+                }
+            }
+            if i < n && (src.byte(i) == 101 || src.byte(i) == 69) {
+                i += 1
+                if i < n && (src.byte(i) == 43 || src.byte(i) == 45) {
+                    i += 1
+                }
+                let exp_start = i
+                while i < n && is_ascii_digit(src.byte(i)) {
+                    i += 1
+                }
+                if i == exp_start {
+                    fail make_error(.InvalidExpression, "malformed exponent in number literal")
+                }
+            }
+            let slice = src[start..i].clone()
+            let r = try std.num.parse_f64(slice)
+            let v = match r {
+                .Ok(val) => {
+                    if !std.f64.is_finite(val) {
+                        fail make_error(.InvalidExpression, "number literal is not finite")
+                    }
+                    val
+                }
+                .Err(_) => fail make_error(.InvalidExpression, "invalid number literal"),
+            }
+            toks.push(Token { kind: .Number, text: "", num: v })
+            continue
+        }
+
+        if is_ident_start(ch) {
+            let start = i
+            while i < n && is_ident_cont(src.byte(i)) {
+                i += 1
+            }
+            toks.push(Token { kind: .Ident, text: src[start..i].clone(), num: 0.0 })
+            continue
+        }
+
+        // Pick-whip property reference: @layer.prop
+        if ch == 64 {
+            i += 1
+            if i >= n || !is_ident_start(src.byte(i)) {
+                fail make_error(.InvalidExpression, "expected identifier after '@'")
+            }
+            let start = i
+            while i < n && is_ident_cont(src.byte(i)) {
+                i += 1
+            }
+            while i < n && src.byte(i) == 46 {
+                i += 1
+                if i >= n || !is_ident_start(src.byte(i)) {
+                    fail make_error(.InvalidExpression, "expected property name after '.' in pick-whip reference")
+                }
+                while i < n && is_ident_cont(src.byte(i)) {
+                    i += 1
+                }
+            }
+            toks.push(Token { kind: .Prop, text: src[start..i].clone(), num: 0.0 })
+            continue
+        }
+
+        // Two-character operators
+        if i + 1 < n {
+            let nxt = src.byte(i + 1)
+            if ch == 60 && nxt == 61 {
+                toks.push(Token { kind: .Le, text: "", num: 0.0 })
+                i += 2
+                continue
+            }
+            if ch == 62 && nxt == 61 {
+                toks.push(Token { kind: .Ge, text: "", num: 0.0 })
+                i += 2
+                continue
+            }
+            if ch == 61 && nxt == 61 {
+                toks.push(Token { kind: .EqEq, text: "", num: 0.0 })
+                i += 2
+                continue
+            }
+            if ch == 33 && nxt == 61 {
+                toks.push(Token { kind: .BangEq, text: "", num: 0.0 })
+                i += 2
+                continue
+            }
+        }
+
+        let single: Option<TokKind> = match ch {
+            43 => .Some(.Plus),
+            45 => .Some(.Minus),
+            42 => .Some(.Star),
+            47 => .Some(.Slash),
+            37 => .Some(.Percent),
+            40 => .Some(.LParen),
+            41 => .Some(.RParen),
+            44 => .Some(.Comma),
+            63 => .Some(.Question),
+            58 => .Some(.Colon),
+            60 => .Some(.Lt),
+            62 => .Some(.Gt),
+            _ => .None,
+        }
+        match single {
+            .Some(k) => {
+                toks.push(Token { kind: k, text: "", num: 0.0 })
+                i += 1
+            }
+            .None => fail make_error(.InvalidExpression, "unexpected character in expression"),
+        }
+    }
+
+    toks.push(Token { kind: .Eof, text: "", num: 0.0 })
+    toks
+}
+
+priv fn lookup_var(name: str) -> Option<VarKind> {
+    if name == "time" || name == "t" {
+        return .Some(.Time)
+    }
+    if name == "frame" {
+        return .Some(.Frame)
+    }
+    if name == "duration" || name == "dur" {
+        return .Some(.Duration)
+    }
+    if name == "bpm" {
+        return .Some(.Bpm)
+    }
+    if name == "beat" {
+        return .Some(.Beat)
+    }
+    if name == "value" || name == "val" {
+        return .Some(.Value)
+    }
+    if name == "bass" {
+        return .Some(.Bass)
+    }
+    if name == "mid" {
+        return .Some(.Mid)
+    }
+    if name == "high" {
+        return .Some(.High)
+    }
+    if name == "energy" {
+        return .Some(.Energy)
+    }
+    if name == "pi" {
+        return .Some(.Pi)
+    }
+    if name == "tau" {
+        return .Some(.Tau)
+    }
+    .None
+}
+
+priv fn lookup_func(name: str) -> Option<FuncKind> {
+    if name == "if" { return .Some(.If) }
+    if name == "wiggle" { return .Some(.Wiggle) }
+    if name == "loop_cycle" { return .Some(.LoopCycle) }
+    if name == "loop_pingpong" { return .Some(.LoopPingPong) }
+    if name == "sin" { return .Some(.Sin) }
+    if name == "cos" { return .Some(.Cos) }
+    if name == "tan" { return .Some(.Tan) }
+    if name == "abs" { return .Some(.Abs) }
+    if name == "sqrt" { return .Some(.Sqrt) }
+    if name == "pow" { return .Some(.Pow) }
+    if name == "floor" { return .Some(.Floor) }
+    if name == "ceil" { return .Some(.Ceil) }
+    if name == "round" { return .Some(.Round) }
+    if name == "min" { return .Some(.Min) }
+    if name == "max" { return .Some(.Max) }
+    if name == "clamp" { return .Some(.Clamp) }
+    if name == "lerp" { return .Some(.Lerp) }
+    if name == "smoothstep" { return .Some(.Smoothstep) }
+    if name == "remap" { return .Some(.Remap) }
+    if name == "noise" { return .Some(.Noise) }
+    if name == "pulse" { return .Some(.Pulse) }
+    if name == "step" { return .Some(.Step) }
+    .None
+}
+
+priv fn check_arity(func: FuncKind, count: u64) -> bool {
+    match func {
+        .If => count == 3,
+        .Wiggle => count == 2 || count == 3,
+        .LoopCycle => count == 1,
+        .LoopPingPong => count == 1,
+        .Sin => count == 1,
+        .Cos => count == 1,
+        .Tan => count == 1,
+        .Abs => count == 1,
+        .Sqrt => count == 1,
+        .Pow => count == 2,
+        .Floor => count == 1,
+        .Ceil => count == 1,
+        .Round => count == 1,
+        .Min => count == 2,
+        .Max => count == 2,
+        .Clamp => count == 3,
+        .Lerp => count == 3,
+        .Smoothstep => count == 3,
+        .Remap => count == 5,
+        .Noise => count == 1 || count == 2,
+        .Pulse => count == 1,
+        .Step => count == 2,
+    }
+}
+
+priv struct Parser {
+    tokens: Vec<Token>,
+    pos: u64 = 0,
+    nodes: Vec<ExprNode>,
+    args: Vec<u64>,
+}
+
+priv fn Parser.peek(p: Parser) -> TokKind {
+    if p.pos >= p.tokens.len() {
+        return .Eof
+    }
+    p.tokens[p.pos].kind
+}
+
+priv fn Parser.advance(mut p: Parser) -> u64 {
+    let idx = p.pos
+    if p.pos < p.tokens.len() {
+        p.pos += 1
+    }
+    idx
+}
+
+priv fn Parser.push_node(mut p: Parser, move node: ExprNode) -> u64 {
+    let idx = p.nodes.len()
+    p.nodes.push(move node)
+    idx
+}
+
+priv fn parse_ternary(mut p: Parser, depth: u64) -> u64 fails { Error } {
+    if depth > MAX_EXPR_DEPTH {
+        fail make_error(.InvalidExpression, "expression nesting exceeds maximum depth")
+    }
+    let cond = parse_equality(mut p, depth + 1)?
+    if p.peek() == .Question {
+        let _q = p.advance()
+        let then_idx = parse_ternary(mut p, depth + 1)?
+        if p.peek() != .Colon {
+            fail make_error(.InvalidExpression, "expected ':' in ternary expression")
+        }
+        let _c = p.advance()
+        let else_idx = parse_ternary(mut p, depth + 1)?
+        return p.push_node(.Ternary { cond: cond, then_idx: then_idx, else_idx: else_idx })
+    }
+    cond
+}
+
+priv fn parse_equality(mut p: Parser, depth: u64) -> u64 fails { Error } {
+    let left = parse_relational(mut p, depth)?
+    loop {
+        let k = p.peek()
+        if k == .EqEq {
+            let _t = p.advance()
+            let right = parse_relational(mut p, depth)?
+            left = p.push_node(.BinOp { op: .Eq, left: left, right: right })
+        } else if k == .BangEq {
+            let _t = p.advance()
+            let right = parse_relational(mut p, depth)?
+            left = p.push_node(.BinOp { op: .Ne, left: left, right: right })
+        } else {
+            break
+        }
+    }
+    left
+}
+
+priv fn parse_relational(mut p: Parser, depth: u64) -> u64 fails { Error } {
+    let left = parse_additive(mut p, depth)?
+    loop {
+        let k = p.peek()
+        if k == .Lt {
+            let _t = p.advance()
+            let right = parse_additive(mut p, depth)?
+            left = p.push_node(.BinOp { op: .Lt, left: left, right: right })
+        } else if k == .Le {
+            let _t = p.advance()
+            let right = parse_additive(mut p, depth)?
+            left = p.push_node(.BinOp { op: .Le, left: left, right: right })
+        } else if k == .Gt {
+            let _t = p.advance()
+            let right = parse_additive(mut p, depth)?
+            left = p.push_node(.BinOp { op: .Gt, left: left, right: right })
+        } else if k == .Ge {
+            let _t = p.advance()
+            let right = parse_additive(mut p, depth)?
+            left = p.push_node(.BinOp { op: .Ge, left: left, right: right })
+        } else {
+            break
+        }
+    }
+    left
+}
+
+priv fn parse_additive(mut p: Parser, depth: u64) -> u64 fails { Error } {
+    let left = parse_multiplicative(mut p, depth)?
+    loop {
+        let k = p.peek()
+        if k == .Plus {
+            let _t = p.advance()
+            let right = parse_multiplicative(mut p, depth)?
+            left = p.push_node(.BinOp { op: .Add, left: left, right: right })
+        } else if k == .Minus {
+            let _t = p.advance()
+            let right = parse_multiplicative(mut p, depth)?
+            left = p.push_node(.BinOp { op: .Sub, left: left, right: right })
+        } else {
+            break
+        }
+    }
+    left
+}
+
+priv fn parse_multiplicative(mut p: Parser, depth: u64) -> u64 fails { Error } {
+    let left = parse_unary(mut p, depth)?
+    loop {
+        let k = p.peek()
+        if k == .Star {
+            let _t = p.advance()
+            let right = parse_unary(mut p, depth)?
+            left = p.push_node(.BinOp { op: .Mul, left: left, right: right })
+        } else if k == .Slash {
+            let _t = p.advance()
+            let right = parse_unary(mut p, depth)?
+            left = p.push_node(.BinOp { op: .Div, left: left, right: right })
+        } else if k == .Percent {
+            let _t = p.advance()
+            let right = parse_unary(mut p, depth)?
+            left = p.push_node(.BinOp { op: .Rem, left: left, right: right })
+        } else {
+            break
+        }
+    }
+    left
+}
+
+priv fn parse_unary(mut p: Parser, depth: u64) -> u64 fails { Error } {
+    if depth > MAX_EXPR_DEPTH {
+        fail make_error(.InvalidExpression, "expression nesting exceeds maximum depth")
+    }
+    if p.peek() == .Minus {
+        let _t = p.advance()
+        let inner = parse_unary(mut p, depth + 1)?
+        return p.push_node(.Neg(inner))
+    }
+    if p.peek() == .Plus {
+        let _t = p.advance()
+        return parse_unary(mut p, depth + 1)?
+    }
+    parse_primary(mut p, depth)?
+}
+
+priv fn parse_primary(mut p: Parser, depth: u64) -> u64 fails { Error } {
+    let k = p.peek()
+    if k == .Number {
+        let idx = p.advance()
+        let val = p.tokens[idx].num
+        return p.push_node(.Num(val))
+    }
+    if k == .Prop {
+        let idx = p.advance()
+        let key = p.tokens[idx].text.clone()
+        return p.push_node(.Prop(move key))
+    }
+    if k == .Ident {
+        let idx = p.advance()
+        let name = p.tokens[idx].text.clone()
+        if p.peek() == .LParen {
+            let _lp = p.advance()
+            let .Some(func) = lookup_func(name) else {
+                fail make_error(.InvalidExpression, "unknown function '$name'")
+            }
+            let local_args: Vec<u64> = []
+            if p.peek() != .RParen {
+                loop {
+                    let arg_idx = parse_ternary(mut p, depth + 1)?
+                    local_args.push(arg_idx)
+                    if p.peek() == .Comma {
+                        let _cm = p.advance()
+                    } else {
+                        break
+                    }
+                }
+            }
+            if p.peek() != .RParen {
+                fail make_error(.InvalidExpression, "expected ')' after arguments to '$name'")
+            }
+            let _rp = p.advance()
+            if !check_arity(func, local_args.len()) {
+                fail make_error(.InvalidExpression, "invalid argument count for '$name'")
+            }
+            let args_start = p.args.len()
+            for j in 0..local_args.len() {
+                p.args.push(local_args[j])
+            }
+            return p.push_node(.Call {
+                func: func,
+                args_start: args_start,
+                args_len: local_args.len(),
+            })
+        }
+        let .Some(vk) = lookup_var(name) else {
+            fail make_error(.InvalidExpression, "unknown variable '$name'")
+        }
+        return p.push_node(.Var(vk))
+    }
+    if k == .LParen {
+        let _lp = p.advance()
+        let inner = parse_ternary(mut p, depth + 1)?
+        if p.peek() != .RParen {
+            fail make_error(.InvalidExpression, "expected matching ')'")
+        }
+        let _rp = p.advance()
+        return inner
+    }
+    fail make_error(.InvalidExpression, "unexpected token in expression")
+}
+
+pub fn parse_expr(src: str) -> Expr fails { Error } {
+    let trimmed = src.trim()
+    if trimmed.is_empty() {
+        fail make_error(.InvalidExpression, "expression is empty")
+    }
+    let toks = tokenize(trimmed)?
+    let p = Parser { tokens: move toks, nodes: [], args: [] }
+    let root = parse_ternary(mut p, 0)?
+    if p.peek() != .Eof {
+        fail make_error(.InvalidExpression, "unexpected trailing token in expression")
+    }
+    Expr { nodes: move p.nodes, args: move p.args, root: root }
+}
+
+pub fn validate_expr(src: str) -> () fails { Error } {
+    let _e = parse_expr(src)?
+}
+
+@overflow(wrap)
+priv fn octave_seed(seed: u64, octave: u64) -> u64 {
+    seed ^ (octave * 0x9E37_79B9_7F4A_7C15)
+}
+
+priv fn eval_wiggle_fbm(time: f64, base: f64, freq: f64, amp: f64, octaves: u64, seed: u64) -> f64 {
+    if !std.f64.is_finite(time) || !std.f64.is_finite(freq) || !std.f64.is_finite(amp) {
+        return base
+    }
+    let oct = if octaves == 0 { 1 } else if octaves > 8 { 8 } else { octaves }
+    let sum = 0.0
+    let norm = 0.0
+    let f = freq
+    let a = 1.0
+    for i in 0..oct {
+        sum += seeded_noise_1d(time * f, octave_seed(seed, i)) * a
+        norm += a
+        f *= 2.0
+        a *= 0.5
+    }
+    if norm == 0.0 {
+        return base
+    }
+    base + (sum / norm) * amp
+}
+
+priv fn eval_node(expr: Expr, node_idx: u64, ctx: ExprContext) -> f64 {
+    match expr.nodes[node_idx] {
+        .Num(v) => v,
+        .Var(vk) => match vk {
+            .Time => ctx.time,
+            .Frame => ctx.frame,
+            .Duration => ctx.duration,
+            .Bpm => ctx.bpm,
+            .Beat => ctx.beat,
+            .Value => ctx.value,
+            .Bass => ctx.bass,
+            .Mid => ctx.mid,
+            .High => ctx.high,
+            .Energy => ctx.energy,
+            .Pi => std.f64.PI,
+            .Tau => std.f64.TAU,
+        },
+        .Prop(key) => match ctx.props.get_cloned(key) {
+            .Some(v) => v,
+            .None => 0.0,
+        },
+        .Neg(inner) => -eval_node(expr, inner, ctx),
+        .BinOp { op, left, right } => {
+            let l = eval_node(expr, left, ctx)
+            let r = eval_node(expr, right, ctx)
+            match op {
+                .Add => l + r,
+                .Sub => l - r,
+                .Mul => l * r,
+                .Div => if r == 0.0 { 0.0 } else { l / r },
+                .Rem => if r == 0.0 { 0.0 } else { l % r },
+                .Lt => if l < r { 1.0 } else { 0.0 },
+                .Le => if l <= r { 1.0 } else { 0.0 },
+                .Gt => if l > r { 1.0 } else { 0.0 },
+                .Ge => if l >= r { 1.0 } else { 0.0 },
+                .Eq => if l == r { 1.0 } else { 0.0 },
+                .Ne => if l != r { 1.0 } else { 0.0 },
+            }
+        }
+        .Ternary { cond, then_idx, else_idx } => {
+            if eval_node(expr, cond, ctx) != 0.0 {
+                eval_node(expr, then_idx, ctx)
+            } else {
+                eval_node(expr, else_idx, ctx)
+            }
+        }
+        .Call { func, args_start, args_len } => match func {
+            .If => {
+                if eval_node(expr, expr.args[args_start], ctx) != 0.0 {
+                    eval_node(expr, expr.args[args_start + 1], ctx)
+                } else {
+                    eval_node(expr, expr.args[args_start + 2], ctx)
+                }
+            }
+            .Wiggle => {
+                let freq = eval_node(expr, expr.args[args_start], ctx)
+                let amp = eval_node(expr, expr.args[args_start + 1], ctx)
+                let oct: u64 = if args_len == 3 {
+                    let raw_o = std.f64.round(eval_node(expr, expr.args[args_start + 2], ctx))
+                    if !std.f64.is_finite(raw_o) || raw_o <= 1.0 { 1 } else { raw_o.to_u64() }
+                } else {
+                    1
+                }
+                eval_wiggle_fbm(ctx.time, ctx.value, freq, amp, oct, ctx.seed)
+            }
+            .LoopCycle => {
+                let period = eval_node(expr, expr.args[args_start], ctx)
+                if !std.f64.is_finite(period) || period <= 0.0 {
+                    0.0
+                } else {
+                    std.f64.rem_euclid(ctx.time, period) / period
+                }
+            }
+            .LoopPingPong => {
+                let period = eval_node(expr, expr.args[args_start], ctx)
+                if !std.f64.is_finite(period) || period <= 0.0 {
+                    0.0
+                } else {
+                    let phase = std.f64.rem_euclid(ctx.time, period * 2.0) / period
+                    if phase <= 1.0 { phase } else { 2.0 - phase }
+                }
+            }
+            .Sin => std.f64.sin(eval_node(expr, expr.args[args_start], ctx)),
+            .Cos => std.f64.cos(eval_node(expr, expr.args[args_start], ctx)),
+            .Tan => std.f64.tan(eval_node(expr, expr.args[args_start], ctx)),
+            .Abs => std.f64.abs(eval_node(expr, expr.args[args_start], ctx)),
+            .Sqrt => {
+                let x = eval_node(expr, expr.args[args_start], ctx)
+                if x <= 0.0 { 0.0 } else { std.f64.sqrt(x) }
+            }
+            .Pow => {
+                let a = eval_node(expr, expr.args[args_start], ctx)
+                let b = eval_node(expr, expr.args[args_start + 1], ctx)
+                std.f64.pow(a, b)
+            }
+            .Floor => std.f64.floor(eval_node(expr, expr.args[args_start], ctx)),
+            .Ceil => std.f64.ceil(eval_node(expr, expr.args[args_start], ctx)),
+            .Round => std.f64.round(eval_node(expr, expr.args[args_start], ctx)),
+            .Min => {
+                let a = eval_node(expr, expr.args[args_start], ctx)
+                let b = eval_node(expr, expr.args[args_start + 1], ctx)
+                std.f64.min(a, b)
+            }
+            .Max => {
+                let a = eval_node(expr, expr.args[args_start], ctx)
+                let b = eval_node(expr, expr.args[args_start + 1], ctx)
+                std.f64.max(a, b)
+            }
+            .Clamp => {
+                let x = eval_node(expr, expr.args[args_start], ctx)
+                let lo = eval_node(expr, expr.args[args_start + 1], ctx)
+                let hi = eval_node(expr, expr.args[args_start + 2], ctx)
+                if lo <= hi {
+                    std.f64.clamp(x, lo, hi)
+                } else {
+                    std.f64.clamp(x, hi, lo)
+                }
+            }
+            .Lerp => {
+                let a = eval_node(expr, expr.args[args_start], ctx)
+                let b = eval_node(expr, expr.args[args_start + 1], ctx)
+                let t = eval_node(expr, expr.args[args_start + 2], ctx)
+                std.f64.lerp(a, b, t)
+            }
+            .Smoothstep => {
+                let e0 = eval_node(expr, expr.args[args_start], ctx)
+                let e1 = eval_node(expr, expr.args[args_start + 1], ctx)
+                let x = eval_node(expr, expr.args[args_start + 2], ctx)
+                if e0 == e1 {
+                    if x < e0 { 0.0 } else { 1.0 }
+                } else {
+                    std.f64.smoothstep(e0, e1, x)
+                }
+            }
+            .Remap => {
+                let x = eval_node(expr, expr.args[args_start], ctx)
+                let a0 = eval_node(expr, expr.args[args_start + 1], ctx)
+                let a1 = eval_node(expr, expr.args[args_start + 2], ctx)
+                let b0 = eval_node(expr, expr.args[args_start + 3], ctx)
+                let b1 = eval_node(expr, expr.args[args_start + 4], ctx)
+                let span = a1 - a0
+                if span == 0.0 {
+                    b0
+                } else {
+                    b0 + ((x - a0) / span) * (b1 - b0)
+                }
+            }
+            .Noise => {
+                let x = eval_node(expr, expr.args[args_start], ctx)
+                if args_len == 2 {
+                    let y = eval_node(expr, expr.args[args_start + 1], ctx)
+                    seeded_noise_2d(x, y, ctx.seed)
+                } else {
+                    seeded_noise_1d(x, ctx.seed)
+                }
+            }
+            .Pulse => {
+                let freq = eval_node(expr, expr.args[args_start], ctx)
+                if !std.f64.is_finite(freq) || freq <= 0.0 {
+                    0.0
+                } else {
+                    let phase = std.f64.rem_euclid(ctx.time * freq, 1.0)
+                    std.f64.exp(-phase * 6.0)
+                }
+            }
+            .Step => {
+                let edge = eval_node(expr, expr.args[args_start], ctx)
+                let x = eval_node(expr, expr.args[args_start + 1], ctx)
+                if x < edge { 0.0 } else { 1.0 }
+            }
+        },
+    }
+}
+
+pub fn Expr.eval(expr: Expr, ctx: ExprContext) -> f64 {
+    eval_node(expr, expr.root, ctx)
+}
+
+pub fn eval_expr(src: str, ctx: ExprContext) -> f64 fails { Error } {
+    let expr = parse_expr(src)?
+    expr.eval(ctx)
+}

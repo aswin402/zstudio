@@ -1,0 +1,499 @@
+namespace zmedia
+
+// Pure-Blood native captions & subtitles engine (SRT / WebVTT) + SMPTE timecode formatter.
+
+/// Single timed subtitle cue.
+pub struct CaptionCue {
+    pub index: u32,
+    pub start_sec: f64,
+    pub end_sec: f64,
+    pub text: str,
+}
+
+/// Ordered sequence of timed subtitle cues.
+pub struct CaptionTrack {
+    pub cues: Vec<CaptionCue>,
+}
+
+/// Active subtitle cue at a playhead timestamp with word-level karaoke progression.
+pub struct ActiveCaption {
+    pub text: str,
+    pub progress: f64,
+    pub words: Vec<str>,
+    pub active_word_idx: u64,
+}
+
+/// SMPTE / frame-counter timecode display mode.
+@derive(Copy, Eq)
+pub enum TimecodeMode {
+    NonDrop,
+    DropFrame,
+    Frames,
+}
+
+priv fn strip_bom(src: str) -> str {
+    if src.len() >= 3 && src.byte(0) == 0xEF && src.byte(1) == 0xBB && src.byte(2) == 0xBF {
+        src[3..src.len()].clone()
+    } else {
+        src.clone()
+    }
+}
+
+priv fn normalize_newlines(src: str) -> str {
+    let clean = strip_bom(src)
+    let out = std.bytes.Bytes.with_capacity(clean.len())
+    let i: u64 = 0
+    while i < clean.len() {
+        let b = clean.byte(i)
+        if b == 13 {
+            // CRLF -> LF, bare CR -> LF
+            out.push_byte(10)
+            if i + 1 < clean.len() && clean.byte(i + 1) == 10 {
+                i += 2
+            } else {
+                i += 1
+            }
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    out.to_str() catch { std.Malformed => clean }
+}
+
+priv fn parse_ascii_digits_u64(s: str) -> u64 fails { Error } {
+    let t = s.trim()
+    if t.is_empty() {
+        fail make_error(.BadHeader, "empty numeric timestamp field")
+    }
+    let v = std.num.parse_u64(t) catch {
+        _ => fail make_error(.BadHeader, "invalid numeric timestamp field"),
+    }
+    v
+}
+
+priv fn parse_caption_timestamp(raw: str) -> f64 fails { Error } {
+    // Strip trailing cue settings (anything after first space/tab)
+    let t = raw.trim()
+    let sp_idx = t.find(" ") catch { NotFound => t.len() }
+    let tb_idx = t.find("\t") catch { NotFound => t.len() }
+    let end_idx = std.num.min(sp_idx, tb_idx)
+    let ts = t[0..end_idx].trim()
+    if ts.is_empty() {
+        fail make_error(.BadHeader, "empty caption timestamp")
+    }
+
+    // Split fractional milliseconds on ',' (SRT) or '.' (VTT)
+    let sep_pos: Option<u64> = .None
+    for i in 0..ts.len() {
+        let b = ts.byte(i)
+        if b == 44 || b == 46 {
+            sep_pos = .Some(i)
+            break
+        }
+    }
+    let (hms, ms_str): (str, str) = match sep_pos {
+        .Some(p) => (ts[0..p].clone(), ts[(p + 1)..ts.len()].clone()),
+        .None => (ts.clone(), "0"),
+    }
+
+    // Normalize millis to 3 digits (e.g. "5" -> 500ms, "05" -> 50ms, "123" -> 123ms)
+    let ms_f: f64 = 0.0
+    if !ms_str.is_empty() {
+        let raw_ms = parse_ascii_digits_u64(ms_str)?
+        let denom = std.f64.pow(10.0, ms_str.len().to_f64())
+        ms_f = raw_ms.to_f64() / denom
+    }
+
+    let parts = hms.split(":")
+    let total_sec: f64 = if parts.len() == 3 {
+        let hh = parse_ascii_digits_u64(parts[0])?
+        let mm = parse_ascii_digits_u64(parts[1])?
+        let ss = parse_ascii_digits_u64(parts[2])?
+        (hh * 3600 + mm * 60 + ss).to_f64() + ms_f
+    } else if parts.len() == 2 {
+        let mm = parse_ascii_digits_u64(parts[0])?
+        let ss = parse_ascii_digits_u64(parts[1])?
+        (mm * 60 + ss).to_f64() + ms_f
+    } else {
+        fail make_error(.BadHeader, "timestamp must be HH:MM:SS,mmm or MM:SS.mmm")
+    }
+    total_sec
+}
+
+priv fn parse_timing_line(line: str) -> (f64, f64) fails { Error } {
+    let arrow = line.find("-->") catch {
+        NotFound => fail make_error(.BadHeader, "missing '-->' in caption timing line"),
+    }
+    let lhs = line[0..arrow].trim()
+    let rhs = line[(arrow + 3)..line.len()].trim()
+    let start_sec = parse_caption_timestamp(lhs)?
+    let end_sec = parse_caption_timestamp(rhs)?
+    if end_sec < start_sec {
+        fail make_error(.BadHeader, "caption cue end_sec precedes start_sec")
+    }
+    (start_sec, end_sec)
+}
+
+priv fn is_all_digits(s: str) -> bool {
+    let t = s.trim()
+    if t.is_empty() {
+        return false
+    }
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if b < 48 || b > 57 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn join_lines(lines: [str]) -> str {
+    let out = ""
+    for i in 0..lines.len() {
+        if i > 0 {
+            out.push("\n")
+        }
+        out.push(lines[i])
+    }
+    out
+}
+
+priv fn push_pad2(mut out: std.bytes.Bytes, v: u64) {
+    if v < 10 {
+        out.push_byte(48)
+    }
+    out.push_u64(v)
+}
+
+priv fn push_pad3(mut out: std.bytes.Bytes, v: u64) {
+    if v < 10 {
+        out.push_byte(48)
+        out.push_byte(48)
+    } else if v < 100 {
+        out.push_byte(48)
+    }
+    out.push_u64(v)
+}
+
+priv fn push_pad6(mut out: std.bytes.Bytes, v: u64) {
+    let thresh: u64 = 100000
+    while thresh > 1 && v < thresh {
+        out.push_byte(48)
+        thresh = thresh / 10
+    }
+    out.push_u64(v)
+}
+
+priv fn format_caption_ts(sec: f64, decimal_sep: u8) -> str {
+    let safe = if sec == sec && sec > 0.0 { sec } else { 0.0 }
+    let total_ms = std.f64.round(safe * 1000.0).to_u64()
+    let ms = total_ms % 1000
+    let total_s = total_ms / 1000
+    let s = total_s % 60
+    let total_m = total_s / 60
+    let m = total_m % 60
+    let h = total_m / 60
+
+    let out = std.bytes.Bytes.with_capacity(16)
+    push_pad2(mut out, h)
+    out.push_byte(58) // ':'
+    push_pad2(mut out, m)
+    out.push_byte(58) // ':'
+    push_pad2(mut out, s)
+    out.push_byte(decimal_sep)
+    push_pad3(mut out, ms)
+    out.to_str() catch { std.Malformed => "00:00:00,000" }
+}
+
+/// Parse a SubRip (`.srt`) subtitle file into a `CaptionTrack`.
+/// Handles multi-line cues, CRLF/LF line endings, and optional UTF-8 BOM.
+pub fn parse_srt(src: str) -> CaptionTrack fails { Error } {
+    let normalized = normalize_newlines(src)
+    let lines = normalized.lines()
+    let cues: Vec<CaptionCue> = []
+    let i: u64 = 0
+    let next_index: u32 = 1
+
+    while i < lines.len() {
+        // Skip blank lines between cues
+        while i < lines.len() && lines[i].trim().is_empty() {
+            i += 1
+        }
+        if i >= lines.len() {
+            break
+        }
+
+        let cue_index = next_index
+        let cur = lines[i].trim()
+        if !cur.contains("-->") && is_all_digits(cur) {
+            cue_index = (std.num.parse_u64(cur) catch {
+                std.Malformed => next_index.to_u64(),
+                std.Overflow => next_index.to_u64(),
+            }).to_u32()
+            i += 1
+            if i >= lines.len() {
+                fail make_error(.Truncated, "SRT cue index missing timing line")
+            }
+        }
+
+        let (start_sec, end_sec) = parse_timing_line(lines[i])?
+        i += 1
+
+        let text_lines: Vec<str> = []
+        while i < lines.len() && !lines[i].trim().is_empty() {
+            text_lines.push(lines[i].clone())
+            i += 1
+        }
+        cues.push(CaptionCue {
+            index: cue_index,
+            start_sec,
+            end_sec,
+            text: join_lines(text_lines),
+        })
+        next_index = cue_index + 1
+    }
+    CaptionTrack { cues }
+}
+
+/// Parse a WebVTT (`.vtt`) subtitle file into a `CaptionTrack`.
+/// Handles `WEBVTT` header, `NOTE`/`STYLE`/`REGION` blocks, `MM:SS.mmm` and `HH:MM:SS.mmm` timestamps,
+/// and optional cue identifiers/settings.
+pub fn parse_vtt(src: str) -> CaptionTrack fails { Error } {
+    let normalized = normalize_newlines(src)
+    let lines = normalized.lines()
+    let i: u64 = 0
+
+    // Skip leading blank lines
+    while i < lines.len() && lines[i].trim().is_empty() {
+        i += 1
+    }
+    if i >= lines.len() || !lines[i].trim().starts_with("WEBVTT") {
+        fail make_error(.BadHeader, "missing WEBVTT header signature")
+    }
+    // Consume WEBVTT header block
+    while i < lines.len() && !lines[i].trim().is_empty() {
+        i += 1
+    }
+
+    let cues: Vec<CaptionCue> = []
+    let next_index: u32 = 1
+
+    while i < lines.len() {
+        while i < lines.len() && lines[i].trim().is_empty() {
+            i += 1
+        }
+        if i >= lines.len() {
+            break
+        }
+
+        let first = lines[i].trim()
+        // Skip NOTE, STYLE, REGION metadata blocks
+        if first == "NOTE"
+            || first.starts_with("NOTE ")
+            || first.starts_with("NOTE\t")
+            || first == "STYLE"
+            || first == "REGION" {
+            while i < lines.len() && !lines[i].trim().is_empty() {
+                i += 1
+            }
+            continue
+        }
+
+        let cue_index = next_index
+        if !first.contains("-->") {
+            // Optional cue identifier line
+            if is_all_digits(first) {
+                cue_index = (std.num.parse_u64(first) catch {
+                    std.Malformed => next_index.to_u64(),
+                    std.Overflow => next_index.to_u64(),
+                }).to_u32()
+            }
+            i += 1
+            if i >= lines.len() || lines[i].trim().is_empty() {
+                continue
+            }
+        }
+
+        let (start_sec, end_sec) = parse_timing_line(lines[i])?
+        i += 1
+
+        let text_lines: Vec<str> = []
+        while i < lines.len() && !lines[i].trim().is_empty() {
+            text_lines.push(lines[i].clone())
+            i += 1
+        }
+        cues.push(CaptionCue {
+            index: cue_index,
+            start_sec,
+            end_sec,
+            text: join_lines(text_lines),
+        })
+        next_index += 1
+    }
+    CaptionTrack { cues }
+}
+
+/// Serialize a `CaptionTrack` to standard SubRip (`.srt`) format.
+pub fn encode_srt(track: CaptionTrack) -> str {
+    let out = ""
+    for i in 0..track.cues.len() {
+        let cue = track.cues[i]
+        let idx = if cue.index > 0 { cue.index.to_u64() } else { i + 1 }
+        if i > 0 {
+            out.push("\n")
+        }
+        std.text.push_u64(mut out, idx)
+        out.push("\n")
+        out.push(format_caption_ts(cue.start_sec, 44)) // ','
+        out.push(" --> ")
+        out.push(format_caption_ts(cue.end_sec, 44))
+        out.push("\n")
+        out.push(cue.text)
+        out.push("\n")
+    }
+    out
+}
+
+/// Serialize a `CaptionTrack` to standard WebVTT (`.vtt`) format.
+pub fn encode_vtt(track: CaptionTrack) -> str {
+    let out = "WEBVTT\n"
+    for i in 0..track.cues.len() {
+        let cue = track.cues[i]
+        out.push("\n")
+        out.push(format_caption_ts(cue.start_sec, 46)) // '.'
+        out.push(" --> ")
+        out.push(format_caption_ts(cue.end_sec, 46))
+        out.push("\n")
+        out.push(cue.text)
+        out.push("\n")
+    }
+    out
+}
+
+priv fn split_caption_words(text: str) -> Vec<str> {
+    let words: Vec<str> = []
+    let i: u64 = 0
+    while i < text.len() {
+        while i < text.len() && (text.byte(i) == 32 || text.byte(i) == 9 || text.byte(i) == 10 || text.byte(i) == 13) {
+            i += 1
+        }
+        let start = i
+        while i < text.len() && text.byte(i) != 32 && text.byte(i) != 9 && text.byte(i) != 10 && text.byte(i) != 13 {
+            i += 1
+        }
+        if i > start {
+            words.push(text[start..i].clone())
+        }
+    }
+    words
+}
+
+/// Return the active caption cue at `t_sec` with normalized `progress in [0, 1]`,
+/// whitespace-split `words`, and `active_word_idx` for karaoke highlighting.
+pub fn active_caption_at(track: CaptionTrack, t_sec: f64) -> Option<ActiveCaption> {
+    if !(t_sec == t_sec) {
+        return .None
+    }
+    for i in 0..track.cues.len() {
+        let cue = track.cues[i]
+        if t_sec >= cue.start_sec && t_sec <= cue.end_sec {
+            let span = cue.end_sec - cue.start_sec
+            let progress = if span > 0.0 {
+                std.f64.clamp((t_sec - cue.start_sec) / span, 0.0, 1.0)
+            } else {
+                1.0
+            }
+            let words = split_caption_words(cue.text)
+            let active_word_idx: u64 = if words.is_empty() {
+                0
+            } else {
+                let raw = std.f64.floor(progress * words.len().to_f64()).to_u64()
+                std.num.min(raw, words.len() - 1)
+            }
+            return .Some(ActiveCaption {
+                text: cue.text.clone(),
+                progress,
+                words,
+                active_word_idx,
+            })
+        }
+    }
+    .None
+}
+
+/// Format a timestamp `t_sec` as SMPTE non-drop (`HH:MM:SS:FF`), drop-frame (`HH:MM:SS;FF`),
+/// or zero-padded frame count (`000042f`).
+pub fn format_timecode(t_sec: f64, fps: f64, mode: TimecodeMode) -> str {
+    let safe_t = if t_sec == t_sec && t_sec > 0.0 { t_sec } else { 0.0 }
+    let safe_fps = if fps == fps && fps > 0.0 { fps } else { 30.0 }
+    let total_frames = std.f64.floor(safe_t * safe_fps + 1e-9).to_u64()
+
+    match mode {
+        .Frames => {
+            let out = std.bytes.Bytes.with_capacity(12)
+            push_pad6(mut out, total_frames)
+            out.push_byte(102) // 'f'
+            out.to_str() catch { std.Malformed => "000000f" }
+        }
+        .NonDrop => {
+            let nominal = std.num.max(std.f64.round(safe_fps).to_u64(), 1)
+            let ff = total_frames % nominal
+            let total_s = total_frames / nominal
+            let ss = total_s % 60
+            let total_m = total_s / 60
+            let mm = total_m % 60
+            let hh = total_m / 60
+
+            let out = std.bytes.Bytes.with_capacity(16)
+            push_pad2(mut out, hh)
+            out.push_byte(58)
+            push_pad2(mut out, mm)
+            out.push_byte(58)
+            push_pad2(mut out, ss)
+            out.push_byte(58)
+            push_pad2(mut out, ff)
+            out.to_str() catch { std.Malformed => "00:00:00:00" }
+        }
+        .DropFrame => {
+            let nominal = std.num.max(std.f64.round(safe_fps).to_u64(), 1)
+            let drop: u64 = if nominal == 30 {
+                2
+            } else if nominal == 60 {
+                4
+            } else {
+                0
+            }
+            let fc = total_frames
+            if drop > 0 {
+                // Standard SMPTE 29.97 / 59.94 drop-frame adjustment
+                let frames_per_10m = nominal * 600 - drop * 9
+                let frames_per_min = nominal * 60 - drop
+                let d = fc / frames_per_10m
+                let m = fc % frames_per_10m
+                if m > drop {
+                    fc += drop * 9 * d + drop * ((m - drop) / frames_per_min)
+                } else {
+                    fc += drop * 9 * d
+                }
+            }
+            let ff = fc % nominal
+            let total_s = fc / nominal
+            let ss = total_s % 60
+            let total_m = total_s / 60
+            let mm = total_m % 60
+            let hh = total_m / 60
+
+            let out = std.bytes.Bytes.with_capacity(16)
+            push_pad2(mut out, hh)
+            out.push_byte(58)
+            push_pad2(mut out, mm)
+            out.push_byte(58)
+            push_pad2(mut out, ss)
+            out.push_byte(59) // ';'
+            push_pad2(mut out, ff)
+            out.to_str() catch { std.Malformed => "00:00:00;00" }
+        }
+    }
+}
