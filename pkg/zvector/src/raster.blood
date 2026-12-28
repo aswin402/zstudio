@@ -1488,3 +1488,1004 @@ pub fn render_rgba(canvas: Canvas2D) -> zmedia.ImageRgba fails { Error } {
     }
     buf.to_rgba8()
 }
+
+// --- Multi-core parallel rasterizer & compositor (`std.tasks.par_for_chunks_mut`) ---
+
+priv fn parallel_chunk_rows(h: u64) -> u64 needs { std.tasks.Tasks } {
+    let w = std.tasks.Tasks.width()
+    let target_bands = if w > 0 { w * 2 } else { 1 }
+    let r = (h + target_bands - 1) / target_bands
+    if r < 1 { 1 } else { r }
+}
+
+priv fn composite_slice_pixel(
+    mut chunk: [f32],
+    idx: u64,
+    sr: f32,
+    sg: f32,
+    sb: f32,
+    sa_in: f32,
+    mode: BlendMode,
+) {
+    let sa = clamp_f32(sa_in, 0.0, 1.0)
+    if sa <= 0.0 {
+        if mode is .AlphaMatte || mode is .LumaMatte {
+            chunk[idx + 3] = 0.0
+        }
+        return
+    }
+    let dr = chunk[idx]
+    let dg = chunk[idx + 1]
+    let db = chunk[idx + 2]
+    let da = chunk[idx + 3]
+
+    if mode is .AlphaMatte {
+        chunk[idx + 3] = da * sa
+        return
+    }
+    if mode is .LumaMatte {
+        let luma = clamp_f32(0.2126 * sr + 0.7152 * sg + 0.0722 * sb, 0.0, 1.0)
+        chunk[idx + 3] = da * luma * sa
+        return
+    }
+
+    let out_a = sa + da * (1.0 - sa)
+    if out_a <= 1e-6 {
+        chunk[idx] = 0.0
+        chunk[idx + 1] = 0.0
+        chunk[idx + 2] = 0.0
+        chunk[idx + 3] = 0.0
+        return
+    }
+    let br = blend_channel(mode, dr, sr)
+    let bg = blend_channel(mode, dg, sg)
+    let bb = blend_channel(mode, db, sb)
+    let rr = (sa * (1.0 - da) * sr + sa * da * br + (1.0 - sa) * da * dr) / out_a
+    let gg = (sa * (1.0 - da) * sg + sa * da * bg + (1.0 - sa) * da * dg) / out_a
+    let bb_out = (sa * (1.0 - da) * sb + sa * da * bb + (1.0 - sa) * da * db) / out_a
+    chunk[idx] = clamp_f32(rr, 0.0, 1.0)
+    chunk[idx + 1] = clamp_f32(gg, 0.0, 1.0)
+    chunk[idx + 2] = clamp_f32(bb_out, 0.0, 1.0)
+    chunk[idx + 3] = clamp_f32(out_a, 0.0, 1.0)
+}
+
+priv fn rasterize_coverage_parallel(edges: [EdgeSeg], width: u32, height: u32, rule: FillRule) -> Vec<f32> needs { std.tasks.Tasks } {
+    if height < 32 || edges.len() < 8 {
+        return rasterize_coverage(edges, width, height, rule)
+    }
+    let wu = width.to_u64()
+    let hu = height.to_u64()
+    let total_px = wu * hu
+    let cov: Vec<f32> = Vec.filled(total_px, 0.0)
+    let w_i = width.to_i32()
+    let h_f = height.to_f32()
+
+    let min_y_f = h_f
+    let max_y_f: f32 = 0.0
+    for e in edges {
+        min_y_f = min_f32(min_y_f, min_f32(e.y0, e.y1))
+        max_y_f = max_f32(max_y_f, max_f32(e.y0, e.y1))
+    }
+    let y_start = max_f32(0.0, std.f32.floor(min_y_f)).to_i32()
+    let y_end = min_f32(h_f - 1.0, std.f32.ceil(max_y_f)).to_i32()
+    if y_start > y_end {
+        return cov
+    }
+    if y_end - y_start < 24 {
+        return rasterize_coverage(edges, width, height, rule)
+    }
+
+    let active: Vec<(f32, f32, f32, f32, f32)> = Vec.with_capacity(edges.len())
+    for e in edges {
+        if abs_f32(e.y1 - e.y0) <= 1e-7 {
+            continue
+        }
+        if e.y1 > e.y0 {
+            if e.y1 > 0.0 && e.y0 < h_f {
+                active.push((e.x0, e.y0, e.x1, e.y1, 1.0))
+            }
+        } else {
+            if e.y0 > 0.0 && e.y1 < h_f {
+                active.push((e.x1, e.y1, e.x0, e.y0, -1.0))
+            }
+        }
+    }
+    let active_v = active.view_of()
+    let is_even_odd = rule is .EvenOdd
+    let chunk_rows = parallel_chunk_rows(hu)
+    let chunk_len = wu * chunk_rows
+
+    std.tasks.par_for_chunks_mut(mut cov.items.slice_mut(0, total_px), chunk_len, { ci, mut chunk =>
+        let y0 = (ci * chunk_rows).to_i32()
+        let nrows = (chunk.len() / wu).to_i32()
+        let y1 = y0 + nrows - 1
+        if y1 < y_start || y0 > y_end {
+            return
+        }
+        let area: Vec<f32> = Vec.filled(wu + 1, 0.0)
+        let winding: Vec<f32> = Vec.filled(wu + 1, 0.0)
+        for ly in 0..nrows {
+            let y = y0 + ly
+            if y < y_start || y > y_end {
+                continue
+            }
+            let yf0 = y.to_f32()
+            let yf1 = yf0 + 1.0
+            for i in 0..=wu {
+                area[i] = 0.0
+                winding[i] = 0.0
+            }
+            for seg in active_v {
+                let (sx0, sy0, sx1, sy1, dir) = seg
+                if sy1 <= yf0 || sy0 >= yf1 {
+                    continue
+                }
+                let yt = max_f32(sy0, yf0)
+                let yb = min_f32(sy1, yf1)
+                let dy = yb - yt
+                if dy <= 1e-8 {
+                    continue
+                }
+                let inv_span = 1.0 / (sy1 - sy0)
+                let xt = sx0 + (sx1 - sx0) * ((yt - sy0) * inv_span)
+                let xb = sx0 + (sx1 - sx0) * ((yb - sy0) * inv_span)
+                let xl = min_f32(xt, xb)
+                let xr = max_f32(xt, xb)
+                accumulate_clipped_segment(mut area, mut winding, w_i, xl, xr, dy, dir)
+            }
+            let acc: f32 = 0.0
+            let crow = ly.to_u64() * wu
+            for x in 0..wu {
+                acc = acc + winding[x]
+                let s = abs_f32(acc + area[x])
+                let val = if is_even_odd {
+                    let m = s - std.f32.floor(s * 0.5) * 2.0
+                    if m > 1.0 { 2.0 - m } else { m }
+                } else {
+                    clamp_f32(s, 0.0, 1.0)
+                }
+                chunk[crow + x] = val
+            }
+        }
+    })
+    cov
+}
+
+priv fn sample_flat_paint(
+    paint_tag: u8,
+    solid_c: Color,
+    p0: f32,
+    p1: f32,
+    p2: f32,
+    p3: f32,
+    m_rows: u32,
+    m_cols: u32,
+    stops_v: [(f32, Color)],
+    mesh_v: [Color],
+    has_inv: bool,
+    inv_xf: Transform2D,
+    px: f32,
+    py: f32,
+) -> Color {
+    if paint_tag == 0 {
+        return solid_c
+    }
+    let (lx, ly) = if has_inv { inv_xf.apply(px, py) } else { (px, py) }
+    if paint_tag == 1 {
+        let dx = p2 - p0
+        let dy = p3 - p1
+        let len2 = dx * dx + dy * dy
+        let t = if len2 < 1e-8 { 0.0 } else { ((lx - p0) * dx + (ly - p1) * dy) / len2 }
+        return sample_stops(stops_v, t)
+    }
+    if paint_tag == 2 {
+        let dx = lx - p0
+        let dy = ly - p1
+        let d = std.f32.sqrt(dx * dx + dy * dy)
+        let t = if p2 < 1e-6 { 1.0 } else { d / p2 }
+        return sample_stops(stops_v, t)
+    }
+    if paint_tag == 3 {
+        let ang = std.f32.atan2(ly - p1, lx - p0) - p2
+        let wrapped = ang - std.f32.floor(ang / std.f32.TAU) * std.f32.TAU
+        return sample_stops(stops_v, wrapped / std.f32.TAU)
+    }
+    sample_mesh_gradient(m_rows, m_cols, p0, p1, p2, p3, mesh_v, lx, ly)
+}
+
+priv fn fill_coverage_into_parallel(
+    mut target: FloatBuf,
+    cov: [f32],
+    paint: Paint,
+    xf: Transform2D,
+    opacity: f32,
+    mode: BlendMode,
+) needs { std.tasks.Tasks } {
+    if target.height < 32 {
+        fill_coverage_into(mut target, cov, paint, xf, opacity, mode)
+        return
+    }
+    let wu = target.width.to_u64()
+    let hu = target.height.to_u64()
+    let total = wu * hu * 4
+    let inv_opt = xf.invert()
+    let has_inv = inv_opt.is_some()
+    let inv_xf = inv_opt ?? Transform2D.identity()
+    let is_matte = mode is .AlphaMatte || mode is .LumaMatte
+
+    let paint_tag: u8 = 0
+    let solid_c = Color.transparent()
+    let p0: f32 = 0.0
+    let p1: f32 = 0.0
+    let p2: f32 = 0.0
+    let p3: f32 = 0.0
+    let m_rows: u32 = 0
+    let m_cols: u32 = 0
+    let empty_stops: [(f32, Color)] = []
+    let empty_mesh: [Color] = []
+    let stops_v = empty_stops
+    let mesh_v = empty_mesh
+
+    match paint {
+        .Solid(c) => {
+            paint_tag = 0
+            solid_c = c
+        }
+        .LinearGradient { x0, y0, x1, y1, stops } => {
+            paint_tag = 1
+            p0 = x0; p1 = y0; p2 = x1; p3 = y1
+            stops_v = stops.view_of()
+        }
+        .RadialGradient { cx, cy, r, stops } => {
+            paint_tag = 2
+            p0 = cx; p1 = cy; p2 = r
+            stops_v = stops.view_of()
+        }
+        .ConicGradient { cx, cy, start_angle, stops } => {
+            paint_tag = 3
+            p0 = cx; p1 = cy; p2 = start_angle
+            stops_v = stops.view_of()
+        }
+        .MeshGradient { rows, cols, x, y, w, h, colors } => {
+            paint_tag = 4
+            m_rows = rows; m_cols = cols
+            p0 = x; p1 = y; p2 = w; p3 = h
+            mesh_v = colors.view_of()
+        }
+    }
+
+    let chunk_rows = parallel_chunk_rows(hu)
+    let row_stride = wu * 4
+    let chunk_len = row_stride * chunk_rows
+
+    std.tasks.par_for_chunks_mut(mut target.data.items.slice_mut(0, total), chunk_len, { ci, mut chunk =>
+        let y0 = ci * chunk_rows
+        let nrows = chunk.len() / row_stride
+        for ly in 0..nrows {
+            let y = y0 + ly
+            let fy = y.to_f32() + 0.5
+            let grow = y * wu
+            let crow = ly * row_stride
+            for x in 0..wu {
+                let c = cov[grow + x]
+                let oidx = crow + x * 4
+                if c <= 0.0 {
+                    if is_matte {
+                        chunk[oidx + 3] = 0.0
+                    }
+                    continue
+                }
+                let fx = x.to_f32() + 0.5
+                let col = sample_flat_paint(paint_tag, solid_c, p0, p1, p2, p3, m_rows, m_cols, stops_v, mesh_v, has_inv, inv_xf, fx, fy)
+                composite_slice_pixel(mut chunk, oidx, col.r, col.g, col.b, col.a * c * opacity, mode)
+            }
+        }
+    })
+}
+
+priv fn composite_buf_parallel(mut dst: FloatBuf, src: FloatBuf, opacity: f32, mode: BlendMode) needs { std.tasks.Tasks } {
+    if dst.height < 32 {
+        composite_buf(mut dst, src, opacity, mode)
+        return
+    }
+    let wu = dst.width.to_u64()
+    let hu = dst.height.to_u64()
+    let row_stride = wu * 4
+    let total = row_stride * hu
+    let src_v = src.data.view_of()
+    let chunk_rows = parallel_chunk_rows(hu)
+    let chunk_len = row_stride * chunk_rows
+
+    std.tasks.par_for_chunks_mut(mut dst.data.items.slice_mut(0, total), chunk_len, { ci, mut chunk =>
+        let y0 = ci * chunk_rows
+        let nrows = chunk.len() / row_stride
+        for ly in 0..nrows {
+            let grow = (y0 + ly) * row_stride
+            let crow = ly * row_stride
+            for x in 0..wu {
+                let sidx = grow + x * 4
+                let didx = crow + x * 4
+                let sa = src_v[sidx + 3] * opacity
+                composite_slice_pixel(mut chunk, didx, src_v[sidx], src_v[sidx + 1], src_v[sidx + 2], sa, mode)
+            }
+        }
+    })
+}
+
+priv fn blur_pass_h_parallel(src: FloatBuf, radius: i32, weights: [f32]) -> FloatBuf needs { std.tasks.Tasks } {
+    if src.height < 32 {
+        return blur_pass_h(src, radius, weights)
+    }
+    let w = src.width.to_i32()
+    let wu = src.width.to_u64()
+    let hu = src.height.to_u64()
+    let row_stride = wu * 4
+    let total = row_stride * hu
+    let out = FloatBuf.transparent(src.width, src.height)
+    let src_v = src.data.view_of()
+    let chunk_rows = parallel_chunk_rows(hu)
+    let chunk_len = row_stride * chunk_rows
+
+    std.tasks.par_for_chunks_mut(mut out.data.items.slice_mut(0, total), chunk_len, { ci, mut chunk =>
+        let y0 = ci * chunk_rows
+        let nrows = chunk.len() / row_stride
+        for ly in 0..nrows {
+            let y = y0 + ly
+            let src_row = y * row_stride
+            let dst_row = ly * row_stride
+            for x in 0..w {
+                let ar: f32 = 0.0
+                let ag: f32 = 0.0
+                let ab: f32 = 0.0
+                let aa: f32 = 0.0
+                for k in -radius..=radius {
+                    let sx = if x + k < 0 { 0 } else if x + k >= w { w - 1 } else { x + k }
+                    let idx = src_row + sx.to_u64() * 4
+                    let wt = weights[(k + radius).to_u64()]
+                    let pa = src_v[idx + 3]
+                    ar += src_v[idx] * pa * wt
+                    ag += src_v[idx + 1] * pa * wt
+                    ab += src_v[idx + 2] * pa * wt
+                    aa += pa * wt
+                }
+                let oidx = dst_row + x.to_u64() * 4
+                if aa > 1e-6 {
+                    chunk[oidx] = ar / aa
+                    chunk[oidx + 1] = ag / aa
+                    chunk[oidx + 2] = ab / aa
+                    chunk[oidx + 3] = aa
+                }
+            }
+        }
+    })
+    out
+}
+
+priv fn blur_pass_v_parallel(src: FloatBuf, radius: i32, weights: [f32]) -> FloatBuf needs { std.tasks.Tasks } {
+    if src.height < 32 {
+        return blur_pass_v(src, radius, weights)
+    }
+    let w = src.width.to_i32()
+    let h = src.height.to_i32()
+    let wu = src.width.to_u64()
+    let hu = src.height.to_u64()
+    let row_stride = wu * 4
+    let total = row_stride * hu
+    let out = FloatBuf.transparent(src.width, src.height)
+    let src_v = src.data.view_of()
+    let chunk_rows = parallel_chunk_rows(hu)
+    let chunk_len = row_stride * chunk_rows
+
+    std.tasks.par_for_chunks_mut(mut out.data.items.slice_mut(0, total), chunk_len, { ci, mut chunk =>
+        let y0 = (ci * chunk_rows).to_i32()
+        let nrows = (chunk.len() / row_stride).to_i32()
+        for ly in 0..nrows {
+            let y = y0 + ly
+            let dst_row = ly.to_u64() * row_stride
+            for x in 0..w {
+                let ar: f32 = 0.0
+                let ag: f32 = 0.0
+                let ab: f32 = 0.0
+                let aa: f32 = 0.0
+                let x4 = x.to_u64() * 4
+                for k in -radius..=radius {
+                    let sy = if y + k < 0 { 0 } else if y + k >= h { h - 1 } else { y + k }
+                    let idx = sy.to_u64() * row_stride + x4
+                    let wt = weights[(k + radius).to_u64()]
+                    let pa = src_v[idx + 3]
+                    ar += src_v[idx] * pa * wt
+                    ag += src_v[idx + 1] * pa * wt
+                    ab += src_v[idx + 2] * pa * wt
+                    aa += pa * wt
+                }
+                let oidx = dst_row + x4
+                if aa > 1e-6 {
+                    chunk[oidx] = ar / aa
+                    chunk[oidx + 1] = ag / aa
+                    chunk[oidx + 2] = ab / aa
+                    chunk[oidx + 3] = aa
+                }
+            }
+        }
+    })
+    out
+}
+
+priv fn apply_box_blur_parallel(move src: FloatBuf, radius_f: f32) -> FloatBuf needs { std.tasks.Tasks } {
+    let r = clamp_f32(radius_f, 0.0, 32.0).to_i32()
+    if r <= 0 {
+        return src
+    }
+    let len = (r * 2 + 1).to_u64()
+    let wt = 1.0 / len.to_f32()
+    let weights: Vec<f32> = Vec.filled(len, wt)
+    let tmp = blur_pass_h_parallel(src, r, weights.view_of())
+    blur_pass_v_parallel(tmp, r, weights.view_of())
+}
+
+priv fn apply_gaussian_blur_parallel(move src: FloatBuf, sigma_in: f32) -> FloatBuf needs { std.tasks.Tasks } {
+    let sigma = clamp_f32(sigma_in, 0.0, 20.0)
+    if sigma < 0.1 {
+        return src
+    }
+    let r = max_f32(1.0, std.f32.ceil(sigma * 3.0)).to_i32()
+    let weights: Vec<f32> = Vec.with_capacity((r * 2 + 1).to_u64())
+    let sum: f32 = 0.0
+    let inv2s2 = 1.0 / (2.0 * sigma * sigma)
+    for k in -r..=r {
+        let kf = k.to_f32()
+        let v = std.f32.exp(-(kf * kf) * inv2s2)
+        weights.push(v)
+        sum += v
+    }
+    for i in 0..weights.len() {
+        weights[i] = weights[i] / sum
+    }
+    let tmp = blur_pass_h_parallel(src, r, weights.view_of())
+    blur_pass_v_parallel(tmp, r, weights.view_of())
+}
+
+priv fn apply_backdrop_blur_under_parallel(mut target: FloatBuf, layer: FloatBuf, sigma_in: f32) needs { std.tasks.Tasks } {
+    let sigma = clamp_f32(sigma_in, 0.0, 24.0)
+    if sigma < 0.1 {
+        return
+    }
+    let w = target.width.to_u64()
+    let h = target.height.to_u64()
+    let min_x = w
+    let min_y = h
+    let max_x: u64 = 0
+    let max_y: u64 = 0
+    let any = false
+    for y in 0..h {
+        let row = y * w
+        for x in 0..w {
+            if layer.data[(row + x) * 4 + 3] > 0.004 {
+                any = true
+                if x < min_x { min_x = x }
+                if x > max_x { max_x = x }
+                if y < min_y { min_y = y }
+                if y > max_y { max_y = y }
+            }
+        }
+    }
+    if !any {
+        return
+    }
+    let pad = max_f32(2.0, std.f32.ceil(sigma * 3.0)).to_u64()
+    let bx0 = if min_x > pad { min_x - pad } else { 0 }
+    let by0 = if min_y > pad { min_y - pad } else { 0 }
+    let bx1 = if max_x + pad + 1 < w { max_x + pad + 1 } else { w }
+    let by1 = if max_y + pad + 1 < h { max_y + pad + 1 } else { h }
+    let rw = (bx1 - bx0).to_u32()
+    let rh = (by1 - by0).to_u32()
+
+    let patch = FloatBuf.transparent(rw, rh)
+    let rwu = rw.to_u64()
+    for ry in 0..rh.to_u64() {
+        let src_row = (by0 + ry) * w
+        let dst_row = ry * rwu
+        for rx in 0..rwu {
+            let sidx = (src_row + bx0 + rx) * 4
+            let didx = (dst_row + rx) * 4
+            patch.data[didx] = target.data[sidx]
+            patch.data[didx + 1] = target.data[sidx + 1]
+            patch.data[didx + 2] = target.data[sidx + 2]
+            patch.data[didx + 3] = target.data[sidx + 3]
+        }
+    }
+    let blurred = apply_gaussian_blur_parallel(move patch, sigma)
+    for ry in 0..rh.to_u64() {
+        let ty = by0 + ry
+        let t_row = ty * w
+        let b_row = ry * rwu
+        for rx in 0..rwu {
+            let tx = bx0 + rx
+            let mask_a = layer.data[(t_row + tx) * 4 + 3]
+            if mask_a <= 0.004 {
+                continue
+            }
+            let bidx = (b_row + rx) * 4
+            let tidx = (t_row + tx) * 4
+            let ba = if mask_a > 0.05 { 1.0 } else { mask_a / 0.05 }
+            target.data[tidx] = lerp_f32(target.data[tidx], blurred.data[bidx], ba)
+            target.data[tidx + 1] = lerp_f32(target.data[tidx + 1], blurred.data[bidx + 1], ba)
+            target.data[tidx + 2] = lerp_f32(target.data[tidx + 2], blurred.data[bidx + 2], ba)
+            target.data[tidx + 3] = max_f32(target.data[tidx + 3], blurred.data[bidx + 3] * ba)
+        }
+    }
+}
+
+priv fn apply_effects_parallel(move buf: FloatBuf, effects: [LayerEffect]) -> FloatBuf needs { std.tasks.Tasks } {
+    let cur = buf
+    for eff in effects {
+        match eff {
+            .BoxBlur { radius } => cur = apply_box_blur_parallel(move cur, radius),
+            .GaussianBlur { sigma } => cur = apply_gaussian_blur_parallel(move cur, sigma),
+            .BackdropBlur { .. } => (),
+            .OuterGlow { color, radius, intensity } => {
+                let n = cur.width.to_u64() * cur.height.to_u64()
+                let glow = FloatBuf.transparent(cur.width, cur.height)
+                let scale = clamp_f32(intensity, 0.0, 4.0)
+                for i in 0..n {
+                    let oidx = i * 4
+                    glow.data[oidx] = color.r
+                    glow.data[oidx + 1] = color.g
+                    glow.data[oidx + 2] = color.b
+                    glow.data[oidx + 3] = cur.data[oidx + 3] * color.a
+                }
+                let blurred = apply_gaussian_blur_parallel(move glow, max_f32(0.5, radius * 0.5))
+                if abs_f32(scale - 1.0) > 1e-3 {
+                    for i in 0..n {
+                        let oidx = i * 4
+                        blurred.data[oidx + 3] = clamp_f32(blurred.data[oidx + 3] * scale, 0.0, 1.0)
+                    }
+                }
+                composite_buf_parallel(mut blurred, cur, 1.0, .Normal)
+                cur = blurred
+            }
+            .InnerGlow { color, radius, intensity } => {
+                let n = cur.width.to_u64() * cur.height.to_u64()
+                let inv = FloatBuf.transparent(cur.width, cur.height)
+                let scale = clamp_f32(intensity, 0.0, 4.0)
+                for i in 0..n {
+                    let oidx = i * 4
+                    inv.data[oidx] = color.r
+                    inv.data[oidx + 1] = color.g
+                    inv.data[oidx + 2] = color.b
+                    inv.data[oidx + 3] = (1.0 - cur.data[oidx + 3]) * color.a
+                }
+                let blurred = apply_gaussian_blur_parallel(move inv, max_f32(0.5, radius * 0.5))
+                for i in 0..n {
+                    let oidx = i * 4
+                    let base_a = cur.data[oidx + 3]
+                    if base_a <= 0.001 {
+                        continue
+                    }
+                    let ga = clamp_f32(blurred.data[oidx + 3] * scale, 0.0, 1.0) * base_a
+                    composite_pixel(mut cur, oidx, color.r, color.g, color.b, ga, .Normal)
+                }
+            }
+            .DropShadow(sh) => {
+                let w = cur.width.to_i32()
+                let h = cur.height.to_i32()
+                let w64 = cur.width.to_i64()
+                let h64 = cur.height.to_i64()
+                let wu = cur.width.to_u64()
+                let shadow = FloatBuf.transparent(cur.width, cur.height)
+                let blur_pad = if std.f32.is_finite(sh.blur_radius) && sh.blur_radius > 0.0 {
+                    sh.blur_radius * 3.0
+                } else {
+                    0.0
+                }
+                let ox_ok = std.f32.is_finite(sh.offset_x) && abs_f32(sh.offset_x) <= cur.width.to_f32() + blur_pad
+                let oy_ok = std.f32.is_finite(sh.offset_y) && abs_f32(sh.offset_y) <= cur.height.to_f32() + blur_pad
+                if ox_ok && oy_ok {
+                    let ox = sh.offset_x.to_i64()
+                    let oy = sh.offset_y.to_i64()
+                    for y in 0..h {
+                        let sy = y.to_i64() - oy
+                        if sy < 0 || sy >= h64 {
+                            continue
+                        }
+                        for x in 0..w {
+                            let sx = x.to_i64() - ox
+                            if sx < 0 || sx >= w64 {
+                                continue
+                            }
+                            let sidx = (sy.to_u64() * wu + sx.to_u64()) * 4
+                            let oidx = (y.to_u64() * wu + x.to_u64()) * 4
+                            shadow.data[oidx] = sh.color.r
+                            shadow.data[oidx + 1] = sh.color.g
+                            shadow.data[oidx + 2] = sh.color.b
+                            shadow.data[oidx + 3] = cur.data[sidx + 3] * sh.color.a
+                        }
+                    }
+                }
+                let blurred = apply_gaussian_blur_parallel(move shadow, sh.blur_radius * 0.5)
+                composite_buf_parallel(mut blurred, cur, 1.0, .Normal)
+                cur = blurred
+            }
+            .ColorMatrix { matrix } => {
+                if matrix.len() >= 20 {
+                    let n = cur.width.to_u64() * cur.height.to_u64()
+                    for i in 0..n {
+                        let idx = i * 4
+                        let r = cur.data[idx]
+                        let g = cur.data[idx + 1]
+                        let b = cur.data[idx + 2]
+                        let a = cur.data[idx + 3]
+                        cur.data[idx] = clamp_f32(matrix[0] * r + matrix[1] * g + matrix[2] * b + matrix[3] * a + matrix[4], 0.0, 1.0)
+                        cur.data[idx + 1] = clamp_f32(matrix[5] * r + matrix[6] * g + matrix[7] * b + matrix[8] * a + matrix[9], 0.0, 1.0)
+                        cur.data[idx + 2] = clamp_f32(matrix[10] * r + matrix[11] * g + matrix[12] * b + matrix[13] * a + matrix[14], 0.0, 1.0)
+                        cur.data[idx + 3] = clamp_f32(matrix[15] * r + matrix[16] * g + matrix[17] * b + matrix[18] * a + matrix[19], 0.0, 1.0)
+                    }
+                }
+            }
+        }
+    }
+    cur
+}
+
+priv fn blit_raster_into_parallel(
+    mut target: FloatBuf,
+    img: zmedia.ImageRgba,
+    rx: f32,
+    ry: f32,
+    rw: f32,
+    rh: f32,
+    xf: Transform2D,
+    opacity: f32,
+    mode: BlendMode,
+) needs { std.tasks.Tasks } {
+    if target.height < 32 {
+        blit_raster_into(mut target, img, rx, ry, rw, rh, xf, opacity, mode)
+        return
+    }
+    if img.width == 0 || img.height == 0 || rw <= 0.0 || rh <= 0.0 {
+        return
+    }
+    let .Some(inv) = xf.invert() else { return }
+    let wu = target.width.to_u64()
+    let hu = target.height.to_u64()
+    let iw = img.width.to_u64()
+    let iwf = img.width.to_f32() - 1.0
+    let ihf = img.height.to_f32() - 1.0
+    let img_px = img.pixels.view_of()
+    let img_len = img_px.len()
+    let row_stride = wu * 4
+    let total = row_stride * hu
+    let chunk_rows = parallel_chunk_rows(hu)
+    let chunk_len = row_stride * chunk_rows
+
+    std.tasks.par_for_chunks_mut(mut target.data.items.slice_mut(0, total), chunk_len, { ci, mut chunk =>
+        let y0 = ci * chunk_rows
+        let nrows = chunk.len() / row_stride
+        for ly in 0..nrows {
+            let fy = (y0 + ly).to_f32() + 0.5
+            let crow = ly * row_stride
+            for x in 0..wu {
+                let fx = x.to_f32() + 0.5
+                let (lx, ly_t) = inv.apply(fx, fy)
+                if lx < rx || lx >= rx + rw || ly_t < ry || ly_t >= ry + rh {
+                    continue
+                }
+                let u = ((lx - rx) / rw) * iwf
+                let v = ((ly_t - ry) / rh) * ihf
+                let ix = clamp_f32(std.f32.round(u), 0.0, iwf).to_u64()
+                let iy = clamp_f32(std.f32.round(v), 0.0, ihf).to_u64()
+                let p_idx = (iy * iw + ix) * 4
+                if p_idx + 3 >= img_len {
+                    continue
+                }
+                let sr = img_px[p_idx].to_f32() / 255.0
+                let sg = img_px[p_idx + 1].to_f32() / 255.0
+                let sb = img_px[p_idx + 2].to_f32() / 255.0
+                let sa = (img_px[p_idx + 3].to_f32() / 255.0) * opacity
+                composite_slice_pixel(mut chunk, crow + x * 4, sr, sg, sb, sa, mode)
+            }
+        }
+    })
+}
+
+priv fn to_rgba8_parallel(buf: FloatBuf) -> zmedia.ImageRgba needs { std.tasks.Tasks } {
+    let wu = buf.width.to_u64()
+    let hu = buf.height.to_u64()
+    let row_stride = wu * 4
+    let total = row_stride * hu
+    let pixels: Vec<u8> = Vec.filled(total, 0)
+    let src_v = buf.data.view_of()
+    let chunk_rows = parallel_chunk_rows(hu)
+    let chunk_len = row_stride * chunk_rows
+
+    std.tasks.par_for_chunks_mut(mut pixels.items.slice_mut(0, total), chunk_len, { ci, mut chunk =>
+        let base = ci * chunk_len
+        for i in 0..chunk.len() {
+            chunk[i] = f32_to_u8(src_v[base + i])
+        }
+    })
+    zmedia.ImageRgba { width: buf.width, height: buf.height, pixels }
+}
+
+priv fn render_text_with_font_parallel(
+    mut target: FloatBuf,
+    font: zfont.Font,
+    text: str,
+    font_size: f32,
+    color: Color,
+    x: f32,
+    y: f32,
+    align: zfont.TextAlign,
+    xf: Transform2D,
+    opacity: f32,
+    mode: BlendMode,
+) needs { std.tasks.Tasks } {
+    let opts = zfont.TextOptions { size_px: font_size, align }
+    let layout = font.layout_text(text, opts)
+    let anchor_dx: f32 = match align {
+        .Left => 0.0,
+        .Center => -layout.width * 0.5,
+        .Right => -layout.width,
+    }
+    let edges: Vec<EdgeSeg> = []
+    for g in layout.glyphs {
+        let outline = font.outline(g.glyph_id, font_size) catch { zfont.Error { .. } => continue }
+        let gx = x + g.x + anchor_dx
+        let gy = y + g.y
+        let glyph_xf = xf.mul(Transform2D { a: 1.0, b: 0.0, c: 0.0, d: -1.0, tx: gx, ty: gy })
+        let sub_edges = flatten_path_to_edges(VectorPath { commands: outline.commands }, glyph_xf)
+        for e in sub_edges {
+            edges.push(e)
+        }
+    }
+    let cov = rasterize_coverage_parallel(edges.view_of(), target.width, target.height, .NonZero)
+    fill_coverage_into_parallel(mut target, cov.view_of(), .Solid(color), xf, opacity, mode)
+}
+
+priv fn render_text_on_path_with_font_parallel(
+    mut target: FloatBuf,
+    font: zfont.Font,
+    text: str,
+    path: VectorPath,
+    font_size: f32,
+    color: Color,
+    offset: f32,
+    letter_spacing: f32,
+    xf: Transform2D,
+    opacity: f32,
+    mode: BlendMode,
+) needs { std.tasks.Tasks } {
+    let (pts, _closed) = flatten_path_polyline(path, 0.25)
+    if pts.len() < 2 {
+        return
+    }
+    let total_len = pts[pts.len() - 1].s
+    if total_len < 1e-4 {
+        return
+    }
+    let opts = zfont.TextOptions { size_px: font_size, letter_spacing, align: .Left }
+    let layout = font.layout_text(text, opts)
+    let start_s = offset * total_len
+    let edges: Vec<EdgeSeg> = []
+
+    for g in layout.glyphs {
+        let outline = font.outline(g.glyph_id, font_size) catch { zfont.Error { .. } => continue }
+        let mid_s = start_s + g.x + g.advance * 0.5
+        if mid_s < 0.0 || mid_s > total_len {
+            continue
+        }
+        let (px, py, ang) = sample_polyline_at_s(pts, mid_s)
+        let eps = max_f32(0.5, font_size * 0.1)
+        let (x0, y0, _) = sample_polyline_at_s(pts, max_f32(0.0, mid_s - eps))
+        let (x1, y1, _) = sample_polyline_at_s(pts, min_f32(total_len, mid_s + eps))
+        let dx = x1 - x0
+        let dy = y1 - y0
+        let tang = if dx * dx + dy * dy > 1e-6 { std.f32.atan2(dy, dx) } else { ang }
+
+        let place = xf.mul(Transform2D.translate(px, py))
+            .mul(Transform2D.rotate(tang))
+            .mul(Transform2D { a: 1.0, b: 0.0, c: 0.0, d: -1.0, tx: -g.advance * 0.5, ty: 0.0 })
+        let sub_edges = flatten_path_to_edges(VectorPath { commands: outline.commands }, place)
+        for e in sub_edges {
+            edges.push(e)
+        }
+    }
+    let cov = rasterize_coverage_parallel(edges.view_of(), target.width, target.height, .NonZero)
+    fill_coverage_into_parallel(mut target, cov.view_of(), .Solid(color), xf, opacity, mode)
+}
+
+priv fn render_node_parallel(
+    canvas: Canvas2D,
+    node_id: u32,
+    parent_xf: Transform2D,
+    mut target: FloatBuf,
+    depth: u32,
+) needs { std.tasks.Tasks } {
+    if depth > 64 || node_id.to_u64() >= canvas.nodes.len() {
+        return
+    }
+    let node = canvas.nodes[node_id.to_u64()]
+    if !node.visible || node.opacity <= 0.0 {
+        return
+    }
+    let xf = parent_xf.mul(node.transform)
+    let has_effects = node.effects.len() > 0
+
+    match node.kind {
+        .Shape { path, fill, fill_rule, stroke } => {
+            let both = fill.is_some() && stroke.is_some()
+            let can_direct = !has_effects && node.opacity >= 0.9999 && ((node.blend is .Normal) || !both)
+            if can_direct {
+                match fill {
+                    .Some(p) => {
+                        let edges = flatten_path_to_edges(path, xf)
+                        let cov = rasterize_coverage_parallel(edges.view_of(), target.width, target.height, fill_rule)
+                        fill_coverage_into_parallel(mut target, cov.view_of(), p, xf, 1.0, node.blend)
+                    }
+                    .None => (),
+                }
+                match stroke {
+                    .Some(st) => {
+                        let edges = expand_stroke_edges(path, xf, st)
+                        let cov = rasterize_coverage_parallel(edges.view_of(), target.width, target.height, .NonZero)
+                        fill_coverage_into_parallel(mut target, cov.view_of(), st.paint, xf, 1.0, node.blend)
+                    }
+                    .None => (),
+                }
+            } else {
+                let layer = FloatBuf.transparent(target.width, target.height)
+                match fill {
+                    .Some(p) => {
+                        let edges = flatten_path_to_edges(path, xf)
+                        let cov = rasterize_coverage_parallel(edges.view_of(), target.width, target.height, fill_rule)
+                        fill_coverage_into_parallel(mut layer, cov.view_of(), p, xf, 1.0, .Normal)
+                    }
+                    .None => (),
+                }
+                match stroke {
+                    .Some(st) => {
+                        let edges = expand_stroke_edges(path, xf, st)
+                        let cov = rasterize_coverage_parallel(edges.view_of(), target.width, target.height, .NonZero)
+                        fill_coverage_into_parallel(mut layer, cov.view_of(), st.paint, xf, 1.0, .Normal)
+                    }
+                    .None => (),
+                }
+                let bb_sigma = max_backdrop_blur_sigma(node.effects)
+                if bb_sigma >= 0.1 {
+                    apply_backdrop_blur_under_parallel(mut target, layer, bb_sigma)
+                }
+                let processed = if has_effects { apply_effects_parallel(move layer, node.effects) } else { layer }
+                composite_buf_parallel(mut target, processed, node.opacity, node.blend)
+            }
+        }
+        .Group { children } => {
+            if !has_effects && node.opacity >= 0.9999 && (node.blend is .Normal) {
+                for cid in children {
+                    render_node_parallel(canvas, cid, xf, mut target, depth + 1)
+                }
+            } else {
+                let layer = FloatBuf.transparent(target.width, target.height)
+                for cid in children {
+                    render_node_parallel(canvas, cid, xf, mut layer, depth + 1)
+                }
+                let bb_sigma = max_backdrop_blur_sigma(node.effects)
+                if bb_sigma >= 0.1 {
+                    apply_backdrop_blur_under_parallel(mut target, layer, bb_sigma)
+                }
+                let processed = if has_effects { apply_effects_parallel(move layer, node.effects) } else { layer }
+                composite_buf_parallel(mut target, processed, node.opacity, node.blend)
+            }
+        }
+        .ClipMask { mask_path, children } => {
+            let layer = FloatBuf.transparent(target.width, target.height)
+            for cid in children {
+                render_node_parallel(canvas, cid, xf, mut layer, depth + 1)
+            }
+            let mask_edges = flatten_path_to_edges(mask_path, xf)
+            let mask_cov = rasterize_coverage_parallel(mask_edges.view_of(), target.width, target.height, .NonZero)
+            let n = target.width.to_u64() * target.height.to_u64()
+            for i in 0..n {
+                layer.data[i * 4 + 3] = layer.data[i * 4 + 3] * mask_cov[i]
+            }
+            let bb_sigma = max_backdrop_blur_sigma(node.effects)
+            if bb_sigma >= 0.1 {
+                apply_backdrop_blur_under_parallel(mut target, layer, bb_sigma)
+            }
+            let processed = if has_effects { apply_effects_parallel(move layer, node.effects) } else { layer }
+            composite_buf_parallel(mut target, processed, node.opacity, node.blend)
+        }
+        .Text { text, font_size, color, x, y, align, font_idx } => {
+            let custom_idx: Option<u64> = match font_idx {
+                .Some(i) => if i.to_u64() < canvas.fonts.len() { .Some(i.to_u64()) } else { .None },
+                .None => .None,
+            }
+            if !has_effects {
+                match custom_idx {
+                    .Some(fi) => render_text_with_font_parallel(mut target, canvas.fonts[fi], text, font_size, color, x, y, align, xf, node.opacity, node.blend),
+                    .None => {
+                        let fb = zfont.Font.builtin_sans()
+                        render_text_with_font_parallel(mut target, fb, text, font_size, color, x, y, align, xf, node.opacity, node.blend)
+                    }
+                }
+            } else {
+                let layer = FloatBuf.transparent(target.width, target.height)
+                match custom_idx {
+                    .Some(fi) => render_text_with_font_parallel(mut layer, canvas.fonts[fi], text, font_size, color, x, y, align, xf, 1.0, .Normal),
+                    .None => {
+                        let fb = zfont.Font.builtin_sans()
+                        render_text_with_font_parallel(mut layer, fb, text, font_size, color, x, y, align, xf, 1.0, .Normal)
+                    }
+                }
+                let bb_sigma = max_backdrop_blur_sigma(node.effects)
+                if bb_sigma >= 0.1 {
+                    apply_backdrop_blur_under_parallel(mut target, layer, bb_sigma)
+                }
+                let processed = apply_effects_parallel(move layer, node.effects)
+                composite_buf_parallel(mut target, processed, node.opacity, node.blend)
+            }
+        }
+        .TextOnPath { text, path, font_size, color, offset, letter_spacing, font_idx } => {
+            let custom_idx: Option<u64> = match font_idx {
+                .Some(i) => if i.to_u64() < canvas.fonts.len() { .Some(i.to_u64()) } else { .None },
+                .None => .None,
+            }
+            if !has_effects {
+                match custom_idx {
+                    .Some(fi) => render_text_on_path_with_font_parallel(mut target, canvas.fonts[fi], text, path, font_size, color, offset, letter_spacing, xf, node.opacity, node.blend),
+                    .None => {
+                        let fb = zfont.Font.builtin_sans()
+                        render_text_on_path_with_font_parallel(mut target, fb, text, path, font_size, color, offset, letter_spacing, xf, node.opacity, node.blend)
+                    }
+                }
+            } else {
+                let layer = FloatBuf.transparent(target.width, target.height)
+                match custom_idx {
+                    .Some(fi) => render_text_on_path_with_font_parallel(mut layer, canvas.fonts[fi], text, path, font_size, color, offset, letter_spacing, xf, 1.0, .Normal),
+                    .None => {
+                        let fb = zfont.Font.builtin_sans()
+                        render_text_on_path_with_font_parallel(mut layer, fb, text, path, font_size, color, offset, letter_spacing, xf, 1.0, .Normal)
+                    }
+                }
+                let bb_sigma = max_backdrop_blur_sigma(node.effects)
+                if bb_sigma >= 0.1 {
+                    apply_backdrop_blur_under_parallel(mut target, layer, bb_sigma)
+                }
+                let processed = apply_effects_parallel(move layer, node.effects)
+                composite_buf_parallel(mut target, processed, node.opacity, node.blend)
+            }
+        }
+        .RasterPlate { image, x, y, width, height } => {
+            if !has_effects {
+                blit_raster_into_parallel(mut target, image, x, y, width, height, xf, node.opacity, node.blend)
+            } else {
+                let layer = FloatBuf.transparent(target.width, target.height)
+                blit_raster_into_parallel(mut layer, image, x, y, width, height, xf, 1.0, .Normal)
+                let bb_sigma = max_backdrop_blur_sigma(node.effects)
+                if bb_sigma >= 0.1 {
+                    apply_backdrop_blur_under_parallel(mut target, layer, bb_sigma)
+                }
+                let processed = apply_effects_parallel(move layer, node.effects)
+                composite_buf_parallel(mut target, processed, node.opacity, node.blend)
+            }
+        }
+    }
+}
+
+/// Multi-core parallel rasterizer matching `render_rgba` across horizontal work-stolen row bands.
+pub fn render_rgba_parallel(canvas: Canvas2D) -> zmedia.ImageRgba needs { std.tasks.Tasks } fails { Error } {
+    if canvas.width == 0 || canvas.height == 0 {
+        fail make_error(.InvalidCanvas, "canvas width and height must be > 0")
+    }
+    if canvas.width.to_u64() * canvas.height.to_u64() > 67108864 {
+        fail make_error(.InvalidCanvas, "canvas dimensions exceed 64M pixel limit")
+    }
+    if std.tasks.Tasks.width() <= 1 || canvas.height < 32 {
+        return render_rgba(canvas)?
+    }
+    let buf = FloatBuf.filled(canvas.width, canvas.height, canvas.background)
+    let id_xf = Transform2D.identity()
+    for root_id in canvas.roots {
+        render_node_parallel(canvas, root_id, id_xf, mut buf, 0)
+    }
+    to_rgba8_parallel(buf)
+}

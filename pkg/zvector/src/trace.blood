@@ -1,0 +1,682 @@
+namespace zvector
+
+// VectorCraft-inspired pure-Blood raster-to-SVG tracer:
+// Marching Squares contour extraction -> Douglas-Peucker simplification ->
+// selective cubic Bezier curve fitting -> multi-color k-means layers.
+
+/// Tracing mode for converting a raster image into vector paths.
+@derive(Copy, Eq)
+pub enum TraceMode {
+    Mono,
+    Posterize,
+    Color,
+}
+
+/// Configuration options for `trace_image`, `trace_image_to_path`, and `trace_image_to_canvas`.
+@derive(Copy)
+pub struct TraceOptions {
+    pub mode: TraceMode = .Mono,
+    pub colors: u32 = 4,
+    pub threshold: f32 = 0.5,
+    pub smooth: f32 = 0.5,
+    pub simplify_tol: f32 = 1.2,
+    pub min_area: f32 = 6.0,
+    pub invert: bool = false,
+}
+
+/// Single traced color layer containing its representative fill color and compound `VectorPath`.
+pub struct TracedLayer {
+    pub color: Color,
+    pub path: VectorPath,
+}
+
+@derive(Copy)
+priv struct TracePt {
+    x: f32,
+    y: f32,
+}
+
+priv fn trace_dist(a: TracePt, b: TracePt) -> f32 {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    std.f32.sqrt(dx * dx + dy * dy)
+}
+
+priv fn trace_dist2(a: TracePt, b: TracePt) -> f32 {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    dx * dx + dy * dy
+}
+
+priv fn ring_area_f32(pts: [TracePt]) -> f32 {
+    let n = pts.len()
+    if n < 3 {
+        return 0.0
+    }
+    let sum: f32 = 0.0
+    for i in 0..n {
+        let a = pts[i]
+        let b = pts[(i + 1) % n]
+        sum += a.x * b.y - b.x * a.y
+    }
+    sum * 0.5
+}
+
+// Unique integer ID for each dual-grid edge midpoint in (w+2) x (h+2) cell space.
+// Horizontal edge midpoint at (x + 0.5, y) has kind=0; vertical edge midpoint at (x, y + 0.5) has kind=1.
+// Using cell (cx, cy) in 0..=w x 0..=h with corners (cx-1, cy-1), (cx, cy-1), (cx, cy), (cx-1, cy):
+//   Top    (cx,     cy - 0.5) -> horiz edge (x=cx,   y=cy)
+//   Bottom (cx,     cy + 0.5) -> horiz edge (x=cx,   y=cy+1)
+//   Left   (cx-0.5, cy      ) -> vert  edge (x=cx,   y=cy)
+//   Right  (cx+0.5, cy      ) -> vert  edge (x=cx+1, y=cy)
+priv fn edge_id_h(x: u64, y: u64, stride: u64) -> u64 {
+    (y * stride + x) * 2
+}
+
+priv fn edge_id_v(x: u64, y: u64, stride: u64) -> u64 {
+    (y * stride + x) * 2 + 1
+}
+
+priv fn edge_id_to_pt(id: u64, stride: u64, wf: f32, hf: f32) -> TracePt {
+    let is_v = (id & 1) == 1
+    let cell = id >> 1
+    let y = cell / stride
+    let x = cell % stride
+    let px = if is_v {
+        x.to_f32() - 0.5
+    } else {
+        x.to_f32()
+    }
+    let py = if is_v {
+        y.to_f32()
+    } else {
+        y.to_f32() - 0.5
+    }
+    TracePt {
+        x: clamp_f32(px, 0.0, wf),
+        y: clamp_f32(py, 0.0, hf),
+    }
+}
+
+priv fn mask_at(mask: [u8], w: u64, h: u64, x: i64, y: i64) -> u8 {
+    if x < 0 || y < 0 || x >= w.to_i64() || y >= h.to_i64() {
+        return 0
+    }
+    mask[y.to_u64() * w + x.to_u64()]
+}
+
+priv fn push_ms_seg(mut next_edge: Map<u64, u64>, a: u64, b: u64) {
+    next_edge.insert(a, b)
+}
+
+// Extract closed contour rings from a binary mask using Marching Squares on the dual grid.
+// Inside regions lie on the positive side (clockwise outer rings, CCW holes in Y-down space).
+priv fn extract_marching_squares_rings(mask: [u8], width: u32, height: u32) -> Vec<Vec<TracePt>> {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let wf = width.to_f32()
+    let hf = height.to_f32()
+    let stride = w + 3
+    let next_edge: Map<u64, u64> = Map.new()
+
+    for cy in 0..(h + 1) {
+        let cyi = cy.to_i64()
+        for cx in 0..(w + 1) {
+            let cxi = cx.to_i64()
+            let tl = mask_at(mask, w, h, cxi - 1, cyi - 1)
+            let tr = mask_at(mask, w, h, cxi, cyi - 1)
+            let br = mask_at(mask, w, h, cxi, cyi)
+            let bl = mask_at(mask, w, h, cxi - 1, cyi)
+            let code = (tl << 3) | (tr << 2) | (br << 1) | bl
+            if code == 0 || code == 15 {
+                continue
+            }
+            let top = edge_id_h(cx, cy, stride)
+            let bot = edge_id_h(cx, cy + 1, stride)
+            let left = edge_id_v(cx, cy, stride)
+            let right = edge_id_v(cx + 1, cy, stride)
+
+            match code {
+                1 => push_ms_seg(mut next_edge, left, bot),
+                2 => push_ms_seg(mut next_edge, bot, right),
+                3 => push_ms_seg(mut next_edge, left, right),
+                4 => push_ms_seg(mut next_edge, right, top),
+                5 => {
+                    // Saddle: separate the two diagonal foreground corners cleanly.
+                    push_ms_seg(mut next_edge, left, bot)
+                    push_ms_seg(mut next_edge, right, top)
+                }
+                6 => push_ms_seg(mut next_edge, bot, top),
+                7 => push_ms_seg(mut next_edge, left, top),
+                8 => push_ms_seg(mut next_edge, top, left),
+                9 => push_ms_seg(mut next_edge, top, bot),
+                10 => {
+                    // Saddle: separate the two diagonal foreground corners cleanly.
+                    push_ms_seg(mut next_edge, top, left)
+                    push_ms_seg(mut next_edge, bot, right)
+                }
+                11 => push_ms_seg(mut next_edge, top, right),
+                12 => push_ms_seg(mut next_edge, right, left),
+                13 => push_ms_seg(mut next_edge, right, bot),
+                14 => push_ms_seg(mut next_edge, bot, left),
+                _ => (),
+            }
+        }
+    }
+
+    let keys = next_edge.keys_view()
+    let visited: Set<u64> = Set.new()
+    let rings: Vec<Vec<TracePt>> = []
+    let max_steps = next_edge.len() + 4
+
+    for ki in 0..keys.len() {
+        let start = keys[ki]
+        if visited.contains(start) {
+            continue
+        }
+        let ring: Vec<TracePt> = []
+        let cur = start
+        let steps: u64 = 0
+        while steps < max_steps {
+            if visited.contains(cur) {
+                break
+            }
+            let _ins = visited.insert(cur)
+            ring.push(edge_id_to_pt(cur, stride, wf, hf))
+            let .Some(nxt) = next_edge.lookup(cur) else {
+                break
+            }
+            cur = nxt
+            steps += 1
+            if cur == start {
+                break
+            }
+        }
+        if ring.len() >= 3 {
+            rings.push(ring)
+        }
+    }
+    rings
+}
+
+// --- Douglas-Peucker polyline simplification ---
+
+priv fn perp_dist(p: TracePt, a: TracePt, b: TracePt) -> f32 {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let len2 = dx * dx + dy * dy
+    if len2 < 1e-8 {
+        return trace_dist(p, a)
+    }
+    let cross = abs_f32((p.x - a.x) * dy - (p.y - a.y) * dx)
+    cross / std.f32.sqrt(len2)
+}
+
+priv fn dp_simplify_open(pts: [TracePt], start: u64, end: u64, tol: f32, mut keep: Vec<bool>) {
+    if end <= start + 1 {
+        return
+    }
+    let max_d: f32 = -1.0
+    let max_i = start
+    let a = pts[start]
+    let b = pts[end]
+    for i in (start + 1)..end {
+        let d = perp_dist(pts[i], a, b)
+        if d > max_d {
+            max_d = d
+            max_i = i
+        }
+    }
+    if max_d > tol {
+        keep[max_i] = true
+        dp_simplify_open(pts, start, max_i, tol, mut keep)
+        dp_simplify_open(pts, max_i, end, tol, mut keep)
+    }
+}
+
+priv fn trace_simplify_closed_ring(pts: [TracePt], tol: f32) -> Vec<TracePt> {
+    let n = pts.len()
+    if n < 4 || tol <= 1e-4 {
+        let copy: Vec<TracePt> = Vec.with_capacity(n)
+        for i in 0..n {
+            copy.push(pts[i])
+        }
+        return copy
+    }
+    // Find vertex farthest from vertex 0 to split the closed loop cleanly into two open chains.
+    let far_i: u64 = 1
+    let far_d2: f32 = -1.0
+    for i in 1..n {
+        let d2 = trace_dist2(pts[0], pts[i])
+        if d2 > far_d2 {
+            far_d2 = d2
+            far_i = i
+        }
+    }
+    if far_d2 <= tol * tol {
+        return []
+    }
+    let keep: Vec<bool> = Vec.filled(n, false)
+    keep[0] = true
+    keep[far_i] = true
+    dp_simplify_open(pts, 0, far_i, tol, mut keep)
+    // Second half wraps from far_i back to 0.
+    let half2: Vec<TracePt> = Vec.with_capacity(n - far_i + 1)
+    for i in far_i..n {
+        half2.push(pts[i])
+    }
+    half2.push(pts[0])
+    let keep2: Vec<bool> = Vec.filled(half2.len(), false)
+    keep2[0] = true
+    keep2[half2.len() - 1] = true
+    dp_simplify_open(half2.view_of(), 0, half2.len() - 1, tol, mut keep2)
+    for i in 1..(half2.len() - 1) {
+        if keep2[i] {
+            keep[far_i + i] = true
+        }
+    }
+    let out: Vec<TracePt> = []
+    for i in 0..n {
+        if keep[i] {
+            out.push(pts[i])
+        }
+    }
+    out
+}
+
+// --- Selective Catmull-Rom / Schneider cubic Bezier fitting ---
+
+priv fn is_smooth_corner(prev: TracePt, cur: TracePt, next: TracePt) -> bool {
+    let v0x = cur.x - prev.x
+    let v0y = cur.y - prev.y
+    let v1x = next.x - cur.x
+    let v1y = next.y - cur.y
+    let l0 = std.f32.sqrt(v0x * v0x + v0y * v0y)
+    let l1 = std.f32.sqrt(v1x * v1x + v1y * v1y)
+    if l0 < 1e-4 || l1 < 1e-4 {
+        return false
+    }
+    let cos_ang = (v0x * v1x + v0y * v1y) / (l0 * l1)
+    // Turning angle < 65 degrees => cos(65 deg) ≈ 0.422618.
+    cos_ang > 0.422618
+}
+
+priv fn append_ring_to_path(pts: [TracePt], smooth: f32, mut cmds: Vec<zfont.PathCommand>) {
+    let n = pts.len()
+    if n < 3 {
+        return
+    }
+    cmds.push(.MoveTo(pts[0].x, pts[0].y))
+    let sm = clamp_f32(smooth, 0.0, 1.0)
+    if sm <= 1e-4 {
+        for i in 1..n {
+            cmds.push(.LineTo(pts[i].x, pts[i].y))
+        }
+        cmds.push(.Close)
+        return
+    }
+
+    let is_sm: Vec<bool> = Vec.with_capacity(n)
+    for i in 0..n {
+        let prev = pts[(i + n - 1) % n]
+        let cur = pts[i]
+        let next = pts[(i + 1) % n]
+        is_sm.push(is_smooth_corner(prev, cur, next))
+    }
+
+    let handle_scale = sm * 0.35
+    for i in 0..n {
+        let p0 = pts[i]
+        let p3 = pts[(i + 1) % n]
+        let seg_len = trace_dist(p0, p3)
+        let sm0 = is_sm[i]
+        let sm1 = is_sm[(i + 1) % n]
+        if (!sm0 && !sm1) || seg_len < 1e-4 {
+            if i + 1 < n {
+                cmds.push(.LineTo(p3.x, p3.y))
+            }
+            continue
+        }
+        let max_h = seg_len * 0.48
+        let c1x = p0.x
+        let c1y = p0.y
+        if sm0 {
+            let pm = pts[(i + n - 1) % n]
+            let tx = p3.x - pm.x
+            let ty = p3.y - pm.y
+            let tl = std.f32.sqrt(tx * tx + ty * ty)
+            if tl > 1e-4 {
+                let hl = min_f32(seg_len * handle_scale, max_h)
+                c1x = p0.x + (tx / tl) * hl
+                c1y = p0.y + (ty / tl) * hl
+            }
+        }
+        let c2x = p3.x
+        let c2y = p3.y
+        if sm1 {
+            let pp = pts[(i + 2) % n]
+            let tx = pp.x - p0.x
+            let ty = pp.y - p0.y
+            let tl = std.f32.sqrt(tx * tx + ty * ty)
+            if tl > 1e-4 {
+                let hl = min_f32(seg_len * handle_scale, max_h)
+                c2x = p3.x - (tx / tl) * hl
+                c2y = p3.y - (ty / tl) * hl
+            }
+        }
+        cmds.push(.CubicTo(c1x, c1y, c2x, c2y, p3.x, p3.y))
+    }
+    cmds.push(.Close)
+}
+
+priv fn trace_mask_to_path(mask: [u8], width: u32, height: u32, options: TraceOptions) -> VectorPath {
+    let raw_rings = extract_marching_squares_rings(mask, width, height)
+    let cmds: Vec<zfont.PathCommand> = []
+    let min_a = max_f32(0.0, options.min_area)
+    for i in 0..raw_rings.len() {
+        let area = abs_f32(ring_area_f32(raw_rings[i].view_of()))
+        if area < min_a {
+            continue
+        }
+        let simp = trace_simplify_closed_ring(raw_rings[i].view_of(), options.simplify_tol)
+        if simp.len() < 3 {
+            continue
+        }
+        if abs_f32(ring_area_f32(simp.view_of())) < min_a {
+            continue
+        }
+        append_ring_to_path(simp.view_of(), options.smooth, mut cmds)
+    }
+    VectorPath { commands: cmds }
+}
+
+// --- Deterministic furthest-point seeded k-means color quantization ---
+
+@derive(Copy)
+priv struct RgbF {
+    r: f32,
+    g: f32,
+    b: f32,
+}
+
+priv fn rgb_dist2(a: RgbF, b: RgbF) -> f32 {
+    let dr = a.r - b.r
+    let dg = a.g - b.g
+    let db = a.b - b.b
+    // Slight perceptual weighting toward green.
+    dr * dr * 0.299 + dg * dg * 0.587 + db * db * 0.114
+}
+
+priv fn trace_mono(img: zmedia.ImageRgba, options: TraceOptions) -> Vec<TracedLayer> {
+    let w = img.width.to_u64()
+    let h = img.height.to_u64()
+    let npix = w * h
+    let mask: Vec<u8> = Vec.filled(npix, 0)
+    let thr = clamp_f32(options.threshold, 0.0, 1.0)
+    let inv_255: f32 = 1.0 / 255.0
+
+    for i in 0..npix {
+        let pi = i * 4
+        if pi + 3 >= img.pixels.len() {
+            break
+        }
+        let a = img.pixels[pi + 3]
+        if a < 128 {
+            continue
+        }
+        let r = img.pixels[pi].to_f32() * inv_255
+        let g = img.pixels[pi + 1].to_f32() * inv_255
+        let b = img.pixels[pi + 2].to_f32() * inv_255
+        let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b
+        let fg = if options.invert { luma >= thr } else { luma < thr }
+        if fg {
+            mask[i] = 1
+        }
+    }
+
+    let path = trace_mask_to_path(mask.view_of(), img.width, img.height, options)
+    if path.commands.is_empty() {
+        return []
+    }
+    let fill_col = if options.invert { Color.rgb(1.0, 1.0, 1.0) } else { Color.rgb(0.0, 0.0, 0.0) }
+    [TracedLayer { color: fill_col, path }]
+}
+
+priv fn trace_color_kmeans(img: zmedia.ImageRgba, options: TraceOptions) -> Vec<TracedLayer> {
+    let w = img.width.to_u64()
+    let h = img.height.to_u64()
+    let npix = w * h
+    let k_u32 = if options.colors < 2 { 2u32 } else if options.colors > 16 { 16u32 } else { options.colors }
+    let k = k_u32.to_u64()
+    let inv_255: f32 = 1.0 / 255.0
+
+    // Sample opaque pixels with deterministic stride when image > 40k pixels.
+    let stride: u64 = if npix > 40000 { (npix + 39999) / 40000 } else { 1 }
+    let samples: Vec<RgbF> = []
+    let idx: u64 = 0
+    while idx < npix {
+        let pi = idx * 4
+        if pi + 3 < img.pixels.len() && img.pixels[pi + 3] >= 128 {
+            samples.push(RgbF {
+                r: img.pixels[pi].to_f32() * inv_255,
+                g: img.pixels[pi + 1].to_f32() * inv_255,
+                b: img.pixels[pi + 2].to_f32() * inv_255,
+            })
+        }
+        idx += stride
+    }
+    if samples.is_empty() {
+        return []
+    }
+
+    // Deterministic furthest-point seeding.
+    let centers: Vec<RgbF> = [samples[0]]
+    let min_d2: Vec<f32> = Vec.filled(samples.len(), 0.0)
+    for si in 0..samples.len() {
+        min_d2[si] = rgb_dist2(samples[si], centers[0])
+    }
+    while centers.len() < k {
+        let best_i: u64 = 0
+        let best_d: f32 = -1.0
+        for si in 0..samples.len() {
+            if min_d2[si] > best_d {
+                best_d = min_d2[si]
+                best_i = si
+            }
+        }
+        if best_d <= 1e-6 {
+            break
+        }
+        let nc = samples[best_i]
+        centers.push(nc)
+        for si in 0..samples.len() {
+            let d = rgb_dist2(samples[si], nc)
+            if d < min_d2[si] {
+                min_d2[si] = d
+            }
+        }
+    }
+
+    let ck = centers.len()
+    let sum_r: Vec<f32> = Vec.filled(ck, 0.0)
+    let sum_g: Vec<f32> = Vec.filled(ck, 0.0)
+    let sum_b: Vec<f32> = Vec.filled(ck, 0.0)
+    let counts: Vec<u64> = Vec.filled(ck, 0)
+
+    // Up to 10 k-means iterations.
+    for _iter in 0..10u32 {
+        for ci in 0..ck {
+            sum_r[ci] = 0.0
+            sum_g[ci] = 0.0
+            sum_b[ci] = 0.0
+            counts[ci] = 0
+        }
+        for si in 0..samples.len() {
+            let s = samples[si]
+            let best_c: u64 = 0
+            let best_d = rgb_dist2(s, centers[0])
+            for ci in 1..ck {
+                let d = rgb_dist2(s, centers[ci])
+                if d < best_d {
+                    best_d = d
+                    best_c = ci
+                }
+            }
+            sum_r[best_c] += s.r
+            sum_g[best_c] += s.g
+            sum_b[best_c] += s.b
+            counts[best_c] += 1
+        }
+        let moved: f32 = 0.0
+        for ci in 0..ck {
+            if counts[ci] > 0 {
+                let inv_c = 1.0 / counts[ci].to_f32()
+                let nr = sum_r[ci] * inv_c
+                let ng = sum_g[ci] * inv_c
+                let nb = sum_b[ci] * inv_c
+                let d = rgb_dist2(centers[ci], RgbF { r: nr, g: ng, b: nb })
+                if d > moved {
+                    moved = d
+                }
+                centers[ci] = RgbF { r: nr, g: ng, b: nb }
+            }
+        }
+        if moved < 1e-6 {
+            break
+        }
+    }
+
+    // Assign every opaque pixel to its nearest cluster center.
+    let assign: Vec<u8> = Vec.filled(npix, 255)
+    let full_counts: Vec<u64> = Vec.filled(ck, 0)
+    for i in 0..npix {
+        let pi = i * 4
+        if pi + 3 >= img.pixels.len() {
+            break
+        }
+        if img.pixels[pi + 3] < 128 {
+            continue
+        }
+        let p = RgbF {
+            r: img.pixels[pi].to_f32() * inv_255,
+            g: img.pixels[pi + 1].to_f32() * inv_255,
+            b: img.pixels[pi + 2].to_f32() * inv_255,
+        }
+        let best_c: u64 = 0
+        let best_d = rgb_dist2(p, centers[0])
+        for ci in 1..ck {
+            let d = rgb_dist2(p, centers[ci])
+            if d < best_d {
+                best_d = d
+                best_c = ci
+            }
+        }
+        assign[i] = best_c.to_u8()
+        full_counts[best_c] += 1
+    }
+
+    // Sort clusters back-to-front (largest pixel area first).
+    let order: Vec<u64> = Vec.with_capacity(ck)
+    for ci in 0..ck {
+        order.push(ci)
+    }
+    order.sort_by { a, b =>
+        if full_counts[a] > full_counts[b] {
+            .Less
+        } else if full_counts[a] < full_counts[b] {
+            .Greater
+        } else if a < b {
+            .Less
+        } else if a > b {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+
+    let layers: Vec<TracedLayer> = []
+    let mask: Vec<u8> = Vec.filled(npix, 0)
+    for oi in 0..order.len() {
+        let ci = order[oi]
+        if full_counts[ci] == 0 {
+            continue
+        }
+        let tag = ci.to_u8()
+        for i in 0..npix {
+            mask[i] = if assign[i] == tag { 1 } else { 0 }
+        }
+        let path = trace_mask_to_path(mask.view_of(), img.width, img.height, options)
+        if !path.commands.is_empty() {
+            let c = centers[ci]
+            layers.push(TracedLayer {
+                color: Color.rgb(clamp_f32(c.r, 0.0, 1.0), clamp_f32(c.g, 0.0, 1.0), clamp_f32(c.b, 0.0, 1.0)),
+                path,
+            })
+        }
+    }
+    layers
+}
+
+/// Trace a raster `ImageRgba` into ordered vector layers (`Mono`, `Posterize`, or `Color`).
+pub fn trace_image(img: zmedia.ImageRgba, options: TraceOptions) -> Vec<TracedLayer> {
+    if img.width == 0 || img.height == 0 || img.pixels.is_empty() {
+        return []
+    }
+    match options.mode {
+        .Mono => trace_mono(img, options),
+        .Posterize => trace_color_kmeans(img, options),
+        .Color => trace_color_kmeans(img, options),
+    }
+}
+
+/// Trace a raster image and combine all foreground contours into a single `VectorPath`.
+pub fn trace_image_to_path(img: zmedia.ImageRgba, options: TraceOptions) -> VectorPath {
+    let layers = trace_image(img, options)
+    let cmds: Vec<zfont.PathCommand> = []
+    for li in 0..layers.len() {
+        let p = layers[li].path
+        for ci in 0..p.commands.len() {
+            cmds.push(p.commands[ci])
+        }
+    }
+    VectorPath { commands: cmds }
+}
+
+/// Trace a raster image into a ready-to-export multi-layer vector `Canvas2D`.
+pub fn trace_image_to_canvas(img: zmedia.ImageRgba, options: TraceOptions) -> Canvas2D fails { Error } {
+    let canvas = Canvas2D.new(img.width, img.height, Color.transparent())?
+    let layers = trace_image(img, options)
+    for li in 0..layers.len() {
+        let layer = layers[li]
+        let _id = canvas.add_shape_styled(
+            "trace_$li",
+            clone_path(layer.path),
+            .Some(.Solid(layer.color)),
+            .EvenOdd,
+            .None,
+            Transform2D.identity(),
+            1.0,
+            .Normal,
+        )
+    }
+    canvas
+}
+
+/// Flatten closed subpaths of any `VectorPath` into `f64` 2D polygons for 3D `extrude2d` bridging.
+pub fn vector_path_to_polygons(path: VectorPath, tol: f32 = 0.5) -> Vec<Vec<(f64, f64)>> {
+    let eff_tol = if tol < 0.01 { 0.01 } else { tol.to_f64() }
+    let rings = flatten_path_subpaths(path, eff_tol, true)
+    let out: Vec<Vec<(f64, f64)>> = []
+    for ri in 0..rings.len() {
+        let r = rings[ri]
+        if r.pts.len() < 3 {
+            continue
+        }
+        let poly: Vec<(f64, f64)> = Vec.with_capacity(r.pts.len())
+        for pi in 0..r.pts.len() {
+            poly.push((r.pts[pi].x, r.pts[pi].y))
+        }
+        out.push(poly)
+    }
+    out
+}

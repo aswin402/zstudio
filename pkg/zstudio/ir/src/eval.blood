@@ -13,6 +13,7 @@ pub struct OrbitCamOverride {
 /// Interactive preview and viewport override options for `render_frame_with` / `render_frame_parallel`.
 pub struct FrameRenderOptions {
     pub include_svg: bool = false,
+    pub include_pdf: bool = false,
     pub fast_preview: bool = false,
     pub camera_override: Option<OrbitCamOverride> = .None,
     pub render_mode_override: Option<zcad.RenderMode> = .None,
@@ -30,6 +31,7 @@ pub struct RenderResult {
     pub svg: Option<str>,
     pub mrt: Option<zcad.FrameMrt>,
     pub stage_rect: Option<(f32, f32, f32, f32)> = .None,
+    pub pdf: Option<Vec<u8>> = .None,
 }
 
 @derive(Copy)
@@ -928,14 +930,20 @@ priv fn apply_opt_layer_grade(move img: zmedia.ImageRgba, grade: Option<zvector.
     }
 }
 
-priv fn apply_comp_grade_and_tracks(
+priv fn apply_opt_layer_grade_parallel(move img: zmedia.ImageRgba, grade: Option<zvector.ColorGrade>, seed: u32) -> zmedia.ImageRgba needs { std.tasks.Tasks } {
+    match grade {
+        .Some(lg) => zvector.apply_color_grade_parallel(img, lg, seed),
+        .None => img,
+    }
+}
+
+priv fn resolve_effective_comp_grade(
     comp: Composition,
-    move rgba: zmedia.ImageRgba,
     tick: zmotion.Tick,
     skip_comp_grade: bool,
-) -> zmedia.ImageRgba {
+) -> Option<zvector.ColorGrade> {
     if skip_comp_grade {
-        return rgba
+        return .None
     }
     let has_base = comp.grade.is_some()
     let t_exp = eval_grade_track_prop(comp, ["grade_exposure", "grade.exposure"], tick)
@@ -957,7 +965,7 @@ priv fn apply_comp_grade_and_tracks(
         || t_sat.is_some() || t_vig.is_some() || t_grn.is_some() || t_hal.is_some()
         || t_ca.is_some() || t_lut.is_some()
     if !has_base && !has_any_track {
-        return rgba
+        return .None
     }
     let eff = match comp.grade {
         .Some(cg) => zvector.clone_color_grade(cg),
@@ -977,8 +985,33 @@ priv fn apply_comp_grade_and_tracks(
     if t_hal is .Some(v) { eff.halation = v }
     if t_ca is .Some(v) { eff.chromatic_aberration = v }
     if t_lut is .Some(v) { eff.lut_strength = v }
+    if eff.is_identity() { .None } else { .Some(eff) }
+}
+
+priv fn apply_comp_grade_and_tracks(
+    comp: Composition,
+    move rgba: zmedia.ImageRgba,
+    tick: zmotion.Tick,
+    skip_comp_grade: bool,
+) -> (zmedia.ImageRgba, bool) {
+    let .Some(eff) = resolve_effective_comp_grade(comp, tick, skip_comp_grade) else {
+        return (rgba, false)
+    }
     let seed = (tick.value & 0xFFFFFFFFu64).to_u32()
-    zvector.apply_color_grade(rgba, eff, seed)
+    (zvector.apply_color_grade(rgba, eff, seed), true)
+}
+
+priv fn apply_comp_grade_and_tracks_parallel(
+    comp: Composition,
+    move rgba: zmedia.ImageRgba,
+    tick: zmotion.Tick,
+    skip_comp_grade: bool,
+) -> (zmedia.ImageRgba, bool) needs { std.tasks.Tasks } {
+    let .Some(eff) = resolve_effective_comp_grade(comp, tick, skip_comp_grade) else {
+        return (rgba, false)
+    }
+    let seed = (tick.value & 0xFFFFFFFFu64).to_u32()
+    (zvector.apply_color_grade_parallel(rgba, eff, seed), true)
 }
 
 /// Deterministically evaluate and composite one frame of `comp_name` at `tick` with interactive overrides.
@@ -1202,14 +1235,28 @@ pub fn render_frame_with(
     let raw_rgba = zvector.render_rgba(canvas) catch {
         zvector.Error { detail, .. } => fail make_error(.EvalFailed, detail)
     }
-    let rgba = apply_comp_grade_and_tracks(comp, move raw_rgba, tick, options.skip_comp_grade)
+    let (rgba, graded) = apply_comp_grade_and_tracks(comp, move raw_rgba, tick, options.skip_comp_grade)
     let svg: Option<str> = if options.include_svg {
         .Some(zvector.export_svg(canvas))
     } else {
         .None
     }
+    let pdf: Option<Vec<u8>> = if options.include_pdf {
+        let bytes = if graded {
+            zvector.export_pdf_rgba(rgba) catch {
+                zvector.Error { detail, .. } => fail make_error(.EvalFailed, detail)
+            }
+        } else {
+            zvector.export_pdf(canvas) catch {
+                zvector.Error { detail, .. } => fail make_error(.EvalFailed, detail)
+            }
+        }
+        .Some(bytes)
+    } else {
+        .None
+    }
 
-    RenderResult { rgba, svg, mrt: last_mrt, stage_rect: last_stage_rect }
+    RenderResult { rgba, svg, mrt: last_mrt, stage_rect: last_stage_rect, pdf }
 }
 
 /// Multi-core parallel frame evaluator using `zcad.render_camera_parallel` / `zcad.render_studio_parallel`
@@ -1300,7 +1347,7 @@ pub fn render_frame_parallel(
                 if pw <= 0.0 || ph <= 0.0 {
                     continue
                 }
-                let plate = apply_opt_layer_grade(move clone_image_rgba(image), layer.grade, (eval_tick.value & 0xFFFFFFFFu64).to_u32())
+                let plate = apply_opt_layer_grade_parallel(move clone_image_rgba(image), layer.grade, (eval_tick.value & 0xFFFFFFFFu64).to_u32())
                 let rid = canvas.add_raster_fit(plate, px, py, pw, ph, fit, rx * preview_scale)
                 apply_canvas_node_style(mut canvas, rid, layer_xf, eff_opacity, layer.blend)?
                 attach_layer_effects_and_clip(mut canvas, rid, layer, preview_scale)?
@@ -1420,7 +1467,7 @@ pub fn render_frame_parallel(
                         zcad.Error { detail, .. } => fail make_error(.EvalFailed, detail)
                     },
                 }
-                let plate = apply_opt_layer_grade(move clone_image_rgba(mrt.rgba), layer.grade, (eval_tick.value & 0xFFFFFFFFu64).to_u32())
+                let plate = apply_opt_layer_grade_parallel(move clone_image_rgba(mrt.rgba), layer.grade, (eval_tick.value & 0xFFFFFFFFu64).to_u32())
                 let rid = canvas.add_raster(plate, px, py, pw, ph)
                 apply_canvas_node_style(mut canvas, rid, layer_xf, eff_opacity, layer.blend)?
                 attach_layer_effects_and_clip(mut canvas, rid, layer, preview_scale)?
@@ -1430,17 +1477,31 @@ pub fn render_frame_parallel(
         }
     }
 
-    let raw_rgba = zvector.render_rgba(canvas) catch {
+    let raw_rgba = zvector.render_rgba_parallel(canvas) catch {
         zvector.Error { detail, .. } => fail make_error(.EvalFailed, detail)
     }
-    let rgba = apply_comp_grade_and_tracks(comp, move raw_rgba, tick, options.skip_comp_grade)
+    let (rgba, graded) = apply_comp_grade_and_tracks_parallel(comp, move raw_rgba, tick, options.skip_comp_grade)
     let svg: Option<str> = if options.include_svg {
         .Some(zvector.export_svg(canvas))
     } else {
         .None
     }
+    let pdf: Option<Vec<u8>> = if options.include_pdf {
+        let bytes = if graded {
+            zvector.export_pdf_rgba(rgba) catch {
+                zvector.Error { detail, .. } => fail make_error(.EvalFailed, detail)
+            }
+        } else {
+            zvector.export_pdf(canvas) catch {
+                zvector.Error { detail, .. } => fail make_error(.EvalFailed, detail)
+            }
+        }
+        .Some(bytes)
+    } else {
+        .None
+    }
 
-    RenderResult { rgba, svg, mrt: last_mrt, stage_rect: last_stage_rect }
+    RenderResult { rgba, svg, mrt: last_mrt, stage_rect: last_stage_rect, pdf }
 }
 
 /// Deterministically evaluate and composite one frame of `comp_name` at `tick`.

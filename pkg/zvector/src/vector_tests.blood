@@ -1030,3 +1030,204 @@ test "composable local masks grain rolloff halation and histogram" {
     assert sum_l == 48 * 48
     assert hist.max_count == 48 * 48
 }
+
+// --- Phase 3 tests: VectorCraft tracer, 16-core parallel parity, PDF 1.7 export ---
+
+test "trace_image mono and color modes produce closed bezier contours" {
+    // 48x48 white canvas with dark filled circle in center (tests Mono + smooth cubic Bezier).
+    let img = make_solid_img(48, 48, 255, 255, 255, 255)
+    for y in 0u32..48u32 {
+        for x in 0u32..48u32 {
+            let dx = x.to_f32() - 24.0
+            let dy = y.to_f32() - 24.0
+            if dx * dx + dy * dy <= 14.0 * 14.0 {
+                let pi = (y.to_u64() * 48 + x.to_u64()) * 4
+                img.pixels[pi] = 16
+                img.pixels[pi + 1] = 20
+                img.pixels[pi + 2] = 28
+            }
+        }
+    }
+    let mono_layers = trace_image(img, TraceOptions { mode: .Mono, threshold: 0.5, smooth: 0.6, simplify_tol: 1.0, min_area: 8.0 })
+    assert mono_layers.len() == 1
+    let has_cubic = false
+    let has_close = false
+    for c in mono_layers[0].path.commands {
+        match c {
+            .CubicTo(_, _, _, _, _, _) => has_cubic = true,
+            .Close => has_close = true,
+            _ => (),
+        }
+    }
+    assert has_cubic
+    assert has_close
+
+    let polys = vector_path_to_polygons(mono_layers[0].path, 0.5)
+    assert polys.len() >= 1
+    assert polys[0].len() >= 6
+
+    // Color mode: 3 distinct bands sorted back-to-front (largest area first).
+    let col_img = make_solid_img(48, 48, 20, 40, 180, 255)
+    for y in 12u32..36u32 {
+        for x in 12u32..36u32 {
+            let pi = (y.to_u64() * 48 + x.to_u64()) * 4
+            col_img.pixels[pi] = 230
+            col_img.pixels[pi + 1] = 80
+            col_img.pixels[pi + 2] = 40
+        }
+    }
+    for y in 20u32..28u32 {
+        for x in 20u32..28u32 {
+            let pi = (y.to_u64() * 48 + x.to_u64()) * 4
+            col_img.pixels[pi] = 250
+            col_img.pixels[pi + 1] = 230
+            col_img.pixels[pi + 2] = 60
+        }
+    }
+    let col_layers = trace_image(col_img, TraceOptions { mode: .Color, colors: 3, smooth: 0.2, simplify_tol: 0.8, min_area: 8.0 })
+    assert col_layers.len() == 3
+    let traced_canvas = trace_image_to_canvas(col_img, TraceOptions { mode: .Color, colors: 3, smooth: 0.2, simplify_tol: 0.8, min_area: 8.0 })?
+    let rendered = render_rgba(traced_canvas)?
+    let (cr, cg, cb, ca) = px_rgba(rendered, 24, 24)
+    assert ca == 255 && cr > 200 && cg > 180 && cb < 120
+}
+
+test "render_rgba_parallel matches render_rgba pixel parity" {
+    provide { std.tasks.PoolTasks } {
+        let c = Canvas2D.new(96, 80, Color.rgb(0.06, 0.08, 0.12))?
+        let grad = Paint.LinearGradient {
+            x0: 0.0, y0: 0.0, x1: 96.0, y1: 80.0,
+            stops: [(0.0, Color.rgb(0.15, 0.35, 0.85)), (1.0, Color.rgb(0.95, 0.35, 0.20))],
+        }
+        let _bg = c.add_shape(VectorPath.rounded_rect(6.0, 6.0, 84.0, 68.0, 12.0, 12.0), .Some(grad), .None)
+        let mesh = Paint.MeshGradient {
+            rows: 2, cols: 2, x: 16.0, y: 16.0, w: 64.0, h: 48.0,
+            colors: [
+                Color.rgb(1.0, 0.2, 0.4), Color.rgb(0.2, 0.9, 0.6),
+                Color.rgb(0.2, 0.4, 1.0), Color.rgb(1.0, 0.85, 0.2),
+            ],
+        }
+        let m_id = c.add_shape(VectorPath.circle(48.0, 40.0, 22.0), .Some(mesh), .None)
+        c.add_effect(m_id, .DropShadow(ShadowStyle { color: Color.rgba(0.0, 0.0, 0.0, 0.6), offset_x: 3.0, offset_y: 4.0, blur_radius: 6.0 }))?
+        let _tx = c.add_text("Z", 48.0, 46.0, 26.0, Color.rgb(1.0, 1.0, 1.0), .Center)
+        let plate = make_solid_img(24, 16, 40, 200, 140, 220)
+        let _r = c.add_raster(plate, 8.0, 8.0, 24.0, 16.0)
+
+        let seq = render_rgba(c)?
+        let par = render_rgba_parallel(c)?
+        assert seq.width == par.width && seq.height == par.height
+        assert seq.pixels.len() == par.pixels.len()
+        let max_diff: u8 = 0
+        for i in 0..seq.pixels.len() {
+            let d = abs_diff_u8(seq.pixels[i], par.pixels[i])
+            if d > max_diff { max_diff = d }
+        }
+        assert max_diff <= 1
+    }
+}
+
+test "apply_color_grade_parallel matches apply_color_grade pixel parity" {
+    provide { std.tasks.PoolTasks } {
+        let img = make_solid_img(96, 80, 128, 128, 128, 255)
+        for y in 0u32..80u32 {
+            for x in 0u32..96u32 {
+                let pi = (y.to_u64() * 96 + x.to_u64()) * 4
+                img.pixels[pi] = ((x * 255) / 95).to_u8()
+                img.pixels[pi + 1] = ((y * 255) / 79).to_u8()
+                img.pixels[pi + 2] = (((x + y) * 127) / 174).to_u8()
+            }
+        }
+        let cube = """
+        LUT_3D_SIZE 2
+        0.0 0.0 0.0
+        1.0 0.1 0.0
+        0.0 1.0 0.0
+        1.0 1.0 0.0
+        0.0 0.0 1.0
+        1.0 0.0 1.0
+        0.0 1.0 1.0
+        0.95 1.0 1.0
+        """
+        let lut = parse_cube_lut(cube)?
+        let mask = LocalMask {
+            shapes: [(.Add, .Radial { cx: 0.5, cy: 0.5, rx: 0.4, ry: 0.4, feather: 0.35 })],
+            grade: ColorGrade { exposure: 0.45, temp: 0.18 },
+            opacity: 0.85,
+        }
+        let g = ColorGrade {
+            preset: .Cinematic,
+            exposure: 0.2,
+            clarity: 0.3,
+            sharpen: 0.35,
+            halation: 0.4,
+            grain: 0.12,
+            chromatic_aberration: 0.25,
+            lut: .Some(lut),
+            lut_strength: 0.65,
+            local_masks: [mask],
+        }
+        let seq = apply_color_grade(img, g, 42)
+        let par = apply_color_grade_parallel(img, g, 42)
+        assert seq.pixels.len() == par.pixels.len()
+        let max_diff: u8 = 0
+        for i in 0..seq.pixels.len() {
+            let d = abs_diff_u8(seq.pixels[i], par.pixels[i])
+            if d > max_diff { max_diff = d }
+        }
+        assert max_diff <= 1
+    }
+}
+
+priv fn bytes_contains_ascii(data: [u8], needle: str) -> bool {
+    let nb = std.bytes.of_str(needle)
+    if nb.len() == 0 || nb.len() > data.len() {
+        return false
+    }
+    let lim = data.len() - nb.len() + 1
+    for i in 0..lim {
+        let ok = true
+        for j in 0..nb.len() {
+            if data[i + j] != nb[j] {
+                ok = false
+                break
+            }
+        }
+        if ok {
+            return true
+        }
+    }
+    false
+}
+
+test "export_pdf and export_pdf_rgba emit valid PDF 1.7 structure" {
+    let c = Canvas2D.new(120, 80, Color.rgb(0.08, 0.10, 0.16))?
+    let grad = Paint.LinearGradient {
+        x0: 0.0, y0: 0.0, x1: 120.0, y1: 80.0,
+        stops: [(0.0, Color.rgb(0.2, 0.5, 1.0)), (0.5, Color.rgb(0.8, 0.3, 0.9)), (1.0, Color.rgb(1.0, 0.6, 0.2))],
+    }
+    let _s1 = c.add_shape(VectorPath.rounded_rect(10.0, 10.0, 100.0, 60.0, 8.0, 8.0), .Some(grad), .Some(StrokeStyle { paint: .Solid(Color.rgb(1.0, 1.0, 1.0)), width: 2.0 }))
+    let _t = c.add_text("PDF", 60.0, 44.0, 20.0, Color.rgb(1.0, 1.0, 1.0), .Center)
+    let sprite = make_solid_img(16, 16, 40, 200, 120, 180)
+    let sprite_copy = make_solid_img(16, 16, 40, 200, 120, 180)
+    let _im = c.add_raster(sprite, 12.0, 12.0, 16.0, 16.0)
+
+    let pdf = export_pdf(c)?
+    let pv = pdf.view_of()
+    assert pv.len() > 200
+    assert bytes_contains_ascii(pv, "%PDF-1.7")
+    assert bytes_contains_ascii(pv, "/MediaBox [0 0 120 80]")
+    assert bytes_contains_ascii(pv, "/ShadingType 2")
+    assert bytes_contains_ascii(pv, "/ExtGState")
+    assert bytes_contains_ascii(pv, "/Subtype /Image")
+    assert bytes_contains_ascii(pv, "/SMask")
+    assert bytes_contains_ascii(pv, "xref")
+    assert bytes_contains_ascii(pv, "startxref")
+    assert bytes_contains_ascii(pv, "%%EOF")
+
+    let rgba_pdf = export_pdf_rgba(sprite_copy)?
+    let rv = rgba_pdf.view_of()
+    assert bytes_contains_ascii(rv, "%PDF-1.7")
+    assert bytes_contains_ascii(rv, "/MediaBox [0 0 16 16]")
+    assert bytes_contains_ascii(rv, "/Subtype /Image")
+    assert bytes_contains_ascii(rv, "%%EOF")
+}

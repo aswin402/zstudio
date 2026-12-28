@@ -1,0 +1,973 @@
+namespace zvector
+
+// Pure-Blood vector PDF 1.7 exporter (zero external dependencies).
+// Emits real vector Bezier operators, ExtGState opacity/blend modes,
+// Type 2 axial & Type 3 radial gradient shadings, crisp glyph outlines,
+// clip masks, and FlateDecode RGB+SMask image XObjects.
+
+priv struct PdfBuilder {
+    objs: Vec<Vec<u8>>, // 0-indexed => PDF object number (idx + 1)
+    gs_map: Vec<(u32, u32, u8)>, // (ca_q, CA_q, blend_tag) -> gs index
+    gs_objs: Vec<u32>,
+    sh_objs: Vec<u32>,
+    im_objs: Vec<u32>,
+}
+
+priv fn PdfBuilder.new() -> PdfBuilder {
+    PdfBuilder {
+        objs: [],
+        gs_map: [],
+        gs_objs: [],
+        sh_objs: [],
+        im_objs: [],
+    }
+}
+
+priv fn PdfBuilder.add_obj(mut pb: PdfBuilder, move data: Vec<u8>) -> u32 {
+    let id = pb.objs.len().to_u32() + 1
+    pb.objs.push(data)
+    id
+}
+
+priv fn PdfBuilder.add_obj_str(mut pb: PdfBuilder, s: str) -> u32 {
+    pb.add_obj(std.bytes.of_str(s))
+}
+
+priv fn blend_to_pdf_tag(b: BlendMode) -> (u8, str) {
+    match b {
+        .Normal => (0, "Normal"),
+        .Multiply => (1, "Multiply"),
+        .Screen => (2, "Screen"),
+        .Overlay => (3, "Overlay"),
+        .SoftLight => (4, "SoftLight"),
+        .HardLight => (5, "HardLight"),
+        .Difference => (6, "Difference"),
+        .Exclusion => (7, "Exclusion"),
+        .Add => (2, "Screen"),
+        .AlphaMatte => (0, "Normal"),
+        .LumaMatte => (0, "Normal"),
+    }
+}
+
+priv fn PdfBuilder.ensure_gs(mut pb: PdfBuilder, fill_a: f32, stroke_a: f32, blend: BlendMode) -> u32 {
+    let ca = clamp_f32(fill_a, 0.0, 1.0)
+    let sa = clamp_f32(stroke_a, 0.0, 1.0)
+    let ca_q = (ca * 1000.0 + 0.5).to_u32()
+    let sa_q = (sa * 1000.0 + 0.5).to_u32()
+    let (btag, bname) = blend_to_pdf_tag(blend)
+    for i in 0..pb.gs_map.len() {
+        let (ec, es, eb) = pb.gs_map[i]
+        if ec == ca_q && es == sa_q && eb == btag {
+            return i.to_u32()
+        }
+    }
+    let idx = pb.gs_objs.len().to_u32()
+    let d = std.text.Builder.new()
+    d.push_str("<< /Type /ExtGState /ca ")
+    push_f64_fmt(mut d, ca.to_f64(), 3)
+    d.push_str(" /CA ")
+    push_f64_fmt(mut d, sa.to_f64(), 3)
+    if btag != 0 {
+        d.push_str(" /BM /$bname")
+    }
+    d.push_str(" >>")
+    let obj_id = pb.add_obj_str(d.finish())
+    pb.gs_map.push((ca_q, sa_q, btag))
+    pb.gs_objs.push(obj_id)
+    idx
+}
+
+priv fn pdf_stream_obj(dict_extra: str, raw: [u8]) -> Vec<u8> {
+    let compressed = std.compress.deflate.deflate_zlib(raw)
+    let use_flate = compressed.len() < raw.len()
+    let payload: Vec<u8> = if use_flate { compressed } else {
+        let copy: Vec<u8> = Vec.with_capacity(raw.len())
+        for i in 0..raw.len() {
+            copy.push(raw[i])
+        }
+        copy
+    }
+    let hdr = std.text.Builder.new()
+    hdr.push_str("<< ")
+    hdr.push_str(dict_extra)
+    if use_flate {
+        hdr.push_str(" /Filter /FlateDecode")
+    }
+    hdr.push_str(" /Length ")
+    hdr.push_u64(payload.len())
+    hdr.push_str(" >>\nstream\n")
+
+    let hdr_bytes = std.bytes.of_str(hdr.finish())
+    let ftr_bytes = std.bytes.of_str("\nendstream")
+    let out: Vec<u8> = Vec.with_capacity(hdr_bytes.len() + payload.len() + ftr_bytes.len())
+    for i in 0..hdr_bytes.len() { out.push(hdr_bytes[i]) }
+    for i in 0..payload.len() { out.push(payload[i]) }
+    for i in 0..ftr_bytes.len() { out.push(ftr_bytes[i]) }
+    out
+}
+
+priv fn PdfBuilder.add_image_xobject(mut pb: PdfBuilder, img: zmedia.ImageRgba) -> u32 {
+    let npix = img.width.to_u64() * img.height.to_u64()
+    let rgb: Vec<u8> = Vec.with_capacity(npix * 3)
+    let alpha: Vec<u8> = Vec.with_capacity(npix)
+    let has_alpha = false
+    for i in 0..npix {
+        let pi = i * 4
+        if pi + 3 < img.pixels.len() {
+            rgb.push(img.pixels[pi])
+            rgb.push(img.pixels[pi + 1])
+            rgb.push(img.pixels[pi + 2])
+            let a = img.pixels[pi + 3]
+            if a < 255 {
+                has_alpha = true
+            }
+            alpha.push(a)
+        } else {
+            rgb.push(0)
+            rgb.push(0)
+            rgb.push(0)
+            alpha.push(0)
+            has_alpha = true
+        }
+    }
+    let smask_ref = ""
+    if has_alpha {
+        let sm_dict = "/Type /XObject /Subtype /Image /Width ${img.width} /Height ${img.height} /ColorSpace /DeviceGray /BitsPerComponent 8"
+        let sm_id = pb.add_obj(pdf_stream_obj(sm_dict, alpha.view_of()))
+        smask_ref = " /SMask $sm_id 0 R"
+    }
+    let im_dict = "/Type /XObject /Subtype /Image /Width ${img.width} /Height ${img.height} /ColorSpace /DeviceRGB /BitsPerComponent 8$smask_ref"
+    let im_id = pb.add_obj(pdf_stream_obj(im_dict, rgb.view_of()))
+    let idx = pb.im_objs.len().to_u32()
+    pb.im_objs.push(im_id)
+    idx
+}
+
+priv fn sort_stops_copy(stops: [(f32, Color)]) -> Vec<(f32, Color)> {
+    let out: Vec<(f32, Color)> = Vec.with_capacity(stops.len())
+    for i in 0..stops.len() {
+        out.push((clamp_f32(stops[i].0, 0.0, 1.0), stops[i].1))
+    }
+    // Insertion sort by offset.
+    for i in 1..out.len() {
+        let key = out[i]
+        let j = i
+        while j > 0 && out[j - 1].0 > key.0 {
+            out[j] = out[j - 1]
+            j -= 1
+        }
+        out[j] = key
+    }
+    if out.is_empty() {
+        out.push((0.0, Color.rgb(0.0, 0.0, 0.0)))
+        out.push((1.0, Color.rgb(0.0, 0.0, 0.0)))
+    } else if out.len() == 1 {
+        let c = out[0].1
+        out.clear()
+        out.push((0.0, c))
+        out.push((1.0, c))
+    } else {
+        if out[0].0 > 0.0001 {
+            let c0 = out[0].1
+            let next: Vec<(f32, Color)> = [(0.0, c0)]
+            for i in 0..out.len() { next.push(out[i]) }
+            out = next
+        }
+        if out[out.len() - 1].0 < 0.9999 {
+            let cl = out[out.len() - 1].1
+            out.push((1.0, cl))
+        }
+    }
+    out
+}
+
+priv fn build_pdf_gradient_func(stops_in: [(f32, Color)]) -> str {
+    let stops = sort_stops_copy(stops_in)
+    if stops.len() == 2 {
+        let c0 = stops[0].1
+        let c1 = stops[1].1
+        let b = std.text.Builder.new()
+        b.push_str("<< /FunctionType 2 /Domain [0 1] /C0 [")
+        push_f64_fmt(mut b, clamp_f32(c0.r, 0.0, 1.0).to_f64(), 4)
+        b.push_byte(32)
+        push_f64_fmt(mut b, clamp_f32(c0.g, 0.0, 1.0).to_f64(), 4)
+        b.push_byte(32)
+        push_f64_fmt(mut b, clamp_f32(c0.b, 0.0, 1.0).to_f64(), 4)
+        b.push_str("] /C1 [")
+        push_f64_fmt(mut b, clamp_f32(c1.r, 0.0, 1.0).to_f64(), 4)
+        b.push_byte(32)
+        push_f64_fmt(mut b, clamp_f32(c1.g, 0.0, 1.0).to_f64(), 4)
+        b.push_byte(32)
+        push_f64_fmt(mut b, clamp_f32(c1.b, 0.0, 1.0).to_f64(), 4)
+        b.push_str("] /N 1 >>")
+        return b.finish()
+    }
+    // FunctionType 3 stitching function across all stop intervals.
+    let segs = stops.len() - 1
+    let b = std.text.Builder.new()
+    b.push_str("<< /FunctionType 3 /Domain [0 1] /Functions [")
+    for i in 0..segs {
+        if i > 0 { b.push_byte(32) }
+        let c0 = stops[i].1
+        let c1 = stops[i + 1].1
+        b.push_str("<< /FunctionType 2 /Domain [0 1] /C0 [")
+        push_f64_fmt(mut b, clamp_f32(c0.r, 0.0, 1.0).to_f64(), 4)
+        b.push_byte(32)
+        push_f64_fmt(mut b, clamp_f32(c0.g, 0.0, 1.0).to_f64(), 4)
+        b.push_byte(32)
+        push_f64_fmt(mut b, clamp_f32(c0.b, 0.0, 1.0).to_f64(), 4)
+        b.push_str("] /C1 [")
+        push_f64_fmt(mut b, clamp_f32(c1.r, 0.0, 1.0).to_f64(), 4)
+        b.push_byte(32)
+        push_f64_fmt(mut b, clamp_f32(c1.g, 0.0, 1.0).to_f64(), 4)
+        b.push_byte(32)
+        push_f64_fmt(mut b, clamp_f32(c1.b, 0.0, 1.0).to_f64(), 4)
+        b.push_str("] /N 1 >>")
+    }
+    b.push_str("] /Bounds [")
+    for i in 1..segs {
+        if i > 1 { b.push_byte(32) }
+        push_f64_fmt(mut b, stops[i].0.to_f64(), 4)
+    }
+    b.push_str("] /Encode [")
+    for i in 0..segs {
+        if i > 0 { b.push_byte(32) }
+        b.push_str("0 1")
+    }
+    b.push_str("] >>")
+    b.finish()
+}
+
+priv fn PdfBuilder.add_linear_shading(mut pb: PdfBuilder, x0: f32, y0: f32, x1: f32, y1: f32, stops: [(f32, Color)]) -> u32 {
+    let func = build_pdf_gradient_func(stops)
+    let b = std.text.Builder.new()
+    b.push_str("<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [")
+    push_f32_fmt(mut b, x0)
+    b.push_byte(32)
+    push_f32_fmt(mut b, y0)
+    b.push_byte(32)
+    push_f32_fmt(mut b, x1)
+    b.push_byte(32)
+    push_f32_fmt(mut b, y1)
+    b.push_str("] /Function ")
+    b.push_str(func)
+    b.push_str(" /Extend [true true] >>")
+    let obj_id = pb.add_obj_str(b.finish())
+    let idx = pb.sh_objs.len().to_u32()
+    pb.sh_objs.push(obj_id)
+    idx
+}
+
+priv fn PdfBuilder.add_radial_shading(mut pb: PdfBuilder, cx: f32, cy: f32, r: f32, stops: [(f32, Color)]) -> u32 {
+    let func = build_pdf_gradient_func(stops)
+    let b = std.text.Builder.new()
+    b.push_str("<< /ShadingType 3 /ColorSpace /DeviceRGB /Coords [")
+    push_f32_fmt(mut b, cx)
+    b.push_byte(32)
+    push_f32_fmt(mut b, cy)
+    b.push_str(" 0 ")
+    push_f32_fmt(mut b, cx)
+    b.push_byte(32)
+    push_f32_fmt(mut b, cy)
+    b.push_byte(32)
+    push_f32_fmt(mut b, max_f32(r, 0.001))
+    b.push_str("] /Function ")
+    b.push_str(func)
+    b.push_str(" /Extend [true true] >>")
+    let obj_id = pb.add_obj_str(b.finish())
+    let idx = pb.sh_objs.len().to_u32()
+    pb.sh_objs.push(obj_id)
+    idx
+}
+
+priv fn push_pdf_matrix(mut b: std.text.Builder, xf: Transform2D) {
+    if transform_is_identity(xf) {
+        return
+    }
+    push_f32_fmt(mut b, xf.a)
+    b.push_byte(32)
+    push_f32_fmt(mut b, xf.b)
+    b.push_byte(32)
+    push_f32_fmt(mut b, xf.c)
+    b.push_byte(32)
+    push_f32_fmt(mut b, xf.d)
+    b.push_byte(32)
+    push_f32_fmt(mut b, xf.tx)
+    b.push_byte(32)
+    push_f32_fmt(mut b, xf.ty)
+    b.push_str(" cm\n")
+}
+
+priv fn push_pdf_color_rgb(mut b: std.text.Builder, c: Color, stroke: bool) {
+    push_f64_fmt(mut b, clamp_f32(c.r, 0.0, 1.0).to_f64(), 4)
+    b.push_byte(32)
+    push_f64_fmt(mut b, clamp_f32(c.g, 0.0, 1.0).to_f64(), 4)
+    b.push_byte(32)
+    push_f64_fmt(mut b, clamp_f32(c.b, 0.0, 1.0).to_f64(), 4)
+    if stroke {
+        b.push_str(" RG\n")
+    } else {
+        b.push_str(" rg\n")
+    }
+}
+
+priv fn emit_pdf_path(mut b: std.text.Builder, path: VectorPath) {
+    let cx: f32 = 0.0
+    let cy: f32 = 0.0
+    for cmd in path.commands {
+        match cmd {
+            .MoveTo(x, y) => {
+                push_f32_fmt(mut b, x)
+                b.push_byte(32)
+                push_f32_fmt(mut b, y)
+                b.push_str(" m\n")
+                cx = x
+                cy = y
+            }
+            .LineTo(x, y) => {
+                push_f32_fmt(mut b, x)
+                b.push_byte(32)
+                push_f32_fmt(mut b, y)
+                b.push_str(" l\n")
+                cx = x
+                cy = y
+            }
+            .QuadTo(qx, qy, x, y) => {
+                // Exact degree elevation from quadratic Bezier to cubic Bezier.
+                let c1x = cx + (qx - cx) * (2.0 / 3.0)
+                let c1y = cy + (qy - cy) * (2.0 / 3.0)
+                let c2x = x + (qx - x) * (2.0 / 3.0)
+                let c2y = y + (qy - y) * (2.0 / 3.0)
+                push_f32_fmt(mut b, c1x)
+                b.push_byte(32)
+                push_f32_fmt(mut b, c1y)
+                b.push_byte(32)
+                push_f32_fmt(mut b, c2x)
+                b.push_byte(32)
+                push_f32_fmt(mut b, c2y)
+                b.push_byte(32)
+                push_f32_fmt(mut b, x)
+                b.push_byte(32)
+                push_f32_fmt(mut b, y)
+                b.push_str(" c\n")
+                cx = x
+                cy = y
+            }
+            .CubicTo(x1, y1, x2, y2, x, y) => {
+                push_f32_fmt(mut b, x1)
+                b.push_byte(32)
+                push_f32_fmt(mut b, y1)
+                b.push_byte(32)
+                push_f32_fmt(mut b, x2)
+                b.push_byte(32)
+                push_f32_fmt(mut b, y2)
+                b.push_byte(32)
+                push_f32_fmt(mut b, x)
+                b.push_byte(32)
+                push_f32_fmt(mut b, y)
+                b.push_str(" c\n")
+                cx = x
+                cy = y
+            }
+            .Close => {
+                b.push_str("h\n")
+            }
+        }
+    }
+}
+
+priv fn emit_pdf_stroke_style(mut b: std.text.Builder, st: StrokeStyle) {
+    push_f32_fmt(mut b, max_f32(0.01, st.width))
+    b.push_str(" w\n")
+    let cap_n: u64 = match st.cap { .Butt => 0, .Round => 1, .Square => 2 }
+    let join_n: u64 = match st.join { .Miter => 0, .Round => 1, .Bevel => 2 }
+    b.push_u64(cap_n)
+    b.push_str(" J\n")
+    b.push_u64(join_n)
+    b.push_str(" j\n")
+    if st.join is .Miter {
+        push_f32_fmt(mut b, max_f32(1.0, st.miter_limit))
+        b.push_str(" M\n")
+    }
+    if st.dash_array.len() > 0 {
+        b.push_str("[")
+        for i in 0..st.dash_array.len() {
+            if i > 0 { b.push_byte(32) }
+            push_f32_fmt(mut b, st.dash_array[i])
+        }
+        b.push_str("] ")
+        push_f32_fmt(mut b, st.dash_offset)
+        b.push_str(" d\n")
+    } else {
+        b.push_str("[] 0 d\n")
+    }
+}
+
+priv fn paint_representative_color(p: Paint) -> Color {
+    match p {
+        .Solid(c) => c,
+        .LinearGradient { stops, .. } => if stops.len() > 0 { stops[0].1 } else { Color.rgb(0.0, 0.0, 0.0) },
+        .RadialGradient { stops, .. } => if stops.len() > 0 { stops[0].1 } else { Color.rgb(0.0, 0.0, 0.0) },
+        .ConicGradient { stops, .. } => if stops.len() > 0 { stops[0].1 } else { Color.rgb(0.0, 0.0, 0.0) },
+        .MeshGradient { colors, .. } => if colors.len() > 0 { colors[0] } else { Color.rgb(0.0, 0.0, 0.0) },
+    }
+}
+
+priv fn path_bbox_approx(path: VectorPath) -> (f32, f32, f32, f32) {
+    let min_x: f32 = 1e9
+    let min_y: f32 = 1e9
+    let max_x: f32 = -1e9
+    let max_y: f32 = -1e9
+    let any = false
+    for cmd in path.commands {
+        match cmd {
+            .MoveTo(x, y) => {
+                any = true
+                if x < min_x { min_x = x }
+                if y < min_y { min_y = y }
+                if x > max_x { max_x = x }
+                if y > max_y { max_y = y }
+            }
+            .LineTo(x, y) => {
+                any = true
+                if x < min_x { min_x = x }
+                if y < min_y { min_y = y }
+                if x > max_x { max_x = x }
+                if y > max_y { max_y = y }
+            }
+            .QuadTo(qx, qy, x, y) => {
+                any = true
+                min_x = min_f32(min_x, min_f32(qx, x))
+                min_y = min_f32(min_y, min_f32(qy, y))
+                max_x = max_f32(max_x, max_f32(qx, x))
+                max_y = max_f32(max_y, max_f32(qy, y))
+            }
+            .CubicTo(x1, y1, x2, y2, x, y) => {
+                any = true
+                min_x = min_f32(min_x, min_f32(min_f32(x1, x2), x))
+                min_y = min_f32(min_y, min_f32(min_f32(y1, y2), y))
+                max_x = max_f32(max_x, max_f32(max_f32(x1, x2), x))
+                max_y = max_f32(max_y, max_f32(max_f32(y1, y2), y))
+            }
+            .Close => (),
+        }
+    }
+    if !any { (0.0, 0.0, 1.0, 1.0) } else { (min_x, min_y, max_x, max_y) }
+}
+
+priv fn rasterize_paint_xobject(
+    paint: Paint,
+    x0: f32,
+    y0: f32,
+    w: f32,
+    h: f32,
+) -> zmedia.ImageRgba {
+    let rw = clamp_f32(std.f32.ceil(w), 16.0, 256.0).to_u32()
+    let rh = clamp_f32(std.f32.ceil(h), 16.0, 256.0).to_u32()
+    let px: Vec<u8> = Vec.with_capacity(rw.to_u64() * rh.to_u64() * 4)
+    let id_inv: Option<Transform2D> = .None
+    for iy in 0..rh {
+        let fy = y0 + ((iy.to_f32() + 0.5) / rh.to_f32()) * h
+        for ix in 0..rw {
+            let fx = x0 + ((ix.to_f32() + 0.5) / rw.to_f32()) * w
+            let c = sample_paint(paint, id_inv, fx, fy)
+            px.push(f32_to_u8(c.r))
+            px.push(f32_to_u8(c.g))
+            px.push(f32_to_u8(c.b))
+            px.push(f32_to_u8(c.a))
+        }
+    }
+    zmedia.ImageRgba { width: rw, height: rh, pixels: px }
+}
+
+priv fn emit_pdf_text_outlines(
+    font: zfont.Font,
+    text: str,
+    font_size: f32,
+    color: Color,
+    x: f32,
+    y: f32,
+    align: zfont.TextAlign,
+    xf: Transform2D,
+    opacity: f32,
+    blend: BlendMode,
+    mut pb: PdfBuilder,
+    mut body: std.text.Builder,
+) {
+    let opts = zfont.TextOptions { size_px: font_size, align }
+    let layout = font.layout_text(text, opts)
+    let anchor_dx: f32 = match align {
+        .Left => 0.0,
+        .Center => -layout.width * 0.5,
+        .Right => -layout.width,
+    }
+    let gs_idx = pb.ensure_gs(color.a * opacity, 1.0, blend)
+    body.push_str("q\n")
+    push_pdf_matrix(mut body, xf)
+    body.push_str("/GS$gs_idx gs\n")
+    push_pdf_color_rgb(mut body, color, false)
+    let any = false
+    for g in layout.glyphs {
+        let outline = font.outline(g.glyph_id, font_size) catch { zfont.Error { .. } => continue }
+        if outline.commands.is_empty() {
+            continue
+        }
+        any = true
+        let gx = x + g.x + anchor_dx
+        let gy = y + g.y
+        let gxf = Transform2D { a: 1.0, b: 0.0, c: 0.0, d: -1.0, tx: gx, ty: gy }
+        let placed = VectorPath { commands: outline.commands }.transform(gxf)
+        emit_pdf_path(mut body, placed)
+    }
+    if any {
+        body.push_str("f\n")
+    }
+    body.push_str("Q\n")
+}
+
+priv fn emit_pdf_text_on_path_outlines(
+    font: zfont.Font,
+    text: str,
+    path: VectorPath,
+    font_size: f32,
+    color: Color,
+    offset: f32,
+    letter_spacing: f32,
+    xf: Transform2D,
+    opacity: f32,
+    blend: BlendMode,
+    mut pb: PdfBuilder,
+    mut body: std.text.Builder,
+) {
+    let (pts, _closed) = flatten_path_polyline(path, 0.25)
+    if pts.len() < 2 {
+        return
+    }
+    let total_len = pts[pts.len() - 1].s
+    if total_len < 1e-4 {
+        return
+    }
+    let opts = zfont.TextOptions { size_px: font_size, letter_spacing, align: .Left }
+    let layout = font.layout_text(text, opts)
+    let start_s = offset * total_len
+    let gs_idx = pb.ensure_gs(color.a * opacity, 1.0, blend)
+    body.push_str("q\n")
+    push_pdf_matrix(mut body, xf)
+    body.push_str("/GS$gs_idx gs\n")
+    push_pdf_color_rgb(mut body, color, false)
+    let any = false
+    for g in layout.glyphs {
+        let outline = font.outline(g.glyph_id, font_size) catch { zfont.Error { .. } => continue }
+        if outline.commands.is_empty() {
+            continue
+        }
+        let mid_s = start_s + g.x + g.advance * 0.5
+        if mid_s < 0.0 || mid_s > total_len {
+            continue
+        }
+        let (px, py, ang) = sample_polyline_at_s(pts, mid_s)
+        let eps = max_f32(0.5, font_size * 0.1)
+        let (x0, y0, _) = sample_polyline_at_s(pts, max_f32(0.0, mid_s - eps))
+        let (x1, y1, _) = sample_polyline_at_s(pts, min_f32(total_len, mid_s + eps))
+        let dx = x1 - x0
+        let dy = y1 - y0
+        let tang = if dx * dx + dy * dy > 1e-6 { std.f32.atan2(dy, dx) } else { ang }
+        let place = Transform2D.translate(px, py)
+            .mul(Transform2D.rotate(tang))
+            .mul(Transform2D { a: 1.0, b: 0.0, c: 0.0, d: -1.0, tx: -g.advance * 0.5, ty: 0.0 })
+        let placed = VectorPath { commands: outline.commands }.transform(place)
+        emit_pdf_path(mut body, placed)
+        any = true
+    }
+    if any {
+        body.push_str("f\n")
+    }
+    body.push_str("Q\n")
+}
+
+priv fn emit_pdf_node(
+    canvas: Canvas2D,
+    node_id: u32,
+    mut pb: PdfBuilder,
+    mut body: std.text.Builder,
+    depth: u32,
+) {
+    if depth > 64 || node_id.to_u64() >= canvas.nodes.len() {
+        return
+    }
+    let node = canvas.nodes[node_id.to_u64()]
+    if !node.visible || node.opacity <= 0.0 {
+        return
+    }
+    match node.kind {
+        .Shape { path, fill, fill_rule, stroke } => {
+            if path.commands.is_empty() {
+                return
+            }
+            let clip_op = if fill_rule is .EvenOdd { "W* n\n" } else { "W n\n" }
+            let fill_op = if fill_rule is .EvenOdd { "f*\n" } else { "f\n" }
+            let both_op = if fill_rule is .EvenOdd { "B*\n" } else { "B\n" }
+            body.push_str("q\n")
+            push_pdf_matrix(mut body, node.transform)
+
+            let emitted_both = match (fill, stroke) {
+                (.Some(.Solid(fc)), .Some(st)) => match st.paint {
+                    .Solid(sc) => {
+                        let gs_idx = pb.ensure_gs(fc.a * node.opacity, sc.a * node.opacity, node.blend)
+                        body.push_str("/GS$gs_idx gs\n")
+                        push_pdf_color_rgb(mut body, fc, false)
+                        push_pdf_color_rgb(mut body, sc, true)
+                        emit_pdf_stroke_style(mut body, st)
+                        emit_pdf_path(mut body, path)
+                        body.push_str(both_op)
+                        body.push_str("Q\n")
+                        true
+                    }
+                    _ => false,
+                },
+                _ => false,
+            }
+            if emitted_both {
+                return
+            }
+
+            if fill is .Some(p) {
+                match p {
+                    .Solid(fc) => {
+                        let gs_idx = pb.ensure_gs(fc.a * node.opacity, 1.0, node.blend)
+                        body.push_str("/GS$gs_idx gs\n")
+                        push_pdf_color_rgb(mut body, fc, false)
+                        emit_pdf_path(mut body, path)
+                        body.push_str(fill_op)
+                    }
+                    .LinearGradient { x0, y0, x1, y1, stops } => {
+                        let avg_a = if stops.len() > 0 { stops[0].1.a } else { 1.0 }
+                        let gs_idx = pb.ensure_gs(avg_a * node.opacity, 1.0, node.blend)
+                        let sh_idx = pb.add_linear_shading(x0, y0, x1, y1, stops)
+                        body.push_str("q\n/GS$gs_idx gs\n")
+                        emit_pdf_path(mut body, path)
+                        body.push_str(clip_op)
+                        body.push_str("/Sh$sh_idx sh\nQ\n")
+                    }
+                    .RadialGradient { cx, cy, r, stops } => {
+                        let avg_a = if stops.len() > 0 { stops[0].1.a } else { 1.0 }
+                        let gs_idx = pb.ensure_gs(avg_a * node.opacity, 1.0, node.blend)
+                        let sh_idx = pb.add_radial_shading(cx, cy, r, stops)
+                        body.push_str("q\n/GS$gs_idx gs\n")
+                        emit_pdf_path(mut body, path)
+                        body.push_str(clip_op)
+                        body.push_str("/Sh$sh_idx sh\nQ\n")
+                    }
+                    .ConicGradient { .. } => {
+                        let (bx0, by0, bx1, by1) = path_bbox_approx(path)
+                        let bw = max_f32(1.0, bx1 - bx0)
+                        let bh = max_f32(1.0, by1 - by0)
+                        let grad_img = rasterize_paint_xobject(p, bx0, by0, bw, bh)
+                        let im_idx = pb.add_image_xobject(grad_img)
+                        let gs_idx = pb.ensure_gs(node.opacity, 1.0, node.blend)
+                        body.push_str("q\n/GS$gs_idx gs\n")
+                        emit_pdf_path(mut body, path)
+                        body.push_str(clip_op)
+                        push_f32_fmt(mut body, bw)
+                        body.push_str(" 0 0 ")
+                        push_f32_fmt(mut body, -bh)
+                        body.push_byte(32)
+                        push_f32_fmt(mut body, bx0)
+                        body.push_byte(32)
+                        push_f32_fmt(mut body, by0 + bh)
+                        body.push_str(" cm\n/Im$im_idx Do\nQ\n")
+                    }
+                    .MeshGradient { .. } => {
+                        let (bx0, by0, bx1, by1) = path_bbox_approx(path)
+                        let bw = max_f32(1.0, bx1 - bx0)
+                        let bh = max_f32(1.0, by1 - by0)
+                        let grad_img = rasterize_paint_xobject(p, bx0, by0, bw, bh)
+                        let im_idx = pb.add_image_xobject(grad_img)
+                        let gs_idx = pb.ensure_gs(node.opacity, 1.0, node.blend)
+                        body.push_str("q\n/GS$gs_idx gs\n")
+                        emit_pdf_path(mut body, path)
+                        body.push_str(clip_op)
+                        push_f32_fmt(mut body, bw)
+                        body.push_str(" 0 0 ")
+                        push_f32_fmt(mut body, -bh)
+                        body.push_byte(32)
+                        push_f32_fmt(mut body, bx0)
+                        body.push_byte(32)
+                        push_f32_fmt(mut body, by0 + bh)
+                        body.push_str(" cm\n/Im$im_idx Do\nQ\n")
+                    }
+                }
+            }
+
+            if stroke is .Some(st) {
+                let sc = paint_representative_color(st.paint)
+                let gs_idx = pb.ensure_gs(1.0, sc.a * node.opacity, node.blend)
+                body.push_str("/GS$gs_idx gs\n")
+                push_pdf_color_rgb(mut body, sc, true)
+                emit_pdf_stroke_style(mut body, st)
+                emit_pdf_path(mut body, path)
+                body.push_str("S\n")
+            }
+            body.push_str("Q\n")
+        }
+        .Group { children } => {
+            body.push_str("q\n")
+            push_pdf_matrix(mut body, node.transform)
+            if node.opacity < 0.999 || !(node.blend is .Normal) {
+                let gs_idx = pb.ensure_gs(node.opacity, node.opacity, node.blend)
+                body.push_str("/GS$gs_idx gs\n")
+            }
+            for i in 0..children.len() {
+                emit_pdf_node(canvas, children[i], mut pb, mut body, depth + 1)
+            }
+            body.push_str("Q\n")
+        }
+        .ClipMask { mask_path, children } => {
+            body.push_str("q\n")
+            push_pdf_matrix(mut body, node.transform)
+            emit_pdf_path(mut body, mask_path)
+            body.push_str("W n\n")
+            if node.opacity < 0.999 {
+                let gs_idx = pb.ensure_gs(node.opacity, node.opacity, node.blend)
+                body.push_str("/GS$gs_idx gs\n")
+            }
+            for i in 0..children.len() {
+                emit_pdf_node(canvas, children[i], mut pb, mut body, depth + 1)
+            }
+            body.push_str("Q\n")
+        }
+        .Text { text, font_size, color, x, y, align, font_idx } => {
+            match font_idx {
+                .Some(fi) => {
+                    if fi.to_u64() < canvas.fonts.len() {
+                        emit_pdf_text_outlines(canvas.fonts[fi.to_u64()], text, font_size, color, x, y, align, node.transform, node.opacity, node.blend, mut pb, mut body)
+                    } else {
+                        let fb = zfont.Font.builtin_sans()
+                        emit_pdf_text_outlines(fb, text, font_size, color, x, y, align, node.transform, node.opacity, node.blend, mut pb, mut body)
+                    }
+                }
+                .None => {
+                    let fb = zfont.Font.builtin_sans()
+                    emit_pdf_text_outlines(fb, text, font_size, color, x, y, align, node.transform, node.opacity, node.blend, mut pb, mut body)
+                }
+            }
+        }
+        .TextOnPath { text, path, font_size, color, offset, letter_spacing, font_idx } => {
+            match font_idx {
+                .Some(fi) => {
+                    if fi.to_u64() < canvas.fonts.len() {
+                        emit_pdf_text_on_path_outlines(canvas.fonts[fi.to_u64()], text, path, font_size, color, offset, letter_spacing, node.transform, node.opacity, node.blend, mut pb, mut body)
+                    } else {
+                        let fb = zfont.Font.builtin_sans()
+                        emit_pdf_text_on_path_outlines(fb, text, path, font_size, color, offset, letter_spacing, node.transform, node.opacity, node.blend, mut pb, mut body)
+                    }
+                }
+                .None => {
+                    let fb = zfont.Font.builtin_sans()
+                    emit_pdf_text_on_path_outlines(fb, text, path, font_size, color, offset, letter_spacing, node.transform, node.opacity, node.blend, mut pb, mut body)
+                }
+            }
+        }
+        .RasterPlate { image, x, y, width, height } => {
+            if image.width == 0 || image.height == 0 || width <= 0.0 || height <= 0.0 {
+                return
+            }
+            let im_idx = pb.add_image_xobject(image)
+            let gs_idx = pb.ensure_gs(node.opacity, node.opacity, node.blend)
+            body.push_str("q\n")
+            push_pdf_matrix(mut body, node.transform)
+            body.push_str("/GS$gs_idx gs\n")
+            push_f32_fmt(mut body, width)
+            body.push_str(" 0 0 ")
+            push_f32_fmt(mut body, -height)
+            body.push_byte(32)
+            push_f32_fmt(mut body, x)
+            body.push_byte(32)
+            push_f32_fmt(mut body, y + height)
+            body.push_str(" cm\n/Im$im_idx Do\nQ\n")
+        }
+    }
+}
+
+priv fn push_10digit_offset(mut out: std.bytes.Bytes, off: u64) {
+    let digits: Vec<u8> = Vec.filled(10, 48)
+    let v = off
+    let pos: u64 = 9
+    loop {
+        digits[pos] = (48 + (v % 10)).to_u8()
+        v = v / 10
+        if pos == 0 {
+            break
+        }
+        pos -= 1
+    }
+    for i in 0..10 {
+        out.push_byte(digits[i])
+    }
+}
+
+priv fn finalize_pdf_document(width: u32, height: u32, mut pb: PdfBuilder, content_stream: str) -> Vec<u8> {
+    // Reserve IDs 1 (Catalog), 2 (Pages), 3 (Page), 4 (Contents) cleanly by shifting existing object refs.
+    // Instead, simpler: build objs list from scratch with exact IDs 1..4 reserved upfront!
+    let total_extra = pb.objs.len()
+    let shift: u32 = 4
+
+    let resources = std.text.Builder.new()
+    resources.push_str("<< /ProcSet [/PDF /ImageC]")
+    if !pb.gs_objs.is_empty() {
+        resources.push_str(" /ExtGState <<")
+        for i in 0..pb.gs_objs.len() {
+            resources.push_str(" /GS$i ${pb.gs_objs[i] + shift} 0 R")
+        }
+        resources.push_str(" >>")
+    }
+    if !pb.sh_objs.is_empty() {
+        resources.push_str(" /Shading <<")
+        for i in 0..pb.sh_objs.len() {
+            resources.push_str(" /Sh$i ${pb.sh_objs[i] + shift} 0 R")
+        }
+        resources.push_str(" >>")
+    }
+    if !pb.im_objs.is_empty() {
+        resources.push_str(" /XObject <<")
+        for i in 0..pb.im_objs.len() {
+            resources.push_str(" /Im$i ${pb.im_objs[i] + shift} 0 R")
+        }
+        resources.push_str(" >>")
+    }
+    resources.push_str(" >>")
+
+    let content_bytes = std.bytes.of_str(content_stream)
+    let content_obj = pdf_stream_obj("", content_bytes.view_of())
+
+    let all_objs: Vec<Vec<u8>> = Vec.with_capacity(4 + total_extra)
+    all_objs.push(std.bytes.of_str("<< /Type /Catalog /Pages 2 0 R >>"))
+    all_objs.push(std.bytes.of_str("<< /Type /Pages /Kids [3 0 R] /Count 1 >>"))
+    all_objs.push(std.bytes.of_str("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 $width $height] /Resources ${resources.finish()} /Contents 4 0 R >>"))
+    all_objs.push(content_obj)
+    // Shift internal /SMask references inside Image XObjects.
+    for i in 0..total_extra {
+        let obj = pb.objs[i]
+        let patched = shift_smask_ref(obj.view_of(), shift)
+        all_objs.push(patched)
+    }
+
+    let out = std.bytes.Bytes.with_capacity(2048)
+    // PDF 1.7 header + 4 high-bit binary comment bytes (E2 E3 CF D3).
+    out.push_str("%PDF-1.7\n%")
+    out.push_byte(0xE2)
+    out.push_byte(0xE3)
+    out.push_byte(0xCF)
+    out.push_byte(0xD3)
+    out.push_byte(10)
+
+    let offsets: Vec<u64> = Vec.with_capacity(all_objs.len() + 1)
+    offsets.push(0) // object 0 free entry
+    for i in 0..all_objs.len() {
+        offsets.push(out.len())
+        out.push_u64(i + 1)
+        out.push_str(" 0 obj\n")
+        out.push_bytes(all_objs[i].view_of())
+        out.push_str("\nendobj\n")
+    }
+
+    let xref_off = out.len()
+    let size = all_objs.len() + 1
+    out.push_str("xref\n0 $size\n0000000000 65535 f \n")
+    for i in 1..size {
+        push_10digit_offset(mut out, offsets[i])
+        out.push_str(" 00000 n \n")
+    }
+    out.push_str("trailer\n<< /Size $size /Root 1 0 R >>\nstartxref\n")
+    out.push_u64(xref_off)
+    out.push_str("\n%%EOF\n")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// Patch `/SMask N 0 R` inside Image XObject dictionary headers after reserving IDs 1..4.
+priv fn shift_smask_ref(raw: [u8], shift: u32) -> Vec<u8> {
+    // Only scan dictionary header before `\nstream\n`.
+    let limit = raw.len()
+    let marker: [u8; 7] = [47, 83, 77, 97, 115, 107, 32] // "/SMask "
+    let pos: u64 = 0
+    let found_at: Option<u64> = .None
+    while pos + 7 < limit {
+        // Stop at "stream" so compressed binary payloads are never scanned or altered.
+        if raw[pos] == 115 && pos + 6 < limit && raw[pos + 1] == 116 && raw[pos + 2] == 114 && raw[pos + 3] == 101 && raw[pos + 4] == 97 && raw[pos + 5] == 109 {
+            break
+        }
+        let ok = for k in 0..7u64 {
+            if raw[pos + k] != marker[k] {
+                break false
+            }
+        } else {
+            true
+        }
+        if ok {
+            found_at = .Some(pos + 7)
+            break
+        }
+        pos += 1
+    }
+    let .Some(num_start) = found_at else {
+        let copy: Vec<u8> = Vec.with_capacity(raw.len())
+        for i in 0..raw.len() { copy.push(raw[i]) }
+        return copy
+    }
+    let num_end = num_start
+    let val: u32 = 0
+    while num_end < limit && raw[num_end] >= 48 && raw[num_end] <= 57 {
+        val = val * 10 + (raw[num_end] - 48).to_u32()
+        num_end += 1
+    }
+    let new_val = val + shift
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 4)
+    out.push_bytes(raw[0..num_start])
+    out.push_u64(new_val.to_u64())
+    out.push_bytes(raw[num_end..limit])
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Export a `Canvas2D` scene graph as a standards-compliant vector PDF 1.7 document.
+pub fn export_pdf(canvas: Canvas2D) -> Vec<u8> fails { Error } {
+    if canvas.width == 0 || canvas.height == 0 {
+        fail make_error(.InvalidCanvas, "canvas width and height must be > 0")
+    }
+    let pb = PdfBuilder.new()
+    let body = std.text.Builder.new()
+    // Flip Y axis once so all canvas vector coordinates map cleanly into PDF user space.
+    body.push_str("q\n1 0 0 -1 0 ")
+    body.push_u64(canvas.height.to_u64())
+    body.push_str(" cm\n")
+    if canvas.background.a > 0.001 {
+        let gs_idx = pb.ensure_gs(canvas.background.a, 1.0, .Normal)
+        body.push_str("/GS$gs_idx gs\n")
+        push_pdf_color_rgb(mut body, canvas.background, false)
+        body.push_str("0 0 ")
+        body.push_u64(canvas.width.to_u64())
+        body.push_byte(32)
+        body.push_u64(canvas.height.to_u64())
+        body.push_str(" re f\n")
+    }
+    for i in 0..canvas.roots.len() {
+        emit_pdf_node(canvas, canvas.roots[i], mut pb, mut body, 0)
+    }
+    body.push_str("Q\n")
+    finalize_pdf_document(canvas.width, canvas.height, mut pb, body.finish())
+}
+
+/// Export a raster `ImageRgba` as a single-page PDF 1.7 document with lossless FlateDecode encoding.
+pub fn export_pdf_rgba(img: zmedia.ImageRgba) -> Vec<u8> fails { Error } {
+    if img.width == 0 || img.height == 0 {
+        fail make_error(.InvalidCanvas, "image width and height must be > 0")
+    }
+    let pb = PdfBuilder.new()
+    let im_idx = pb.add_image_xobject(img)
+    let body = std.text.Builder.new()
+    body.push_str("q\n")
+    body.push_u64(img.width.to_u64())
+    body.push_str(" 0 0 ")
+    body.push_u64(img.height.to_u64())
+    body.push_str(" 0 0 cm\n/Im$im_idx Do\nQ\n")
+    finalize_pdf_document(img.width, img.height, mut pb, body.finish())
+}

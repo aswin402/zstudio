@@ -1589,6 +1589,758 @@ pub fn apply_color_grade(img: zmedia.ImageRgba, grade: ColorGrade, seed: u32 = 0
     zmedia.ImageRgba { width: w, height: h, pixels: out_px }
 }
 
+// --- Multi-core parallel LightCraft color grading (`std.tasks.par_for_chunks_mut`) ---
+
+priv struct GradeScalars {
+    exposure: f32,
+    contrast: f32,
+    highlights: f32,
+    shadows: f32,
+    whites: f32,
+    blacks: f32,
+    temp: f32,
+    tint: f32,
+    vibrance: f32,
+    saturation: f32,
+    lift: ColorWheel,
+    gamma: ColorWheel,
+    gain: ColorWheel,
+    has_curve: bool,
+    has_wheels: bool,
+    has_hsl: bool,
+    has_oklch: bool,
+}
+
+priv fn grade_scalars_from(g: ColorGrade, has_curve: bool, has_wheels: bool, has_hsl: bool, has_oklch: bool) -> GradeScalars {
+    GradeScalars {
+        exposure: g.exposure,
+        contrast: g.contrast,
+        highlights: g.highlights,
+        shadows: g.shadows,
+        whites: g.whites,
+        blacks: g.blacks,
+        temp: g.temp,
+        tint: g.tint,
+        vibrance: g.vibrance,
+        saturation: g.saturation,
+        lift: g.lift,
+        gamma: g.gamma,
+        gain: g.gain,
+        has_curve,
+        has_wheels,
+        has_hsl,
+        has_oklch,
+    }
+}
+
+priv fn apply_grade_pixel_flat(
+    in_r: f32,
+    in_g: f32,
+    in_b: f32,
+    gs: GradeScalars,
+    curve_lut: [f32],
+    hsl_bands: [(u8, HslBand)],
+) -> (f32, f32, f32) {
+    let r = max_f32(0.0, in_r)
+    let gr = max_f32(0.0, in_g)
+    let b = max_f32(0.0, in_b)
+
+    if abs_f32(gs.exposure) > 1e-5 {
+        let gain = std.f32.exp2(gs.exposure)
+        r *= gain
+        gr *= gain
+        b *= gain
+    }
+    if abs_f32(gs.temp) > 1e-5 || abs_f32(gs.tint) > 1e-5 {
+        let wb_r = std.f32.exp2(gs.temp * 0.42 + gs.tint * 0.14)
+        let wb_g = std.f32.exp2(-gs.tint * 0.28)
+        let wb_b = std.f32.exp2(-gs.temp * 0.42 + gs.tint * 0.14)
+        r *= wb_r
+        gr *= wb_g
+        b *= wb_b
+    }
+    if abs_f32(gs.highlights) > 1e-5 || abs_f32(gs.shadows) > 1e-5 || abs_f32(gs.whites) > 1e-5 || abs_f32(gs.blacks) > 1e-5 {
+        let lum = max_f32(0.0, 0.2126 * r + 0.7152 * gr + 0.0722 * b)
+        let lum_p = clamp_f32(std.f32.pow(lum, 1.0 / 2.2), 0.0, 1.5)
+        let sh_w = 1.0 - smoothstep_f32(0.02, 0.55, lum_p)
+        let hi_w = smoothstep_f32(0.35, 0.92, lum_p)
+        let wh_w = smoothstep_f32(0.65, 1.05, lum_p)
+        let bl_w = 1.0 - smoothstep_f32(0.0, 0.30, lum_p)
+        let ev_delta = gs.shadows * 0.85 * sh_w + gs.highlights * 0.80 * hi_w + gs.whites * 0.55 * wh_w + gs.blacks * 0.45 * bl_w
+        let scale = std.f32.exp2(ev_delta)
+        let lift_black = gs.blacks * 0.035 * bl_w
+        r = max_f32(0.0, r * scale + lift_black)
+        gr = max_f32(0.0, gr * scale + lift_black)
+        b = max_f32(0.0, b * scale + lift_black)
+    }
+    if abs_f32(gs.contrast) > 1e-5 {
+        let pivot: f32 = 0.18
+        let c_pow = std.f32.exp2(gs.contrast * 0.85)
+        r = if r > 1e-6 { pivot * std.f32.pow(r / pivot, c_pow) } else { 0.0 }
+        gr = if gr > 1e-6 { pivot * std.f32.pow(gr / pivot, c_pow) } else { 0.0 }
+        b = if b > 1e-6 { pivot * std.f32.pow(b / pivot, c_pow) } else { 0.0 }
+    }
+    if gs.has_oklch {
+        let (l, oa, ob) = linear_rgb_to_oklab(r, gr, b)
+        let (cl, cc, ch) = oklab_to_oklch(l, oa, ob)
+        if gs.has_wheels {
+            let l_n = clamp_f32(cl, 0.0, 1.0)
+            let w_lift = 1.0 - smoothstep_f32(0.0, 0.52, l_n)
+            let w_gain = smoothstep_f32(0.45, 1.0, l_n)
+            let w_gamma = max_f32(0.0, 1.0 - w_lift * 0.85 - w_gain * 0.85)
+            cl = clamp_f32(cl + gs.lift.luma * 0.35 * w_lift + gs.gamma.luma * 0.35 * w_gamma + gs.gain.luma * 0.35 * w_gain, 0.0, 1.35)
+            let (ol, o_a, o_b) = oklch_to_oklab(cl, cc, ch)
+            if !wheel_is_zero(gs.lift) {
+                let rad = gs.lift.hue_deg * (std.f32.PI / 180.0)
+                let amt = gs.lift.sat * 0.14 * w_lift
+                o_a += amt * std.f32.cos(rad)
+                o_b += amt * std.f32.sin(rad)
+            }
+            if !wheel_is_zero(gs.gamma) {
+                let rad = gs.gamma.hue_deg * (std.f32.PI / 180.0)
+                let amt = gs.gamma.sat * 0.14 * w_gamma
+                o_a += amt * std.f32.cos(rad)
+                o_b += amt * std.f32.sin(rad)
+            }
+            if !wheel_is_zero(gs.gain) {
+                let rad = gs.gain.hue_deg * (std.f32.PI / 180.0)
+                let amt = gs.gain.sat * 0.14 * w_gain
+                o_a += amt * std.f32.cos(rad)
+                o_b += amt * std.f32.sin(rad)
+            }
+            let (nl, nc, nh) = oklab_to_oklch(ol, o_a, o_b)
+            cl = nl
+            cc = nc
+            ch = nh
+        }
+        if gs.has_hsl && cc > 1e-4 {
+            let sel_hue = linear_rgb_hue_deg(r, gr, b)
+            let dh: f32 = 0.0
+            let ds: f32 = 0.0
+            let dl: f32 = 0.0
+            for bi in 0..hsl_bands.len() {
+                let (band_idx, band) = hsl_bands[bi]
+                let center = hsl_band_center_deg(band_idx)
+                let dist = hue_diff_deg(sel_hue, center)
+                let half_w: f32 = 42.0
+                if dist < half_w {
+                    let u = dist / half_w
+                    let w = 0.5 * (1.0 + std.f32.cos(u * std.f32.PI))
+                    dh += band.hue_deg * w
+                    ds += band.sat * w
+                    dl += band.luma * w
+                }
+            }
+            ch += dh
+            if ch < 0.0 { ch += 360.0 }
+            if ch >= 360.0 { ch -= 360.0 }
+            cc = max_f32(0.0, cc * max_f32(0.0, 1.0 + ds))
+            cl = clamp_f32(cl + dl * 0.22 * clamp_f32(cc * 6.0, 0.0, 1.0), 0.0, 1.35)
+        }
+        if abs_f32(gs.vibrance) > 1e-5 {
+            let low_sat_w = clamp_f32(1.0 - cc / 0.28, 0.15, 1.0)
+            let skin_dist = hue_diff_deg(ch, 38.0)
+            let skin_protect: f32 = if skin_dist < 26.0 && gs.vibrance > 0.0 {
+                0.35 + 0.65 * (skin_dist / 26.0)
+            } else {
+                1.0
+            }
+            let v_scale = max_f32(0.0, 1.0 + gs.vibrance * 0.90 * low_sat_w * skin_protect)
+            cc *= v_scale
+        }
+        if abs_f32(gs.saturation) > 1e-5 {
+            cc *= max_f32(0.0, 1.0 + gs.saturation)
+        }
+        let (fl, fa, fb) = oklch_to_oklab(cl, cc, ch)
+        let (nr, ng, nb) = oklab_to_linear_rgb(fl, fa, fb)
+        r = max_f32(0.0, nr)
+        gr = max_f32(0.0, ng)
+        b = max_f32(0.0, nb)
+    }
+    if gs.has_curve {
+        let cr = linear_to_srgb(soft_shoulder(r))
+        let cg = linear_to_srgb(soft_shoulder(gr))
+        let cb = linear_to_srgb(soft_shoulder(b))
+        let nr = sample_curve_lut(curve_lut, cr)
+        let ng = sample_curve_lut(curve_lut, cg)
+        let nb = sample_curve_lut(curve_lut, cb)
+        r = srgb_to_linear(nr)
+        gr = srgb_to_linear(ng)
+        b = srgb_to_linear(nb)
+    }
+    (r, gr, b)
+}
+
+priv fn eval_mask_shapes_alpha(shapes: [(MaskOp, MaskShape)], opacity: f32, u: f32, v: f32, l: f32, c: f32, h_deg: f32) -> f32 {
+    if shapes.is_empty() {
+        return 0.0
+    }
+    let acc: f32 = 0.0
+    for i in 0..shapes.len() {
+        let (op, shape) = shapes[i]
+        let sv = eval_mask_shape(shape, u, v, l, c, h_deg)
+        if i == 0 && op == .Add {
+            acc = sv
+        } else {
+            match op {
+                .Add => acc = clamp_f32(acc + sv, 0.0, 1.0),
+                .Subtract => acc = clamp_f32(acc - sv, 0.0, 1.0),
+                .Intersect => acc = clamp_f32(acc * sv, 0.0, 1.0),
+            }
+        }
+    }
+    clamp_f32(acc * clamp_f32(opacity, 0.0, 1.0), 0.0, 1.0)
+}
+
+priv fn blur_plane_separable_parallel(src: [f32], w: u32, h: u32, sigma: f32) -> Vec<f32> needs { std.tasks.Tasks } {
+    if h < 32 {
+        return blur_plane_separable(src, w, h, sigma)
+    }
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let n = wu * hu
+    if n == 0 {
+        return []
+    }
+    let kernel = make_gaussian_kernel(sigma)
+    let kv = kernel.view_of()
+    let klen = kv.len()
+    let rad = (klen / 2).to_i64()
+    let wi = w.to_i64()
+    let hi = h.to_i64()
+    let chunk_rows = parallel_chunk_rows(hu)
+    let chunk_len = wu * chunk_rows
+
+    let tmp: Vec<f32> = Vec.filled(n, 0.0)
+    std.tasks.par_for_chunks_mut(mut tmp.items.slice_mut(0, n), chunk_len, { ci, mut chunk =>
+        let y0 = ci * chunk_rows
+        let nrows = chunk.len() / wu
+        for ly in 0..nrows {
+            let src_row = (y0 + ly) * wu
+            let dst_row = ly * wu
+            for x in 0..wu {
+                let acc: f32 = 0.0
+                let xi = x.to_i64()
+                for ki in 0..klen {
+                    let sx = xi + (ki.to_i64() - rad)
+                    let cx = if sx < 0 { 0u64 } else if sx >= wi { wu - 1 } else { sx.to_u64() }
+                    acc += src[src_row + cx] * kv[ki]
+                }
+                chunk[dst_row + x] = acc
+            }
+        }
+    })
+
+    let tmp_v = tmp.view_of()
+    let out: Vec<f32> = Vec.filled(n, 0.0)
+    std.tasks.par_for_chunks_mut(mut out.items.slice_mut(0, n), chunk_len, { ci, mut chunk =>
+        let y0 = (ci * chunk_rows).to_i64()
+        let nrows = chunk.len() / wu
+        for ly in 0..nrows {
+            let yi = y0 + ly.to_i64()
+            let dst_row = ly * wu
+            for x in 0..wu {
+                let acc: f32 = 0.0
+                for ki in 0..klen {
+                    let sy = yi + (ki.to_i64() - rad)
+                    let cy = if sy < 0 { 0u64 } else if sy >= hi { hu - 1 } else { sy.to_u64() }
+                    acc += tmp_v[cy * wu + x] * kv[ki]
+                }
+                chunk[dst_row + x] = acc
+            }
+        }
+    })
+    out
+}
+
+priv fn sample_cube_lut_flat(
+    lut_size: u32,
+    dmin_r: f32,
+    dmin_g: f32,
+    dmin_b: f32,
+    dmax_r: f32,
+    dmax_g: f32,
+    dmax_b: f32,
+    lut_data: [f32],
+    r: f32,
+    g: f32,
+    b: f32,
+) -> (f32, f32, f32) {
+    if lut_size < 2 {
+        return (r, g, b)
+    }
+    let dr = max_f32(dmax_r - dmin_r, 1e-6)
+    let dg = max_f32(dmax_g - dmin_g, 1e-6)
+    let db = max_f32(dmax_b - dmin_b, 1e-6)
+    let max_idx = (lut_size - 1).to_f32()
+    let ur = clamp_f32((r - dmin_r) / dr, 0.0, 1.0) * max_idx
+    let ug = clamp_f32((g - dmin_g) / dg, 0.0, 1.0) * max_idx
+    let ub = clamp_f32((b - dmin_b) / db, 0.0, 1.0) * max_idx
+    let n = lut_size.to_u64()
+    let r0 = std.f32.floor(ur).to_u64()
+    let g0 = std.f32.floor(ug).to_u64()
+    let b0 = std.f32.floor(ub).to_u64()
+    let last = n - 1
+    let r1 = if r0 < last { r0 + 1 } else { last }
+    let g1 = if g0 < last { g0 + 1 } else { last }
+    let b1 = if b0 < last { b0 + 1 } else { last }
+    let fr = ur - r0.to_f32()
+    let fg = ug - g0.to_f32()
+    let fb = ub - b0.to_f32()
+
+    let i000 = ((b0 * n + g0) * n + r0) * 3
+    let i100 = ((b0 * n + g0) * n + r1) * 3
+    let i010 = ((b0 * n + g1) * n + r0) * 3
+    let i110 = ((b0 * n + g1) * n + r1) * 3
+    let i001 = ((b1 * n + g0) * n + r0) * 3
+    let i101 = ((b1 * n + g0) * n + r1) * 3
+    let i011 = ((b1 * n + g1) * n + r0) * 3
+    let i111 = ((b1 * n + g1) * n + r1) * 3
+
+    let c00r = lerp_f32(lut_data[i000], lut_data[i100], fr)
+    let c00g = lerp_f32(lut_data[i000 + 1], lut_data[i100 + 1], fr)
+    let c00b = lerp_f32(lut_data[i000 + 2], lut_data[i100 + 2], fr)
+    let c10r = lerp_f32(lut_data[i010], lut_data[i110], fr)
+    let c10g = lerp_f32(lut_data[i010 + 1], lut_data[i110 + 1], fr)
+    let c10b = lerp_f32(lut_data[i010 + 2], lut_data[i110 + 2], fr)
+    let c01r = lerp_f32(lut_data[i001], lut_data[i101], fr)
+    let c01g = lerp_f32(lut_data[i001 + 1], lut_data[i101 + 1], fr)
+    let c01b = lerp_f32(lut_data[i001 + 2], lut_data[i101 + 2], fr)
+    let c11r = lerp_f32(lut_data[i011], lut_data[i111], fr)
+    let c11g = lerp_f32(lut_data[i011 + 1], lut_data[i111 + 1], fr)
+    let c11b = lerp_f32(lut_data[i011 + 2], lut_data[i111 + 2], fr)
+
+    let c0r = lerp_f32(c00r, c10r, fg)
+    let c0g = lerp_f32(c00g, c10g, fg)
+    let c0b = lerp_f32(c00b, c10b, fg)
+    let c1r = lerp_f32(c01r, c11r, fg)
+    let c1g = lerp_f32(c01g, c11g, fg)
+    let c1b = lerp_f32(c01b, c11b, fg)
+
+    (lerp_f32(c0r, c1r, fb), lerp_f32(c0g, c1g, fb), lerp_f32(c0b, c1b, fb))
+}
+
+priv fn final_grade_pass_parallel(
+    img_px: [u8],
+    rgb_v: [f32],
+    w: u32,
+    h: u32,
+    chunk_rows: u64,
+    has_lut: bool,
+    lut_size: u32,
+    dmin_r: f32,
+    dmin_g: f32,
+    dmin_b: f32,
+    dmax_r: f32,
+    dmax_g: f32,
+    dmax_b: f32,
+    lut_data_v: [f32],
+    lut_w: f32,
+    do_vig: bool,
+    vig_amt: f32,
+    vig_f: f32,
+    do_grain: bool,
+    grain_amt: f32,
+    grain_scale: f32,
+    seed: u32,
+) -> zmedia.ImageRgba needs { std.tasks.Tasks } {
+    let wu = w.to_u64()
+    let wf = max_f32(w.to_f32(), 1.0)
+    let hf = max_f32(h.to_f32(), 1.0)
+    let cx = wf * 0.5
+    let cy = hf * 0.5
+    let ref_dim = max_f32(1.0, std.f32.sqrt(wf * hf))
+    let rgb_stride = wu * 3
+    let out_len = img_px.len()
+    let out_stride = wu * 4
+    let out_chunk_len = out_stride * chunk_rows
+    let out_px: Vec<u8> = Vec.filled(out_len, 0)
+
+    std.tasks.par_for_chunks_mut(mut out_px.items.slice_mut(0, out_len), out_chunk_len, { ci, mut chunk =>
+        let y0 = ci * chunk_rows
+        let nrows = chunk.len() / out_stride
+        for ly in 0..nrows {
+            let y = y0 + ly
+            let v_n = (y.to_f32() + 0.5) / hf
+            let dy = (y.to_f32() + 0.5 - cy) / max_f32(cy, 1.0)
+            let grow = y * rgb_stride
+            let arow = y * out_stride
+            let crow = ly * out_stride
+            for x in 0..wu {
+                let u_n = (x.to_f32() + 0.5) / wf
+                let dx = (x.to_f32() + 0.5 - cx) / max_f32(cx, 1.0)
+                let ri = grow + x * 3
+                let sr = linear_to_srgb(soft_shoulder(rgb_v[ri]))
+                let sg = linear_to_srgb(soft_shoulder(rgb_v[ri + 1]))
+                let sb = linear_to_srgb(soft_shoulder(rgb_v[ri + 2]))
+
+                if has_lut {
+                    let (lr, lg, lb) = sample_cube_lut_flat(lut_size, dmin_r, dmin_g, dmin_b, dmax_r, dmax_g, dmax_b, lut_data_v, sr, sg, sb)
+                    sr = lerp_f32(sr, lr, lut_w)
+                    sg = lerp_f32(sg, lg, lut_w)
+                    sb = lerp_f32(sb, lb, lut_w)
+                }
+                if do_vig {
+                    let dist = std.f32.sqrt(dx * dx + dy * dy) / 1.4142135
+                    let inner = max_f32(0.0, 0.92 - vig_f * 0.72)
+                    let mask = smoothstep_f32(inner, 1.02, dist)
+                    let mult = if vig_amt > 0.0 {
+                        1.0 - vig_amt * 0.78 * mask
+                    } else {
+                        1.0 + (-vig_amt) * 0.45 * mask
+                    }
+                    sr = clamp_f32(sr * mult, 0.0, 1.0)
+                    sg = clamp_f32(sg * mult, 0.0, 1.0)
+                    sb = clamp_f32(sb * mult, 0.0, 1.0)
+                }
+                if do_grain {
+                    let lum = clamp_f32(0.2126 * sr + 0.7152 * sg + 0.0722 * sb, 0.0, 1.0)
+                    let bell = 4.0 * lum * (1.0 - lum)
+                    let freq = min_f32(ref_dim, 900.0) * 0.65 * grain_scale
+                    let n_l = grain_noise(u_n * freq, v_n * freq, seed)
+                    let n_c = grain_noise(u_n * freq * 1.13 + 37.0, v_n * freq * 1.13 + 19.0, seed + 7919)
+                    let amp = grain_amt * 0.14 * bell
+                    sr = clamp_f32(sr + (n_l + n_c * 0.18) * amp, 0.0, 1.0)
+                    sg = clamp_f32(sg + (n_l - n_c * 0.08) * amp, 0.0, 1.0)
+                    sb = clamp_f32(sb + (n_l - n_c * 0.18) * amp, 0.0, 1.0)
+                }
+                let oi = crow + x * 4
+                chunk[oi] = f32_to_u8(sr)
+                chunk[oi + 1] = f32_to_u8(sg)
+                chunk[oi + 2] = f32_to_u8(sb)
+                chunk[oi + 3] = img_px[arow + x * 4 + 3]
+            }
+        }
+    })
+    zmedia.ImageRgba { width: w, height: h, pixels: out_px }
+}
+
+/// Multi-core parallel LightCraft 32-bit linear + OkLCh color grading matching `apply_color_grade`.
+pub fn apply_color_grade_parallel(
+    img: zmedia.ImageRgba,
+    grade: ColorGrade,
+    seed: u32 = 0,
+) -> zmedia.ImageRgba needs { std.tasks.Tasks } {
+    if std.tasks.Tasks.width() <= 1 || img.height < 32 {
+        return apply_color_grade(img, grade, seed)
+    }
+    if img.width == 0 || img.height == 0 || grade.is_identity() {
+        return clone_image_rgba_local(img)
+    }
+    let g = merge_preset_with_grade(grade)
+    if g.is_identity() {
+        return clone_image_rgba_local(img)
+    }
+
+    let w = img.width
+    let h = img.height
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let npix = wu * hu
+    let inv_255: f32 = 1.0 / 255.0
+    let wf = max_f32(w.to_f32(), 1.0)
+    let hf = max_f32(h.to_f32(), 1.0)
+    let cx = wf * 0.5
+    let cy = hf * 0.5
+    let max_rad = max_f32(std.f32.sqrt(cx * cx + cy * cy), 1.0)
+    let chunk_rows = parallel_chunk_rows(hu)
+    let rgb_stride = wu * 3
+    let rgb_total = npix * 3
+    let rgb_chunk_len = rgb_stride * chunk_rows
+    let img_px = img.pixels.view_of()
+
+    // 1. Parallel sRGB RGBA8 -> interleaved linear float RGB (with optional CA).
+    let rgb: Vec<f32> = Vec.filled(rgb_total, 0.0)
+    let do_ca = abs_f32(g.chromatic_aberration) > 1e-4
+    let ca_strength = g.chromatic_aberration * max_f32(wf, hf) * 0.0045
+    std.tasks.par_for_chunks_mut(mut rgb.items.slice_mut(0, rgb_total), rgb_chunk_len, { ci, mut chunk =>
+        let y0 = ci * chunk_rows
+        let nrows = chunk.len() / rgb_stride
+        if do_ca {
+            for ly in 0..nrows {
+                let y = y0 + ly
+                let yf = y.to_f32() + 0.5
+                let dy = yf - cy
+                let grow = y * wu
+                let crow = ly * rgb_stride
+                for x in 0..wu {
+                    let xf = x.to_f32() + 0.5
+                    let dx = xf - cx
+                    let rn = std.f32.sqrt(dx * dx + dy * dy) / max_rad
+                    let shift = ca_strength * rn * rn
+                    let ux = if rn > 1e-4 { dx / (rn * max_rad) } else { 0.0 }
+                    let uy = if rn > 1e-4 { dy / (rn * max_rad) } else { 0.0 }
+                    let rx_f = clamp_f32(xf + ux * shift, 0.0, wf - 1.0).to_u64()
+                    let ry_f = clamp_f32(yf + uy * shift, 0.0, hf - 1.0).to_u64()
+                    let bx_f = clamp_f32(xf - ux * shift, 0.0, wf - 1.0).to_u64()
+                    let by_f = clamp_f32(yf - uy * shift, 0.0, hf - 1.0).to_u64()
+                    let gi = (grow + x) * 4
+                    let ri = (ry_f * wu + rx_f) * 4
+                    let bi = (by_f * wu + bx_f) * 4
+                    let oi = crow + x * 3
+                    chunk[oi] = srgb_to_linear(img_px[ri].to_f32() * inv_255)
+                    chunk[oi + 1] = srgb_to_linear(img_px[gi + 1].to_f32() * inv_255)
+                    chunk[oi + 2] = srgb_to_linear(img_px[bi + 2].to_f32() * inv_255)
+                }
+            }
+        } else {
+            for ly in 0..nrows {
+                let grow = (y0 + ly) * wu * 4
+                let crow = ly * rgb_stride
+                for x in 0..wu {
+                    let pi = grow + x * 4
+                    let oi = crow + x * 3
+                    chunk[oi] = srgb_to_linear(img_px[pi].to_f32() * inv_255)
+                    chunk[oi + 1] = srgb_to_linear(img_px[pi + 1].to_f32() * inv_255)
+                    chunk[oi + 2] = srgb_to_linear(img_px[pi + 2].to_f32() * inv_255)
+                }
+            }
+        }
+    })
+
+    // 2. Parallel clarity & sharpen in linear light.
+    if abs_f32(g.clarity) > 1e-4 {
+        let luma: Vec<f32> = Vec.filled(npix, 0.0)
+        let rv = rgb.view_of()
+        std.tasks.par_for_chunks_mut(mut luma.items.slice_mut(0, npix), wu * chunk_rows, { ci, mut chunk =>
+            let y0 = ci * chunk_rows
+            let nrows = chunk.len() / wu
+            for ly in 0..nrows {
+                let grow = (y0 + ly) * rgb_stride
+                let crow = ly * wu
+                for x in 0..wu {
+                    let ri = grow + x * 3
+                    chunk[crow + x] = max_f32(0.0, 0.2126 * rv[ri] + 0.7152 * rv[ri + 1] + 0.0722 * rv[ri + 2])
+                }
+            }
+        })
+        let c_sigma = clamp_f32(min_f32(wf, hf) * 0.015, 2.0, 10.0)
+        let luma_v = luma.view_of()
+        let blurred = blur_plane_separable_parallel(luma_v, w, h, c_sigma)
+        let blurred_v = blurred.view_of()
+        let amt = g.clarity * 0.65
+        std.tasks.par_for_chunks_mut(mut rgb.items.slice_mut(0, rgb_total), rgb_chunk_len, { ci, mut chunk =>
+            let y0 = ci * chunk_rows
+            let nrows = chunk.len() / rgb_stride
+            for ly in 0..nrows {
+                let grow = (y0 + ly) * wu
+                let crow = ly * rgb_stride
+                for x in 0..wu {
+                    let l = luma_v[grow + x]
+                    let mid_w = clamp_f32(4.0 * clamp_f32(l, 0.0, 1.0) * (1.0 - clamp_f32(l, 0.0, 1.0)), 0.12, 1.0)
+                    let detail = l - blurred_v[grow + x]
+                    let delta = detail * amt * mid_w
+                    let scale = if l > 1e-4 { clamp_f32((l + delta) / l, 0.25, 2.5) } else { 1.0 }
+                    let oi = crow + x * 3
+                    chunk[oi] = max_f32(0.0, chunk[oi] * scale)
+                    chunk[oi + 1] = max_f32(0.0, chunk[oi + 1] * scale)
+                    chunk[oi + 2] = max_f32(0.0, chunk[oi + 2] * scale)
+                }
+            }
+        })
+    }
+    if g.sharpen > 1e-4 {
+        let luma: Vec<f32> = Vec.filled(npix, 0.0)
+        let rv = rgb.view_of()
+        std.tasks.par_for_chunks_mut(mut luma.items.slice_mut(0, npix), wu * chunk_rows, { ci, mut chunk =>
+            let y0 = ci * chunk_rows
+            let nrows = chunk.len() / wu
+            for ly in 0..nrows {
+                let grow = (y0 + ly) * rgb_stride
+                let crow = ly * wu
+                for x in 0..wu {
+                    let ri = grow + x * 3
+                    chunk[crow + x] = max_f32(0.0, 0.2126 * rv[ri] + 0.7152 * rv[ri + 1] + 0.0722 * rv[ri + 2])
+                }
+            }
+        })
+        let luma_v = luma.view_of()
+        let blurred = blur_plane_separable_parallel(luma_v, w, h, 1.2)
+        let blurred_v = blurred.view_of()
+        let amt = g.sharpen * 0.65
+        std.tasks.par_for_chunks_mut(mut rgb.items.slice_mut(0, rgb_total), rgb_chunk_len, { ci, mut chunk =>
+            let y0 = ci * chunk_rows
+            let nrows = chunk.len() / rgb_stride
+            for ly in 0..nrows {
+                let grow = (y0 + ly) * wu
+                let crow = ly * rgb_stride
+                for x in 0..wu {
+                    let l = luma_v[grow + x]
+                    let detail = l - blurred_v[grow + x]
+                    let delta = detail * amt
+                    let scale = if l > 1e-4 { clamp_f32((l + delta) / l, 0.2, 3.0) } else { 1.0 }
+                    let oi = crow + x * 3
+                    chunk[oi] = max_f32(0.0, chunk[oi] * scale)
+                    chunk[oi + 1] = max_f32(0.0, chunk[oi + 1] * scale)
+                    chunk[oi + 2] = max_f32(0.0, chunk[oi + 2] * scale)
+                }
+            }
+        })
+    }
+
+    // 3. Parallel global linear + OkLCh + 1024-LUT curve pass.
+    let has_curve = g.curve_points.len() >= 2
+    let curve_lut: Vec<f32> = if has_curve { build_monotone_curve_lut(g.curve_points.view_of()) } else { [] }
+    let curve_v = curve_lut.view_of()
+    let hsl_v = g.hsl_bands.view_of()
+    let has_wheels = grade_needs_wheels(g)
+    let has_hsl = has_active_hsl(hsl_v)
+    let has_oklch = grade_needs_oklch(g)
+    let gs = grade_scalars_from(g, has_curve, has_wheels, has_hsl, has_oklch)
+
+    std.tasks.par_for_chunks_mut(mut rgb.items.slice_mut(0, rgb_total), rgb_chunk_len, { _ci, mut chunk =>
+        let np = chunk.len() / 3
+        for i in 0..np {
+            let oi = i * 3
+            let (nr, ng, nb) = apply_grade_pixel_flat(chunk[oi], chunk[oi + 1], chunk[oi + 2], gs, curve_v, hsl_v)
+            chunk[oi] = nr
+            chunk[oi + 1] = ng
+            chunk[oi + 2] = nb
+        }
+    })
+
+    // 4. Parallel composable local masks pass.
+    for mi in 0..g.local_masks.len() {
+        let mask = g.local_masks[mi]
+        if mask.shapes.is_empty() || mask.opacity < 1e-4 {
+            continue
+        }
+        let mg = merge_preset_with_grade(mask.grade)
+        if mg.is_identity() {
+            continue
+        }
+        let m_has_curve = mg.curve_points.len() >= 2
+        let m_curve_lut: Vec<f32> = if m_has_curve { build_monotone_curve_lut(mg.curve_points.view_of()) } else { [] }
+        let m_curve_v = m_curve_lut.view_of()
+        let m_hsl_v = mg.hsl_bands.view_of()
+        let m_gs = grade_scalars_from(mg, m_has_curve, grade_needs_wheels(mg), has_active_hsl(m_hsl_v), grade_needs_oklch(mg))
+        let m_shapes_v = mask.shapes.view_of()
+        let m_opacity = mask.opacity
+        let needs_pixel_color = false
+        for si in 0..m_shapes_v.len() {
+            match m_shapes_v[si].1 {
+                .LumaRange { .. } => needs_pixel_color = true,
+                .ColorRange { .. } => needs_pixel_color = true,
+                _ => {}
+            }
+        }
+        std.tasks.par_for_chunks_mut(mut rgb.items.slice_mut(0, rgb_total), rgb_chunk_len, { ci, mut chunk =>
+            let y0 = ci * chunk_rows
+            let nrows = chunk.len() / rgb_stride
+            for ly in 0..nrows {
+                let v = ((y0 + ly).to_f32() + 0.5) / hf
+                let crow = ly * rgb_stride
+                for x in 0..wu {
+                    let u = (x.to_f32() + 0.5) / wf
+                    let oi = crow + x * 3
+                    let pl: f32 = 0.0
+                    let pc: f32 = 0.0
+                    let ph: f32 = 0.0
+                    if needs_pixel_color {
+                        let (ol, oa, ob) = linear_rgb_to_oklab(chunk[oi], chunk[oi + 1], chunk[oi + 2])
+                        let (ll, cc, hh) = oklab_to_oklch(ol, oa, ob)
+                        pl = ll
+                        pc = cc
+                        ph = hh
+                    }
+                    let alpha = eval_mask_shapes_alpha(m_shapes_v, m_opacity, u, v, pl, pc, ph)
+                    if alpha > 1e-4 {
+                        let (mr, mg_v, mb) = apply_grade_pixel_flat(chunk[oi], chunk[oi + 1], chunk[oi + 2], m_gs, m_curve_v, m_hsl_v)
+                        chunk[oi] = lerp_f32(chunk[oi], mr, alpha)
+                        chunk[oi + 1] = lerp_f32(chunk[oi + 1], mg_v, alpha)
+                        chunk[oi + 2] = lerp_f32(chunk[oi + 2], mb, alpha)
+                    }
+                }
+            }
+        })
+    }
+
+    // 5. Parallel optical halation bloom.
+    if g.halation > 1e-4 {
+        let downscale: u32 = if w >= 320 && h >= 200 { 2 } else { 1 }
+        let hw = std.num.max(w / downscale, 1)
+        let hh = std.num.max(h / downscale, 1)
+        let bright: Vec<f32> = Vec.filled(hw.to_u64() * hh.to_u64(), 0.0)
+        for y in 0..hh {
+            let sy = std.num.min(y * downscale, h - 1).to_u64()
+            for x in 0..hw {
+                let sx = std.num.min(x * downscale, w - 1).to_u64()
+                let idx = (sy * wu + sx) * 3
+                let lum = 0.2126 * rgb[idx] + 0.7152 * rgb[idx + 1] + 0.0722 * rgb[idx + 2]
+                let l_perc = if lum > 0.0 { std.f32.pow(clamp_f32(lum, 0.0, 4.0), 1.0 / 2.2) } else { 0.0 }
+                if l_perc > 0.72 {
+                    bright[y.to_u64() * hw.to_u64() + x.to_u64()] = (l_perc - 0.72) / 0.28
+                }
+            }
+        }
+        let h_sigma = clamp_f32(min_f32(hw.to_f32(), hh.to_f32()) * 0.032, 2.0, 12.0)
+        let bloom = blur_plane_separable_parallel(bright.view_of(), hw, hh, h_sigma)
+        let bloom_v = bloom.view_of()
+        let hal = g.halation * 0.55
+        let ds_f = downscale.to_f32()
+        std.tasks.par_for_chunks_mut(mut rgb.items.slice_mut(0, rgb_total), rgb_chunk_len, { ci, mut chunk =>
+            let y0 = ci * chunk_rows
+            let nrows = chunk.len() / rgb_stride
+            for ly in 0..nrows {
+                let y = y0 + ly
+                let by = (y.to_f32() + 0.5) / ds_f - 0.5
+                let grow = y * wu
+                let crow = ly * rgb_stride
+                for x in 0..wu {
+                    let bx = (x.to_f32() + 0.5) / ds_f - 0.5
+                    let glow = if downscale == 1 {
+                        bloom_v[grow + x]
+                    } else {
+                        sample_linear_bilinear(bloom_v, hw, hh, bx, by)
+                    }
+                    if glow > 1e-4 {
+                        let amt = glow * hal
+                        let oi = crow + x * 3
+                        chunk[oi] += amt * 1.0
+                        chunk[oi + 1] += amt * 0.32
+                        chunk[oi + 2] += amt * 0.08
+                    }
+                }
+            }
+        })
+    }
+
+    // 6. Parallel soft-shoulder -> sRGB -> optional .cube 3D LUT -> vignette -> grain -> RGBA8.
+    let has_lut = match g.lut {
+        .Some(l) => l.size >= 2 && abs_f32(g.lut_strength) > 1e-4,
+        .None => false,
+    }
+    let lut_size: u32 = match g.lut { .Some(l) => l.size, .None => 0 }
+    let dmin_r: f32 = match g.lut { .Some(l) => l.domain_min[0], .None => 0.0 }
+    let dmin_g: f32 = match g.lut { .Some(l) => l.domain_min[1], .None => 0.0 }
+    let dmin_b: f32 = match g.lut { .Some(l) => l.domain_min[2], .None => 0.0 }
+    let dmax_r: f32 = match g.lut { .Some(l) => l.domain_max[0], .None => 1.0 }
+    let dmax_g: f32 = match g.lut { .Some(l) => l.domain_max[1], .None => 1.0 }
+    let dmax_b: f32 = match g.lut { .Some(l) => l.domain_max[2], .None => 1.0 }
+    let lut_data_buf: Vec<f32> = match g.lut {
+        .Some(l) => {
+            let copy: Vec<f32> = Vec.with_capacity(l.data.len())
+            for i in 0..l.data.len() { copy.push(l.data[i]) }
+            copy
+        }
+        .None => [],
+    }
+    let lut_data_v = lut_data_buf.view_of()
+    let lut_w = clamp_f32(g.lut_strength, 0.0, 1.0)
+    let do_vig = abs_f32(g.vignette) > 1e-4
+    let vig_amt = g.vignette
+    let vig_f = clamp_f32(g.vignette_feather, 0.08, 1.0)
+    let do_grain = g.grain > 1e-4
+    let grain_amt = g.grain
+    let grain_scale = 1.0 / clamp_f32(g.grain_size, 0.5, 3.0)
+    final_grade_pass_parallel(
+        img_px, rgb.view_of(), w, h, chunk_rows,
+        has_lut, lut_size, dmin_r, dmin_g, dmin_b, dmax_r, dmax_g, dmax_b, lut_data_v, lut_w,
+        do_vig, vig_amt, vig_f,
+        do_grain, grain_amt, grain_scale, seed,
+    )
+}
+
 // --- Histogram computation for Phase 4 scopes ---
 
 /// RGB + Rec.709 luminance histogram for live scope rendering.
