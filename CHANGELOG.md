@@ -6,6 +6,34 @@ The format follows user-facing release notes organized by capability, highlighti
 
 ---
 
+## [0.0.7] — 2026-12-29
+
+**Pure-Blood ITU-T H.264 Universal MP4, Direct-Manipulation Viewport Gizmos, Editable Bezier Graph Handles, Live Audio Playback, Optical Motion Tracking, 3D Spline Camera Rails, Modular `.zs` Imports & Automated AI Visual/Broadcast QA** — still **100% pure native Blood (`0.0.24`)** with zero external runtime binaries and `caps: []` across all 9 engine & community packages.
+
+### ✨ New Features
+
+#### Pure-Blood ITU-T H.264 Constrained Baseline CAVLC Encoder & Universal MP4 (`pkg/zmedia/src/h264.blood`, `mp4.blood`)
+- **Clean-Room Pure-Blood H.264 (AVC) Encoder:** Zero-FFmpeg ITU-T H.264 Constrained Baseline (`profile_idc=66`, `level_idc=41/51`) I-slice CAVLC encoder with exact RBSP→EBSP emulation prevention, BT.709 limited-range YCbCr 4:2:0 VUI signaling, non-multiple-of-16 cropping, closed-loop `I_16x16` + `Intra_Chroma_8x8` prediction/reconstruction, 4×4 integer DCT + Hadamard DC, scalar quantization, full CAVLC Tables 9-5/9-7/9-8/9-9a/9-10, and 16-core parallel frame encoding (`encode_h264_stream_parallel` / `encode_mp4_h264_parallel`).
+- **Universal `.mp4` (`avc1`/`avcC`/`stss`) & `.h264` Export (23 Pure-Blood Formats):** `.mp4` export now defaults to H.264 across CLI, MCP, and Desktop UI (`--codec h264|mjpeg`, `--qp 12..46`), achieving `~40.8 dB` Y PSNR, bitrates within `1.5%` of `libx264 -qp 24`, and `0` decoder errors verified against `ffmpeg` / `ffprobe` (e.g., 72-frame `1280×720 @24fps` + 48 kHz stereo audio in `4.3 MB`).
+
+#### Direct-Manipulation Studio UI: Transform Gizmos, Editable Bezier Handles & Live Audio (`apps/zstudio-ui`)
+- **Interactive 2D & 3D Viewport Transform Gizmos (`Shift+G`/`R`/`S`, `--gizmo`):** Click any 2D layer or 3D solid for live Blender/Figma **Move / Rotate / Scale** handles (red X / emerald Y arrows, amber center grab, rotation ring, scale bars, sky-blue selection bounding box) with **Figma Smart Snap alignment hairlines** (center `50%` & thirds `33.3%`/`66.7%`) and floating delta readouts — committing cleanly to `.zs.overrides.json` (`comp(...).layer(...).*` & `solid(...).*`) with single-step undo/redo.
+- **Interactive Editable Visual Bezier Graph Editor (`G`, `--graph-track`):** Drag amber keyframe diamonds to retime/adjust values (`zmotion.move_keyframe_at`), drag **cyan outgoing & violet incoming cubic-Bezier tangent handles** (`zmotion.set_keyframe_bezier_at`) with live `bezier(x1, y1, x2, y2)` readout, and click **`+ Key` / `− Key`** to add/delete keyframes persisted via `comp(<c>).track(<target>.<prop>)` JSON overrides.
+- **Live Synchronized Audio Playback (`M` mute toggle):** Non-blocking background PulseAudio/PipeWire audio playback via `dlopen("libpulse-simple.so.0")` (zero external CLI binaries, zero link-time dependency, safe no-op in headless/test runs) synced with `Space` / `J`/`K`/`L` playback.
+
+#### 2D Optical Motion Tracker, 3D Spline Camera Rails, Modular `.zs` `import` & Automated Visual/Broadcast QA (`zvector`, `zmotion`, `zstudio.ir`, `zstudio.dsl`, `zstudio-cli`, `zstudio-mcp`)
+- **2D Pyramid NCC + Sub-Pixel Lucas–Kanade Optical Tracker (`pkg/zvector/src/tracker.blood`, `track_point`, `track_quad`):** 3-level Burt–Adelson Gaussian pyramid global NCC search + zero-mean Inverse-Compositional Lucas–Kanade sub-pixel refinement (`< 0.75 px` accuracy) and 4-corner planar tracking wired directly into DSL (`track_point(...)` & `track_quad(...)` animating `corner_pin`).
+- **3D Catmull-Rom Arc-Length Spline Camera & Object Rails (`pkg/zmotion/src/motion_path.blood`, `follow_path(...)`):** Constant-speed 3D centripetal Catmull-Rom splines with curvature banking (`bank=`) and automatic `look_at="solid" | [x,y,z]` aiming.
+- **Modular Multi-File `.zs` `import`:** Statement (`import "lib/theme.zs"`) and call (`import("lib/theme.zs")`) syntax working at top level and inside `comp`/`seq` blocks with cycle detection, depth limits, and recursive transitive asset loading across CLI, MCP, and Desktop UI.
+- **AI-Agent Visual/Broadcast QA, SSIM Diff & Starter Templates:** Added `pkg/zvector/src/audit.blood` (Wang–Bovik windowed SSIM, PSNR, diff heatmaps, blank/clipping/gamut/thirds visual audit, WCAG 2.1 contrast), CLI **`zstudio diff`**, **`zstudio audit`**, and **`zstudio new <commercial|cad|poster|reel|visualizer> <dir>`**, plus MCP `inspect(topic="audit"|"diff")`.
+- **Showcase 11 (`examples/spline-cinema-launch/launch.zs` + `lib/studio_theme.zs` + `subs.srt`):** Modular multi-file spline cinema launch featuring imported macros/lighting, `follow_path(..., look_at="core")`, cubic-Bezier hero tracks, frosted-glass floating card, karaoke `.srt`, `zstudio audit --strict` pass (`-14.39 LUFS`, `0` clips), and verified `1280×720` H.264 `.mp4` export.
+
+### 🔧 Improvements
+
+- Expanded the pure-Blood automated test suite from 220 to **241 passing tests** (`0 failed`, 0 warnings, 0 new lint advice) while preserving `core_spec().len() <= 2,400` and `zstudio-mcp` schema `<= 4,400` chars.
+
+---
+
 ## [0.0.6] — 2026-12-28
 
 **FilmCraft + EffectCraft Pro Compositing, Broadcast NLE, Pure-Blood Video Import, Captions, Scopes & Live Agent Bridge** — still **100% pure native Blood (`0.0.24`)** with zero external runtime binaries and `caps: []` across all 9 engine & community library packages.
