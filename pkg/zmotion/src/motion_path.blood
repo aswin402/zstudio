@@ -1,0 +1,378 @@
+namespace zmotion
+
+const SPLINE_LUT_STEPS: u64 = 256
+const SPLINE_EPS: f64 = 1e-6
+
+@derive(Copy)
+pub struct Vec3d {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+}
+
+pub struct SplinePose {
+    pub pos: Vec3d,
+    pub tangent: Vec3d,
+    pub yaw_deg: f64,
+    pub pitch_deg: f64,
+    pub roll_deg: f64,
+}
+
+@derive(Copy, Eq)
+pub enum PathWrap {
+    Open,
+    Closed,
+}
+
+priv fn v3d_add(a: Vec3d, b: Vec3d) -> Vec3d {
+    Vec3d { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
+
+priv fn v3d_sub(a: Vec3d, b: Vec3d) -> Vec3d {
+    Vec3d { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+priv fn v3d_scale(a: Vec3d, s: f64) -> Vec3d {
+    Vec3d { x: a.x * s, y: a.y * s, z: a.z * s }
+}
+
+priv fn v3d_dot(a: Vec3d, b: Vec3d) -> f64 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+priv fn v3d_cross(a: Vec3d, b: Vec3d) -> Vec3d {
+    Vec3d {
+        x: a.y * b.z - a.z * b.y,
+        y: a.z * b.x - a.x * b.z,
+        z: a.x * b.y - a.y * b.x,
+    }
+}
+
+priv fn v3d_len(a: Vec3d) -> f64 {
+    std.f64.sqrt(v3d_dot(a, a))
+}
+
+priv fn v3d_dist(a: Vec3d, b: Vec3d) -> f64 {
+    v3d_len(v3d_sub(b, a))
+}
+
+priv fn v3d_is_finite(a: Vec3d) -> bool {
+    std.f64.is_finite(a.x) && std.f64.is_finite(a.y) && std.f64.is_finite(a.z)
+}
+
+priv fn rad_to_deg(r: f64) -> f64 {
+    r * (180.0 / std.f64.PI)
+}
+
+priv fn validate_spline_points(points: [Vec3d], wrap: PathWrap) -> u64 fails { Error } {
+    let n = points.len()
+    match wrap {
+        .Open => {
+            if n < 2 {
+                fail make_error(.InvalidParameter, "open spline requires at least 2 control points")
+            }
+        }
+        .Closed => {
+            if n < 3 {
+                fail make_error(.InvalidParameter, "closed spline requires at least 3 control points")
+            }
+        }
+    }
+    for i in 0..n {
+        if !v3d_is_finite(points[i]) {
+            fail make_error(.InvalidParameter, "spline control point contains non-finite coordinate")
+        }
+    }
+    match wrap {
+        .Open => n - 1,
+        .Closed => n,
+    }
+}
+
+priv fn segment_controls(points: [Vec3d], seg: u64, wrap: PathWrap) -> (Vec3d, Vec3d, Vec3d, Vec3d) {
+    let n = points.len()
+    match wrap {
+        .Open => {
+            let p1 = points[seg]
+            let p2 = points[seg + 1]
+            let p0 = if seg == 0 {
+                v3d_sub(v3d_scale(p1, 2.0), p2)
+            } else {
+                points[seg - 1]
+            }
+            let p3 = if seg + 2 >= n {
+                v3d_sub(v3d_scale(p2, 2.0), p1)
+            } else {
+                points[seg + 2]
+            }
+            (p0, p1, p2, p3)
+        }
+        .Closed => {
+            let p0 = points[(seg + n - 1) % n]
+            let p1 = points[seg % n]
+            let p2 = points[(seg + 1) % n]
+            let p3 = points[(seg + 2) % n]
+            (p0, p1, p2, p3)
+        }
+    }
+}
+
+priv fn knot_step(a: Vec3d, b: Vec3d) -> f64 {
+    let d = std.f64.sqrt(v3d_dist(a, b))
+    if d < SPLINE_EPS { SPLINE_EPS } else { d }
+}
+
+/// Evaluates centripetal Catmull-Rom position on segment `seg` at local `s` in `[0, 1]`.
+priv fn eval_catmull_pos(points: [Vec3d], seg: u64, s: f64, wrap: PathWrap) -> Vec3d {
+    let (p0, p1, p2, p3) = segment_controls(points, seg, wrap)
+    let dt10 = knot_step(p0, p1)
+    let dt21 = knot_step(p1, p2)
+    let dt32 = knot_step(p2, p3)
+    let t0 = 0.0
+    let t1 = dt10
+    let t2 = t1 + dt21
+    let t3 = t2 + dt32
+    let t = t1 + std.f64.clamp(s, 0.0, 1.0) * dt21
+
+    let a1 = v3d_add(v3d_scale(p0, (t1 - t) / dt10), v3d_scale(p1, (t - t0) / dt10))
+    let a2 = v3d_add(v3d_scale(p1, (t2 - t) / dt21), v3d_scale(p2, (t - t1) / dt21))
+    let a3 = v3d_add(v3d_scale(p2, (t3 - t) / dt32), v3d_scale(p3, (t - t2) / dt32))
+
+    let dt20 = t2 - t0
+    let dt31 = t3 - t1
+    let b1 = v3d_add(v3d_scale(a1, (t2 - t) / dt20), v3d_scale(a2, (t - t0) / dt20))
+    let b2 = v3d_add(v3d_scale(a2, (t3 - t) / dt31), v3d_scale(a3, (t - t1) / dt31))
+
+    v3d_add(v3d_scale(b1, (t2 - t) / dt21), v3d_scale(b2, (t - t1) / dt21))
+}
+
+/// Evaluates centripetal Catmull-Rom `(pos, dc/dt, d2c/dt2)` using exact Barry-Goldman derivatives.
+priv fn eval_catmull_jet(
+    points: [Vec3d],
+    seg: u64,
+    s: f64,
+    wrap: PathWrap,
+) -> (Vec3d, Vec3d, Vec3d) {
+    let (p0, p1, p2, p3) = segment_controls(points, seg, wrap)
+    let dt10 = knot_step(p0, p1)
+    let dt21 = knot_step(p1, p2)
+    let dt32 = knot_step(p2, p3)
+    let t0 = 0.0
+    let t1 = dt10
+    let t2 = t1 + dt21
+    let t3 = t2 + dt32
+    let t = t1 + std.f64.clamp(s, 0.0, 1.0) * dt21
+
+    let a1 = v3d_add(v3d_scale(p0, (t1 - t) / dt10), v3d_scale(p1, (t - t0) / dt10))
+    let a2 = v3d_add(v3d_scale(p1, (t2 - t) / dt21), v3d_scale(p2, (t - t1) / dt21))
+    let a3 = v3d_add(v3d_scale(p2, (t3 - t) / dt32), v3d_scale(p3, (t - t2) / dt32))
+
+    let da1 = v3d_scale(v3d_sub(p1, p0), 1.0 / dt10)
+    let da2 = v3d_scale(v3d_sub(p2, p1), 1.0 / dt21)
+    let da3 = v3d_scale(v3d_sub(p3, p2), 1.0 / dt32)
+
+    let dt20 = t2 - t0
+    let dt31 = t3 - t1
+    let w10 = (t2 - t) / dt20
+    let w11 = (t - t0) / dt20
+    let w20 = (t3 - t) / dt31
+    let w21 = (t - t1) / dt31
+
+    let b1 = v3d_add(v3d_scale(a1, w10), v3d_scale(a2, w11))
+    let b2 = v3d_add(v3d_scale(a2, w20), v3d_scale(a3, w21))
+
+    let db1 = v3d_add(
+        v3d_scale(v3d_sub(a2, a1), 1.0 / dt20),
+        v3d_add(v3d_scale(da1, w10), v3d_scale(da2, w11)),
+    )
+    let db2 = v3d_add(
+        v3d_scale(v3d_sub(a3, a2), 1.0 / dt31),
+        v3d_add(v3d_scale(da2, w20), v3d_scale(da3, w21)),
+    )
+
+    let d2b1 = v3d_scale(v3d_sub(da2, da1), 2.0 / dt20)
+    let d2b2 = v3d_scale(v3d_sub(da3, da2), 2.0 / dt31)
+
+    let u0 = (t2 - t) / dt21
+    let u1 = (t - t1) / dt21
+    let pos = v3d_add(v3d_scale(b1, u0), v3d_scale(b2, u1))
+    let d1 = v3d_add(
+        v3d_scale(v3d_sub(b2, b1), 1.0 / dt21),
+        v3d_add(v3d_scale(db1, u0), v3d_scale(db2, u1)),
+    )
+    let d2 = v3d_add(
+        v3d_scale(v3d_sub(db2, db1), 2.0 / dt21),
+        v3d_add(v3d_scale(d2b1, u0), v3d_scale(d2b2, u1)),
+    )
+    (pos, d1, d2)
+}
+
+priv fn eval_global_pos(points: [Vec3d], seg_count: u64, g: f64, wrap: PathWrap) -> Vec3d {
+    let max_g = seg_count.to_f64()
+    if g >= max_g {
+        return eval_catmull_pos(points, seg_count - 1, 1.0, wrap)
+    }
+    if g <= 0.0 {
+        return eval_catmull_pos(points, 0, 0.0, wrap)
+    }
+    let seg = std.f64.floor(g).to_u64()
+    let s = g - seg.to_f64()
+    eval_catmull_pos(points, seg, s, wrap)
+}
+
+priv fn eval_global_jet(
+    points: [Vec3d],
+    seg_count: u64,
+    g: f64,
+    wrap: PathWrap,
+) -> (Vec3d, Vec3d, Vec3d) {
+    let max_g = seg_count.to_f64()
+    if g >= max_g {
+        return eval_catmull_jet(points, seg_count - 1, 1.0, wrap)
+    }
+    if g <= 0.0 {
+        return eval_catmull_jet(points, 0, 0.0, wrap)
+    }
+    let seg = std.f64.floor(g).to_u64()
+    let s = g - seg.to_f64()
+    eval_catmull_jet(points, seg, s, wrap)
+}
+
+priv fn build_arc_lut(points: [Vec3d], seg_count: u64, wrap: PathWrap) -> Vec<f64> {
+    let lut: Vec<f64> = Vec.with_capacity(SPLINE_LUT_STEPS + 1)
+    let max_g = seg_count.to_f64()
+    let steps_f = SPLINE_LUT_STEPS.to_f64()
+    let prev = eval_global_pos(points, seg_count, 0.0, wrap)
+    let total: f64 = 0.0
+    lut.push(0.0)
+
+    for k in 1..=SPLINE_LUT_STEPS {
+        let g = (k.to_f64() / steps_f) * max_g
+        let cur = eval_global_pos(points, seg_count, g, wrap)
+        total += v3d_dist(prev, cur)
+        lut.push(total)
+        prev = cur
+    }
+    lut
+}
+
+/// Computes `(yaw_deg, pitch_deg)` matching ZStudio's Z-up right-handed spherical
+/// orbit camera convention:
+/// `eye = target + r * (cos(pitch) * cos(yaw), cos(pitch) * sin(yaw), sin(pitch))`.
+pub fn look_at_yaw_pitch(eye: Vec3d, target: Vec3d) -> (f64, f64) {
+    let dx = eye.x - target.x
+    let dy = eye.y - target.y
+    let dz = eye.z - target.z
+    let horiz = std.f64.hypot(dx, dy)
+    if horiz <= 1e-12 && std.f64.abs(dz) <= 1e-12 {
+        return (0.0, 0.0)
+    }
+    let yaw_deg = rad_to_deg(std.f64.atan2(dy, dx))
+    let pitch_deg = rad_to_deg(std.f64.atan2(dz, horiz))
+    (yaw_deg, pitch_deg)
+}
+
+/// Computes the total arc length of a centripetal Catmull-Rom 3D spline
+/// using a 256-step arc-length table.
+pub fn spline3d_length(points: [Vec3d], wrap: PathWrap) -> f64 fails { Error } {
+    let seg_count = validate_spline_points(points, wrap)?
+    let lut = build_arc_lut(points, seg_count, wrap)
+    lut[SPLINE_LUT_STEPS]
+}
+
+/// Evaluates a centripetal Catmull-Rom 3D spline with 256-step arc-length
+/// reparameterization so motion proceeds at constant speed along `u` in `[0, 1]`
+/// (clamped for `.Open`, wrapped smoothly modulo `1.0` for `.Closed`).
+///
+/// `yaw_deg` and `pitch_deg` describe the forward heading of the unit `tangent`
+/// in Z-up right-handed coordinates, and `roll_deg` applies curvature-driven
+/// banking proportional to `bank_strength`.
+pub fn sample_spline3d(
+    points: [Vec3d],
+    u: f64,
+    wrap: PathWrap,
+    bank_strength: f64,
+) -> SplinePose fails { Error } {
+    if !std.f64.is_finite(u) || !std.f64.is_finite(bank_strength) {
+        fail make_error(.InvalidParameter, "spline parameter u and bank_strength must be finite")
+    }
+    let seg_count = validate_spline_points(points, wrap)?
+    let lut = build_arc_lut(points, seg_count, wrap)
+    let total_len = lut[SPLINE_LUT_STEPS]
+
+    if total_len <= 1e-12 {
+        return SplinePose {
+            pos: points[0],
+            tangent: Vec3d { x: 1.0, y: 0.0, z: 0.0 },
+            yaw_deg: 0.0,
+            pitch_deg: 0.0,
+            roll_deg: 0.0,
+        }
+    }
+
+    let u_eff = match wrap {
+        .Open => std.f64.clamp(u, 0.0, 1.0),
+        .Closed => std.f64.rem_euclid(u, 1.0),
+    }
+    let target_s = u_eff * total_len
+
+    // Binary search cumulative arc-length LUT for target_s
+    let lo: u64 = 0
+    let hi: u64 = SPLINE_LUT_STEPS
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2
+        if lut[mid] <= target_s {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+
+    let s0 = lut[lo]
+    let s1 = lut[lo + 1]
+    let frac = if s1 > s0 + 1e-15 {
+        std.f64.clamp((target_s - s0) / (s1 - s0), 0.0, 1.0)
+    } else {
+        0.0
+    }
+    let max_g = seg_count.to_f64()
+    let g = ((lo.to_f64() + frac) / SPLINE_LUT_STEPS.to_f64()) * max_g
+
+    let (pos, d1, d2) = eval_global_jet(points, seg_count, g, wrap)
+    let speed = v3d_len(d1)
+    let tangent = if speed > 1e-12 {
+        v3d_scale(d1, 1.0 / speed)
+    } else {
+        Vec3d { x: 1.0, y: 0.0, z: 0.0 }
+    }
+
+    let horiz = std.f64.hypot(tangent.x, tangent.y)
+    let yaw_deg = if horiz > 1e-12 { rad_to_deg(std.f64.atan2(tangent.y, tangent.x)) } else { 0.0 }
+    let pitch_deg = rad_to_deg(std.f64.atan2(tangent.z, horiz))
+
+    // Curvature-driven banking around forward tangent in Z-up frame
+    let roll_deg: f64 = if std.f64.abs(bank_strength) <= 1e-12 || speed <= 1e-9 {
+        0.0
+    } else {
+        let world_up = Vec3d { x: 0.0, y: 0.0, z: 1.0 }
+        let side = v3d_cross(tangent, world_up)
+        let side_len = v3d_len(side)
+        if side_len <= 1e-6 {
+            0.0
+        } else {
+            let side_unit = v3d_scale(side, 1.0 / side_len)
+            let a_perp = v3d_sub(d2, v3d_scale(tangent, v3d_dot(d2, tangent)))
+            let k_vec = v3d_scale(a_perp, 1.0 / (speed * speed))
+            let lat_curv = v3d_dot(k_vec, side_unit)
+            std.f64.clamp(rad_to_deg(std.f64.atan(lat_curv * bank_strength)), -60.0, 60.0)
+        }
+    }
+
+    SplinePose {
+        pos: pos,
+        tangent: tangent,
+        yaw_deg: yaw_deg,
+        pitch_deg: pitch_deg,
+        roll_deg: roll_deg,
+    }
+}

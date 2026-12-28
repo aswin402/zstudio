@@ -1,0 +1,1674 @@
+namespace zmedia
+
+// Pure-Blood ITU-T H.264 (AVC Baseline Profile, I-Slice, CAVLC) video encoder.
+// Zero external dependencies, zero FFI, caps: [].
+//
+// Features:
+// - SPS (NAL 0x67): profile_idc=66, constraint_set0/1=1, level_idc=41 (51 for >8192 MBs),
+//   BT.709 limited-range VUI color signaling, exact frame cropping for non-multiple-of-16 sizes,
+//   fixed-frame-rate VUI timing info.
+// - PPS (NAL 0x68): CAVLC entropy coding, pic_init_qp_minus26 = qp - 26, in-loop deblocking enabled.
+// - IDR I-Slice (NAL 0x65): closed-loop I_16x16 luma prediction (V/H/DC) and Intra_Chroma_8x8
+//   prediction (per-4x4 DC, H, V), 4x4 integer DCT + 4x4/2x2 Hadamard DC transforms,
+//   scalar quantization + exact bit-matching inverse reconstruction, and full Table 9-5/9-7/9-8/9-9a/9-10 CAVLC.
+// - Exact emulation prevention byte (0x00 0x00 0x03) insertion on NAL payload bytes.
+
+@derive(Copy)
+pub struct H264Config {
+    pub qp: u8 = 24,
+    pub fps_num: u32 = 24,
+    pub fps_den: u32 = 1,
+}
+
+pub struct H264Stream {
+    pub sps: Vec<u8>,
+    pub pps: Vec<u8>,
+    pub frames: Vec<Vec<u8>>,
+}
+
+// ============================================================================
+// Bitstream writer with RBSP -> EBSP (emulation prevention byte) insertion
+// ============================================================================
+
+priv struct H264BitWriter {
+    nal: std.bytes.Writer,
+    bit_buf: u64,
+    bit_count: u32,
+    zero_count: u32,
+    insert_epb: bool,
+}
+
+priv fn h264_bw_new(nal_header: u8) -> H264BitWriter {
+    let w = std.bytes.Writer.with_capacity(256)
+    w.push_u8(nal_header)
+    H264BitWriter {
+        nal: w,
+        bit_buf: 0,
+        bit_count: 0,
+        zero_count: 0,
+        insert_epb: true,
+    }
+}
+
+priv fn h264_emit_byte(mut bw: H264BitWriter, b: u8) {
+    if bw.insert_epb && bw.zero_count >= 2 && b <= 0x03 {
+        bw.nal.push_u8(0x03)
+        bw.zero_count = 0
+    }
+    bw.nal.push_u8(b)
+    if b == 0x00 {
+        bw.zero_count += 1
+    } else {
+        bw.zero_count = 0
+    }
+}
+
+priv fn h264_write_bits(mut bw: H264BitWriter, code: u32, nbits: u32) {
+    if nbits == 0 {
+        return
+    }
+    let mask = if nbits >= 32 { 0xFFFFFFFFu64 } else { (1u64 << nbits) - 1 }
+    bw.bit_buf = (bw.bit_buf << nbits) | (code.to_u64() & mask)
+    bw.bit_count += nbits
+    while bw.bit_count >= 8 {
+        bw.bit_count -= 8
+        let b = ((bw.bit_buf >> bw.bit_count) & 0xFF).to_u8()
+        h264_emit_byte(mut bw, b)
+    }
+}
+
+priv fn h264_write_bit(mut bw: H264BitWriter, bit: u32) {
+    h264_write_bits(mut bw, bit & 1, 1)
+}
+
+priv fn h264_write_ue(mut bw: H264BitWriter, val: u32) {
+    let code_num = val.to_u64() + 1
+    let len: u32 = 0
+    let tmp = code_num
+    while tmp > 0 {
+        len += 1
+        tmp = tmp >> 1
+    }
+    let zeros = len - 1
+    if zeros > 0 {
+        h264_write_bits(mut bw, 0, zeros)
+    }
+    h264_write_bits(mut bw, code_num.to_u32(), len)
+}
+
+priv fn h264_write_se(mut bw: H264BitWriter, val: i32) {
+    let code_num: u32 = if val <= 0 {
+        (-2 * val).to_u32()
+    } else {
+        (2 * val - 1).to_u32()
+    }
+    h264_write_ue(mut bw, code_num)
+}
+
+priv fn h264_write_rbsp_trailing(mut bw: H264BitWriter) {
+    h264_write_bit(mut bw, 1)
+    if bw.bit_count > 0 {
+        let pad = 8 - bw.bit_count
+        h264_write_bits(mut bw, 0, pad)
+    }
+}
+
+// ============================================================================
+// Constants: Zigzag, Block Scan, Quantization Matrices, Chroma QP (Table 8-15)
+// ============================================================================
+
+// H.264 4x4 zigzag scan order (Table 8-13), row*4 + col
+priv const H264_ZZ4: [u64; 16] = [
+    0, 1, 4, 8,
+    5, 2, 3, 6,
+    9, 12, 13, 10,
+    7, 11, 14, 15,
+]
+
+// H.264 4x4 block scan inside 16x16 MB: blk_idx -> (bx, by)
+priv const H264_BLK_X: [u64; 16] = [0, 1, 0, 1, 2, 3, 2, 3, 0, 1, 0, 1, 2, 3, 2, 3]
+priv const H264_BLK_Y: [u64; 16] = [0, 0, 1, 1, 0, 0, 1, 1, 2, 2, 3, 3, 2, 2, 3, 3]
+
+// Forward quantization MF table: [qp % 6][0=even/even, 1=odd/odd, 2=mixed]
+priv const H264_MF: [i32; 18] = [
+    13107, 5243, 8066,
+    11916, 4660, 7490,
+    10082, 4194, 6554,
+    9362,  3647, 5825,
+    8192,  3355, 5243,
+    7282,  2893, 4559,
+]
+
+// Inverse quantization V table (Table 8-14): [qp % 6][0=even/even, 1=odd/odd, 2=mixed]
+priv const H264_V: [i32; 18] = [
+    10, 16, 13,
+    11, 18, 14,
+    13, 20, 16,
+    14, 23, 18,
+    16, 25, 20,
+    18, 29, 23,
+]
+
+// H.264 position class (0=even/even, 1=odd/odd, 2=mixed) for 4x4 raster index 0..15
+priv const H264_POS_CLASS: [u64; 16] = [
+    0, 2, 0, 2,
+    2, 1, 2, 1,
+    0, 2, 0, 2,
+    2, 1, 2, 1,
+]
+
+// H.264 Table 8-15: qP_C from qP_I (index 0..51)
+priv const H264_CHROMA_QP: [u8; 52] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+    16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29,
+    29, 30, 31, 32, 32, 33, 34, 34, 35, 35, 36, 36, 37, 37, 37, 38, 38, 38, 39, 39, 39, 39,
+]
+
+// ============================================================================
+// Exact ITU-T H.264 CAVLC Tables (Tables 9-5, 9-7, 9-8, 9-9a, 9-10)
+// ============================================================================
+
+// Table 9-5: coeff_token (code, len) packed as: code in table_*_code, len in table_*_len
+// Indexed by total_coeff * 4 + trailing_ones (size 17 * 4 = 68).
+
+// 0 <= nC < 2
+priv const CT0_CODE: [u16; 68] = [
+    1,  0,  0,  0,   // TC=0
+    5,  1,  0,  0,   // TC=1
+    7,  4,  1,  0,   // TC=2
+    7,  6,  5,  3,   // TC=3
+    7,  6,  5,  3,   // TC=4
+    7,  6,  5,  4,   // TC=5
+    15, 6,  5,  4,   // TC=6
+    11, 14, 5,  4,   // TC=7
+    8,  10, 13, 4,   // TC=8
+    15, 14, 9,  4,   // TC=9
+    11, 10, 13, 12,  // TC=10
+    15, 14, 9,  12,  // TC=11
+    11, 10, 13, 8,   // TC=12
+    15, 1,  9,  12,  // TC=13
+    11, 14, 13, 8,   // TC=14
+    7,  10, 9,  12,  // TC=15
+    4,  6,  5,  8,   // TC=16
+]
+
+priv const CT0_LEN: [u8; 68] = [
+    1,  0,  0,  0,
+    6,  2,  0,  0,
+    8,  6,  3,  0,
+    9,  8,  7,  5,
+    10, 9,  8,  6,
+    11, 10, 9,  7,
+    13, 11, 10, 8,
+    13, 13, 11, 9,
+    13, 13, 13, 10,
+    14, 14, 13, 11,
+    14, 14, 14, 13,
+    15, 15, 14, 14,
+    15, 15, 15, 14,
+    16, 15, 15, 15,
+    16, 16, 16, 15,
+    16, 16, 16, 16,
+    16, 16, 16, 16,
+]
+
+// 2 <= nC < 4
+priv const CT1_CODE: [u16; 68] = [
+    3,  0,  0,  0,   // TC=0
+    11, 2,  0,  0,   // TC=1
+    7,  7,  3,  0,   // TC=2
+    7,  10, 9,  5,   // TC=3
+    7,  6,  5,  4,   // TC=4
+    4,  6,  5,  6,   // TC=5
+    7,  6,  5,  8,   // TC=6
+    15, 6,  5,  4,   // TC=7
+    11, 14, 13, 4,   // TC=8
+    15, 10, 9,  4,   // TC=9
+    11, 14, 13, 12,  // TC=10
+    8,  10, 9,  8,   // TC=11
+    15, 14, 13, 12,  // TC=12
+    11, 10, 9,  12,  // TC=13
+    7,  11, 6,  8,   // TC=14
+    9,  8,  10, 1,   // TC=15
+    7,  6,  5,  4,   // TC=16
+]
+
+priv const CT1_LEN: [u8; 68] = [
+    2,  0,  0,  0,
+    6,  2,  0,  0,
+    6,  5,  3,  0,
+    7,  6,  6,  4,
+    8,  6,  6,  4,
+    8,  7,  7,  5,
+    9,  8,  8,  6,
+    11, 9,  9,  6,
+    11, 11, 11, 7,
+    12, 11, 11, 9,
+    12, 12, 12, 11,
+    12, 12, 12, 11,
+    13, 13, 13, 12,
+    13, 13, 13, 13,
+    13, 14, 13, 13,
+    14, 14, 14, 13,
+    14, 14, 14, 14,
+]
+
+// 4 <= nC < 8
+priv const CT2_CODE: [u16; 68] = [
+    15, 0,  0,  0,   // TC=0
+    15, 14, 0,  0,   // TC=1
+    11, 15, 13, 0,   // TC=2
+    8,  12, 14, 12,  // TC=3
+    15, 10, 11, 11,  // TC=4
+    11, 8,  9,  10,  // TC=5
+    9,  14, 13, 9,   // TC=6
+    8,  10, 9,  8,   // TC=7
+    15, 14, 13, 13,  // TC=8
+    11, 14, 10, 12,  // TC=9
+    15, 10, 13, 12,  // TC=10
+    11, 14, 9,  12,  // TC=11
+    8,  10, 13, 8,   // TC=12
+    13, 7,  9,  12,  // TC=13
+    9,  12, 11, 10,  // TC=14
+    5,  8,  7,  6,   // TC=15
+    1,  4,  3,  2,   // TC=16
+]
+
+priv const CT2_LEN: [u8; 68] = [
+    4,  0,  0,  0,
+    6,  4,  0,  0,
+    6,  5,  4,  0,
+    6,  5,  5,  4,
+    7,  5,  5,  4,
+    7,  5,  5,  4,
+    7,  6,  6,  4,
+    7,  6,  6,  4,
+    8,  7,  7,  5,
+    8,  8,  7,  6,
+    9,  8,  8,  7,
+    9,  9,  8,  8,
+    9,  9,  9,  8,
+    10, 9,  9,  9,
+    10, 10, 10, 10,
+    10, 10, 10, 10,
+    10, 10, 10, 10,
+]
+
+// nC == -1 (Chroma DC 2x2), total_coeff = 0..4, trailing_ones = 0..3
+// ITU-T H.264 Table 9-5: (TC=0,T1=0) = '01' (1,2), (TC=1,T1=1) = '1' (1,1)!
+priv const CT_CHROMA_DC_CODE: [u16; 20] = [
+    1, 0, 0, 0, // TC=0: '01'
+    7, 1, 0, 0, // TC=1: T1=0 '000111', T1=1 '1'
+    4, 6, 1, 0, // TC=2: T1=0 '000100', T1=1 '000110', T1=2 '001'
+    3, 3, 2, 5, // TC=3: T1=0 '000011', T1=1 '0000011', T1=2 '0000010', T1=3 '000101'
+    2, 3, 2, 0, // TC=4: T1=0 '000010', T1=1 '00000011', T1=2 '00000010', T1=3 '0000000'
+]
+
+priv const CT_CHROMA_DC_LEN: [u8; 20] = [
+    2, 0, 0, 0,
+    6, 1, 0, 0,
+    6, 6, 3, 0,
+    6, 7, 7, 6,
+    6, 8, 8, 7,
+]
+
+// Table 9-7 & 9-8: total_zeros for 4x4 blocks (maxNumCoeff = 15 or 16)
+// Indexed by (total_coeff - 1) * 16 + total_zeros
+priv const TZ_CODE: [u8; 240] = [
+    // TC=1 (tz 0..15)
+    1, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 1,
+    // TC=2 (tz 0..14)
+    7, 6, 5, 4, 3, 5, 4, 3, 2, 3, 2, 3, 2, 1, 0, 0,
+    // TC=3 (tz 0..13)
+    5, 7, 6, 5, 4, 3, 4, 3, 2, 3, 2, 1, 1, 0, 0, 0,
+    // TC=4 (tz 0..12)
+    3, 7, 5, 4, 6, 5, 4, 3, 3, 2, 2, 1, 0, 0, 0, 0,
+    // TC=5 (tz 0..11)
+    5, 4, 3, 7, 6, 5, 4, 3, 2, 1, 1, 0, 0, 0, 0, 0,
+    // TC=6 (tz 0..10)
+    1, 1, 7, 6, 5, 4, 3, 2, 1, 1, 0, 0, 0, 0, 0, 0,
+    // TC=7 (tz 0..9)
+    1, 1, 5, 4, 3, 3, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0,
+    // TC=8 (tz 0..8)
+    1, 1, 1, 3, 3, 2, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0,
+    // TC=9 (tz 0..7)
+    1, 0, 1, 3, 2, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0,
+    // TC=10 (tz 0..6)
+    1, 0, 1, 3, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    // TC=11 (tz 0..5)
+    0, 1, 1, 2, 1, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    // TC=12 (tz 0..4)
+    0, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    // TC=13 (tz 0..3)
+    0, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    // TC=14 (tz 0..2)
+    0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    // TC=15 (tz 0..1)
+    0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+
+priv const TZ_LEN: [u8; 240] = [
+    // TC=1
+    1, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 9,
+    // TC=2
+    3, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 6, 6, 6, 6, 0,
+    // TC=3
+    4, 3, 3, 3, 4, 4, 3, 3, 4, 5, 5, 6, 5, 6, 0, 0,
+    // TC=4
+    5, 3, 4, 4, 3, 3, 3, 4, 3, 4, 5, 5, 5, 0, 0, 0,
+    // TC=5
+    4, 4, 4, 3, 3, 3, 3, 3, 4, 5, 4, 5, 0, 0, 0, 0,
+    // TC=6
+    6, 5, 3, 3, 3, 3, 3, 3, 4, 3, 6, 0, 0, 0, 0, 0,
+    // TC=7
+    6, 5, 3, 3, 3, 2, 3, 4, 3, 6, 0, 0, 0, 0, 0, 0,
+    // TC=8
+    6, 4, 5, 3, 2, 2, 3, 3, 6, 0, 0, 0, 0, 0, 0, 0,
+    // TC=9
+    6, 6, 4, 2, 2, 3, 2, 5, 0, 0, 0, 0, 0, 0, 0, 0,
+    // TC=10
+    5, 5, 3, 2, 2, 2, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    // TC=11
+    4, 4, 3, 3, 1, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    // TC=12
+    4, 4, 2, 1, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    // TC=13
+    3, 3, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    // TC=14
+    2, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    // TC=15
+    1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+
+// Table 9-9a: total_zeros for Chroma DC 2x2 (indexed by (total_coeff - 1) * 4 + total_zeros)
+priv const TZ_CHROMA_DC_CODE: [u8; 12] = [
+    1, 1, 1, 0, // TC=1
+    1, 1, 0, 0, // TC=2
+    1, 0, 0, 0, // TC=3
+]
+
+priv const TZ_CHROMA_DC_LEN: [u8; 12] = [
+    1, 2, 3, 3,
+    1, 2, 2, 0,
+    1, 1, 0, 0,
+]
+
+// ============================================================================
+// CAVLC Residual Block Encoder
+// ============================================================================
+
+priv fn cavlc_write_coeff_token(mut bw: H264BitWriter, nc: i32, total_coeff: u64, trailing_ones: u64) {
+    if nc == -1 {
+        let idx = total_coeff * 4 + trailing_ones
+        h264_write_bits(mut bw, CT_CHROMA_DC_CODE[idx].to_u32(), CT_CHROMA_DC_LEN[idx].to_u32())
+        return
+    }
+    if nc >= 8 {
+        if total_coeff == 0 {
+            h264_write_bits(mut bw, 0x03, 6)
+        } else {
+            let code = (((total_coeff - 1) << 2) | trailing_ones).to_u32()
+            h264_write_bits(mut bw, code, 6)
+        }
+        return
+    }
+    let idx = total_coeff * 4 + trailing_ones
+    if nc < 2 {
+        h264_write_bits(mut bw, CT0_CODE[idx].to_u32(), CT0_LEN[idx].to_u32())
+    } else if nc < 4 {
+        h264_write_bits(mut bw, CT1_CODE[idx].to_u32(), CT1_LEN[idx].to_u32())
+    } else {
+        h264_write_bits(mut bw, CT2_CODE[idx].to_u32(), CT2_LEN[idx].to_u32())
+    }
+}
+
+priv fn cavlc_write_total_zeros(mut bw: H264BitWriter, total_coeff: u64, total_zeros: u64, is_chroma_dc: bool) {
+    if is_chroma_dc {
+        let idx = (total_coeff - 1) * 4 + total_zeros
+        h264_write_bits(mut bw, TZ_CHROMA_DC_CODE[idx].to_u32(), TZ_CHROMA_DC_LEN[idx].to_u32())
+    } else {
+        let idx = (total_coeff - 1) * 16 + total_zeros
+        h264_write_bits(mut bw, TZ_CODE[idx].to_u32(), TZ_LEN[idx].to_u32())
+    }
+}
+
+priv fn cavlc_write_run_before(mut bw: H264BitWriter, zeros_left: u64, run_before: u64) {
+    if zeros_left == 1 {
+        if run_before == 0 {
+            h264_write_bits(mut bw, 1, 1)
+        } else {
+            h264_write_bits(mut bw, 0, 1)
+        }
+    } else if zeros_left == 2 {
+        if run_before == 0 {
+            h264_write_bits(mut bw, 1, 1)
+        } else if run_before == 1 {
+            h264_write_bits(mut bw, 1, 2)
+        } else {
+            h264_write_bits(mut bw, 0, 2)
+        }
+    } else if zeros_left == 3 {
+        h264_write_bits(mut bw, (3 - run_before).to_u32(), 2)
+    } else if zeros_left == 4 {
+        if run_before < 3 {
+            h264_write_bits(mut bw, (3 - run_before).to_u32(), 2)
+        } else if run_before == 3 {
+            h264_write_bits(mut bw, 1, 3)
+        } else {
+            h264_write_bits(mut bw, 0, 3)
+        }
+    } else if zeros_left == 5 {
+        if run_before < 2 {
+            h264_write_bits(mut bw, (3 - run_before).to_u32(), 2)
+        } else {
+            h264_write_bits(mut bw, (5 - run_before).to_u32(), 3)
+        }
+    } else if zeros_left == 6 {
+        if run_before == 0 {
+            h264_write_bits(mut bw, 3, 2)
+        } else if run_before == 1 {
+            h264_write_bits(mut bw, 0, 3)
+        } else if run_before == 2 {
+            h264_write_bits(mut bw, 1, 3)
+        } else if run_before == 3 {
+            h264_write_bits(mut bw, 3, 3)
+        } else if run_before == 4 {
+            h264_write_bits(mut bw, 2, 3)
+        } else if run_before == 5 {
+            h264_write_bits(mut bw, 5, 3)
+        } else {
+            h264_write_bits(mut bw, 4, 3)
+        }
+    } else {
+        if run_before < 7 {
+            h264_write_bits(mut bw, (7 - run_before).to_u32(), 3)
+        } else {
+            let nzeros = run_before - 4
+            h264_write_bits(mut bw, 0, nzeros.to_u32())
+            h264_write_bit(mut bw, 1)
+        }
+    }
+}
+
+priv fn cavlc_write_level(mut bw: H264BitWriter, level_code: u64, suffix_len: u32) {
+    let level_prefix: u32 = 0
+    let level_suffix: u32 = 0
+    let level_suffix_size: u32 = 0
+
+    if suffix_len == 0 {
+        if level_code < 14 {
+            level_prefix = level_code.to_u32()
+            level_suffix_size = 0
+            level_suffix = 0
+        } else if level_code < 30 {
+            level_prefix = 14
+            level_suffix_size = 4
+            level_suffix = (level_code - 14).to_u32()
+        } else if level_code < 4126 {
+            level_prefix = 15
+            level_suffix_size = 12
+            level_suffix = (level_code - 30).to_u32()
+        } else {
+            // H.264 9.2.2 extended escape (level_prefix >= 16)
+            let pfx: u32 = 16
+            let base: u64 = 4126
+            while true {
+                let sz = pfx - 3
+                let span = 1u64 << sz
+                if level_code < base + span {
+                    level_prefix = pfx
+                    level_suffix_size = sz
+                    level_suffix = (level_code - base).to_u32()
+                    break
+                }
+                base += span
+                pfx += 1
+            }
+        }
+    } else {
+        let thresh = 15u64 << suffix_len
+        if level_code < thresh {
+            level_prefix = (level_code >> suffix_len).to_u32()
+            level_suffix_size = suffix_len
+            level_suffix = (level_code & ((1u64 << suffix_len) - 1)).to_u32()
+        } else if level_code < thresh + 4096 {
+            level_prefix = 15
+            level_suffix_size = 12
+            level_suffix = (level_code - thresh).to_u32()
+        } else {
+            let pfx: u32 = 16
+            let base = thresh + 4096
+            while true {
+                let sz = pfx - 3
+                let span = 1u64 << sz
+                if level_code < base + span {
+                    level_prefix = pfx
+                    level_suffix_size = sz
+                    level_suffix = (level_code - base).to_u32()
+                    break
+                }
+                base += span
+                pfx += 1
+            }
+        }
+    }
+
+    if level_prefix > 0 {
+        // Write level_prefix zeros in chunks (<= 31 bits)
+        let rem = level_prefix
+        while rem > 16 {
+            h264_write_bits(mut bw, 0, 16)
+            rem -= 16
+        }
+        h264_write_bits(mut bw, 0, rem)
+    }
+    h264_write_bit(mut bw, 1)
+    if level_suffix_size > 0 {
+        h264_write_bits(mut bw, level_suffix, level_suffix_size)
+    }
+}
+
+priv fn cavlc_encode_block(
+    mut bw: H264BitWriter,
+    coeffs: [i32],
+    max_num_coeff: u64,
+    nc: i32,
+    is_chroma_dc: bool,
+) -> u64 {
+    let nz_levels: [i32; 16] = [0; 16]
+    let nz_pos: [u64; 16] = [0; 16]
+    let total_coeff: u64 = 0
+    let highest_pos: u64 = 0
+
+    let i = max_num_coeff
+    while i > 0 {
+        i -= 1
+        let v = coeffs[i]
+        if v != 0 {
+            if total_coeff == 0 {
+                highest_pos = i
+            }
+            nz_levels[total_coeff] = v
+            nz_pos[total_coeff] = i
+            total_coeff += 1
+        }
+    }
+
+    let trailing_ones: u64 = 0
+    let max_t1 = std.num.min(total_coeff, 3)
+    while trailing_ones < max_t1 && abs_i32(nz_levels[trailing_ones]) == 1 {
+        trailing_ones += 1
+    }
+
+    cavlc_write_coeff_token(mut bw, nc, total_coeff, trailing_ones)
+    if total_coeff == 0 {
+        return 0
+    }
+
+    for k in 0..trailing_ones {
+        let sign_bit: u32 = if nz_levels[k] < 0 { 1 } else { 0 }
+        h264_write_bit(mut bw, sign_bit)
+    }
+
+    let suffix_len: u32 = if total_coeff > 10 && trailing_ones < 3 { 1 } else { 0 }
+    for k in trailing_ones..total_coeff {
+        let lev = nz_levels[k]
+        let abs_lev = abs_i32(lev)
+        let lc_i64: i64 = if lev > 0 {
+            (2 * lev - 2).to_i64()
+        } else {
+            (-2 * lev - 1).to_i64()
+        }
+        if k == trailing_ones && trailing_ones < 3 {
+            lc_i64 -= 2
+        }
+        cavlc_write_level(mut bw, lc_i64.to_u64(), suffix_len)
+
+        if suffix_len == 0 {
+            suffix_len = 1
+        }
+        let thresh = 3i32 << (suffix_len - 1).to_i32()
+        if abs_lev > thresh && suffix_len < 6 {
+            suffix_len += 1
+        }
+    }
+
+    let total_zeros = (highest_pos + 1) - total_coeff
+    if total_coeff < max_num_coeff {
+        cavlc_write_total_zeros(mut bw, total_coeff, total_zeros, is_chroma_dc)
+    }
+
+    let zeros_left = total_zeros
+    if total_coeff > 1 {
+        for k in 0..(total_coeff - 1) {
+            if zeros_left == 0 {
+                break
+            }
+            let rb = nz_pos[k] - nz_pos[k + 1] - 1
+            cavlc_write_run_before(mut bw, zeros_left, rb)
+            zeros_left -= rb
+        }
+    }
+
+    total_coeff
+}
+
+// ============================================================================
+// Integer 4x4 DCT, 4x4/2x2 Hadamard, Quantization & Exact Inverse Reconstruction
+// ============================================================================
+
+priv fn ashr_i32(x: i32, shift: i32) -> i32 {
+    if x >= 0 {
+        x >> shift
+    } else {
+        // Exact arithmetic right shift (floor toward -infinity)
+        let add = (1i32 << shift) - 1
+        -(((-x) + add) >> shift)
+    }
+}
+
+priv fn fdct_4x4(inp: [i32]) -> [i32; 16] {
+    let tmp: [i32; 16] = [0; 16]
+    let out: [i32; 16] = [0; 16]
+    // Rows
+    for r in 0..4u64 {
+        let base = r * 4
+        let x0 = inp[base]
+        let x1 = inp[base + 1]
+        let x2 = inp[base + 2]
+        let x3 = inp[base + 3]
+        let s0 = x0 + x3
+        let s3 = x0 - x3
+        let s1 = x1 + x2
+        let s2 = x1 - x2
+        tmp[base] = s0 + s1
+        tmp[base + 1] = (s3 << 1) + s2
+        tmp[base + 2] = s0 - s1
+        tmp[base + 3] = s3 - (s2 << 1)
+    }
+    // Columns
+    for c in 0..4u64 {
+        let x0 = tmp[c]
+        let x1 = tmp[4 + c]
+        let x2 = tmp[8 + c]
+        let x3 = tmp[12 + c]
+        let s0 = x0 + x3
+        let s3 = x0 - x3
+        let s1 = x1 + x2
+        let s2 = x1 - x2
+        out[c] = s0 + s1
+        out[4 + c] = (s3 << 1) + s2
+        out[8 + c] = s0 - s1
+        out[12 + c] = s3 - (s2 << 1)
+    }
+    out
+}
+
+priv fn idct_4x4(inp: [i32]) -> [i32; 16] {
+    let tmp: [i32; 16] = [0; 16]
+    let out: [i32; 16] = [0; 16]
+    // Rows (H.264 8.5.12)
+    for r in 0..4u64 {
+        let base = r * 4
+        let d0 = inp[base]
+        let d1 = inp[base + 1]
+        let d2 = inp[base + 2]
+        let d3 = inp[base + 3]
+        let e0 = d0 + d2
+        let e1 = d0 - d2
+        let e2 = ashr_i32(d1, 1) - d3
+        let e3 = d1 + ashr_i32(d3, 1)
+        tmp[base] = e0 + e3
+        tmp[base + 1] = e1 + e2
+        tmp[base + 2] = e1 - e2
+        tmp[base + 3] = e0 - e3
+    }
+    // Columns + (r + 32) >> 6
+    for c in 0..4u64 {
+        let d0 = tmp[c]
+        let d1 = tmp[4 + c]
+        let d2 = tmp[8 + c]
+        let d3 = tmp[12 + c]
+        let e0 = d0 + d2
+        let e1 = d0 - d2
+        let e2 = ashr_i32(d1, 1) - d3
+        let e3 = d1 + ashr_i32(d3, 1)
+        out[c] = ashr_i32(e0 + e3 + 32, 6)
+        out[4 + c] = ashr_i32(e1 + e2 + 32, 6)
+        out[8 + c] = ashr_i32(e1 - e2 + 32, 6)
+        out[12 + c] = ashr_i32(e0 - e3 + 32, 6)
+    }
+    out
+}
+
+priv fn hadamard_4x4_fwd(dc: [i32]) -> [i32; 16] {
+    let tmp: [i32; 16] = [0; 16]
+    let out: [i32; 16] = [0; 16]
+    for r in 0..4u64 {
+        let base = r * 4
+        let s0 = dc[base] + dc[base + 3]
+        let s3 = dc[base] - dc[base + 3]
+        let s1 = dc[base + 1] + dc[base + 2]
+        let s2 = dc[base + 1] - dc[base + 2]
+        tmp[base] = s0 + s1
+        tmp[base + 1] = s3 + s2
+        tmp[base + 2] = s0 - s1
+        tmp[base + 3] = s3 - s2
+    }
+    for c in 0..4u64 {
+        let s0 = tmp[c] + tmp[12 + c]
+        let s3 = tmp[c] - tmp[12 + c]
+        let s1 = tmp[4 + c] + tmp[8 + c]
+        let s2 = tmp[4 + c] - tmp[8 + c]
+        out[c] = (s0 + s1) / 2
+        out[4 + c] = (s3 + s2) / 2
+        out[8 + c] = (s0 - s1) / 2
+        out[12 + c] = (s3 - s2) / 2
+    }
+    out
+}
+
+priv fn hadamard_4x4_inv(c_in: [i32]) -> [i32; 16] {
+    let tmp: [i32; 16] = [0; 16]
+    let out: [i32; 16] = [0; 16]
+    // H.264 8.5.10 exact inverse 4x4 Hadamard (rows then columns, no divide)
+    for r in 0..4u64 {
+        let base = r * 4
+        let g0 = c_in[base] + c_in[base + 2]
+        let g1 = c_in[base] - c_in[base + 2]
+        let g2 = c_in[base + 1] - c_in[base + 3]
+        let g3 = c_in[base + 1] + c_in[base + 3]
+        tmp[base] = g0 + g3
+        tmp[base + 1] = g1 + g2
+        tmp[base + 2] = g1 - g2
+        tmp[base + 3] = g0 - g3
+    }
+    for c in 0..4u64 {
+        let g0 = tmp[c] + tmp[8 + c]
+        let g1 = tmp[c] - tmp[8 + c]
+        let g2 = tmp[4 + c] - tmp[12 + c]
+        let g3 = tmp[4 + c] + tmp[12 + c]
+        out[c] = g0 + g3
+        out[4 + c] = g1 + g2
+        out[8 + c] = g1 - g2
+        out[12 + c] = g0 - g3
+    }
+    out
+}
+
+priv fn hadamard_2x2(d0: i32, d1: i32, d2: i32, d3: i32) -> [i32; 4] {
+    let s0 = d0 + d1
+    let s1 = d0 - d1
+    let s2 = d2 + d3
+    let s3 = d2 - d3
+    [s0 + s2, s1 + s3, s0 - s2, s1 - s3]
+}
+
+priv fn quant_scalar(val: i32, mf: i32, qbits: i64) -> i32 {
+    if val == 0 {
+        return 0
+    }
+    let f = (1i64 << qbits) / 3
+    let mag = abs_i32(val).to_i64()
+    let q = (mag * mf.to_i64() + f) >> qbits
+    if val < 0 {
+        -(q.to_i32())
+    } else {
+        q.to_i32()
+    }
+}
+
+priv fn clamp_u8_i32(v: i32) -> u8 {
+    std.num.clamp(v, 0, 255).to_u8()
+}
+
+// ============================================================================
+// SPS, PPS, Slice Header, and AVCC Record Builders
+// ============================================================================
+
+priv fn build_sps_nal(width: u32, height: u32, cfg: H264Config) -> Vec<u8> {
+    let mb_w = (width + 15) / 16
+    let mb_h = (height + 15) / 16
+    let padded_w = mb_w * 16
+    let padded_h = mb_h * 16
+    let disp_w = (width + 1) & 0xFFFFFFFE
+    let disp_h = (height + 1) & 0xFFFFFFFE
+    let crop_right = (padded_w - disp_w) / 2
+    let crop_bottom = (padded_h - disp_h) / 2
+    let level_idc: u32 = if mb_w * mb_h > 8192 { 51 } else { 41 }
+
+    let bw = h264_bw_new(0x67)
+    h264_write_bits(mut bw, 66, 8)        // profile_idc = Baseline
+    h264_write_bits(mut bw, 0xC0, 8)      // constraint_set0=1, constraint_set1=1, others=0
+    h264_write_bits(mut bw, level_idc, 8) // level_idc
+    h264_write_ue(mut bw, 0)              // seq_parameter_set_id
+    h264_write_ue(mut bw, 0)              // log2_max_frame_num_minus4 (frame_num = 4 bits)
+    h264_write_ue(mut bw, 2)              // pic_order_cnt_type = 2
+    h264_write_ue(mut bw, 0)              // max_num_ref_frames = 0
+    h264_write_bit(mut bw, 0)             // gaps_in_frame_num_value_allowed_flag
+    h264_write_ue(mut bw, mb_w - 1)       // pic_width_in_mbs_minus1
+    h264_write_ue(mut bw, mb_h - 1)       // pic_height_in_map_units_minus1
+    h264_write_bit(mut bw, 1)             // frame_mbs_only_flag = 1
+    h264_write_bit(mut bw, 1)             // direct_8x8_inference_flag = 1
+
+    if crop_right > 0 || crop_bottom > 0 {
+        h264_write_bit(mut bw, 1)           // frame_cropping_flag
+        h264_write_ue(mut bw, 0)            // frame_crop_left_offset
+        h264_write_ue(mut bw, crop_right)   // frame_crop_right_offset
+        h264_write_ue(mut bw, 0)            // frame_crop_top_offset
+        h264_write_ue(mut bw, crop_bottom)  // frame_crop_bottom_offset
+    } else {
+        h264_write_bit(mut bw, 0)           // frame_cropping_flag = 0
+    }
+
+    // VUI parameters: BT.709 limited-range color + fixed frame rate timing
+    h264_write_bit(mut bw, 1)               // vui_parameters_present_flag
+    h264_write_bit(mut bw, 0)               // aspect_ratio_info_present_flag
+    h264_write_bit(mut bw, 0)               // overscan_info_present_flag
+    h264_write_bit(mut bw, 1)               // video_signal_type_present_flag
+    h264_write_bits(mut bw, 5, 3)           // video_format = unspecified
+    h264_write_bit(mut bw, 0)               // video_full_range_flag = 0 (limited range)
+    h264_write_bit(mut bw, 1)               // colour_description_present_flag
+    h264_write_bits(mut bw, 1, 8)           // colour_primaries = BT.709
+    h264_write_bits(mut bw, 1, 8)           // transfer_characteristics = BT.709
+    h264_write_bits(mut bw, 1, 8)           // matrix_coefficients = BT.709
+    h264_write_bit(mut bw, 0)               // chroma_loc_info_present_flag
+    h264_write_bit(mut bw, 1)               // timing_info_present_flag
+    h264_write_bits(mut bw, cfg.fps_den, 32)
+    h264_write_bits(mut bw, cfg.fps_num * 2, 32)
+    h264_write_bit(mut bw, 1)               // fixed_frame_rate_flag
+    h264_write_bit(mut bw, 0)               // nal_hrd_parameters_present_flag
+    h264_write_bit(mut bw, 0)               // vcl_hrd_parameters_present_flag
+    h264_write_bit(mut bw, 0)               // pic_struct_present_flag
+    h264_write_bit(mut bw, 0)               // bitstream_restriction_flag
+
+    h264_write_rbsp_trailing(mut bw)
+    bw.nal.into_vec()
+}
+
+priv fn build_pps_nal(qp: i32) -> Vec<u8> {
+    let bw = h264_bw_new(0x68)
+    h264_write_ue(mut bw, 0)       // pic_parameter_set_id
+    h264_write_ue(mut bw, 0)       // seq_parameter_set_id
+    h264_write_bit(mut bw, 0)      // entropy_coding_mode_flag = 0 (CAVLC)
+    h264_write_bit(mut bw, 0)      // bottom_field_pic_order_in_frame_present_flag
+    h264_write_ue(mut bw, 0)       // num_slice_groups_minus1
+    h264_write_ue(mut bw, 0)       // num_ref_idx_l0_default_active_minus1
+    h264_write_ue(mut bw, 0)       // num_ref_idx_l1_default_active_minus1
+    h264_write_bit(mut bw, 0)      // weighted_pred_flag
+    h264_write_bits(mut bw, 0, 2)  // weighted_bipred_idc
+    h264_write_se(mut bw, qp - 26) // pic_init_qp_minus26
+    h264_write_se(mut bw, 0)       // pic_init_qs_minus26
+    h264_write_se(mut bw, 0)       // chroma_qp_index_offset
+    h264_write_bit(mut bw, 1)      // deblocking_filter_control_present_flag = 1
+    h264_write_bit(mut bw, 0)      // constrained_intra_pred_flag = 0
+    h264_write_bit(mut bw, 0)      // redundant_pic_cnt_present_flag = 0
+    h264_write_rbsp_trailing(mut bw)
+    bw.nal.into_vec()
+}
+
+/// Build an ISO/IEC 14496-15 `AVCDecoderConfigurationRecord` (payload of the MP4 `avcC` box).
+pub fn build_avcc_box_payload(sps: [u8], pps: [u8]) -> Vec<u8> {
+    let profile = if sps.len() > 1 { sps[1] } else { 66 }
+    let compat = if sps.len() > 2 { sps[2] } else { 0xC0 }
+    let level = if sps.len() > 3 { sps[3] } else { 41 }
+    let out = std.bytes.Writer.with_capacity(11 + sps.len() + pps.len())
+    out.push_u8(1)             // configurationVersion
+    out.push_u8(profile)       // AVCProfileIndication
+    out.push_u8(compat)        // profile_compatibility
+    out.push_u8(level)         // AVCLevelIndication
+    out.push_u8(0xFF)          // lengthSizeMinusOne = 3 (4-byte NAL length prefix)
+    out.push_u8(0xE1)          // numOfSequenceParameterSets = 1
+    out.push_u16_be(sps.len().to_u16())
+    out.push_bytes(sps)
+    out.push_u8(1)             // numOfPictureParameterSets = 1
+    out.push_u16_be(pps.len().to_u16())
+    out.push_bytes(pps)
+    out.into_vec()
+}
+
+// ============================================================================
+// RGB -> BT.709 Limited-Range YCbCr 4:2:0 Conversion (padded to 16x16 MBs)
+// ============================================================================
+
+priv struct Yuv420Frame {
+    mb_w: u64,
+    mb_h: u64,
+    pw: u64,
+    ph: u64,
+    cw: u64,
+    ch: u64,
+    y: Vec<u8>,
+    cb: Vec<u8>,
+    cr: Vec<u8>,
+}
+
+priv fn rgba_to_yuv420_bt709(img: ImageRgba) -> Yuv420Frame {
+    let w = img.width.to_u64()
+    let h = img.height.to_u64()
+    let mb_w = (w + 15) / 16
+    let mb_h = (h + 15) / 16
+    let pw = mb_w * 16
+    let ph = mb_h * 16
+    let cw = pw / 2
+    let ch = ph / 2
+
+    let y_plane: Vec<u8> = Vec.filled(pw * ph, 16)
+    let cb_plane: Vec<u8> = Vec.filled(cw * ch, 128)
+    let cr_plane: Vec<u8> = Vec.filled(cw * ch, 128)
+
+    for py in 0..ph {
+        let sy = std.num.min(py, h - 1)
+        let row_dst = py * pw
+        let row_src = sy * w
+        for px in 0..pw {
+            let sx = std.num.min(px, w - 1)
+            let off = (row_src + sx) * 4
+            let r = img.pixels[off].to_i32()
+            let g = img.pixels[off + 1].to_i32()
+            let b = img.pixels[off + 2].to_i32()
+            // BT.709 limited range: Y = 16 + (11966*R + 40254*G + 4064*B + 32768) >> 16
+            let yv = 16 + ((11966 * r + 40254 * g + 4064 * b + 32768) >> 16)
+            y_plane[row_dst + px] = std.num.clamp(yv, 16, 235).to_u8()
+        }
+    }
+
+    for cy in 0..ch {
+        let sy0 = std.num.min(cy * 2, h - 1)
+        let sy1 = std.num.min(cy * 2 + 1, h - 1)
+        let dst_row = cy * cw
+        for cx in 0..cw {
+            let sx0 = std.num.min(cx * 2, w - 1)
+            let sx1 = std.num.min(cx * 2 + 1, w - 1)
+            let o00 = (sy0 * w + sx0) * 4
+            let o01 = (sy0 * w + sx1) * 4
+            let o10 = (sy1 * w + sx0) * 4
+            let o11 = (sy1 * w + sx1) * 4
+            let r = (img.pixels[o00].to_i32() + img.pixels[o01].to_i32() + img.pixels[o10].to_i32() + img.pixels[o11].to_i32() + 2) >> 2
+            let g = (img.pixels[o00 + 1].to_i32() + img.pixels[o01 + 1].to_i32() + img.pixels[o10 + 1].to_i32() + img.pixels[o11 + 1].to_i32() + 2) >> 2
+            let b = (img.pixels[o00 + 2].to_i32() + img.pixels[o01 + 2].to_i32() + img.pixels[o10 + 2].to_i32() + img.pixels[o11 + 2].to_i32() + 2) >> 2
+            let cbv = 128 + ashr_i32(-6596 * r - 22189 * g + 28784 * b + 32768, 16)
+            let crv = 128 + ashr_i32(28784 * r - 26145 * g - 2639 * b + 32768, 16)
+            cb_plane[dst_row + cx] = std.num.clamp(cbv, 16, 240).to_u8()
+            cr_plane[dst_row + cx] = std.num.clamp(crv, 16, 240).to_u8()
+        }
+    }
+
+    Yuv420Frame { mb_w, mb_h, pw, ph, cw, ch, y: y_plane, cb: cb_plane, cr: cr_plane }
+}
+
+// ============================================================================
+// Intra Prediction Helpers (I_16x16 Luma + 8x8 Chroma)
+// ============================================================================
+
+priv fn predict_luma_16x16(
+    rec_y: [u8],
+    pw: u64,
+    mb_x: u64,
+    mb_y: u64,
+    mode: u32,
+) -> [i32; 256] {
+    let pred: [i32; 256] = [128; 256]
+    let x0 = mb_x * 16
+    let y0 = mb_y * 16
+    let has_top = mb_y > 0
+    let has_left = mb_x > 0
+
+    if mode == 0 && has_top {
+        // Vertical
+        let top_row = (y0 - 1) * pw + x0
+        for y in 0..16u64 {
+            let dst = y * 16
+            for x in 0..16u64 {
+                pred[dst + x] = rec_y[top_row + x].to_i32()
+            }
+        }
+    } else if mode == 1 && has_left {
+        // Horizontal
+        for y in 0..16u64 {
+            let lv = rec_y[(y0 + y) * pw + (x0 - 1)].to_i32()
+            let dst = y * 16
+            for x in 0..16u64 {
+                pred[dst + x] = lv
+            }
+        }
+    } else {
+        // DC
+        let dc: i32 = 128
+        if has_top && has_left {
+            let sum: i32 = 0
+            let top_row = (y0 - 1) * pw + x0
+            for i in 0..16u64 {
+                sum += rec_y[top_row + i].to_i32()
+                sum += rec_y[(y0 + i) * pw + (x0 - 1)].to_i32()
+            }
+            dc = (sum + 16) >> 5
+        } else if has_top {
+            let sum: i32 = 0
+            let top_row = (y0 - 1) * pw + x0
+            for i in 0..16u64 {
+                sum += rec_y[top_row + i].to_i32()
+            }
+            dc = (sum + 8) >> 4
+        } else if has_left {
+            let sum: i32 = 0
+            for i in 0..16u64 {
+                sum += rec_y[(y0 + i) * pw + (x0 - 1)].to_i32()
+            }
+            dc = (sum + 8) >> 4
+        }
+        for i in 0..256u64 {
+            pred[i] = dc
+        }
+    }
+    pred
+}
+
+priv fn predict_chroma_8x8(
+    rec_c: [u8],
+    cw: u64,
+    mb_x: u64,
+    mb_y: u64,
+    mode: u32,
+) -> [i32; 64] {
+    let pred: [i32; 64] = [128; 64]
+    let x0 = mb_x * 8
+    let y0 = mb_y * 8
+    let has_top = mb_y > 0
+    let has_left = mb_x > 0
+
+    if mode == 1 && has_left {
+        // Horizontal
+        for y in 0..8u64 {
+            let lv = rec_c[(y0 + y) * cw + (x0 - 1)].to_i32()
+            for x in 0..8u64 {
+                pred[y * 8 + x] = lv
+            }
+        }
+    } else if mode == 2 && has_top {
+        // Vertical
+        let top_row = (y0 - 1) * cw + x0
+        for y in 0..8u64 {
+            for x in 0..8u64 {
+                pred[y * 8 + x] = rec_c[top_row + x].to_i32()
+            }
+        }
+    } else {
+        // Mode 0: DC (H.264 8.3.4.1 per-4x4 sub-block DC prediction)
+        let s_t0: i32 = 0
+        let s_t1: i32 = 0
+        let s_l0: i32 = 0
+        let s_l1: i32 = 0
+        if has_top {
+            let tr = (y0 - 1) * cw + x0
+            for i in 0..4u64 {
+                s_t0 += rec_c[tr + i].to_i32()
+                s_t1 += rec_c[tr + 4 + i].to_i32()
+            }
+        }
+        if has_left {
+            for i in 0..4u64 {
+                s_l0 += rec_c[(y0 + i) * cw + (x0 - 1)].to_i32()
+                s_l1 += rec_c[(y0 + 4 + i) * cw + (x0 - 1)].to_i32()
+            }
+        }
+        let dc00: i32 = if has_top && has_left {
+            (s_t0 + s_l0 + 4) >> 3
+        } else if has_top {
+            (s_t0 + 2) >> 2
+        } else if has_left {
+            (s_l0 + 2) >> 2
+        } else {
+            128
+        }
+        let dc01: i32 = if has_top {
+            (s_t1 + 2) >> 2
+        } else if has_left {
+            (s_l0 + 2) >> 2
+        } else {
+            128
+        }
+        let dc10: i32 = if has_left {
+            (s_l1 + 2) >> 2
+        } else if has_top {
+            (s_t0 + 2) >> 2
+        } else {
+            128
+        }
+        let dc11: i32 = if has_top && has_left {
+            (s_t1 + s_l1 + 4) >> 3
+        } else if has_top {
+            (s_t1 + 2) >> 2
+        } else if has_left {
+            (s_l1 + 2) >> 2
+        } else {
+            128
+        }
+        for y in 0..4u64 {
+            for x in 0..4u64 {
+                pred[y * 8 + x] = dc00
+                pred[y * 8 + (x + 4)] = dc01
+                pred[(y + 4) * 8 + x] = dc10
+                pred[(y + 4) * 8 + (x + 4)] = dc11
+            }
+        }
+    }
+    pred
+}
+
+priv fn sad_16x16(src_y: [u8], pw: u64, mb_x: u64, mb_y: u64, pred: [i32]) -> i64 {
+    let x0 = mb_x * 16
+    let y0 = mb_y * 16
+    let sad: i64 = 0
+    for y in 0..16u64 {
+        let srow = (y0 + y) * pw + x0
+        let prow = y * 16
+        for x in 0..16u64 {
+            sad += abs_i32(src_y[srow + x].to_i32() - pred[prow + x]).to_i64()
+        }
+    }
+    sad
+}
+
+priv fn sad_8x8(src_c: [u8], cw: u64, mb_x: u64, mb_y: u64, pred: [i32]) -> i64 {
+    let x0 = mb_x * 8
+    let y0 = mb_y * 8
+    let sad: i64 = 0
+    for y in 0..8u64 {
+        let srow = (y0 + y) * cw + x0
+        let prow = y * 8
+        for x in 0..8u64 {
+            sad += abs_i32(src_c[srow + x].to_i32() - pred[prow + x]).to_i64()
+        }
+    }
+    sad
+}
+
+priv fn compute_nc(na_avail: bool, na: u64, nb_avail: bool, nb: u64) -> i32 {
+    if na_avail && nb_avail {
+        ((na + nb + 1) >> 1).to_i32()
+    } else if na_avail {
+        na.to_i32()
+    } else if nb_avail {
+        nb.to_i32()
+    } else {
+        0
+    }
+}
+
+// ============================================================================
+// IDR Frame Encoder (Closed-Loop I_16x16 + Chroma 8x8 + CAVLC)
+// ============================================================================
+
+priv fn encode_idr_frame(img: ImageRgba, qp: i32, frame_idx: u32) -> Vec<u8> {
+    let yuv = rgba_to_yuv420_bt709(img)
+    let mb_w = yuv.mb_w
+    let mb_h = yuv.mb_h
+    let pw = yuv.pw
+    let cw = yuv.cw
+
+    let rec_y: Vec<u8> = Vec.filled(pw * yuv.ph, 128)
+    let rec_cb: Vec<u8> = Vec.filled(cw * yuv.ch, 128)
+    let rec_cr: Vec<u8> = Vec.filled(cw * yuv.ch, 128)
+
+    // Neighbor non-zero AC counts for CAVLC nC context
+    let nz_luma_w = mb_w * 4
+    let nz_luma: Vec<u64> = Vec.filled(nz_luma_w * (mb_h * 4), 0)
+    let nz_chr_w = mb_w * 2
+    let nz_cb: Vec<u64> = Vec.filled(nz_chr_w * (mb_h * 2), 0)
+    let nz_cr: Vec<u64> = Vec.filled(nz_chr_w * (mb_h * 2), 0)
+
+    let q_luma = qp
+    let q_luma_rem = (q_luma % 6).to_u64()
+    let q_luma_div = q_luma / 6
+    let qbits_luma: i64 = (15 + q_luma_div).to_i64()
+
+    let q_chr = H264_CHROMA_QP[q_luma.to_u64()].to_i32()
+    let q_chr_rem = (q_chr % 6).to_u64()
+    let q_chr_div = q_chr / 6
+    let qbits_chr: i64 = (15 + q_chr_div).to_i64()
+
+    let bw = h264_bw_new(0x65) // IDR slice, nal_ref_idc = 3
+
+    // Slice header (I-slice, IDR)
+    h264_write_ue(mut bw, 0)             // first_mb_in_slice
+    h264_write_ue(mut bw, 7)             // slice_type = I (all MBs in slice are I)
+    h264_write_ue(mut bw, 0)             // pic_parameter_set_id
+    h264_write_bits(mut bw, 0, 4)        // frame_num = 0 (4 bits)
+    h264_write_ue(mut bw, frame_idx & 1) // idr_pic_id
+    h264_write_bit(mut bw, 0)            // no_output_of_prior_pics_flag
+    h264_write_bit(mut bw, 0)            // long_term_reference_flag
+    h264_write_se(mut bw, 0)             // slice_qp_delta
+    h264_write_ue(mut bw, 0)             // disable_deblocking_filter_idc = 0 (enabled)
+    h264_write_se(mut bw, 0)             // slice_alpha_c0_offset_div2
+    h264_write_se(mut bw, 0)             // slice_beta_offset_div2
+
+    // Encode every 16x16 macroblock in raster order
+    for mb_y in 0..mb_h {
+        for mb_x in 0..mb_w {
+            let has_top = mb_y > 0
+            let has_left = mb_x > 0
+
+            // 1. Choose best I_16x16 luma prediction mode (0=V, 1=H, 2=DC)
+            let pred_dc = predict_luma_16x16(rec_y, pw, mb_x, mb_y, 2)
+            let best_luma_mode: u32 = 2
+            let best_luma_sad = sad_16x16(yuv.y, pw, mb_x, mb_y, pred_dc)
+            let best_luma_pred = pred_dc
+
+            if has_top {
+                let pred_v = predict_luma_16x16(rec_y, pw, mb_x, mb_y, 0)
+                let sad_v = sad_16x16(yuv.y, pw, mb_x, mb_y, pred_v)
+                if sad_v < best_luma_sad {
+                    best_luma_sad = sad_v
+                    best_luma_mode = 0
+                    best_luma_pred = pred_v
+                }
+            }
+            if has_left {
+                let pred_h = predict_luma_16x16(rec_y, pw, mb_x, mb_y, 1)
+                let sad_h = sad_16x16(yuv.y, pw, mb_x, mb_y, pred_h)
+                if sad_h < best_luma_sad {
+                    best_luma_sad = sad_h
+                    best_luma_mode = 1
+                    best_luma_pred = pred_h
+                }
+            }
+
+            // 2. Transform + quantize all 16 luma 4x4 blocks (in H.264 scan order 0..15)
+            let luma_dc_raw: [i32; 16] = [0; 16]
+            let luma_ac_q: [i32; 240] = [0; 240] // 16 blocks * 15 zigzag AC coeffs
+            let luma_ac_deq: [i32; 256] = [0; 256] // 16 blocks * 16 dequant coeffs (DC filled later)
+            let has_luma_ac = false
+
+            let y_mb_x0 = mb_x * 16
+            let y_mb_y0 = mb_y * 16
+            for blk in 0..16u64 {
+                let bx = H264_BLK_X[blk]
+                let by = H264_BLK_Y[blk]
+                let res: [i32; 16] = [0; 16]
+                for dy in 0..4u64 {
+                    let sy = y_mb_y0 + by * 4 + dy
+                    let py = by * 4 + dy
+                    for dx in 0..4u64 {
+                        let sx = y_mb_x0 + bx * 4 + dx
+                        let px = bx * 4 + dx
+                        res[dy * 4 + dx] = yuv.y[sy * pw + sx].to_i32() - best_luma_pred[py * 16 + px]
+                    }
+                }
+                let tr = fdct_4x4(res)
+                // Save DC in raster order for 4x4 Hadamard
+                luma_dc_raw[by * 4 + bx] = tr[0]
+
+                // Quantize AC coefficients (zigzag indices 1..15) and store dequantized for reconstruction
+                let blk_ac_base = blk * 15
+                let blk_deq_base = blk * 16
+                for zz_i in 1..16u64 {
+                    let pos = H264_ZZ4[zz_i]
+                    let cls = H264_POS_CLASS[pos]
+                    let mf = H264_MF[q_luma_rem * 3 + cls]
+                    let qv = quant_scalar(tr[pos], mf, qbits_luma)
+                    luma_ac_q[blk_ac_base + (zz_i - 1)] = qv
+                    if qv != 0 {
+                        has_luma_ac = true
+                        let v_mul = H264_V[q_luma_rem * 3 + cls]
+                        luma_ac_deq[blk_deq_base + pos] = (qv * v_mul) << q_luma_div
+                    }
+                }
+            }
+
+            // Luma 4x4 Hadamard DC forward + quant + inverse + scale
+            let dc_had = hadamard_4x4_fwd(luma_dc_raw)
+            let mf_dc = H264_MF[q_luma_rem * 3]
+            let v_dc = H264_V[q_luma_rem * 3]
+            let luma_dc_q_raster: [i32; 16] = [0; 16]
+            let luma_dc_q_zz: [i32; 16] = [0; 16]
+            for i in 0..16u64 {
+                let qv = quant_scalar(dc_had[i], mf_dc, qbits_luma + 1)
+                luma_dc_q_raster[i] = qv
+            }
+            for zz_i in 0..16u64 {
+                luma_dc_q_zz[zz_i] = luma_dc_q_raster[H264_ZZ4[zz_i]]
+            }
+
+            let dc_inv_had = hadamard_4x4_inv(luma_dc_q_raster)
+            for blk in 0..16u64 {
+                let bx = H264_BLK_X[blk]
+                let by = H264_BLK_Y[blk]
+                let fval = dc_inv_had[by * 4 + bx]
+                let scaled_dc = if q_luma_div >= 2 {
+                    (fval * v_dc) << (q_luma_div - 2)
+                } else {
+                    let sh = 2 - q_luma_div
+                    ashr_i32(fval * v_dc + (1i32 << (sh - 1)), sh)
+                }
+                let blk_deq_base = blk * 16
+                luma_ac_deq[blk_deq_base] = scaled_dc
+
+                // Reconstruct 4x4 block into rec_y
+                let blk_deq: [i32; 16] = [0; 16]
+                for k in 0..16u64 {
+                    blk_deq[k] = luma_ac_deq[blk_deq_base + k]
+                }
+                let rec_res = idct_4x4(blk_deq)
+                for dy in 0..4u64 {
+                    let sy = y_mb_y0 + by * 4 + dy
+                    let py = by * 4 + dy
+                    for dx in 0..4u64 {
+                        let sx = y_mb_x0 + bx * 4 + dx
+                        let px = bx * 4 + dx
+                        rec_y[sy * pw + sx] = clamp_u8_i32(best_luma_pred[py * 16 + px] + rec_res[dy * 4 + dx])
+                    }
+                }
+            }
+
+            // 3. Choose best Intra_Chroma_8x8 mode (0=DC, 1=H, 2=V) minimizing Cb+Cr SAD
+            let p_cb_dc = predict_chroma_8x8(rec_cb, cw, mb_x, mb_y, 0)
+            let p_cr_dc = predict_chroma_8x8(rec_cr, cw, mb_x, mb_y, 0)
+            let best_chr_mode: u32 = 0
+            let best_chr_sad = sad_8x8(yuv.cb, cw, mb_x, mb_y, p_cb_dc) + sad_8x8(yuv.cr, cw, mb_x, mb_y, p_cr_dc)
+            let best_cb_pred = p_cb_dc
+            let best_cr_pred = p_cr_dc
+
+            if has_left {
+                let p_cb_h = predict_chroma_8x8(rec_cb, cw, mb_x, mb_y, 1)
+                let p_cr_h = predict_chroma_8x8(rec_cr, cw, mb_x, mb_y, 1)
+                let sad_h = sad_8x8(yuv.cb, cw, mb_x, mb_y, p_cb_h) + sad_8x8(yuv.cr, cw, mb_x, mb_y, p_cr_h)
+                if sad_h < best_chr_sad {
+                    best_chr_sad = sad_h
+                    best_chr_mode = 1
+                    best_cb_pred = p_cb_h
+                    best_cr_pred = p_cr_h
+                }
+            }
+            if has_top {
+                let p_cb_v = predict_chroma_8x8(rec_cb, cw, mb_x, mb_y, 2)
+                let p_cr_v = predict_chroma_8x8(rec_cr, cw, mb_x, mb_y, 2)
+                let sad_v = sad_8x8(yuv.cb, cw, mb_x, mb_y, p_cb_v) + sad_8x8(yuv.cr, cw, mb_x, mb_y, p_cr_v)
+                if sad_v < best_chr_sad {
+                    best_chr_sad = sad_v
+                    best_chr_mode = 2
+                    best_cb_pred = p_cb_v
+                    best_cr_pred = p_cr_v
+                }
+            }
+
+            // 4. Transform + quantize Cb and Cr (4 blocks each + 2x2 Hadamard DC)
+            let cb_dc_raw: [i32; 4] = [0; 4]
+            let cr_dc_raw: [i32; 4] = [0; 4]
+            let cb_ac_q: [i32; 60] = [0; 60]
+            let cr_ac_q: [i32; 60] = [0; 60]
+            let cb_deq: [i32; 64] = [0; 64]
+            let cr_deq: [i32; 64] = [0; 64]
+            let has_chr_ac = false
+
+            let c_mb_x0 = mb_x * 8
+            let c_mb_y0 = mb_y * 8
+            for blk in 0..4u64 {
+                let bx = blk & 1
+                let by = blk >> 1
+                let res_cb: [i32; 16] = [0; 16]
+                let res_cr: [i32; 16] = [0; 16]
+                for dy in 0..4u64 {
+                    let sy = c_mb_y0 + by * 4 + dy
+                    let py = by * 4 + dy
+                    for dx in 0..4u64 {
+                        let sx = c_mb_x0 + bx * 4 + dx
+                        let px = bx * 4 + dx
+                        res_cb[dy * 4 + dx] = yuv.cb[sy * cw + sx].to_i32() - best_cb_pred[py * 8 + px]
+                        res_cr[dy * 4 + dx] = yuv.cr[sy * cw + sx].to_i32() - best_cr_pred[py * 8 + px]
+                    }
+                }
+                let tr_cb = fdct_4x4(res_cb)
+                let tr_cr = fdct_4x4(res_cr)
+                cb_dc_raw[blk] = tr_cb[0]
+                cr_dc_raw[blk] = tr_cr[0]
+
+                let ac_base = blk * 15
+                let d_base = blk * 16
+                for zz_i in 1..16u64 {
+                    let pos = H264_ZZ4[zz_i]
+                    let cls = H264_POS_CLASS[pos]
+                    let mf = H264_MF[q_chr_rem * 3 + cls]
+                    let v_mul = H264_V[q_chr_rem * 3 + cls]
+                    let q_cb = quant_scalar(tr_cb[pos], mf, qbits_chr)
+                    let q_cr = quant_scalar(tr_cr[pos], mf, qbits_chr)
+                    cb_ac_q[ac_base + (zz_i - 1)] = q_cb
+                    cr_ac_q[ac_base + (zz_i - 1)] = q_cr
+                    if q_cb != 0 {
+                        has_chr_ac = true
+                        cb_deq[d_base + pos] = (q_cb * v_mul) << q_chr_div
+                    }
+                    if q_cr != 0 {
+                        has_chr_ac = true
+                        cr_deq[d_base + pos] = (q_cr * v_mul) << q_chr_div
+                    }
+                }
+            }
+
+            let mf_cdc = H264_MF[q_chr_rem * 3]
+            let v_cdc = H264_V[q_chr_rem * 3]
+            let cb_dc_had = hadamard_2x2(cb_dc_raw[0], cb_dc_raw[1], cb_dc_raw[2], cb_dc_raw[3])
+            let cr_dc_had = hadamard_2x2(cr_dc_raw[0], cr_dc_raw[1], cr_dc_raw[2], cr_dc_raw[3])
+            let cb_dc_q: [i32; 4] = [0; 4]
+            let cr_dc_q: [i32; 4] = [0; 4]
+            let has_chr_dc = false
+            for i in 0..4u64 {
+                cb_dc_q[i] = quant_scalar(cb_dc_had[i], mf_cdc, qbits_chr + 1)
+                cr_dc_q[i] = quant_scalar(cr_dc_had[i], mf_cdc, qbits_chr + 1)
+                if cb_dc_q[i] != 0 || cr_dc_q[i] != 0 {
+                    has_chr_dc = true
+                }
+            }
+
+            let cb_dc_inv = hadamard_2x2(cb_dc_q[0], cb_dc_q[1], cb_dc_q[2], cb_dc_q[3])
+            let cr_dc_inv = hadamard_2x2(cr_dc_q[0], cr_dc_q[1], cr_dc_q[2], cr_dc_q[3])
+            for blk in 0..4u64 {
+                let bx = blk & 1
+                let by = blk >> 1
+                let d_base = blk * 16
+                cb_deq[d_base] = ashr_i32((cb_dc_inv[blk] * v_cdc) << q_chr_div, 1)
+                cr_deq[d_base] = ashr_i32((cr_dc_inv[blk] * v_cdc) << q_chr_div, 1)
+
+                let blk_cb: [i32; 16] = [0; 16]
+                let blk_cr: [i32; 16] = [0; 16]
+                for k in 0..16u64 {
+                    blk_cb[k] = cb_deq[d_base + k]
+                    blk_cr[k] = cr_deq[d_base + k]
+                }
+                let r_cb = idct_4x4(blk_cb)
+                let r_cr = idct_4x4(blk_cr)
+                for dy in 0..4u64 {
+                    let sy = c_mb_y0 + by * 4 + dy
+                    let py = by * 4 + dy
+                    for dx in 0..4u64 {
+                        let sx = c_mb_x0 + bx * 4 + dx
+                        let px = bx * 4 + dx
+                        rec_cb[sy * cw + sx] = clamp_u8_i32(best_cb_pred[py * 8 + px] + r_cb[dy * 4 + dx])
+                        rec_cr[sy * cw + sx] = clamp_u8_i32(best_cr_pred[py * 8 + px] + r_cr[dy * 4 + dx])
+                    }
+                }
+            }
+
+            // 5. Compute CBP and write macroblock header
+            let cbp_luma: u32 = if has_luma_ac { 15 } else { 0 }
+            let cbp_chroma: u32 = if has_chr_ac {
+                2
+            } else if has_chr_dc {
+                1
+            } else {
+                0
+            }
+            let mb_type: u32 = 1 + best_luma_mode + 4 * cbp_chroma + (if cbp_luma == 15 { 12 } else { 0 })
+            h264_write_ue(mut bw, mb_type)
+            h264_write_ue(mut bw, best_chr_mode)
+            h264_write_se(mut bw, 0) // mb_qp_delta
+
+            // 6. Encode CAVLC residuals: Luma DC -> Luma AC -> Chroma DC -> Chroma AC
+            let luma_dc_nc = compute_nc(
+                has_left,
+                if has_left { nz_luma[mb_y * 4 * nz_luma_w + (mb_x * 4 - 1)] } else { 0 },
+                has_top,
+                if has_top { nz_luma[(mb_y * 4 - 1) * nz_luma_w + mb_x * 4] } else { 0 },
+            )
+            let _ = cavlc_encode_block(mut bw, luma_dc_q_zz, 16, luma_dc_nc, false)
+
+            if has_luma_ac {
+                for blk in 0..16u64 {
+                    let bx = H264_BLK_X[blk]
+                    let by = H264_BLK_Y[blk]
+                    let gx = mb_x * 4 + bx
+                    let gy = mb_y * 4 + by
+                    let na_avail = gx > 0
+                    let nb_avail = gy > 0
+                    let nc = compute_nc(
+                        na_avail,
+                        if na_avail { nz_luma[gy * nz_luma_w + (gx - 1)] } else { 0 },
+                        nb_avail,
+                        if nb_avail { nz_luma[(gy - 1) * nz_luma_w + gx] } else { 0 },
+                    )
+                    let ac_blk: [i32; 15] = [0; 15]
+                    let base = blk * 15
+                    for k in 0..15u64 {
+                        ac_blk[k] = luma_ac_q[base + k]
+                    }
+                    let tc = cavlc_encode_block(mut bw, ac_blk, 15, nc, false)
+                    nz_luma[gy * nz_luma_w + gx] = tc
+                }
+            } else {
+                for by in 0..4u64 {
+                    for bx in 0..4u64 {
+                        nz_luma[(mb_y * 4 + by) * nz_luma_w + (mb_x * 4 + bx)] = 0
+                    }
+                }
+            }
+
+            if cbp_chroma >= 1 {
+                let _ = cavlc_encode_block(mut bw, cb_dc_q, 4, -1, true)
+                let _ = cavlc_encode_block(mut bw, cr_dc_q, 4, -1, true)
+            }
+
+            if cbp_chroma == 2 {
+                // Cb AC blocks (0..3)
+                for blk in 0..4u64 {
+                    let bx = blk & 1
+                    let by = blk >> 1
+                    let gx = mb_x * 2 + bx
+                    let gy = mb_y * 2 + by
+                    let na_avail = gx > 0
+                    let nb_avail = gy > 0
+                    let nc = compute_nc(
+                        na_avail,
+                        if na_avail { nz_cb[gy * nz_chr_w + (gx - 1)] } else { 0 },
+                        nb_avail,
+                        if nb_avail { nz_cb[(gy - 1) * nz_chr_w + gx] } else { 0 },
+                    )
+                    let ac_blk: [i32; 15] = [0; 15]
+                    let base = blk * 15
+                    for k in 0..15u64 {
+                        ac_blk[k] = cb_ac_q[base + k]
+                    }
+                    nz_cb[gy * nz_chr_w + gx] = cavlc_encode_block(mut bw, ac_blk, 15, nc, false)
+                }
+                // Cr AC blocks (0..3)
+                for blk in 0..4u64 {
+                    let bx = blk & 1
+                    let by = blk >> 1
+                    let gx = mb_x * 2 + bx
+                    let gy = mb_y * 2 + by
+                    let na_avail = gx > 0
+                    let nb_avail = gy > 0
+                    let nc = compute_nc(
+                        na_avail,
+                        if na_avail { nz_cr[gy * nz_chr_w + (gx - 1)] } else { 0 },
+                        nb_avail,
+                        if nb_avail { nz_cr[(gy - 1) * nz_chr_w + gx] } else { 0 },
+                    )
+                    let ac_blk: [i32; 15] = [0; 15]
+                    let base = blk * 15
+                    for k in 0..15u64 {
+                        ac_blk[k] = cr_ac_q[base + k]
+                    }
+                    nz_cr[gy * nz_chr_w + gx] = cavlc_encode_block(mut bw, ac_blk, 15, nc, false)
+                }
+            } else {
+                for by in 0..2u64 {
+                    for bx in 0..2u64 {
+                        nz_cb[(mb_y * 2 + by) * nz_chr_w + (mb_x * 2 + bx)] = 0
+                        nz_cr[(mb_y * 2 + by) * nz_chr_w + (mb_x * 2 + bx)] = 0
+                    }
+                }
+            }
+        }
+    }
+
+    h264_write_rbsp_trailing(mut bw)
+    bw.nal.into_vec()
+}
+
+// ============================================================================
+// Public APIs
+// ============================================================================
+
+priv fn validate_h264_input(frames: [ImageRgba], cfg: H264Config) -> (u32, u32, i32) fails { Error } {
+    if frames.len() == 0 {
+        fail make_error(.EmptySequence, "H.264 encoder requires at least one frame")
+    }
+    if cfg.fps_num == 0 || cfg.fps_den == 0 {
+        fail make_error(.InvalidParameter, "H.264 fps_num and fps_den must be > 0")
+    }
+    let width = frames[0].width
+    let height = frames[0].height
+    for f in frames {
+        validate_rgba(f)?
+        if f.width != width || f.height != height {
+            fail make_error(.InvalidDimensions, "all H.264 frames must share dimensions")
+        }
+    }
+    let qp = std.num.clamp(cfg.qp.to_i32(), 12, 46)
+    (width, height, qp)
+}
+
+/// Encode a sequence of RGBA8 frames into raw H.264 NAL units (no Annex-B start codes).
+/// Suitable for both Annex-B byte streams and MP4/MKV AVCC length-prefixed framing.
+pub fn encode_h264_stream(frames: [ImageRgba], config: H264Config) -> H264Stream fails { Error } {
+    let (width, height, qp) = validate_h264_input(frames, config)?
+    let sps = build_sps_nal(width, height, config)
+    let pps = build_pps_nal(qp)
+    let out_frames: Vec<Vec<u8>> = Vec.with_capacity(frames.len())
+    for i in 0..frames.len() {
+        out_frames.push(encode_idr_frame(frames[i], qp, i.to_u32()))
+    }
+    H264Stream { sps, pps, frames: out_frames }
+}
+
+/// Encode a sequence of RGBA8 frames into an H.264 stream in parallel across worker tasks.
+pub fn encode_h264_stream_parallel(
+    frames: [ImageRgba],
+    config: H264Config,
+) -> H264Stream needs { std.tasks.Tasks } fails { Error } {
+    let (width, height, qp) = validate_h264_input(frames, config)?
+    let sps = build_sps_nal(width, height, config)
+    let pps = build_pps_nal(qp)
+    let n = frames.len()
+    let indices: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n {
+        indices.push(i)
+    }
+    let out_frames = std.tasks.par_map(indices, { idx => encode_idr_frame(frames[idx], qp, idx.to_u32()) })
+    H264Stream { sps, pps, frames: out_frames }
+}
+
+/// Encode a sequence of RGBA8 frames into an Annex-B H.264 elementary stream (`00 00 00 01` start codes).
+pub fn encode_h264_annexb(frames: [ImageRgba], config: H264Config) -> Vec<u8> fails { Error } {
+    let stream = encode_h264_stream(frames, config)?
+    let out = std.bytes.Writer.with_capacity(64 + stream.sps.len() + stream.pps.len() + stream.frames.len() * 1024)
+    out.push_bytes(b"\x00\x00\x00\x01")
+    out.push_bytes(stream.sps)
+    out.push_bytes(b"\x00\x00\x00\x01")
+    out.push_bytes(stream.pps)
+    for f in stream.frames {
+        out.push_bytes(b"\x00\x00\x00\x01")
+        out.push_bytes(f)
+    }
+    out.into_vec()
+}

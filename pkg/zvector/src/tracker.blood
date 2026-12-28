@@ -1,0 +1,606 @@
+namespace zvector
+
+// Pure-Blood EffectCraft-grade 2D optical motion tracker and 4-corner planar tracker.
+// Uses Burt-Adelson 5-tap Gaussian pyramids, coarse-level Normalized Cross-Correlation
+// (NCC) to escape local minima on fast motion, and sub-pixel zero-mean
+// Inverse-Compositional Lucas-Kanade refinement with a reference-locked template.
+
+/// Single tracked 2D feature point sample for one video frame.
+@derive(Copy)
+pub struct TrackSample {
+    pub frame: u32,
+    pub x: f32,
+    pub y: f32,
+    pub confidence: f32,
+    pub valid: bool,
+}
+
+/// Configuration for coarse-to-fine optical point and quad tracking.
+@derive(Copy)
+pub struct TrackOptions {
+    pub patch_radius: u32 = 12,
+    pub search_radius: u32 = 24,
+    pub pyramid_levels: u32 = 3,
+    pub lk_iters: u32 = 8,
+    pub min_confidence: f32 = 0.55,
+}
+
+/// Tracked 4-corner planar quad coordinates for one video frame.
+@derive(Copy)
+pub struct PlanarTrackFrame {
+    pub frame: u32,
+    pub tl_x: f32,
+    pub tl_y: f32,
+    pub tr_x: f32,
+    pub tr_y: f32,
+    pub br_x: f32,
+    pub br_y: f32,
+    pub bl_x: f32,
+    pub bl_y: f32,
+    pub confidence: f32,
+}
+
+priv struct GrayLevel {
+    w: u32,
+    h: u32,
+    data: Vec<f32>,
+}
+
+priv struct TemplatePatch {
+    radius: i32,
+    side: i32,
+    vals: Vec<f32>,
+    gx: Vec<f32>,
+    gy: Vec<f32>,
+    mean: f32,
+    denom: f32,
+    inv_h00: f32,
+    inv_h01: f32,
+    inv_h11: f32,
+    invertible: bool,
+}
+
+priv fn image_to_gray_level(img: zmedia.ImageRgba) -> GrayLevel {
+    let wu = img.width.to_u64()
+    let hu = img.height.to_u64()
+    let n = wu * hu
+    let data: Vec<f32> = Vec.with_capacity(n)
+    let px = img.pixels.view_of()
+    let inv255: f32 = 1.0 / 255.0
+    for i in 0..n {
+        let off = i * 4
+        let r = px[off].to_f32() * inv255
+        let g = px[off + 1].to_f32() * inv255
+        let b = px[off + 2].to_f32() * inv255
+        data.push(0.2126 * r + 0.7152 * g + 0.0722 * b)
+    }
+    GrayLevel { w: img.width, h: img.height, data }
+}
+
+priv fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+priv fn clamp_u32(v: u32, lo: u32, hi: u32) -> u32 {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+priv fn sample_gray_clamped(lv: GrayLevel, x: i32, y: i32) -> f32 {
+    let cx = clamp_i32(x, 0, lv.w.to_i32() - 1).to_u64()
+    let cy = clamp_i32(y, 0, lv.h.to_i32() - 1).to_u64()
+    lv.data[cy * lv.w.to_u64() + cx]
+}
+
+// Separable 5-tap Burt-Adelson Gaussian blur [1, 4, 6, 4, 1] / 16 with 2x subsampling.
+// Pixel (dx, dy) in the output aligns exactly with (2*dx, 2*dy) in the source, eliminating
+// half-pixel coordinate drift across pyramid levels.
+priv fn downsample_gaussian_2x(src: GrayLevel) -> GrayLevel {
+    let nw = (src.w + 1) / 2
+    let nh = (src.h + 1) / 2
+    let sh = src.h.to_i32()
+    let nwu = nw.to_u64()
+    let nhu = nh.to_u64()
+    let tmp: Vec<f32> = Vec.filled(nwu * src.h.to_u64(), 0.0)
+    let inv16: f32 = 1.0 / 16.0
+
+    for y in 0..sh {
+        let row_out = y.to_u64() * nwu
+        for dx in 0..nw.to_i32() {
+            let sx = dx * 2
+            let s0 = sample_gray_clamped(src, sx - 2, y)
+            let s1 = sample_gray_clamped(src, sx - 1, y)
+            let s2 = sample_gray_clamped(src, sx, y)
+            let s3 = sample_gray_clamped(src, sx + 1, y)
+            let s4 = sample_gray_clamped(src, sx + 2, y)
+            tmp[row_out + dx.to_u64()] = (s0 + 4.0 * s1 + 6.0 * s2 + 4.0 * s3 + s4) * inv16
+        }
+    }
+
+    let out: Vec<f32> = Vec.filled(nwu * nhu, 0.0)
+    for dy in 0..nh.to_i32() {
+        let sy = dy * 2
+        let y0 = clamp_i32(sy - 2, 0, sh - 1).to_u64() * nwu
+        let y1 = clamp_i32(sy - 1, 0, sh - 1).to_u64() * nwu
+        let y2 = clamp_i32(sy, 0, sh - 1).to_u64() * nwu
+        let y3 = clamp_i32(sy + 1, 0, sh - 1).to_u64() * nwu
+        let y4 = clamp_i32(sy + 2, 0, sh - 1).to_u64() * nwu
+        let row_out = dy.to_u64() * nwu
+        for dx in 0..nwu {
+            let v = tmp[y0 + dx] + 4.0 * tmp[y1 + dx] + 6.0 * tmp[y2 + dx] + 4.0 * tmp[y3 + dx] + tmp[y4 + dx]
+            out[row_out + dx] = v * inv16
+        }
+    }
+    GrayLevel { w: nw, h: nh, data: out }
+}
+
+priv fn build_pyramid(img: zmedia.ImageRgba, max_levels: u32) -> Vec<GrayLevel> {
+    let levels: Vec<GrayLevel> = Vec.with_capacity(max_levels.to_u64())
+    levels.push(image_to_gray_level(img))
+    let l: u32 = 1
+    while l < max_levels {
+        let prev_idx = levels.len() - 1
+        let nw = (levels[prev_idx].w + 1) / 2
+        let nh = (levels[prev_idx].h + 1) / 2
+        if nw < 8 || nh < 8 {
+            break
+        }
+        let next = downsample_gaussian_2x(levels[prev_idx])
+        levels.push(next)
+        l += 1
+    }
+    levels
+}
+
+priv fn sample_gray_bilinear(lv: GrayLevel, x: f32, y: f32) -> f32 {
+    let max_x = (lv.w - 1).to_f32()
+    let max_y = (lv.h - 1).to_f32()
+    let cx = clamp_f32(x, 0.0, max_x)
+    let cy = clamp_f32(y, 0.0, max_y)
+    let x0 = std.f32.floor(cx).to_u64()
+    let y0 = std.f32.floor(cy).to_u64()
+    let wu = lv.w.to_u64()
+    let hu = lv.h.to_u64()
+    let x1 = if x0 + 1 < wu { x0 + 1 } else { x0 }
+    let y1 = if y0 + 1 < hu { y0 + 1 } else { y0 }
+    let fx = cx - x0.to_f32()
+    let fy = cy - y0.to_f32()
+    let row0 = y0 * wu
+    let row1 = y1 * wu
+    let p00 = lv.data[row0 + x0]
+    let p10 = lv.data[row0 + x1]
+    let p01 = lv.data[row1 + x0]
+    let p11 = lv.data[row1 + x1]
+    let top = p00 + (p10 - p00) * fx
+    let bot = p01 + (p11 - p01) * fx
+    top + (bot - top) * fy
+}
+
+priv fn level_patch_radius(base_radius: u32, level: u32, lv: GrayLevel) -> i32 {
+    let shift = if level > 2 { 2 } else { level }
+    let scaled = base_radius >> shift
+    let min_r: u32 = if base_radius < 4 { base_radius } else { 4 }
+    let r = if scaled < min_r { min_r } else { scaled }
+    let max_dim = if lv.w < lv.h { lv.w } else { lv.h }
+    let cap = if max_dim > 6 { (max_dim - 2) / 3 } else { 2 }
+    let clamped = clamp_u32(r, 2, cap)
+    clamped.to_i32()
+}
+
+priv fn extract_template(lv: GrayLevel, cx: f32, cy: f32, radius: i32) -> TemplatePatch {
+    let side = radius * 2 + 1
+    let count = (side * side).to_u64()
+    let vals: Vec<f32> = Vec.with_capacity(count)
+    let gx: Vec<f32> = Vec.with_capacity(count)
+    let gy: Vec<f32> = Vec.with_capacity(count)
+
+    let sum: f64 = 0.0
+    let h00: f64 = 0.0
+    let h01: f64 = 0.0
+    let h11: f64 = 0.0
+
+    for oy in -radius..=radius {
+        let py = cy + oy.to_f32()
+        for ox in -radius..=radius {
+            let px = cx + ox.to_f32()
+            let v = sample_gray_bilinear(lv, px, py)
+            let dx = 0.5 * (sample_gray_bilinear(lv, px + 1.0, py) - sample_gray_bilinear(lv, px - 1.0, py))
+            let dy = 0.5 * (sample_gray_bilinear(lv, px, py + 1.0) - sample_gray_bilinear(lv, px, py - 1.0))
+            vals.push(v)
+            gx.push(dx)
+            gy.push(dy)
+            sum += v.to_f64()
+            let dxd = dx.to_f64()
+            let dyd = dy.to_f64()
+            h00 += dxd * dxd
+            h01 += dxd * dyd
+            h11 += dyd * dyd
+        }
+    }
+
+    let mean = (sum / count.to_f64()).to_f32()
+    let var_sum: f64 = 0.0
+    for i in 0..count {
+        let d = (vals[i] - mean).to_f64()
+        var_sum += d * d
+    }
+    let denom = std.f64.sqrt(var_sum).to_f32()
+
+    let damp: f64 = 1e-4
+    let dh00 = h00 + damp
+    let dh11 = h11 + damp
+    let det = dh00 * dh11 - h01 * h01
+    let (inv_h00, inv_h01, inv_h11, invertible): (f32, f32, f32, bool) = if abs_f64(det) > 1e-12 {
+        let inv_det = 1.0 / det
+        ((dh11 * inv_det).to_f32(), (-h01 * inv_det).to_f32(), (dh00 * inv_det).to_f32(), true)
+    } else {
+        (0.0, 0.0, 0.0, false)
+    }
+
+    TemplatePatch {
+        radius,
+        side,
+        vals,
+        gx,
+        gy,
+        mean,
+        denom,
+        inv_h00,
+        inv_h01,
+        inv_h11,
+        invertible,
+    }
+}
+
+// Compute Normalized Cross-Correlation between template `tpl` and `lv` centered at `(cx, cy)`.
+// Returns a value in `[-1.0, 1.0]`; returns `0.0` for flat/zero-variance patches.
+priv fn eval_ncc(tpl: TemplatePatch, lv: GrayLevel, cx: f32, cy: f32) -> f32 {
+    if tpl.denom <= 1e-6 {
+        return 0.0
+    }
+    let r = tpl.radius
+    let n = tpl.vals.len()
+    let sum_i: f64 = 0.0
+    let sum_ii: f64 = 0.0
+    let sum_ti: f64 = 0.0
+    let idx: u64 = 0
+    for oy in -r..=r {
+        let py = cy + oy.to_f32()
+        for ox in -r..=r {
+            let px = cx + ox.to_f32()
+            let iv = sample_gray_bilinear(lv, px, py).to_f64()
+            let tv = (tpl.vals[idx] - tpl.mean).to_f64()
+            sum_i += iv
+            sum_ii += iv * iv
+            sum_ti += tv * iv
+            idx += 1
+        }
+    }
+    let nf = n.to_f64()
+    let mean_i = sum_i / nf
+    let var_i = sum_ii - sum_i * mean_i
+    if var_i <= 1e-12 {
+        return 0.0
+    }
+    let denom = tpl.denom.to_f64() * std.f64.sqrt(var_i)
+    if denom <= 1e-12 {
+        return 0.0
+    }
+    clamp_f32((sum_ti / denom).to_f32(), -1.0, 1.0)
+}
+
+// Coarse integer NCC search over `[-search_r..=search_r]` around `(center_x, center_y)`.
+priv fn search_ncc_coarse(
+    tpl: TemplatePatch,
+    lv: GrayLevel,
+    center_x: f32,
+    center_y: f32,
+    search_r: i32,
+) -> (f32, f32, f32) {
+    let max_x = (lv.w - 1).to_f32()
+    let max_y = (lv.h - 1).to_f32()
+    let best_x = clamp_f32(center_x, 0.0, max_x)
+    let best_y = clamp_f32(center_y, 0.0, max_y)
+    let best_score = eval_ncc(tpl, lv, best_x, best_y)
+    if tpl.denom <= 1e-6 || search_r <= 0 {
+        return (best_x, best_y, best_score)
+    }
+
+    for dy in -search_r..=search_r {
+        let cy = center_y + dy.to_f32()
+        if cy < 0.0 || cy > max_y {
+            continue
+        }
+        for dx in -search_r..=search_r {
+            let cx = center_x + dx.to_f32()
+            if cx < 0.0 || cx > max_x {
+                continue
+            }
+            let sc = eval_ncc(tpl, lv, cx, cy)
+            if sc > best_score {
+                best_score = sc
+                best_x = cx
+                best_y = cy
+            }
+        }
+    }
+    (best_x, best_y, best_score)
+}
+
+// Zero-mean Inverse-Compositional Lucas-Kanade sub-pixel refinement at one pyramid level.
+priv fn refine_ic_lk(
+    tpl: TemplatePatch,
+    lv: GrayLevel,
+    init_x: f32,
+    init_y: f32,
+    max_iters: u32,
+) -> (f32, f32) {
+    let max_x = (lv.w - 1).to_f32()
+    let max_y = (lv.h - 1).to_f32()
+    let px = clamp_f32(init_x, 0.0, max_x)
+    let py = clamp_f32(init_y, 0.0, max_y)
+    if !tpl.invertible || tpl.denom <= 1e-6 {
+        return (px, py)
+    }
+
+    let r = tpl.radius
+    let n = tpl.vals.len()
+    let nf = n.to_f64()
+
+    for _iter in 0..max_iters {
+        let sum_i: f64 = 0.0
+        let i_vals: Vec<f32> = Vec.with_capacity(n)
+        for oy in -r..=r {
+            let sy = py + oy.to_f32()
+            for ox in -r..=r {
+                let sx = px + ox.to_f32()
+                let iv = sample_gray_bilinear(lv, sx, sy)
+                i_vals.push(iv)
+                sum_i += iv.to_f64()
+            }
+        }
+        let mean_i = (sum_i / nf).to_f32()
+
+        let b0: f64 = 0.0
+        let b1: f64 = 0.0
+        for i in 0..n {
+            // IC-LK translation residual: (T - mean_T) - (I - mean_I)
+            let err = ((tpl.vals[i] - tpl.mean) - (i_vals[i] - mean_i)).to_f64()
+            b0 += tpl.gx[i].to_f64() * err
+            b1 += tpl.gy[i].to_f64() * err
+        }
+
+        let dx = tpl.inv_h00 * b0.to_f32() + tpl.inv_h01 * b1.to_f32()
+        let dy = tpl.inv_h01 * b0.to_f32() + tpl.inv_h11 * b1.to_f32()
+
+        let step_sq = dx * dx + dy * dy
+        if std.f32.is_nan(step_sq) || std.f32.is_infinite(step_sq) {
+            break
+        }
+        let step_x: f32 = if step_sq > 9.0 {
+            let s = 3.0 / std.f32.sqrt(step_sq)
+            dx * s
+        } else {
+            dx
+        }
+        let step_y: f32 = if step_sq > 9.0 {
+            let s = 3.0 / std.f32.sqrt(step_sq)
+            dy * s
+        } else {
+            dy
+        }
+
+        px = clamp_f32(px + step_x, 0.0, max_x)
+        py = clamp_f32(py + step_y, 0.0, max_y)
+
+        if step_x * step_x + step_y * step_y < 1e-6 {
+            break
+        }
+    }
+    (px, py)
+}
+
+priv fn scale_factor_for_level(level: u32) -> f32 {
+    let s: f32 = 1.0
+    for _i in 0..level {
+        s *= 2.0
+    }
+    s
+}
+
+/// Track a single 2D feature point `(init_x, init_y)` across `frames` using coarse-to-fine
+/// NCC pyramid search followed by sub-pixel Inverse-Compositional Lucas-Kanade refinement.
+pub fn track_point_sequence(
+    frames: [zmedia.ImageRgba],
+    init_x: f32,
+    init_y: f32,
+    options: TrackOptions,
+) -> Vec<TrackSample> fails { Error } {
+    let (w, h) = check_matching_frames(frames, "track_point_sequence")?
+    if w == 0 || h == 0 {
+        fail make_error(.InvalidNode, "track_point_sequence frames must be non-empty")
+    }
+
+    let max_x = (w - 1).to_f32()
+    let max_y = (h - 1).to_f32()
+    let start_x = clamp_f32(init_x, 0.0, max_x)
+    let start_y = clamp_f32(init_y, 0.0, max_y)
+    let levels_cap = clamp_u32(options.pyramid_levels, 1, 5)
+    let patch_r = clamp_u32(options.patch_radius, 2, 32)
+    let lk_iters = clamp_u32(options.lk_iters, 1, 32)
+    let min_conf = clamp_f32(options.min_confidence, 0.0, 1.0)
+
+    let ref_pyr = build_pyramid(frames[0], levels_cap)
+    let num_levels = ref_pyr.len().to_u32()
+    let templates: Vec<TemplatePatch> = Vec.with_capacity(num_levels.to_u64())
+    for l in 0..num_levels {
+        let sc = scale_factor_for_level(l)
+        let lv = ref_pyr[l.to_u64()]
+        let lr = level_patch_radius(patch_r, l, lv)
+        templates.push(extract_template(lv, start_x / sc, start_y / sc, lr))
+    }
+
+    let out: Vec<TrackSample> = Vec.with_capacity(frames.len())
+    out.push(TrackSample {
+        frame: 0,
+        x: start_x,
+        y: start_y,
+        confidence: 1.0,
+        valid: true,
+    })
+
+    let pred_x = start_x
+    let pred_y = start_y
+
+    for fi in 1..frames.len() {
+        let cur_pyr = build_pyramid(frames[fi], num_levels)
+        let top = cur_pyr.len() - 1
+        let top_u = top.to_u32()
+        let top_scale = scale_factor_for_level(top_u)
+        let top_sr_raw = ((options.search_radius.to_f32() / top_scale) + 0.5).to_i32()
+        let top_sr = clamp_i32(top_sr_raw, 4, 32)
+
+        let (est_x, est_y, _top_ncc) = search_ncc_coarse(
+            templates[top],
+            cur_pyr[top],
+            pred_x / top_scale,
+            pred_y / top_scale,
+            top_sr,
+        )
+        let (rx0, ry0) = refine_ic_lk(templates[top], cur_pyr[top], est_x, est_y, lk_iters)
+        est_x = rx0
+        est_y = ry0
+
+        let li = top
+        while li > 0 {
+            li -= 1
+            est_x *= 2.0
+            est_y *= 2.0
+            let cur_ncc = eval_ncc(templates[li], cur_pyr[li], est_x, est_y)
+            if cur_ncc < 0.75 {
+                let (nx, ny, ns) = search_ncc_coarse(templates[li], cur_pyr[li], est_x, est_y, 2)
+                if ns > cur_ncc {
+                    est_x = nx
+                    est_y = ny
+                }
+            }
+            let (rx, ry) = refine_ic_lk(templates[li], cur_pyr[li], est_x, est_y, lk_iters)
+            est_x = rx
+            est_y = ry
+        }
+
+        let conf = clamp_f32(eval_ncc(templates[0], cur_pyr[0], est_x, est_y), 0.0, 1.0)
+        let valid = conf >= min_conf
+        if valid {
+            pred_x = est_x
+            pred_y = est_y
+        }
+        out.push(TrackSample {
+            frame: fi.to_u32(),
+            x: est_x,
+            y: est_y,
+            confidence: conf,
+            valid,
+        })
+    }
+    out
+}
+
+/// Track all 4 corners of a planar quad across `frames` independently, using the mean
+/// displacement of valid corners as a rigid fallback whenever a corner drops below
+/// `opts.min_confidence`.
+pub fn track_quad_sequence(
+    frames: [zmedia.ImageRgba],
+    init_pin: CornerPinParams,
+    options: TrackOptions,
+) -> Vec<PlanarTrackFrame> fails { Error } {
+    let tl_seq = track_point_sequence(frames, init_pin.tl_x, init_pin.tl_y, options)?
+    let tr_seq = track_point_sequence(frames, init_pin.tr_x, init_pin.tr_y, options)?
+    let br_seq = track_point_sequence(frames, init_pin.br_x, init_pin.br_y, options)?
+    let bl_seq = track_point_sequence(frames, init_pin.bl_x, init_pin.bl_y, options)?
+
+    let n = frames.len()
+    let out: Vec<PlanarTrackFrame> = Vec.with_capacity(n)
+    out.push(PlanarTrackFrame {
+        frame: 0,
+        tl_x: init_pin.tl_x,
+        tl_y: init_pin.tl_y,
+        tr_x: init_pin.tr_x,
+        tr_y: init_pin.tr_y,
+        br_x: init_pin.br_x,
+        br_y: init_pin.br_y,
+        bl_x: init_pin.bl_x,
+        bl_y: init_pin.bl_y,
+        confidence: 1.0,
+    })
+
+    for i in 1..n {
+        let prev = out[i - 1]
+        let s_tl = tl_seq[i]
+        let s_tr = tr_seq[i]
+        let s_br = br_seq[i]
+        let s_bl = bl_seq[i]
+
+        let dx_sum: f32 = 0.0
+        let dy_sum: f32 = 0.0
+        let valid_n: f32 = 0.0
+        if s_tl.valid {
+            dx_sum += s_tl.x - prev.tl_x
+            dy_sum += s_tl.y - prev.tl_y
+            valid_n += 1.0
+        }
+        if s_tr.valid {
+            dx_sum += s_tr.x - prev.tr_x
+            dy_sum += s_tr.y - prev.tr_y
+            valid_n += 1.0
+        }
+        if s_br.valid {
+            dx_sum += s_br.x - prev.br_x
+            dy_sum += s_br.y - prev.br_y
+            valid_n += 1.0
+        }
+        if s_bl.valid {
+            dx_sum += s_bl.x - prev.bl_x
+            dy_sum += s_bl.y - prev.bl_y
+            valid_n += 1.0
+        }
+
+        let avg_dx: f32 = if valid_n > 0.0 { dx_sum / valid_n } else { 0.0 }
+        let avg_dy: f32 = if valid_n > 0.0 { dy_sum / valid_n } else { 0.0 }
+
+        let tl_x = if s_tl.valid { s_tl.x } else { prev.tl_x + avg_dx }
+        let tl_y = if s_tl.valid { s_tl.y } else { prev.tl_y + avg_dy }
+        let tr_x = if s_tr.valid { s_tr.x } else { prev.tr_x + avg_dx }
+        let tr_y = if s_tr.valid { s_tr.y } else { prev.tr_y + avg_dy }
+        let br_x = if s_br.valid { s_br.x } else { prev.br_x + avg_dx }
+        let br_y = if s_br.valid { s_br.y } else { prev.br_y + avg_dy }
+        let bl_x = if s_bl.valid { s_bl.x } else { prev.bl_x + avg_dx }
+        let bl_y = if s_bl.valid { s_bl.y } else { prev.bl_y + avg_dy }
+
+        let avg_conf = clamp_f32((s_tl.confidence + s_tr.confidence + s_br.confidence + s_bl.confidence) * 0.25, 0.0, 1.0)
+        out.push(PlanarTrackFrame {
+            frame: i.to_u32(),
+            tl_x,
+            tl_y,
+            tr_x,
+            tr_y,
+            br_x,
+            br_y,
+            bl_x,
+            bl_y,
+            confidence: avg_conf,
+        })
+    }
+    out
+}

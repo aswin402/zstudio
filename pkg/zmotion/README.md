@@ -6,6 +6,8 @@ Pure-Blood (`caps: []`) rational timeline, anchored DAG solver, easing and sprin
 
 - `time.blood` — Exact `254_016_000_000` ticks/sec broadcast rational timebase (FilmCraft exact integer timebase), `Tick`, `FrameRate` (`24`, `25`, `30`, `50`, `60`, `120`, `23.976`, `29.97`, `59.94`), overflow-safe 128-bit frame/sample/tick conversion (`from_sample`/`to_sample`), and `zmedia.BeatAnalysis` beat-to-tick helpers.
 - `easing.blood` — Standard easing curves, Newton-Raphson `CubicBezier`, damped harmonic oscillator `Spring`, `Steps`, `Keyframe`, `TrackBlend`, and `evaluate_tracks`.
+- `edit.blood` — Deterministic interactive keyframe editing (`insert_or_update_keyframe`, `delete_keyframe_at`, `move_keyframe_at`, `set_keyframe_bezier_at`, `get_keyframe_bezier_handles`, `sample_track_curve`).
+- `motion_path.blood` — Centripetal Catmull-Rom 3D spline evaluator with 256-step arc-length reparameterization, curvature-driven banking roll, and Z-up spherical `look_at_yaw_pitch`.
 - `timeline.blood` — `Anchor`, `SequenceSpec`, `ResolvedSpan`, and Kahn topological DAG resolver with cycle, unknown anchor, negative start underflow, and zero-duration guards.
 - `stagger.blood` — `StaggerFrom` and 1D/2D/3D stagger delay calculators.
 - `noise.blood` — Deterministic SplitMix64 hash-based 1D/2D gradient noise and `wiggle`.

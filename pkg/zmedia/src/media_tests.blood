@@ -1184,3 +1184,154 @@ test "apply_eq3 boosts low shelf at 80Hz and high shelf at 10kHz" {
     let high_flat = apply_eq3(high_sig, 0.0, 0.0, 0.0)?
     assert rms_range_stereo(high_boosted, 4800, 18000) > rms_range_stereo(high_flat, 4800, 18000) * 1.6
 }
+
+// ============================================================================
+// Pure-Blood H.264 Baseline Profile (I-Slice CAVLC) Encoder & MP4 AVCC Tests
+// ============================================================================
+
+priv fn make_complex_scene_rgba(width: u32, height: u32, frame_idx: u32) -> ImageRgba {
+    let pixels: Vec<u8> = Vec.with_capacity(width.to_u64() * height.to_u64() * 4)
+    let shift = frame_idx * 7
+    for y in 0..height {
+        for x in 0..width {
+            let cx = x.to_i32() - (width / 2).to_i32()
+            let cy = y.to_i32() - (height / 2).to_i32()
+            let dist_sq = cx * cx + cy * cy
+            let rad = (std.num.min(width, height) / 3).to_i32()
+            let r: u8 = ((x + shift) * 255 / std.num.max(width - 1, 1) % 256).to_u8()
+            let g: u8 = (y * 255 / std.num.max(height - 1, 1)).to_u8()
+            let b: u8 = ((((x / 4) + (y / 4) + frame_idx) % 2) * 210 + 20).to_u8()
+            if dist_sq < rad * rad {
+                // Crisp geometric circle in bright orange/gold
+                r = 240
+                g = 175
+                b = 35
+            } else if dist_sq < (rad + 4) * (rad + 4) {
+                // Sharp white border ring
+                r = 250
+                g = 250
+                b = 250
+            } else if ((x + y) % 16) < 2 {
+                // Diagonal high-frequency stripe
+                r = 25
+                g = 220
+                b = 240
+            }
+            pixels.push(r)
+            pixels.push(g)
+            pixels.push(b)
+            pixels.push(255)
+        }
+    }
+    ImageRgba { width, height, pixels }
+}
+
+test "h264 stream annexb and non-multiple-of-16 cropping" {
+    let f_small = make_complex_scene_rgba(100, 70, 0)
+    let f_small2 = make_complex_scene_rgba(100, 70, 1)
+    let small_frames: Vec<ImageRgba> = [f_small, f_small2]
+    let cfg = H264Config { qp: 24, fps_num: 24, fps_den: 1 }
+
+    let stream = encode_h264_stream(small_frames, cfg)?
+    assert stream.sps.len() >= 10
+    assert stream.pps.len() >= 4
+    assert stream.frames.len() == 2
+    assert stream.sps[0] == 0x67
+    assert stream.sps[1] == 66    // Baseline profile
+    assert stream.sps[2] == 0xC0  // constraint_set0=1, constraint_set1=1
+    assert stream.sps[3] == 41    // level 4.1
+    assert stream.pps[0] == 0x68
+    assert stream.frames[0][0] == 0x65 // IDR slice
+    assert stream.frames[1][0] == 0x65
+
+    // Verify no unescaped 00 00 00 / 00 00 01 start code inside NAL payloads
+    for fi in 0..stream.frames.len() {
+        let nal = stream.frames[fi]
+        let zeros: u32 = 0
+        for i in 1..nal.len() {
+            let b = nal[i]
+            if b == 0 {
+                zeros += 1
+            } else {
+                assert !(zeros >= 2 && b <= 0x02)
+                zeros = 0
+            }
+        }
+    }
+
+    let annexb = encode_h264_annexb(small_frames, cfg)?
+    assert annexb[0] == 0 && annexb[1] == 0 && annexb[2] == 0 && annexb[3] == 1
+    assert annexb[4] == 0x67
+
+    let avcc = build_avcc_box_payload(stream.sps, stream.pps)
+    assert avcc[0] == 1    // configurationVersion
+    assert avcc[1] == 66   // profile
+    assert avcc[2] == 0xC0 // compat
+    assert avcc[3] == 41   // level
+    assert avcc[4] == 0xFF // 4-byte NAL length prefix
+    assert avcc[5] == 0xE1 // 1 SPS
+}
+
+test "mp4 h264 avc1 container structure compression and parallel parity" {
+    let frames: Vec<ImageRgba> = [
+        make_complex_scene_rgba(320, 180, 0),
+        make_complex_scene_rgba(320, 180, 1),
+        make_complex_scene_rgba(320, 180, 2),
+        make_complex_scene_rgba(320, 180, 3),
+    ]
+    let opts = Mp4Options { fps_num: 24, fps_den: 1, jpeg_quality: 88, qp: 24, codec: .H264 }
+    let audio = make_sine_stereo(48000, 8000, 440.0, 0.3)
+
+    let mp4_audio = encode_mp4_h264(frames, .Some(audio), opts)?
+    let seen: Vec<u32> = []
+    assert walk_mp4_boxes(mp4_audio, 0, mp4_audio.len(), mut seen) == mp4_audio.len()
+    assert seen.contains(fourcc('f', 't', 'y', 'p'))
+    assert seen.contains(fourcc('m', 'o', 'o', 'v'))
+    assert seen.contains(fourcc('t', 'r', 'a', 'k'))
+    assert seen.contains(fourcc('s', 't', 'b', 'l'))
+    assert seen.contains(fourcc('s', 't', 's', 'd'))
+    assert seen.contains(fourcc('s', 't', 's', 's'))
+    assert seen.contains(fourcc('m', 'd', 'a', 't'))
+    assert has_bytes(mp4_audio, b"avc1")
+    assert has_bytes(mp4_audio, b"avcC")
+    assert has_bytes(mp4_audio, b"sowt")
+
+    // Video-only compression ratio must be far smaller than raw RGB
+    let mp4_video = encode_mp4_h264(frames, .None, opts)?
+    let seen_v: Vec<u32> = []
+    assert walk_mp4_boxes(mp4_video, 0, mp4_video.len(), mut seen_v) == mp4_video.len()
+    let raw_rgb_bytes = frames.len() * 320 * 180 * 3
+    assert mp4_video.len() < raw_rgb_bytes / 4
+}
+
+test "mp4 h264 parallel matches scalar byte for byte" {
+    let opts = Mp4Options { fps_num: 24, fps_den: 1, jpeg_quality: 88, qp: 24, codec: .H264 }
+    let par_frames: Vec<ImageRgba> = [
+        make_complex_scene_rgba(32, 32, 0),
+        make_complex_scene_rgba(32, 32, 1),
+    ]
+    let mp4_par_ref = encode_mp4_h264(par_frames, .None, opts)?
+    let mp4_par = provide { std.tasks.Tasks.Deterministic } {
+        encode_mp4_h264_parallel(par_frames, .None, opts)?
+    }
+    assert mp4_par.len() == mp4_par_ref.len()
+    for i in 0..mp4_par_ref.len() {
+        assert mp4_par[i] == mp4_par_ref[i]
+    }
+}
+
+test "h264 rejects empty frames zero fps and mismatched dimensions" {
+    let empty: Vec<ImageRgba> = []
+    let cfg = H264Config { qp: 24, fps_num: 24, fps_den: 1 }
+    let r_empty = try encode_h264_stream(empty, cfg)
+    assert r_empty is .Err(e) && e.kind == .EmptySequence
+
+    let f0 = make_solid_rgba(16, 16, 100, 150, 200, 255)
+    let f0_copy = make_solid_rgba(16, 16, 100, 150, 200, 255)
+    let f1 = make_solid_rgba(32, 32, 100, 150, 200, 255)
+    let r_bad_fps = try encode_h264_stream([f0], H264Config { qp: 24, fps_num: 0, fps_den: 1 })
+    assert r_bad_fps is .Err(e) && e.kind == .InvalidParameter
+
+    let r_mismatch = try encode_mp4_h264([f0_copy, f1], .None, Mp4Options { fps_num: 24, fps_den: 1 })
+    assert r_mismatch is .Err(e) && e.kind == .InvalidDimensions
+}
