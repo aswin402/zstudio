@@ -6,6 +6,34 @@ The format follows user-facing release notes organized by capability, highlighti
 
 ---
 
+## [0.0.5] — 2026-12-28
+
+**Video, Motion VFX, Audio DSP & Visual Graph Studio (`Remotion+` / `EffectCraft+` / `Blender Graph Editor`-class Motion Graphics, Synthesized Audio Mastering & Interactive Graph Studio)** — still **100% pure native Blood (`0.0.24`)** with zero external runtime binaries and `caps: []` across all library packages.
+
+### ✨ New Features
+
+#### 16-Core Parallel Motion VFX, Cinematic Transitions & Kinetic Typography (`pkg/zvector/src/vfx.blood`, `zstudio.ir`, `zstudio.dsl`)
+- **12 Cinematic Sequence Transitions (`transition(...)`):** `crossfade` (linear-light dissolve), `wipe_left`/`wipe_right`/`wipe_up`/`wipe_down`/`wipe_diag`, `iris`, `slide_left`/`slide_right`, high-energy whip-zoom **`zoom_blur`**, **`glitch`**, and perceptual **`luma_wipe`** — working cleanly across both overlapping and abutting `seq` blocks with 16-core parallel acceleration (`apply_transition_parallel`).
+- **Motion VFX Post Stack (`vfx(...)` + `anim("vfx", ...)`):** Deterministic **`camera_shake`** (zoom-padded, zero black edge artifacts), **`radial_blur`**, directional **`dir_blur`**, **`glitch`** (horizontal slices, RGB shift, CRT scanlines), and cinema anamorphic **`lens_flare`** (horizontal streak + iris ghosts in linear light), all accelerated with 16-core `apply_vfx_parallel`.
+- **Self-Drawing SVG Paths, Kinetic Stagger Text & Speed Ramping:** Wired `draw_start`/`draw_end` (`zvector.drawable`) into path animations, added `text(..., enter="fade"|"slide_up"|"slide_down"|"scale_pop", stagger=..., enter_dur=...)` staggered kinetic typography, and `speed_ramp(keys=..., ease=...)` composition time remapping.
+
+#### Pure-Blood Audio Synthesizer, WAV/FLAC Import, Studio DSP Mastering & FFT Audio-Reactive Visuals (`pkg/zmedia/src/synth.blood`, `zstudio.ir`, `zstudio.dsl`)
+- **Procedural SFX & Drum Synthesizer (`sfx(...)`):** 9 built-in zero-asset stereo synthesizers (`impact`, `whoosh`, `riser`, `kick`, `snare`, `hihat`, `chime`, `sub_drop`, `chord`) so creators and AI agents can score complete product films with zero external audio files.
+- **Real `.wav` / `.flac` Audio Import (`audio(...)`) & Mastering Bus (`audio_fx(...)`):** Load external `.wav`/`.flac` clips via `collect_load_paths`, and master mixes in pure Blood with biquad **LowPass / HighPass / BandPass** filters, **4-comb + 2-allpass Schroeder Stereo Reverb**, soft-knee **brickwall limiter** (0 clipped samples), and automatic **`-14 LUFS`** broadcast loudness normalization.
+- **Real-Time FFT Spectrum Visualizers & Beat-Reactive Modulation:** Added `zmedia.analyze_spectrum_at` (512-sample Hann-windowed FFT into log-spaced bands + `bass`/`mid`/`high`/`energy`), `zmedia.compute_waveform_peaks`, **`audio_bars(...)`** (rounded/mirrored glowing spectrum visualizer layers), and **`react(...)` / `anim(..., react=...)`** driving 2D layers, 3D parts, VFX (`flare`/`shake`/`glitch`), and Color Grades in live sync with the soundtrack.
+
+#### Interactive Visual Bezier Graph Editor, Audio Waveform Lane & Direct Video Export (`apps/zstudio-ui`)
+- **Visual Bezier Graph Editor (`G` / `--graph`):** Multi-color smooth easing curve viewport (`96` samples per track showing exact `CubicBezier`, `Spring`, `OutBack`, `OutElastic`, `OutBounce`, `InOutSine`, and `yoyo` shapes), clickable left-rail track isolation pills with live interpolated values, amber keyframe dots, synced playhead intersection dot, interactive drag-scrubbing, and translucent audio waveform + beat line backdrop.
+- **Live Mirrored Audio Waveform & Beat Markers:** Precomputed once per revision via `render_audio` + `compute_waveform_peaks` + `detect_beats`, displaying a crisp emerald `audio · master` mirrored waveform lane inside the Dopesheet, emerald beat ticks on the timeline ruler, and detected BPM badge (`audio · 119.7 bpm`).
+- **Direct 16-Core Video Export from Studio UI:** Extended the Studio UI Export Format cycler on animated projects with **`MP4`** (MJPEG + PCM audio), **`MKV`** (RFC 9043 lossless FFV1 v3 + PCM16 audio), and **`GIF`**, rendered across all CPU cores with zero FFmpeg.
+- **Showcase 9 (`examples/motion-vfx-reel/reel.zs`):** 3-second 120 BPM motion VFX & audio-reactive product film uniting synthesized trailer SFX, `-14 LUFS` mastering, `zoom_blur` whip transition, kinetic staggered text, self-drawing glowing circuit path, anamorphic flare, 16-band mirrored spectrum visualizer, and LightCraft Cyber grade.
+
+### 🔧 Improvements
+
+- Expanded the pure-Blood automated test suite from 183 to **196 passing tests** (`0 failed`, 0 warnings, 0 new lint advice) across all 9 `caps: []` packages and 3 native host binaries.
+
+---
+
 ## [0.0.4] — 2026-12-28
 
 **Image, SVG & Color+ (`VectorCraft` + `LightCraft`-class 2D Vector, Photo Grading, Image Tracing, Parallel 2D, Vector PDF 1.7 & Live Studio Color Lab)** — still **100% pure native Blood (`0.0.24`)** with zero external runtime binaries and `caps: []` across all library packages.

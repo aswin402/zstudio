@@ -6,7 +6,7 @@
 [![Stargazers][stars-shield]][stars-url]
 [![Issues][issues-shield]][issues-url]
 [![MIT License][license-shield]][license-url]
-[![Release v0.0.4][release-shield]][release-url]
+[![Release v0.0.5][release-shield]][release-url]
 [![Blood 0.0.24][blood-shield]][blood-url]
 
 <!-- PROJECT LOGO & HERO -->
@@ -21,7 +21,7 @@
   <p align="center">
     A <strong>100% pure-Blood</strong>, zero-external-binary creative studio engine for both <strong>AI agents</strong> and <strong>humans</strong> — unifying 2D vector graphics, SVG/Lottie animation, kinetic typography, watertight 3D/CAD modeling, audio synthesis, lossless video export, a live native Vulkan desktop UI, and a 5-tool MCP server.
     <br />
-    <a href="CHANGELOG.md"><strong>Release Notes (v0.0.4) »</strong></a>
+    <a href="CHANGELOG.md"><strong>Release Notes (v0.0.5) »</strong></a>
     <br />
     <br />
     <a href="#usage">View Showcases</a>
@@ -73,7 +73,7 @@
 <!-- ABOUT THE PROJECT -->
 ## About The Project
 
-[![ZStudio Native Vulkan Studio — ZSL Shaders, Blender 3D Gizmo & Dopesheet][studio-cyber-ui-screenshot]](examples/cyber-shader-studio/cyber.zs)
+[![ZStudio Native Vulkan Studio — Motion VFX, Audio-Reactive Spectrum & Visual Bezier Graph Editor][studio-graph-ui-screenshot]](examples/motion-vfx-reel/reel.zs)
 
 <div align="center">
   <table>
@@ -89,22 +89,22 @@
     </tr>
     <tr>
       <td align="center" width="50%">
-        <img src="docs/images/studio-watch-ui.png" alt="ZStudio Mechanical Watch — AgX, Sapphire Glass & Sculta Inspector" /><br />
-        <sub><strong>MeshPhysical &amp; Sculta Inspector</strong> — Brushed titanium, sapphire lens, live watertight/volume metrics, 231ms parallel HD (<a href="examples/mechanical-watch/watch.zs"><code>watch.zs</code></a>)</sub>
+        <img src="docs/images/studio-dopesheet-audio-ui.png" alt="ZStudio Dopesheet & Mirrored Audio Waveform — Motion VFX Reel" /><br />
+        <sub><strong>Dopesheet + Live Audio Waveform</strong> — Synthesized 120 BPM trailer audio, <code>-14 LUFS</code> mastering, kinetic staggered text, self-drawing SVG &amp; lens flare (<a href="examples/motion-vfx-reel/reel.zs"><code>reel.zs</code></a>)</sub>
       </td>
       <td align="center" width="50%">
-        <img src="docs/images/studio-drone-ui.png" alt="ZStudio Quad CAD Viewport — Woven Carbon Fiber Drone Frame" /><br />
-        <sub><strong>4-View Parametric CAD</strong> — 2D sketch-boolean carbon-fiber drone frame, 214ms parallel Quad HD (<a href="examples/drone-frame-cad/drone.zs"><code>drone.zs</code></a>)</sub>
+        <img src="docs/images/studio-watch-ui.png" alt="ZStudio Mechanical Watch — AgX, Sapphire Glass & Sculta Inspector" /><br />
+        <sub><strong>MeshPhysical &amp; Sculta Inspector</strong> — Brushed titanium, sapphire lens, live watertight/volume metrics, 231ms parallel HD (<a href="examples/mechanical-watch/watch.zs"><code>watch.zs</code></a>)</sub>
       </td>
     </tr>
     <tr>
       <td align="center" width="50%">
-        <img src="docs/images/showcase-sculpt.png" alt="ZStudio C2 Smooth SDF Booleans and 3D Bezier Sweep" /><br />
-        <sub><strong>C² Smooth SDF + Bezier Sweep</strong> — AgX specular metals, curved polyhedral bevel &amp; studio IBL (<a href="examples/organic-sculpt-studio/sculpt.zs"><code>sculpt.zs</code></a>)</sub>
+        <img src="docs/images/studio-drone-ui.png" alt="ZStudio Quad CAD Viewport — Woven Carbon Fiber Drone Frame" /><br />
+        <sub><strong>4-View Parametric CAD</strong> — 2D sketch-boolean carbon-fiber drone frame, 214ms parallel Quad HD (<a href="examples/drone-frame-cad/drone.zs"><code>drone.zs</code></a>)</sub>
       </td>
       <td align="center" width="50%">
-        <img src="docs/images/showcase-poster.png" alt="ZStudio Hybrid 2D+3D Poster — 3-Axis PBR Gyroscope" /><br />
-        <sub><strong>Hybrid 2D + Transparent 3D</strong> — Editorial poster with alpha-composited IBL gimbal (<a href="examples/audio-visualizer-poster/poster.zs"><code>poster.zs</code></a>)</sub>
+        <img src="docs/images/showcase-sculpt.png" alt="ZStudio C2 Smooth SDF Booleans and 3D Bezier Sweep" /><br />
+        <sub><strong>C² Smooth SDF + Bezier Sweep</strong> — AgX specular metals, curved polyhedral bevel &amp; studio IBL (<a href="examples/organic-sculpt-studio/sculpt.zs"><code>sculpt.zs</code></a>)</sub>
       </td>
     </tr>
   </table>
@@ -115,7 +115,8 @@
 Most creative pipelines split across incompatible stacks — headless Chromium + FFmpeg for motion graphics, heavy C++ kernels for CAD, separate tools for SVG/Lottie, and fragile scripts for AI agents. **ZStudio** builds the entire studio natively from scratch in **Blood `0.0.24`**:
 
 - **Zero External Runtime Binaries:** No FFmpeg, no Chromium, no Node, no Python required at runtime. Every codec, rasterizer, TrueType parser, CAD kernel, STEP exporter, and audio synthesizer is pure native Blood.
-- **Dual-Audience Design (Humans + AI Agents):** Humans get a silky-smooth native Vulkan desktop Studio UI (`zstudio-ui`) powered by **16-core parallel 2D & 3D rendering**, **unclamped 360°×360° free orbit** with smooth camera damping, an interactive **Blender 3D RGB Axis Gizmo**, 4 shading modes (`Shaded` / `Clay` / `Wireframe` / `Section`), `Focus`/`Isolate`/`Turntable`, **Sculta live parametric sliders & engineering metrics**, a **LightCraft Color Lab** (live RGB+Luma Histogram, 8 grading sliders, draggable Before/After Split Compare `\`), instant 2D canvas Pan & Zoom, multi-format export (`PNG`/`JPG`/`SVG`/`PDF`/`GLB`/`STEP`/`STL`), and an expandable **Blender Dopesheet** with RAM frame caching. AI agents get a compact `.zs` pipe DSL (`<= 2,400` chars core spec + GBNF grammar), a 5-tool transactional MCP server (`<= 4,400` chars schema) with automatic rollback and delta-first spatial diffs, and exact 4-state contact verification.
+- **Dual-Audience Design (Humans + AI Agents):** Humans get a silky-smooth native Vulkan desktop Studio UI (`zstudio-ui`) powered by **16-core parallel 2D, VFX & 3D rendering**, **unclamped 360°×360° free orbit** with smooth camera damping, an interactive **Blender 3D RGB Axis Gizmo**, 4 shading modes (`Shaded` / `Clay` / `Wireframe` / `Section`), `Focus`/`Isolate`/`Turntable`, **Sculta live parametric sliders & engineering metrics**, a **LightCraft Color Lab** (live RGB+Luma Histogram, 8 grading sliders, draggable Before/After Split Compare `\`), instant 2D canvas Pan & Zoom, an expandable **Blender Dopesheet** with live **Audio Waveform + Beat Markers**, an interactive **Visual Bezier Graph Editor (`G`)**, RAM frame caching, and direct multi-format export (`PNG`/`JPG`/`SVG`/`PDF`/`MP4`/`MKV`/`GIF`/`GLB`/`STEP`/`STL`). AI agents get a compact `.zs` pipe DSL (`<= 2,400` chars core spec + GBNF grammar), a 5-tool transactional MCP server (`<= 4,400` chars schema) with automatic rollback and delta-first spatial diffs, and exact 4-state contact verification.
+- **Motion VFX, Audio Synthesis & Beat-Reactive Video:** 12 parallel cinematic transitions (`zoom_blur`, `glitch`, `luma_wipe`, `iris`, `slide_*`, `wipe_*`, `crossfade`), `camera_shake`, `radial_blur`, `dir_blur`, anamorphic `lens_flare`, kinetic staggered typography, self-drawing SVG paths (`draw_end`), `speed_ramp`, pure-Blood 9-voice SFX/drum synthesizer (`sfx()`), `.wav`/`.flac` import, studio DSP mastering (biquad filters, Schroeder stereo reverb, limiter, `-14 LUFS` auto-normalize), and live FFT `audio_bars()` + `react()` audio-reactive visuals.
 - **VectorCraft + LightCraft 2D, SVG & Photo Finishing:** Pure-Blood PNG/JPEG/EXR decoding (`image()` & `svg()`), **linear-light Catmull-Rom Mesh Gradients**, frosted **`BackdropBlur`**, **`OuterGlow`/`InnerGlow`**, **`TextOnPath`**, custom `.ttf` fonts, exact **Pathfinder curve booleans** (`punite`/`psub`/`pintersect`/`pxor`/`poffset`/`pexpand`), **Raster-to-SVG Image Tracing** (`trace()` -> 2D SVG or 3D `extrude2d`), **Vector PDF 1.7 export**, and a **32-bit linear + OkLCh Color Grading** stack (exposure, contrast, highlights/shadows, clarity, 3-way OkLCh wheels, 8-band HSL, 1024-LUT tone curves, `.cube` 3D LUTs, composable local masks, optical halation, and physical film grain).
 - **Three.js+-Class 3D Graphics, Per-Part Animation & Watertight CAD:** General polyhedral curved bevels, $C^2$ smooth SDF booleans with Newton `f(p)=0` projection, shared 2D sketch booleans, 3D Bezier/NURBS sweeps, post-boolean analytic B-Rep STEP AP214 lifting, **AgX** tone mapping, **`MeshPhysical`** materials (clearcoat, anisotropy, iridescence, sheen, smooth refractive/dispersive glass), triplanar procedural PBR textures (`brushed`, `carbon`, `knurled`, `grain`, `marble`), **5-level PMREM HDRI** + `.hdr`/`.exr` loaders, `RectArea`/`Point`/`Spot` lights, atmospheric fog, **Dual-Kawase HDR Bloom**, glossy floor reflections, **ZSL procedural node shaders** (`voronoi`, `noise3d`, `fresnel`, `wave` + `zsl_to_wgsl`), and **per-part 3D transform/material keyframe animations** (`rot`/`move`/`scale`/`emissive`, `yoyo`, `repeat`, `keys`, Penner/spring/bezier easings).
 - **Reusable Pure-Blood Community Packages:** All 9 engine packages under `pkg/` declare `caps: []` (zero host I/O, zero FFI) and can be consumed directly in any Blood project.
@@ -126,8 +127,8 @@ Most creative pipelines split across incompatible stacks — headless Chromium +
 |---|---|---|---|
 | **Community (`caps: []`)** | `zlayout` | [`pkg/zlayout`](pkg/zlayout) | Flexbox & CSS Grid layout engine with overflow tracking and dirty-subtree invalidation |
 | **Community (`caps: []`)** | `zfont` | [`pkg/zfont`](pkg/zfont) | TrueType (`glyf`/`loca`/`cmap`) parser, outlines, kinetic `split_text`, fallback glyphs, AA/SDF/MSDF |
-| **Community (`caps: []`)** | `zmedia` | [`pkg/zmedia`](pkg/zmedia) | PNG (enc/dec), JPEG (enc/dec), APNG, GIF89a, Linear EXR, WAV, FLAC, RFC 9043 FFV1 v3, Matroska `.mkv`, MJPEG-MP4, FFT beat detection, BS.1770-4 loudness |
-| **Community (`caps: []`)** | `zvector` | [`pkg/zvector`](pkg/zvector) | 16-core parallel 2D AA rasterizer, Mesh Gradients, BackdropBlur, glows, TextOnPath, Pathfinder booleans, Raster-to-SVG tracer, LightCraft 32-bit linear + OkLCh color grading & `.cube` LUTs, SVG, Lottie & Vector PDF 1.7 export |
+| **Community (`caps: []`)** | `zmedia` | [`pkg/zmedia`](pkg/zmedia) | PNG/JPEG (enc/dec), APNG, GIF89a, Linear EXR, WAV/FLAC (enc/dec), 9-voice SFX synth, biquad/reverb/limiter/`-14 LUFS` DSP, FFT spectrum/beats/waveform, RFC 9043 FFV1 v3 `.mkv` & `.mp4` |
+| **Community (`caps: []`)** | `zvector` | [`pkg/zvector`](pkg/zvector) | 16-core parallel 2D AA rasterizer, Mesh Gradients, BackdropBlur, glows, TextOnPath, Pathfinder booleans, Raster-to-SVG tracer, 12 parallel transitions & VFX (`vfx.blood`), LightCraft 32-bit linear + OkLCh grading & `.cube` LUTs, SVG, Lottie & Vector PDF 1.7 |
 | **Community (`caps: []`)** | `zcad` | [`pkg/zcad`](pkg/zcad) | Watertight polyhedral 3D/CAD kernel, 2D sketch booleans, curves/sweep, smooth SDF, AgX + MeshPhysical + PMREM HDRI + ZSL node shader renderer, STL/OBJ/GLB import & GLB/STL/OBJ/3MF/analytic STEP export |
 | **Community (`caps: []`)** | `zmotion` | [`pkg/zmotion`](pkg/zmotion) | Rational-tick anchored timeline DAG, springs, stagger grids, additive tracks, `BRAND.md`, 16 `SHOTBOOK` recipes |
 | **Engine (`caps: []`)** | `zstudio.ir` | [`pkg/zstudio/ir`](pkg/zstudio/ir) | Unified 2D+3D Scene/Timeline IR, `.zs.overrides.json`, CoW `tx` journal, 4-state static linter, deterministic evaluator |
@@ -165,7 +166,7 @@ Most creative pipelines split across incompatible stacks — headless Chromium +
    git clone https://github.com/aswin402/zstudio.git
    cd zstudio
    ```
-2. Verify checks, lints, and the full 183-test suite:
+2. Verify checks, lints, and the full 196-test suite:
    ```sh
    blood check && blood lint && blood test
    ```
@@ -219,9 +220,11 @@ comp "hero_reel" 1280x720 @24fps 2s {
     anim("hero3d", "camera_yaw", -43, 17, ease="in_out_cubic")
     anim("halo_glass", "rot_y", 0, -180, ease="in_out_sine")
     anim("orb", "move_z", 0.0, 1.4, ease="in_out_sine", yoyo=true)
-    text("ZSTUDIO 0.0.4", name="title", size=42, x=64, y=54, w=640, h=56, color="#f8fafc", z=10)
+    text("ZSTUDIO 0.0.5", name="title", split="words", enter="slide_up", stagger=0.06s, enter_dur=0.35s, size=42, x=64, y=54, w=640, h=56, color="#f8fafc", z=10)
+    sfx("impact", at=0.0s, dur=0.7s, freq=75.0, gain=0.75)
+    audio_fx(normalize=-14.0, reverb=0.15)
+    vfx(flare=0.28, flare_x=0.64, flare_y=0.36, flare_color="#38bdf8")
     grade(preset="cyber_grade", exposure=0.08, halation=0.18, vignette=0.22, grain=0.06)
-    tone(freq=440.0, dur=0.5s, wave="triangle", gain=0.18)
   }
 }
 ```
@@ -252,23 +255,24 @@ comp "hero_reel" 1280x720 @24fps 2s {
   --out out/watch.png --out out/watch.glb --out out/watch.step --out out/watch_blueprint.svg \
   examples/mechanical-watch/watch.zs
 
-# Render pure-Blood lossless FFV1-in-MKV or MJPEG-in-MP4 motion video with mixed audio
+# Render pure-Blood lossless FFV1-in-MKV or MJPEG-in-MP4 motion video with mastered audio
+./target/zstudio eval --strict --out out/reel.mkv --out out/reel.mp4 --out out/reel.wav examples/motion-vfx-reel/reel.zs
 ./target/zstudio eval --strict --out out/launch.mkv --out out/launch.mp4 examples/product-launch-video/launch.zs
 ```
 
 ### Native Desktop Studio UI
 
 ```sh
+./target/zstudio-ui examples/motion-vfx-reel/reel.zs --graph --at 1.92
 ./target/zstudio-ui examples/photo-color-studio/studio.zs --color --split
 ./target/zstudio-ui examples/editorial-vector-poster/editorial.zs --color
 ./target/zstudio-ui examples/cyber-shader-studio/cyber.zs --dopesheet
 ./target/zstudio-ui examples/mechanical-watch/watch.zs --view iso
-./target/zstudio-ui examples/drone-frame-cad/drone.zs
 ./target/zstudio-ui --player examples/product-launch-video/launch.zs
 ```
 
 - **3D Viewport Controls (60 FPS Coalesced Parallel Preview → Crisp HD Settle):** Left-drag (or gizmo drag) for unclamped **360°×360° free orbit** with smooth camera damping · Click any 3D part to select & inspect · Double-click or `F` Focus selected · `/` Isolate (Local View) · `T` 360° Turntable auto-spin · Shift-drag / right-drag to pan · Scroll to zoom (`0.15×–12×`) · Click top-right RGB Axis Gizmo to snap views · `Z` Cycle Shading (`Shaded` / `Clay` / `Wireframe` / `Section`) · `W` Wireframe · `X` Section cutaway · `E` Cycle HDRI (`studio` / `lighttent` / `showroom` / `sunset` / `cyber`) · `H` Toggle Telemetry HUD · `R` / `Home` Reset view · `1`–`7` Camera presets (`2D` / `Iso` / `Quad` / `T` / `F` / `R` / `B`).
-- **2D / Photo / Color Lab & Animation Controls:** `C` Open **LightCraft Color Tab** (live RGB+Luma Histogram, 9 presets, 8 non-destructive sliders) · `\` Toggle draggable **Before/After Split Compare** · Scroll/drag in pure 2D files for instant 2D canvas Pan & Zoom (`R` reset) · `Space` Play/Pause (RAM-cached playback) · `←`/`→` Frame step · `[`/`]` or `,`/`.` Prev/Next keyframe · `D` Expand/collapse **Blender Dopesheet** · `I` Toggle Inspector · `Ctrl+Z` / `Ctrl+Shift+Z` Undo/Redo · `Ctrl+S` Save `.zs.overrides.json` · `Ctrl+E` Export (`PNG` / `JPG` / `SVG` / `PDF` / `GLB` / `STEP` / `STL`).
+- **2D / Photo / Color Lab, Graph Editor & Animation Controls:** `C` Open **LightCraft Color Tab** (live RGB+Luma Histogram, 9 presets, 8 non-destructive sliders) · `\` Toggle draggable **Before/After Split Compare** · Scroll/drag in pure 2D files for instant 2D canvas Pan & Zoom (`R` reset) · `Space` Play/Pause (RAM-cached playback) · `←`/`→` Frame step · `[`/`]` or `,`/`.` Prev/Next keyframe · `D` Toggle **Dopesheet + Audio Waveform** · `G` Toggle **Visual Bezier Graph Editor** · `I` Toggle Inspector · `Ctrl+Z` / `Ctrl+Shift+Z` Undo/Redo · `Ctrl+S` Save `.zs.overrides.json` · `Ctrl+E` Export (`PNG` / `JPG` / `SVG` / `PDF` / `MP4` / `MKV` / `GIF` / `GLB` / `STEP` / `STL`).
 
 ### MCP Server for AI Agents
 
@@ -285,12 +289,12 @@ See the bundled agent skill at [`skills/zstudio/SKILL.md`](skills/zstudio/SKILL.
 Install any of the 6 foundational pure-Blood (`caps: []`) libraries into your own Blood `0.0.24` project:
 
 ```sh
-blood pkg add github:aswin402/zstudio@v0.0.4 --path pkg/zcad
-blood pkg add github:aswin402/zstudio@v0.0.4 --path pkg/zvector
-blood pkg add github:aswin402/zstudio@v0.0.4 --path pkg/zmedia
-blood pkg add github:aswin402/zstudio@v0.0.4 --path pkg/zfont
-blood pkg add github:aswin402/zstudio@v0.0.4 --path pkg/zlayout
-blood pkg add github:aswin402/zstudio@v0.0.4 --path pkg/zmotion
+blood pkg add github:aswin402/zstudio@v0.0.5 --path pkg/zcad
+blood pkg add github:aswin402/zstudio@v0.0.5 --path pkg/zvector
+blood pkg add github:aswin402/zstudio@v0.0.5 --path pkg/zmedia
+blood pkg add github:aswin402/zstudio@v0.0.5 --path pkg/zfont
+blood pkg add github:aswin402/zstudio@v0.0.5 --path pkg/zlayout
+blood pkg add github:aswin402/zstudio@v0.0.5 --path pkg/zmotion
 ```
 
 ### Supported Export Formats
@@ -331,9 +335,13 @@ _For deeper architecture and specifications, see [`docs/`](docs), [`CHANGELOG.md
     - [x] Pure-Blood JPEG decoder, `image()` / `svg()` layers, linear-light Catmull-Rom Mesh Gradients, frosted `BackdropBlur`, `OuterGlow`/`InnerGlow`, `TextOnPath`, custom `.ttf` fonts, and exact 2D Pathfinder booleans (`punite`/`psub`/`pintersect`/`pxor`/`poffset`/`pexpand`/`prepeat_*`)
     - [x] LightCraft 32-bit scene-referred linear + OkLCh color grading (`exposure`, `contrast`, `highlights`/`shadows`, `clarity`, 3-way OkLCh wheels, 8-band HSL, 1024-LUT tone curves, `.cube` 3D LUTs, 9 presets, composable local masks, optical halation, physical film grain)
     - [x] Pure-Blood Raster-to-SVG tracer (`trace()` -> 2D SVG or 3D `extrude2d`), 16-core parallel `zvector` & color grading (`2.5×–4.5×` speedup), Vector PDF 1.7 export, and live Studio UI RGB+Luma Histogram, `Color` lab tab, Before/After split wipe (`\`), and 2D Pan & Zoom
-- [ ] **v0.0.5** — Direct GPU swapchain viewport, visual Graph Editor & interactive gizmos
+- [x] **v0.0.5** — Motion VFX, cinematic transitions, synthesized audio DSP, beat-reactive visuals & Visual Graph Studio
+    - [x] 16-core parallel cinematic transitions (`zoom_blur`, `glitch`, `luma_wipe`, `iris`, `slide_*`, `wipe_*`, `crossfade`), `camera_shake`, `radial_blur`, `dir_blur`, anamorphic `lens_flare`, kinetic staggered typography, self-drawing SVG paths (`draw_end`), and `speed_ramp`
+    - [x] Pure-Blood 9-voice SFX/drum synthesizer (`sfx()`), `.wav`/`.flac` audio import (`audio()`), biquad/reverb/limiter/`-14 LUFS` DSP mastering (`audio_fx()`), and live FFT `audio_bars()` + `react()` audio-reactive visuals
+    - [x] Interactive Visual Bezier Graph Editor (`G` / `--graph`), live mirrored Audio Waveform + Beat Markers lane, direct 16-core `MP4` / `MKV` / `GIF` video export from Studio UI, and Showcase 9 (`motion-vfx-reel`)
+- [ ] **v0.0.6** — Direct Vulkan GPU swapchain 4K viewport, interactive canvas gizmos & cross-platform releases
     - [ ] Direct Vulkan offscreen-to-swapchain PBR + SSAO surface binding for native 60fps 4K live orbiting
-    - [ ] Interactive Bezier Graph Editor curve handles & drag-to-retime keyframes inside the Dopesheet
+    - [ ] Drag-to-retime keyframes & Bezier handle dragging directly inside the Graph Editor
     - [ ] Interactive 2D/3D canvas transform & vector pen/node handles in `zstudio-ui`
     - [ ] macOS & Windows prebuilt release artifacts alongside Linux
 
@@ -404,7 +412,7 @@ ZStudio was inspired by and designed in conversation with great open-source crea
 [issues-url]: https://github.com/aswin402/zstudio/issues
 [license-shield]: https://img.shields.io/github/license/aswin402/zstudio.svg?style=for-the-badge
 [license-url]: https://github.com/aswin402/zstudio/blob/main/LICENSE
-[release-shield]: https://img.shields.io/badge/version-0.0.4-f59e0b?style=for-the-badge
+[release-shield]: https://img.shields.io/badge/version-0.0.5-f59e0b?style=for-the-badge
 [release-url]: https://github.com/aswin402/zstudio/blob/main/CHANGELOG.md
 [blood-shield]: https://img.shields.io/badge/Blood-0.0.24-dc2626?style=for-the-badge
 [blood-url]: https://github.com/blood-lang
@@ -416,4 +424,4 @@ ZStudio was inspired by and designed in conversation with great open-source crea
 [step-url]: https://www.iso.org/standard/63141.html
 [gltf-shield]: https://img.shields.io/badge/3D-glTF%202.0%20GLB-7c3aed?style=for-the-badge
 [gltf-url]: https://www.khronos.org/gltf/
-[studio-cyber-ui-screenshot]: docs/images/studio-cyber-ui.png
+[studio-graph-ui-screenshot]: docs/images/studio-graph-ui.png
