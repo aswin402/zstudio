@@ -1,0 +1,815 @@
+namespace zcad
+
+// C1/C2 smooth SDF booleans (Marching Tetrahedra), voxel remeshing with Taubin smoothing,
+// and exact watertight plane bisection.
+
+/// Precomputed bounding box and watertight flag for fast exact BVH SDF queries.
+@derive(Copy)
+priv struct MeshSdfData {
+    bbox: BBox3,
+    use_winding: bool,
+}
+
+priv fn build_mesh_sdf_data(s: PolySolid) -> MeshSdfData {
+    let rep = verify_manifold(s)
+    MeshSdfData {
+        bbox: s.bbox(),
+        use_winding: !rep.watertight,
+    }
+}
+
+/// Ray-AABB slab intersection test for `t >= 0` with safe zero-component handling.
+priv fn ray_hits_bbox(bb: BBox3, orig: Vec3, dir: Vec3) -> bool {
+    let tmin = 0.0
+    let tmax = std.f64.INFINITY
+    let ox: [f64; 3] = [orig.x, orig.y, orig.z]
+    let dx: [f64; 3] = [dir.x, dir.y, dir.z]
+    let bmin: [f64; 3] = [bb.min.x, bb.min.y, bb.min.z]
+    let bmax: [f64; 3] = [bb.max.x, bb.max.y, bb.max.z]
+    for k in 0..3u64 {
+        if std.f64.abs(dx[k]) <= 1e-15 {
+            if ox[k] < bmin[k] || ox[k] > bmax[k] {
+                return false
+            }
+        } else {
+            let inv = 1.0 / dx[k]
+            let t0 = (bmin[k] - ox[k]) * inv
+            let t1 = (bmax[k] - ox[k]) * inv
+            let lo = if t0 < t1 { t0 } else { t1 }
+            let hi = if t0 < t1 { t1 } else { t0 }
+            if lo > tmin { tmin = lo }
+            if hi < tmax { tmax = hi }
+            if tmax < tmin {
+                return false
+            }
+        }
+    }
+    tmax >= 0.0
+}
+
+/// Cast a ray through `bvh` and count crossings. Returns `.None` if the ray grazes
+/// a triangle edge/vertex or runs nearly coplanar to a triangle (caller retries another ray).
+priv fn bvh_ray_parity(s: PolySolid, bvh: TriBvh, orig: Vec3, dir: Vec3) -> Option<bool> {
+    if bvh.nodes.len() == 0 {
+        return .Some(false)
+    }
+    let hits: u64 = 0
+    let stack: Vec<u32> = [0]
+    while stack.len() > 0 {
+        let nid = stack.pop() catch { NotFound => break }
+        let node = bvh.nodes[nid.to_u64()]
+        if !ray_hits_bbox(node.bbox, orig, dir) {
+            continue
+        }
+        if node.count > 0 {
+            let start = node.start.to_u64()
+            let end = start + node.count.to_u64()
+            for i in start..end {
+                let fi = bvh.order[i].to_u64()
+                let a = solid_v(s, s.fa[fi])
+                let b = solid_v(s, s.fb[fi])
+                let c = solid_v(s, s.fc[fi])
+                let e1 = v3_sub(b, a)
+                let e2 = v3_sub(c, a)
+                let h = v3_cross(dir, e2)
+                let det = v3_dot(e1, h)
+                if std.f64.abs(det) <= 1e-13 {
+                    continue
+                }
+                let inv = 1.0 / det
+                let sv = v3_sub(orig, a)
+                let u = inv * v3_dot(sv, h)
+                if u < -1e-6 || u > 1.0 + 1e-6 {
+                    continue
+                }
+                let q = v3_cross(sv, e1)
+                let v = inv * v3_dot(dir, q)
+                if v < -1e-6 || u + v > 1.0 + 1e-6 {
+                    continue
+                }
+                let t = inv * v3_dot(e2, q)
+                if t < -1e-7 {
+                    continue
+                }
+                // Ambiguous graze on triangle boundary or origin -> retry with another ray.
+                if t <= 1e-7 || u <= 1e-6 || v <= 1e-6 || u + v >= 1.0 - 1e-6 {
+                    return .None
+                }
+                hits += 1
+            }
+        } else {
+            stack.push(node.left)
+            stack.push(node.right)
+        }
+    }
+    .Some((hits % 2) == 1)
+}
+
+/// Exact BVH-accelerated inside/outside test immune to local folded normals or slivers.
+priv fn point_inside_bvh(s: PolySolid, bvh: TriBvh, pdata: MeshSdfData, p: Vec3) -> bool {
+    let bb = pdata.bbox
+    if p.x < bb.min.x || p.x > bb.max.x
+        || p.y < bb.min.y || p.y > bb.max.y
+        || p.z < bb.min.z || p.z > bb.max.z
+    {
+        return false
+    }
+    if pdata.use_winding {
+        return std.f64.abs(winding_number(p, s)) > 0.5
+    }
+    let rays: [Vec3; 3] = [
+        v3_norm(Vec3 { x: 0.8191520442889918, y: 0.42261826174069944, z: 0.3875159128416214 }),
+        v3_norm(Vec3 { x: -0.45399049973954675, y: 0.766044443118978, z: 0.4545194776720435 }),
+        v3_norm(Vec3 { x: 0.29237170472273677, y: -0.5877852522924731, z: 0.754709580222772 }),
+    ]
+    for k in 0..3u64 {
+        if bvh_ray_parity(s, bvh, p, rays[k]) is .Some(inside) {
+            return inside
+        }
+    }
+    std.f64.abs(winding_number(p, s)) > 0.5
+}
+
+/// Exact BVH-accelerated signed distance query returning `(signed_dist, nearest_fmat)`.
+priv fn eval_mesh_sdf(s: PolySolid, bvh: TriBvh, p: Vec3) -> (f64, u32) {
+    let best_sq = std.f64.INFINITY
+    let best_mat: u32 = 0
+    if bvh.nodes.len() > 0 {
+        let stack: Vec<u32> = [0]
+        while stack.len() > 0 {
+            let nid = stack.pop() catch { NotFound => break }
+            let node = bvh.nodes[nid.to_u64()]
+            let pbb = BBox3 { min: p, max: p }
+            if bbox_dist_sq(node.bbox, pbb) >= best_sq {
+                continue
+            }
+            if node.count > 0 {
+                let start = node.start.to_u64()
+                let end = start + node.count.to_u64()
+                for i in start..end {
+                    let fi = bvh.order[i].to_u64()
+                    let a = solid_v(s, s.fa[fi])
+                    let b = solid_v(s, s.fb[fi])
+                    let c = solid_v(s, s.fc[fi])
+                    let q = closest_pt_tri(p, a, b, c)
+                    let d2 = v3_dist_sq(p, q)
+                    if d2 < best_sq {
+                        best_sq = d2
+                        best_mat = s.fmat[fi]
+                    }
+                }
+            } else {
+                let pbb2 = BBox3 { min: p, max: p }
+                let dl = bbox_dist_sq(bvh.nodes[node.left.to_u64()].bbox, pbb2)
+                let dr = bbox_dist_sq(bvh.nodes[node.right.to_u64()].bbox, pbb2)
+                if dl <= dr {
+                    if dr < best_sq { stack.push(node.right) }
+                    if dl < best_sq { stack.push(node.left) }
+                } else {
+                    if dl < best_sq { stack.push(node.left) }
+                    if dr < best_sq { stack.push(node.right) }
+                }
+            }
+        }
+    }
+    let dist = std.f64.sqrt(best_sq)
+    let sign = if std.f64.abs(winding_number(p, s)) > 0.5 { -1.0 } else { 1.0 }
+    (dist * sign, best_mat)
+}
+
+/// Fast BVH-accelerated exact signed distance using O(log F) bbox + ray-parity sign.
+priv fn eval_mesh_sdf_fast(s: PolySolid, bvh: TriBvh, pdata: MeshSdfData, p: Vec3) -> (f64, u32) {
+    let best_sq = std.f64.INFINITY
+    let best_mat: u32 = 0
+    let pbb = BBox3 { min: p, max: p }
+    if bvh.nodes.len() > 0 {
+        let stack: Vec<u32> = [0]
+        while stack.len() > 0 {
+            let nid = stack.pop() catch { NotFound => break }
+            let node = bvh.nodes[nid.to_u64()]
+            if bbox_dist_sq(node.bbox, pbb) >= best_sq {
+                continue
+            }
+            if node.count > 0 {
+                let start = node.start.to_u64()
+                let end = start + node.count.to_u64()
+                for i in start..end {
+                    let fi = bvh.order[i].to_u64()
+                    let a = solid_v(s, s.fa[fi])
+                    let b = solid_v(s, s.fb[fi])
+                    let c = solid_v(s, s.fc[fi])
+                    let q = closest_pt_tri(p, a, b, c)
+                    let d2 = v3_dist_sq(p, q)
+                    if d2 < best_sq {
+                        best_sq = d2
+                        best_mat = s.fmat[fi]
+                    }
+                }
+            } else {
+                let dl = bbox_dist_sq(bvh.nodes[node.left.to_u64()].bbox, pbb)
+                let dr = bbox_dist_sq(bvh.nodes[node.right.to_u64()].bbox, pbb)
+                if dl <= dr {
+                    if dr < best_sq { stack.push(node.right) }
+                    if dl < best_sq { stack.push(node.left) }
+                } else {
+                    if dl < best_sq { stack.push(node.left) }
+                    if dr < best_sq { stack.push(node.right) }
+                }
+            }
+        }
+    }
+    let dist = std.f64.sqrt(best_sq)
+    if s.fa.len() == 0 {
+        return (dist, best_mat)
+    }
+    let sign = if point_inside_bvh(s, bvh, pdata, p) { -1.0 } else { 1.0 }
+    (dist * sign, best_mat)
+}
+
+/// Polynomial cubic C2 smooth minimum (union fillet).
+priv fn smin_cubic(a: f64, b: f64, k: f64) -> f64 {
+    if k <= 1e-12 {
+        return std.f64.min(a, b)
+    }
+    let h = std.f64.max(k - std.f64.abs(a - b), 0.0) / k
+    std.f64.min(a, b) - h * h * h * k / 6.0
+}
+
+/// Polynomial cubic C2 smooth maximum (intersection / cut fillet).
+priv fn smax_cubic(a: f64, b: f64, k: f64) -> f64 {
+    -smin_cubic(-a, -b, k)
+}
+
+@derive(Copy, Eq)
+priv enum SdfOp {
+    SmoothUnion,
+    SmoothCut,
+    SmoothIntersect,
+    Remesh,
+}
+
+/// Obtain or interpolate the cached zero-crossing vertex on canonical lattice edge `(u, w)`.
+priv fn mt_edge_vertex(
+    u: u64,
+    w: u64,
+    pos: [Vec3],
+    vals: [f64],
+    mut edge_cache: Map<u64, u32>,
+    mut out: PolySolid,
+) -> u32 {
+    let a = if u < w { u } else { w }
+    let b = if u < w { w } else { u }
+    let key = (a << 32) | b
+    if edge_cache.lookup(key) is .Some(vid) {
+        return vid
+    }
+    let va = vals[a]
+    let vb = vals[b]
+    let denom = va - vb
+    let t = if std.f64.abs(denom) > 1e-18 {
+        std.f64.clamp(va / denom, 1e-4, 1.0 - 1e-4)
+    } else {
+        0.5
+    }
+    let p = v3_lerp(pos[a], pos[b], t)
+    let id = solid_push_v(mut out, p)
+    edge_cache.insert(key, id)
+    id
+}
+
+/// Emit Marching Tetrahedra triangle(s) for a positively oriented tetrahedron `(v0, v1, v2, v3)`.
+priv fn emit_tet_iso(
+    v0: u64,
+    v1: u64,
+    v2: u64,
+    v3: u64,
+    pos: [Vec3],
+    vals: [f64],
+    mut edge_cache: Map<u64, u32>,
+    mut out: PolySolid,
+) {
+    let in_v: [u64; 4] = [0; 4]
+    let out_v: [u64; 4] = [0; 4]
+    let ni: u64 = 0
+    let no: u64 = 0
+
+    let vs: [u64; 4] = [v0, v1, v2, v3]
+    for k in 0..4u64 {
+        let vid = vs[k]
+        if vals[vid] < 0.0 {
+            in_v[ni] = vid
+            ni += 1
+        } else {
+            out_v[no] = vid
+            no += 1
+        }
+    }
+    if ni == 0 || ni == 4 {
+        return ()
+    }
+
+    if ni == 1 {
+        let i0 = in_v[0]
+        let o0 = out_v[0]
+        let o1 = out_v[1]
+        let o2 = out_v[2]
+        let p0 = mt_edge_vertex(i0, o0, pos, vals, mut edge_cache, mut out)
+        let p1 = mt_edge_vertex(i0, o1, pos, vals, mut edge_cache, mut out)
+        let p2 = mt_edge_vertex(i0, o2, pos, vals, mut edge_cache, mut out)
+        // Orient outward using positive signed volume of (i0, o0, o1, o2).
+        let det = v3_dot(
+            v3_sub(pos[o0], pos[i0]),
+            v3_cross(v3_sub(pos[o1], pos[i0]), v3_sub(pos[o2], pos[i0])),
+        )
+        if det >= 0.0 {
+            solid_push_f(mut out, p0, p1, p2, 0)
+        } else {
+            solid_push_f(mut out, p0, p2, p1, 0)
+        }
+        return ()
+    }
+
+    if ni == 3 {
+        let o0 = out_v[0]
+        let i0 = in_v[0]
+        let i1 = in_v[1]
+        let i2 = in_v[2]
+        let p0 = mt_edge_vertex(o0, i0, pos, vals, mut edge_cache, mut out)
+        let p1 = mt_edge_vertex(o0, i1, pos, vals, mut edge_cache, mut out)
+        let p2 = mt_edge_vertex(o0, i2, pos, vals, mut edge_cache, mut out)
+        let det = v3_dot(
+            v3_sub(pos[i0], pos[o0]),
+            v3_cross(v3_sub(pos[i1], pos[o0]), v3_sub(pos[i2], pos[o0])),
+        )
+        if det >= 0.0 {
+            solid_push_f(mut out, p0, p2, p1, 0)
+        } else {
+            solid_push_f(mut out, p0, p1, p2, 0)
+        }
+        return ()
+    }
+
+    // ni == 2, no == 2.
+    let i0 = in_v[0]
+    let i1 = in_v[1]
+    let o0 = out_v[0]
+    let o1 = out_v[1]
+    let p00 = mt_edge_vertex(i0, o0, pos, vals, mut edge_cache, mut out)
+    let p01 = mt_edge_vertex(i0, o1, pos, vals, mut edge_cache, mut out)
+    let p11 = mt_edge_vertex(i1, o1, pos, vals, mut edge_cache, mut out)
+    let p10 = mt_edge_vertex(i1, o0, pos, vals, mut edge_cache, mut out)
+    let det = v3_dot(
+        v3_sub(pos[i1], pos[i0]),
+        v3_cross(v3_sub(pos[o0], pos[i0]), v3_sub(pos[o1], pos[i0])),
+    )
+    if det >= 0.0 {
+        solid_push_f(mut out, p00, p01, p11, 0)
+        solid_push_f(mut out, p00, p11, p10, 0)
+    } else {
+        solid_push_f(mut out, p00, p11, p01, 0)
+        solid_push_f(mut out, p00, p10, p11, 0)
+    }
+}
+
+/// Apply 1 fold-safe non-shrinking Taubin smoothing pass (`lambda = 0.35, mu = -0.36`).
+priv fn taubin_smooth_once(mut s: PolySolid, lambda: f64, mu: f64) {
+    let nv = s.vx.len()
+    let nf = s.fa.len()
+    if nv == 0 || nf == 0 {
+        return ()
+    }
+    let adj: Vec<Vec<u32>> = Vec.filled(nv, [])
+    let v_faces: Vec<Vec<u64>> = Vec.filled(nv, [])
+    let orig_n: Vec<Vec3> = Vec.with_capacity(nf)
+    let seen_edges: Set<u64> = Set.new()
+    for fi in 0..nf {
+        let a = s.fa[fi]
+        let b = s.fb[fi]
+        let c = s.fc[fi]
+        let pa = solid_v(s, a)
+        let pb = solid_v(s, b)
+        let pc = solid_v(s, c)
+        orig_n.push(v3_norm(v3_cross(v3_sub(pb, pa), v3_sub(pc, pa))))
+        v_faces[a.to_u64()].push(fi)
+        v_faces[b.to_u64()].push(fi)
+        v_faces[c.to_u64()].push(fi)
+        let eks: [u64; 3] = [edge_key_undir(a, b), edge_key_undir(b, c), edge_key_undir(c, a)]
+        for k in 0..3u64 {
+            let ek = eks[k]
+            if seen_edges.insert(ek) {
+                let u = edge_key_a(ek)
+                let w = edge_key_b(ek)
+                adj[u.to_u64()].push(w)
+                adj[w.to_u64()].push(u)
+            }
+        }
+    }
+
+    let weights: [f64; 2] = [lambda, mu]
+    for pass in 0..2u64 {
+        let w = weights[pass]
+        for vi in 0..nv {
+            let p = solid_v(s, vi.to_u32())
+            let nbs = adj[vi].view_of()
+            if nbs.len() == 0 {
+                continue
+            }
+            let avg = Vec3.zero()
+            for j in 0..nbs.len() {
+                avg = v3_add(avg, solid_v(s, nbs[j]))
+            }
+            avg = v3_scale(avg, 1.0 / nbs.len().to_f64())
+            let np = v3_add(p, v3_scale(v3_sub(avg, p), w))
+            // Reject displacement if it would invert or collapse any incident triangle.
+            let inc = v_faces[vi].view_of()
+            let vid = vi.to_u32()
+            let safe = for j in 0..inc.len() {
+                let fi = inc[j]
+                let n0 = orig_n[fi]
+                if v3_len_sq(n0) <= 1e-18 {
+                    continue
+                }
+                let a = s.fa[fi]
+                let b = s.fb[fi]
+                let c = s.fc[fi]
+                let pa = if a == vid { np } else { solid_v(s, a) }
+                let pb = if b == vid { np } else { solid_v(s, b) }
+                let pc = if c == vid { np } else { solid_v(s, c) }
+                let cr = v3_cross(v3_sub(pb, pa), v3_sub(pc, pa))
+                let cl = v3_len(cr)
+                if cl <= 1e-12 || v3_dot(v3_scale(cr, 1.0 / cl), n0) < 0.15 {
+                    break false
+                }
+            } else {
+                true
+            }
+            if safe {
+                s.vx[vi] = np.x
+                s.vy[vi] = np.y
+                s.vz[vi] = np.z
+            }
+        }
+    }
+}
+
+/// Core Marching Tetrahedra SDF extractor shared by smooth booleans and voxel remeshing.
+priv fn run_sdf_grid(
+    a: PolySolid,
+    has_b: bool,
+    b_solid: PolySolid,
+    op: SdfOp,
+    radius: f64,
+    grid_bb: BBox3,
+    nx: u64,
+    ny: u64,
+    nz: u64,
+) -> PolySolid fails { Error } {
+    if nx < 4 || ny < 4 || nz < 4 {
+        fail make_error(.InvalidParameter, "SDF grid resolution must be >= 4 per axis")
+    }
+    let sz = grid_bb.size()
+    let dx = sz.x / (nx - 1).to_f64()
+    let dy = sz.y / (ny - 1).to_f64()
+    let dz = sz.z / (nz - 1).to_f64()
+
+    let bvh_a = build_tri_bvh(a)
+    let pdata_a = build_mesh_sdf_data(a)
+    let bvh_b = if has_b { build_tri_bvh(b_solid) } else { TriBvh { nodes: [], order: [] } }
+    let pdata_b = if has_b { build_mesh_sdf_data(b_solid) } else { build_mesh_sdf_data(PolySolid.new()) }
+
+    let total = nx * ny * nz
+    let pos: Vec<Vec3> = Vec.with_capacity(total)
+    let vals: Vec<f64> = Vec.with_capacity(total)
+
+    for iz in 0..nz {
+        let z = grid_bb.min.z + iz.to_f64() * dz
+        let bz = iz == 0 || iz + 1 == nz
+        for iy in 0..ny {
+            let y = grid_bb.min.y + iy.to_f64() * dy
+            let by = iy == 0 || iy + 1 == ny
+            for ix in 0..nx {
+                let x = grid_bb.min.x + ix.to_f64() * dx
+                let p = Vec3 { x, y, z }
+                pos.push(p)
+                let bx = ix == 0 || ix + 1 == nx
+                if bx || by || bz {
+                    // Force strictly positive outer shell so isosurface is guaranteed closed.
+                    vals.push(std.f64.max(1e-3, dx + dy + dz))
+                    continue
+                }
+                let (da, _ma) = eval_mesh_sdf_fast(a, bvh_a, pdata_a, p)
+                let v = match op {
+                    .Remesh => da,
+                    .SmoothUnion => {
+                        let (db, _mb) = eval_mesh_sdf_fast(b_solid, bvh_b, pdata_b, p)
+                        smin_cubic(da, db, radius)
+                    }
+                    .SmoothCut => {
+                        let (db, _mb) = eval_mesh_sdf_fast(b_solid, bvh_b, pdata_b, p)
+                        smax_cubic(da, -db, radius)
+                    }
+                    .SmoothIntersect => {
+                        let (db, _mb) = eval_mesh_sdf_fast(b_solid, bvh_b, pdata_b, p)
+                        smax_cubic(da, db, radius)
+                    }
+                }
+                // Avoid exact zero ties so every lattice vertex is strictly inside or outside.
+                let clean_v = if std.f64.abs(v) < 1e-12 { 1e-12 } else { v }
+                vals.push(clean_v)
+            }
+        }
+    }
+
+    let out = PolySolid.new()
+    let edge_cache: Map<u64, u32> = Map.new()
+
+    for iz in 0..(nz - 1) {
+        for iy in 0..(ny - 1) {
+            for ix in 0..(nx - 1) {
+                let c0 = (iz * ny + iy) * nx + ix
+                let c1 = c0 + 1
+                let c2 = c0 + nx
+                let c3 = c2 + 1
+                let c4 = c0 + nx * ny
+                let c5 = c4 + 1
+                let c6 = c4 + nx
+                let c7 = c6 + 1
+
+                // Quick skip for cells completely inside or outside the isosurface.
+                let s0 = vals[c0] < 0.0
+                if (vals[c1] < 0.0) == s0
+                    && (vals[c2] < 0.0) == s0
+                    && (vals[c3] < 0.0) == s0
+                    && (vals[c4] < 0.0) == s0
+                    && (vals[c5] < 0.0) == s0
+                    && (vals[c6] < 0.0) == s0
+                    && (vals[c7] < 0.0) == s0
+                {
+                    continue
+                }
+
+                // 6 positively-oriented Kuhn tetrahedra partitioning the cell.
+                emit_tet_iso(c0, c1, c3, c7, pos.view_of(), vals.view_of(), mut edge_cache, mut out)
+                emit_tet_iso(c0, c5, c1, c7, pos.view_of(), vals.view_of(), mut edge_cache, mut out)
+                emit_tet_iso(c0, c3, c2, c7, pos.view_of(), vals.view_of(), mut edge_cache, mut out)
+                emit_tet_iso(c0, c2, c6, c7, pos.view_of(), vals.view_of(), mut edge_cache, mut out)
+                emit_tet_iso(c0, c4, c5, c7, pos.view_of(), vals.view_of(), mut edge_cache, mut out)
+                emit_tet_iso(c0, c6, c4, c7, pos.view_of(), vals.view_of(), mut edge_cache, mut out)
+            }
+        }
+    }
+
+    if out.fa.len() == 0 {
+        fail make_error(.BooleanFailed, "SDF isosurface extraction produced an empty mesh")
+    }
+
+    // 1 gentle non-shrinking Taubin smoothing pass.
+    taubin_smooth_once(mut out, 0.35, -0.36)
+
+    // Assign per-triangle materials from closest operand SDF.
+    for fi in 0..out.fa.len() {
+        let ctr = solid_face_centroid(out, fi)
+        let (da, ma) = eval_mesh_sdf_fast(a, bvh_a, pdata_a, ctr)
+        let mat = match op {
+            .Remesh => ma,
+            .SmoothUnion => {
+                let (db, mb) = eval_mesh_sdf_fast(b_solid, bvh_b, pdata_b, ctr)
+                if da <= db { ma } else { mb }
+            }
+            .SmoothCut => {
+                let (db, mb) = eval_mesh_sdf_fast(b_solid, bvh_b, pdata_b, ctr)
+                if da > -db { ma } else { mb }
+            }
+            .SmoothIntersect => {
+                let (db, mb) = eval_mesh_sdf_fast(b_solid, bvh_b, pdata_b, ctr)
+                if da >= db { ma } else { mb }
+            }
+        }
+        out.fmat[fi] = mat
+    }
+
+    let final_s = solid_compact(out)
+    solid_clear_analytic(mut final_s)
+    solid_orient_outward(mut final_s)
+    let rep = verify_manifold(final_s)
+    if !rep.watertight || rep.open_edges > 0 || rep.non_manifold_edges > 0 {
+        fail make_error(.NonManifold, "SDF isosurface failed watertight manifold verification")
+    }
+    final_s
+}
+
+priv fn compute_iso_grid_dims(bb: BBox3, resolution: u32) -> (u64, u64, u64) {
+    let res = std.num.clamp(resolution, 12u32, 64u32).to_u64()
+    let sz = bb.size()
+    let max_dim = std.f64.max(sz.x, std.f64.max(sz.y, sz.z))
+    if max_dim <= 1e-12 {
+        return (12, 12, 12)
+    }
+    let step = max_dim / (res - 1).to_f64()
+    let nx = std.num.clamp(std.f64.ceil(sz.x / step).to_u64() + 1, 10u64, 64u64)
+    let ny = std.num.clamp(std.f64.ceil(sz.y / step).to_u64() + 1, 10u64, 64u64)
+    let nz = std.num.clamp(std.f64.ceil(sz.z / step).to_u64() + 1, 10u64, 64u64)
+    (nx, ny, nz)
+}
+
+/// Smooth C2 polynomial boolean union `smin(a, b, radius)` extracted via Marching Tetrahedra.
+pub fn smooth_union(a: PolySolid, b: PolySolid, radius: f64, resolution: u32 = 32) -> PolySolid fails { Error } {
+    if radius < 0.0 || !std.f64.is_finite(radius) {
+        fail make_error(.InvalidParameter, "smooth_union radius must be >= 0")
+    }
+    if a.fa.len() == 0 || b.fa.len() == 0 {
+        fail make_error(.DegenerateGeometry, "smooth_union requires non-empty solids")
+    }
+    let raw_bb = a.bbox().union(b.bbox())
+    let res_f = std.num.clamp(resolution, 12u32, 64u32).to_f64()
+    let pad = radius * 0.65 + raw_bb.diagonal() * (2.0 / res_f)
+    let bb = raw_bb.expand(pad)
+    let (nx, ny, nz) = compute_iso_grid_dims(bb, resolution)
+    run_sdf_grid(a, true, b, .SmoothUnion, radius, bb, nx, ny, nz)?
+}
+
+/// Smooth C2 polynomial boolean subtraction `smax(a, -b, radius)` extracted via Marching Tetrahedra.
+pub fn smooth_cut(a: PolySolid, b: PolySolid, radius: f64, resolution: u32 = 32) -> PolySolid fails { Error } {
+    if radius < 0.0 || !std.f64.is_finite(radius) {
+        fail make_error(.InvalidParameter, "smooth_cut radius must be >= 0")
+    }
+    if a.fa.len() == 0 || b.fa.len() == 0 {
+        fail make_error(.DegenerateGeometry, "smooth_cut requires non-empty solids")
+    }
+    let raw_bb = a.bbox()
+    let res_f = std.num.clamp(resolution, 12u32, 64u32).to_f64()
+    let pad = radius * 0.4 + raw_bb.diagonal() * (2.0 / res_f)
+    let bb = raw_bb.expand(pad)
+    let (nx, ny, nz) = compute_iso_grid_dims(bb, resolution)
+    run_sdf_grid(a, true, b, .SmoothCut, radius, bb, nx, ny, nz)?
+}
+
+/// Smooth C2 polynomial boolean intersection `smax(a, b, radius)` extracted via Marching Tetrahedra.
+pub fn smooth_intersect(a: PolySolid, b: PolySolid, radius: f64, resolution: u32 = 32) -> PolySolid fails { Error } {
+    if radius < 0.0 || !std.f64.is_finite(radius) {
+        fail make_error(.InvalidParameter, "smooth_intersect radius must be >= 0")
+    }
+    if a.fa.len() == 0 || b.fa.len() == 0 {
+        fail make_error(.DegenerateGeometry, "smooth_intersect requires non-empty solids")
+    }
+    let ba = a.bbox()
+    let bb_b = b.bbox()
+    if !bbox_overlaps(ba, bb_b, radius) {
+        fail make_error(.BooleanFailed, "smooth_intersect operands do not overlap")
+    }
+    let inter_min = v3_max(ba.min, bb_b.min)
+    let inter_max = v3_min(ba.max, bb_b.max)
+    let raw_bb = BBox3 {
+        min: v3_min(inter_min, inter_max),
+        max: v3_max(inter_min, inter_max),
+    }
+    let res_f = std.num.clamp(resolution, 12u32, 64u32).to_f64()
+    let pad = radius * 0.5 + std.f64.max(raw_bb.diagonal(), 1.0) * (2.0 / res_f)
+    let bb = raw_bb.expand(pad)
+    let (nx, ny, nz) = compute_iso_grid_dims(bb, resolution)
+    run_sdf_grid(a, true, b, .SmoothIntersect, radius, bb, nx, ny, nz)?
+}
+
+/// Isotropic watertight voxel remeshing via Marching Tetrahedra.
+/// Grid resolution is safely clamped to `[12..=64]` per axis.
+pub fn remesh(s: PolySolid, voxel_size: f64) -> PolySolid fails { Error } {
+    if voxel_size <= 0.0 || !std.f64.is_finite(voxel_size) {
+        fail make_error(.InvalidParameter, "remesh voxel_size must be > 0")
+    }
+    if s.fa.len() == 0 {
+        fail make_error(.DegenerateGeometry, "remesh requires a non-empty solid")
+    }
+    let raw_bb = s.bbox()
+    let pad = voxel_size * 2.0
+    let bb = raw_bb.expand(pad)
+    let sz = bb.size()
+    let nx = std.num.clamp(std.f64.ceil(sz.x / voxel_size).to_u64() + 1, 12u64, 64u64)
+    let ny = std.num.clamp(std.f64.ceil(sz.y / voxel_size).to_u64() + 1, 12u64, 64u64)
+    let nz = std.num.clamp(std.f64.ceil(sz.z / voxel_size).to_u64() + 1, 12u64, 64u64)
+    run_sdf_grid(s, false, PolySolid.new(), .Remesh, 0.0, bb, nx, ny, nz)?
+}
+
+/// Exact watertight plane bisection keeping the half-space `dot(p, normal) <= offset`
+/// and cleanly capping all cut-plane boundary loops (including nested holes).
+pub fn bisect(s: PolySolid, normal: Vec3, offset: f64 = 0.0) -> PolySolid fails { Error } {
+    let n = v3_norm(normal)
+    if v3_len_sq(n) <= 1e-18 || !v3_finite(n) || !std.f64.is_finite(offset) {
+        fail make_error(.InvalidParameter, "bisect normal must be finite and non-zero")
+    }
+    if s.fa.len() == 0 {
+        fail make_error(.DegenerateGeometry, "bisect requires a non-empty solid")
+    }
+    let diag = std.f64.max(1.0, s.bbox().diagonal())
+    let eps = 1e-7 * diag
+
+    let any_in = false
+    let any_out = false
+    for i in 0..s.vx.len() {
+        let d = v3_dot(solid_v(s, i.to_u32()), n) - offset
+        if d < -eps { any_in = true }
+        if d > eps { any_out = true }
+    }
+    if !any_in {
+        fail make_error(.DegenerateGeometry, "bisect keeps no geometry on negative half-space")
+    }
+    if !any_out {
+        let out = s.clone()
+        solid_clear_analytic(mut out)
+        return out
+    }
+
+    let out = PolySolid.new()
+    for fi in 0..s.fa.len() {
+        let p0 = solid_v(s, s.fa[fi])
+        let p1 = solid_v(s, s.fb[fi])
+        let p2 = solid_v(s, s.fc[fi])
+        let mat = s.fmat[fi]
+        let pts: [Vec3; 3] = [p0, p1, p2]
+        let ds: [f64; 3] = [
+            v3_dot(p0, n) - offset,
+            v3_dot(p1, n) - offset,
+            v3_dot(p2, n) - offset,
+        ]
+        // Snap near-plane vertices onto plane to avoid sliver triangles.
+        for k in 0..3u64 {
+            if std.f64.abs(ds[k]) <= eps {
+                pts[k] = v3_sub(pts[k], v3_scale(n, ds[k]))
+                ds[k] = 0.0
+            }
+        }
+        // Skip triangles lying entirely on or outside the positive side.
+        if ds[0] >= 0.0 && ds[1] >= 0.0 && ds[2] >= 0.0 {
+            // Keep triangles coplanar on the cut plane whose normal matches +n (wait: don't double-cap;
+            // we drop strictly outside and cap cleanly below — drop coplanar-on-plane only if it faces +n).
+            if ds[0] == 0.0 && ds[1] == 0.0 && ds[2] == 0.0 {
+                let fn_u = v3_norm(v3_cross(v3_sub(p1, p0), v3_sub(p2, p0)))
+                if v3_dot(fn_u, n) > 0.5 {
+                    let a = solid_push_v(mut out, pts[0])
+                    let b = solid_push_v(mut out, pts[1])
+                    let c = solid_push_v(mut out, pts[2])
+                    solid_push_f(mut out, a, b, c, mat)
+                }
+            }
+            continue
+        }
+        // Sutherland-Hodgman clip triangle against dot(p, n) <= offset preserving CCW winding.
+        let poly: Vec<Vec3> = []
+        for k in 0..3u64 {
+            let kn = (k + 1) % 3
+            let a = pts[k]
+            let b = pts[kn]
+            let da = ds[k]
+            let db = ds[kn]
+            let a_in = da <= 0.0
+            let b_in = db <= 0.0
+            if a_in {
+                poly.push(a)
+                if !b_in {
+                    let t = da / (da - db)
+                    let ip = v3_lerp(a, b, t)
+                    let ip_snap = v3_sub(ip, v3_scale(n, v3_dot(ip, n) - offset))
+                    poly.push(ip_snap)
+                }
+            } else if b_in {
+                let t = da / (da - db)
+                let ip = v3_lerp(a, b, t)
+                let ip_snap = v3_sub(ip, v3_scale(n, v3_dot(ip, n) - offset))
+                poly.push(ip_snap)
+            }
+        }
+        if poly.len() == 3 {
+            let a = solid_push_v(mut out, poly[0])
+            let b = solid_push_v(mut out, poly[1])
+            let c = solid_push_v(mut out, poly[2])
+            solid_push_f(mut out, a, b, c, mat)
+        } else if poly.len() == 4 {
+            let a = solid_push_v(mut out, poly[0])
+            let b = solid_push_v(mut out, poly[1])
+            let c = solid_push_v(mut out, poly[2])
+            let d = solid_push_v(mut out, poly[3])
+            solid_push_f(mut out, a, b, c, mat)
+            solid_push_f(mut out, a, c, d, mat)
+        }
+    }
+
+    let weld_eps = 1e-6 * diag
+    let clipped = solid_weld(out, weld_eps)
+    cancel_dup_faces(mut clipped)
+    remove_degenerate_faces(mut clipped)
+
+    let loops = trace_open_boundary_loops(clipped)
+    if loops.len() > 0 {
+        let origin = v3_scale(n, offset)
+        let cap_mat = if clipped.fmat.len() > 0 { clipped.fmat[0] } else { 0u32 }
+        cap_planar_loops_with_holes(mut clipped, loops.view_of(), origin, n, cap_mat)
+    }
+
+    let final_s = solid_compact(clipped)
+    solid_clear_analytic(mut final_s)
+    solid_orient_outward(mut final_s)
+    let rep = verify_manifold(final_s)
+    if !rep.watertight || rep.open_edges > 0 || rep.non_manifold_edges > 0 {
+        fail make_error(.NonManifold, "bisect failed watertight manifold verification")
+    }
+    final_s
+}

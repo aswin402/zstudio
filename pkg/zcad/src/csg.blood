@@ -844,39 +844,7 @@ priv fn cancel_dup_faces(mut s: PolySolid) {
     s.fmat = nfm
 }
 
-priv fn csg_exec(a: PolySolid, b: PolySolid, op: BoolOp) -> PolySolid fails { Error } {
-    let ra = verify_manifold(a)
-    if !ra.watertight {
-        fail make_error(.NonManifold, "CSG operand A is not watertight")
-    }
-    let rb = verify_manifold(b)
-    if !rb.watertight {
-        fail make_error(.NonManifold, "CSG operand B is not watertight")
-    }
-
-    let combined_bb = ra.bbox.union(rb.bbox)
-    let scale = std.f64.max(1.0, combined_bb.diagonal())
-    let plane_eps = 1e-6 * scale
-    let edge_eps = 1e-6 * scale
-    let weld_eps = 1e-6 * scale
-
-    // Fast path for non-overlapping bounding boxes.
-    if !bbox_overlaps(ra.bbox, rb.bbox, plane_eps) {
-        return match op {
-            .Union => {
-                let u = a.clone()
-                solid_append(mut u, b)
-                u
-            }
-            .Cut => {
-                let c = a.clone()
-                solid_clear_analytic(mut c)
-                c
-            }
-            .Intersect => fail make_error(.BooleanFailed, "CSG intersection is empty"),
-        }
-    }
-
+priv fn csg_exec_pass(a: PolySolid, b: PolySolid, op: BoolOp, plane_eps: f64, edge_eps: f64, weld_eps: f64) -> PolySolid {
     let bvh_a = build_tri_bvh(a)
     let bvh_b = build_tri_bvh(b)
     let split_a = split_solid_against(a, b, bvh_b, plane_eps, edge_eps)
@@ -941,12 +909,151 @@ priv fn csg_exec(a: PolySolid, b: PolySolid, op: BoolOp) -> PolySolid fails { Er
     cancel_dup_faces(mut cleaned)
     let final_s = solid_compact(cleaned)
     solid_orient_outward(mut final_s)
-
-    let report = verify_manifold(final_s)
-    if !report.watertight || report.non_manifold_edges > 0 || report.open_edges > 0 {
-        fail make_error(.BooleanFailed, "CSG boolean result failed watertight manifold verification")
-    }
     final_s
+}
+
+priv fn csg_exec(a: PolySolid, b: PolySolid, op: BoolOp) -> PolySolid fails { Error } {
+    let ra = verify_manifold(a)
+    if !ra.watertight {
+        fail make_error(.NonManifold, "CSG operand A is not watertight")
+    }
+    let rb = verify_manifold(b)
+    if !rb.watertight {
+        fail make_error(.NonManifold, "CSG operand B is not watertight")
+    }
+
+    let combined_bb = ra.bbox.union(rb.bbox)
+    let scale = std.f64.max(1.0, combined_bb.diagonal())
+    let plane_eps = 1e-6 * scale
+    let edge_eps = 1e-6 * scale
+    let weld_eps = 1e-6 * scale
+
+    // Fast path for non-overlapping bounding boxes.
+    if !bbox_overlaps(ra.bbox, rb.bbox, plane_eps) {
+        return match op {
+            .Union => {
+                let u = a.clone()
+                solid_append(mut u, b)
+                u
+            }
+            .Cut => {
+                let c = a.clone()
+                solid_clear_analytic(mut c)
+                c
+            }
+            .Intersect => fail make_error(.BooleanFailed, "CSG intersection is empty"),
+        }
+    }
+
+    // Pass 1: exact coplanar-aware CSG.
+    let final_s = csg_exec_pass(a, b, op, plane_eps, edge_eps, weld_eps)
+    let report = verify_manifold(final_s)
+    if report.watertight && report.non_manifold_edges == 0 && report.open_edges == 0 {
+        return final_s
+    }
+
+    // Pass 2: attempt topology-preserving repair on exact pass output.
+    let repaired_opt: Option<PolySolid> = try {
+        .Some(repair(final_s)?)
+    } catch {
+        Error { .. } => .None
+    }
+    if repaired_opt is .Some(rep_s) {
+        let rr = verify_manifold(rep_s)
+        if rr.watertight && rr.non_manifold_edges == 0 && rr.open_edges == 0 {
+            return rep_s
+        }
+    }
+
+    // Pass 3: deterministic sub-micron stabilization for exact coplanar numerical degeneracy.
+    let pert_dirs: [Vec3; 2] = [
+        Vec3 { x: 0.37, y: 0.71, z: 0.59 },
+        Vec3 { x: -0.53, y: 0.29, z: -0.79 },
+    ]
+    for pi in 0..2u64 {
+        let delta = v3_scale(pert_dirs[pi], 1e-5 * scale)
+        let b_pert = translate(b, delta)
+        let p_s = csg_exec_pass(a, b_pert, op, plane_eps, edge_eps, weld_eps)
+        let rp = verify_manifold(p_s)
+        if rp.watertight && rp.non_manifold_edges == 0 && rp.open_edges == 0 {
+            return p_s
+        }
+        let prep_opt: Option<PolySolid> = try {
+            .Some(repair(p_s)?)
+        } catch {
+            Error { .. } => .None
+        }
+        if prep_opt is .Some(prep_s) {
+            let rpr = verify_manifold(prep_s)
+            if rpr.watertight && rpr.non_manifold_edges == 0 && rpr.open_edges == 0 {
+                return prep_s
+            }
+        }
+    }
+
+    fail make_error(.BooleanFailed, "CSG boolean result failed watertight manifold verification")
+}
+
+/// Partition `tools` into maximal mutually-disjoint bbox groups and apply one
+/// compound `csg_exec` per group.
+priv fn csg_batch_exec(base: PolySolid, tools: [PolySolid], op: BoolOp) -> PolySolid fails { Error } {
+    if tools.len() == 0 {
+        return base.clone()
+    }
+    if tools.len() == 1 {
+        return csg_exec(base, tools[0], op)?
+    }
+
+    let group_bbs: Vec<Vec<BBox3>> = []
+    let group_ids: Vec<Vec<u64>> = []
+
+    for ti in 0..tools.len() {
+        let bb = tools[ti].bbox()
+        if !bb.is_valid() {
+            continue
+        }
+        let pad = 1e-4 * std.f64.max(1.0, bb.diagonal())
+        let placed = for gi in 0..group_bbs.len() {
+            let bbs = group_bbs[gi].view_of()
+            let overlaps = for bi in 0..bbs.len() {
+                if bbox_overlaps(bb, bbs[bi], pad) {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !overlaps {
+                let gbb = group_bbs[gi].clone()
+                gbb.push(bb)
+                group_bbs[gi] = gbb
+                let gids = group_ids[gi].clone()
+                gids.push(ti)
+                group_ids[gi] = gids
+                break true
+            }
+        } else {
+            false
+        }
+        if !placed {
+            group_bbs.push([bb])
+            group_ids.push([ti])
+        }
+    }
+
+    let acc = base.clone()
+    for gi in 0..group_ids.len() {
+        let ids = group_ids[gi].view_of()
+        if ids.len() == 1 {
+            acc = csg_exec(acc, tools[ids[0]], op)?
+        } else {
+            let compound = PolySolid.new()
+            for j in 0..ids.len() {
+                solid_append(mut compound, tools[ids[j]])
+            }
+            acc = csg_exec(acc, compound, op)?
+        }
+    }
+    acc
 }
 
 /// Watertight CSG boolean union `a ∪ b`.
@@ -962,4 +1069,14 @@ pub fn csg_cut(a: PolySolid, b: PolySolid) -> PolySolid fails { Error } {
 /// Watertight CSG boolean intersection `a ∩ b`.
 pub fn csg_intersect(a: PolySolid, b: PolySolid) -> PolySolid fails { Error } {
     csg_exec(a, b, .Intersect)?
+}
+
+/// Batched watertight CSG union `base ∪ (⋃ tools)` merging mutually-disjoint tool solids.
+pub fn csg_union_batch(base: PolySolid, tools: [PolySolid]) -> PolySolid fails { Error } {
+    csg_batch_exec(base, tools, .Union)?
+}
+
+/// Batched watertight CSG subtraction `base \ (⋃ tools)` merging mutually-disjoint tool solids.
+pub fn csg_cut_batch(base: PolySolid, tools: [PolySolid]) -> PolySolid fails { Error } {
+    csg_batch_exec(base, tools, .Cut)?
 }

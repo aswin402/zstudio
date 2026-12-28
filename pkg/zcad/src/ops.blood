@@ -441,9 +441,464 @@ priv fn bevel_box_rims(
     loft(sections.view_of(), true)?
 }
 
+/// Compute or fetch the canonical profile vertex chain `[a .. b]` (length `n_seg + 1`)
+/// curving around original vertex `p_orig` via a rational quadratic Bezier circular arc.
+priv fn get_bevel_profile(
+    mut out: PolySolid,
+    mut prof_cache: Map<(u32, u32, u32), u32>,
+    a: u32,
+    b: u32,
+    p_orig: Vec3,
+    n_seg: u32,
+) -> Vec<u32> {
+    let res: Vec<u32> = Vec.with_capacity((n_seg + 1).to_u64())
+    if a == b || n_seg <= 1 {
+        res.push(a)
+        for _k in 1..n_seg {
+            res.push(a)
+        }
+        res.push(b)
+        return res
+    }
+    let pa = solid_v(out, a)
+    let pb = solid_v(out, b)
+    let da = v3_norm(v3_sub(pa, p_orig))
+    let db = v3_norm(v3_sub(pb, p_orig))
+    let cos_th = std.f64.clamp(v3_dot(da, db), -0.98, 0.98)
+    // Exact rational quadratic Bezier weight for a circular arc tangent to both planes.
+    let w_mid = std.f64.sqrt(std.f64.max(0.05, 0.5 * (1.0 + cos_th)))
+
+    let lo = if a < b { a } else { b }
+    let hi = if a < b { b } else { a }
+    let p_lo = if a < b { pa } else { pb }
+    let p_hi = if a < b { pb } else { pa }
+
+    res.push(a)
+    for k in 1..n_seg {
+        let canon_k = if a < b { k } else { n_seg - k }
+        let key = (lo, hi, canon_k)
+        let vid = if prof_cache.lookup(key) is .Some(existing) {
+            existing
+        } else {
+            let t = canon_k.to_f64() / n_seg.to_f64()
+            let u = 1.0 - t
+            let b0 = u * u
+            let b1 = 2.0 * u * t * w_mid
+            let b2 = t * t
+            let denom = b0 + b1 + b2
+            let pos = if denom > 1e-12 {
+                v3_scale(
+                    v3_add(v3_add(v3_scale(p_lo, b0), v3_scale(p_orig, b1)), v3_scale(p_hi, b2)),
+                    1.0 / denom,
+                )
+            } else {
+                v3_lerp(p_lo, p_hi, t)
+            }
+            let id = solid_push_v(mut out, pos)
+            prof_cache.insert(key, id)
+            id
+        }
+        res.push(vid)
+    }
+    res.push(b)
+    res
+}
+
+/// General sector-based watertight polyhedral edge bevel/fillet supporting any closed
+/// 2-manifold solid (`cyl`, `cone`, `pipe`, `extrude2d`, `gear`, post-boolean solids).
+priv fn bevel_polyhedral(s: PolySolid, sel: Selector, width: f64, segs: u32) -> PolySolid fails { Error } {
+    let nv = s.vx.len()
+    let nf = s.fa.len()
+    let n_seg = if segs < 1 { 1u32 } else if segs > 16 { 16u32 } else { segs }
+
+    let normals: Vec<Vec3> = Vec.with_capacity(nf)
+    for fi in 0..nf {
+        normals.push(solid_face_normal(s, fi))
+    }
+    let edge_faces = build_edge_faces(s)
+
+    // Filter selected edges to manifold edges with dihedral angle >= 12 deg.
+    let raw_edges = select_edges(s, sel)
+    let bevel_edges: Set<u64> = Set.new()
+    for i in 0..raw_edges.len() {
+        let ek = edge_key_undir(raw_edges[i].0, raw_edges[i].1)
+        if edge_faces.get_view(ek) is .Some(fs) && fs.len() == 2 {
+            if edge_dihedral_deg(normals[fs[0]], normals[fs[1]]) >= 12.0 {
+                let _ = bevel_edges.insert(ek)
+            }
+        }
+    }
+    if bevel_edges.len() == 0 {
+        fail make_error(.EmptySelection, "bevel selector matched no sharp manifold edges")
+    }
+
+    // Build vertex -> incident faces and minimum incident edge length per vertex.
+    let v_faces: Vec<Vec<u64>> = Vec.filled(nv, [])
+    let min_edge: Vec<f64> = Vec.filled(nv, std.f64.INFINITY)
+    for fi in 0..nf {
+        let a = s.fa[fi]
+        let b = s.fb[fi]
+        let c = s.fc[fi]
+        v_faces[a.to_u64()].push(fi)
+        v_faces[b.to_u64()].push(fi)
+        v_faces[c.to_u64()].push(fi)
+        let pa = solid_v(s, a)
+        let pb = solid_v(s, b)
+        let pc = solid_v(s, c)
+        let lab = v3_dist(pa, pb)
+        let lbc = v3_dist(pb, pc)
+        let lca = v3_dist(pc, pa)
+        if lab > 1e-12 {
+            min_edge[a.to_u64()] = std.f64.min(min_edge[a.to_u64()], lab)
+            min_edge[b.to_u64()] = std.f64.min(min_edge[b.to_u64()], lab)
+        }
+        if lbc > 1e-12 {
+            min_edge[b.to_u64()] = std.f64.min(min_edge[b.to_u64()], lbc)
+            min_edge[c.to_u64()] = std.f64.min(min_edge[c.to_u64()], lbc)
+        }
+        if lca > 1e-12 {
+            min_edge[c.to_u64()] = std.f64.min(min_edge[c.to_u64()], lca)
+            min_edge[a.to_u64()] = std.f64.min(min_edge[a.to_u64()], lca)
+        }
+    }
+
+    let out = PolySolid.new()
+    // Map each face corner (fi * 3 + corner) to its new sector vertex ID in `out`.
+    let face_corner_vid: Vec<u32> = Vec.filled(nf * 3, 0)
+    // Track how many sectors each original vertex splits into (for corner cap emission).
+    let vert_num_sectors: Vec<u64> = Vec.filled(nv, 1)
+
+    for vi in 0..nv {
+        let p = solid_v(s, vi.to_u32())
+        let vf = v_faces[vi].view_of()
+        let m = vf.len()
+        if m == 0 {
+            continue
+        }
+
+        // Partition incident faces into sectors connected across non-beveled edges.
+        let parent: Vec<u32> = Vec.with_capacity(m)
+        for li in 0..m {
+            parent.push(li.to_u32())
+        }
+        let non_bev_owner: Map<u64, u32> = Map.new()
+        let vu = vi.to_u32()
+        for li in 0..m {
+            let fi = vf[li]
+            let a = s.fa[fi]
+            let b = s.fb[fi]
+            let c = s.fc[fi]
+            let (o1, o2) = if a == vu {
+                (b, c)
+            } else if b == vu {
+                (c, a)
+            } else {
+                (a, b)
+            }
+            let e1 = edge_key_undir(vu, o1)
+            let e2 = edge_key_undir(vu, o2)
+            if !bevel_edges.contains(e1) {
+                if non_bev_owner.lookup(e1) is .Some(other) {
+                    let ra = uf_find(mut parent, li.to_u32())
+                    let rb = uf_find(mut parent, other)
+                    if ra != rb { parent[rb.to_u64()] = ra }
+                } else {
+                    non_bev_owner.insert(e1, li.to_u32())
+                }
+            }
+            if !bevel_edges.contains(e2) {
+                if non_bev_owner.lookup(e2) is .Some(other) {
+                    let ra = uf_find(mut parent, li.to_u32())
+                    let rb = uf_find(mut parent, other)
+                    if ra != rb { parent[rb.to_u64()] = ra }
+                } else {
+                    non_bev_owner.insert(e2, li.to_u32())
+                }
+            }
+        }
+
+        let root_to_sid: Map<u32, u64> = Map.new()
+        let sector_faces: Vec<Vec<u64>> = []
+        for li in 0..m {
+            let r = uf_find(mut parent, li.to_u32())
+            let sid = if root_to_sid.lookup(r) is .Some(existing) {
+                existing
+            } else {
+                let id = sector_faces.len()
+                sector_faces.push([])
+                root_to_sid.insert(r, id)
+                id
+            }
+            let sf = sector_faces[sid].clone()
+            sf.push(vf[li])
+            sector_faces[sid] = sf
+        }
+
+        let ns = sector_faces.len()
+        vert_num_sectors[vi] = ns
+        let max_disp = if std.f64.is_finite(min_edge[vi]) {
+            0.38 * min_edge[vi]
+        } else {
+            0.0
+        }
+
+        for sid in 0..ns {
+            let sfaces = sector_faces[sid].view_of()
+            let final_p = p
+            if ns >= 2 && max_disp > 1e-12 {
+                // Collect unique inward perpendicular directions from bordering beveled half-edges.
+                let ins: Vec<Vec3> = []
+                for j in 0..sfaces.len() {
+                    let fi = sfaces[j]
+                    let nf_u = normals[fi]
+                    let a = s.fa[fi]
+                    let b = s.fb[fi]
+                    let c = s.fc[fi]
+                    // Oriented triangle: leaving edge (vu -> nxt), entering edge (prev -> vu).
+                    let (nxt, prev) = if a == vu {
+                        (b, c)
+                    } else if b == vu {
+                        (c, a)
+                    } else {
+                        (a, b)
+                    }
+                    let ek_out = edge_key_undir(vu, nxt)
+                    if bevel_edges.contains(ek_out) {
+                        let dir = v3_norm(v3_sub(solid_v(s, nxt), p))
+                        let in_v = v3_norm(v3_cross(nf_u, dir))
+                        if v3_len_sq(in_v) > 1e-12 {
+                            let dup = for k in 0..ins.len() {
+                                if v3_dot(ins[k], in_v) > 0.995 { break true }
+                            } else { false }
+                            if !dup { ins.push(in_v) }
+                        }
+                    }
+                    let ek_in = edge_key_undir(prev, vu)
+                    if bevel_edges.contains(ek_in) {
+                        let dir = v3_norm(v3_sub(p, solid_v(s, prev)))
+                        let in_v = v3_norm(v3_cross(nf_u, dir))
+                        if v3_len_sq(in_v) > 1e-12 {
+                            let dup = for k in 0..ins.len() {
+                                if v3_dot(ins[k], in_v) > 0.995 { break true }
+                            } else { false }
+                            if !dup { ins.push(in_v) }
+                        }
+                    }
+                }
+
+                let delta = Vec3.zero()
+                if ins.len() == 1 {
+                    delta = v3_scale(ins[0], width)
+                } else if ins.len() >= 2 {
+                    let sum = Vec3.zero()
+                    for k in 0..ins.len() {
+                        sum = v3_add(sum, ins[k])
+                    }
+                    let avg = v3_norm(sum)
+                    if v3_len_sq(avg) <= 1e-12 {
+                        delta = v3_scale(ins[0], width)
+                    } else {
+                        let min_dot = 1.0
+                        for k in 0..ins.len() {
+                            min_dot = std.f64.min(min_dot, v3_dot(avg, ins[k]))
+                        }
+                        let miter = if min_dot > 0.25 {
+                            std.f64.min(width / min_dot, 2.0 * width)
+                        } else {
+                            width
+                        }
+                        delta = v3_scale(avg, miter)
+                    }
+                }
+
+                let dlen = v3_len(delta)
+                if dlen > max_disp {
+                    delta = v3_scale(delta, max_disp / dlen)
+                }
+
+                // Back off displacement if any face in the sector would invert or collapse (sliver guard).
+                let scale: f64 = 1.0
+                for _attempt in 0..8u32 {
+                    let cand = v3_add(p, v3_scale(delta, scale))
+                    let ok = for j in 0..sfaces.len() {
+                        let fi = sfaces[j]
+                        let a = s.fa[fi]
+                        let b = s.fb[fi]
+                        let c = s.fc[fi]
+                        let pa = if a == vu { cand } else { solid_v(s, a) }
+                        let pb = if b == vu { cand } else { solid_v(s, b) }
+                        let pc = if c == vu { cand } else { solid_v(s, c) }
+                        let cr = v3_cross(v3_sub(pb, pa), v3_sub(pc, pa))
+                        if v3_len_sq(cr) <= 1e-18 || v3_dot(normals[fi], v3_norm(cr)) <= 0.05 {
+                            break false
+                        }
+                    } else {
+                        true
+                    }
+                    if ok {
+                        final_p = cand
+                        break
+                    }
+                    scale *= 0.5
+                }
+            }
+
+            let new_vid = solid_push_v(mut out, final_p)
+            for j in 0..sfaces.len() {
+                let fi = sfaces[j]
+                if s.fa[fi] == vu { face_corner_vid[fi * 3 + 0] = new_vid }
+                if s.fb[fi] == vu { face_corner_vid[fi * 3 + 1] = new_vid }
+                if s.fc[fi] == vu { face_corner_vid[fi * 3 + 2] = new_vid }
+            }
+        }
+    }
+
+    // Re-emit every original triangle using its per-sector inset vertices.
+    for fi in 0..nf {
+        let a = face_corner_vid[fi * 3 + 0]
+        let b = face_corner_vid[fi * 3 + 1]
+        let c = face_corner_vid[fi * 3 + 2]
+        solid_push_f(mut out, a, b, c, s.fmat[fi])
+    }
+
+    // Emit bevel strips across every selected sharp edge and record corner boundary edges.
+    let prof_cache: Map<(u32, u32, u32), u32> = Map.new()
+    let corner_edges: Map<u32, Vec<(u32, u32)>> = Map.new()
+    let bkeys = bevel_edges.items_view()
+    for i in 0..bkeys.len() {
+        let ek = bkeys[i]
+        let .Some(fs) = edge_faces.get_view(ek) else { continue }
+        if fs.len() != 2 {
+            continue
+        }
+        let f0 = fs[0]
+        let f1 = fs[1]
+        let ea = edge_key_a(ek)
+        let eb = edge_key_b(ek)
+
+        // Determine directed orientation (u -> v) inside f0.
+        let a0 = s.fa[f0]
+        let b0 = s.fb[f0]
+        let c0 = s.fc[f0]
+        let (u, v) = if (a0 == ea && b0 == eb) || (b0 == ea && c0 == eb) || (c0 == ea && a0 == eb) {
+            (ea, eb)
+        } else {
+            (eb, ea)
+        }
+
+        let s0_u = if a0 == u { face_corner_vid[f0 * 3 + 0] } else if b0 == u { face_corner_vid[f0 * 3 + 1] } else { face_corner_vid[f0 * 3 + 2] }
+        let s0_v = if a0 == v { face_corner_vid[f0 * 3 + 0] } else if b0 == v { face_corner_vid[f0 * 3 + 1] } else { face_corner_vid[f0 * 3 + 2] }
+        let a1 = s.fa[f1]
+        let b1 = s.fb[f1]
+        let s1_u = if a1 == u { face_corner_vid[f1 * 3 + 0] } else if b1 == u { face_corner_vid[f1 * 3 + 1] } else { face_corner_vid[f1 * 3 + 2] }
+        let s1_v = if a1 == v { face_corner_vid[f1 * 3 + 0] } else if b1 == v { face_corner_vid[f1 * 3 + 1] } else { face_corner_vid[f1 * 3 + 2] }
+
+        let prof_u = get_bevel_profile(mut out, mut prof_cache, s0_u, s1_u, solid_v(s, u), n_seg)
+        let prof_v = get_bevel_profile(mut out, mut prof_cache, s0_v, s1_v, solid_v(s, v), n_seg)
+        let mat = s.fmat[f0]
+        for k in 0..n_seg.to_u64() {
+            solid_push_f(mut out, prof_v[k], prof_u[k], prof_u[k + 1], mat)
+            solid_push_f(mut out, prof_v[k], prof_u[k + 1], prof_v[k + 1], mat)
+        }
+
+        // Record required directed cap edge around degree >= 3 vertices.
+        // Strip emits (s0_u -> s1_u) at u and (s1_v -> s0_v) at v.
+        // So corner caps need (s1_u -> s0_u) at u and (s0_v -> s1_v) at v.
+        if vert_num_sectors[u.to_u64()] >= 3 && s1_u != s0_u {
+            let list = if corner_edges.lookup(u) is .Some(existing) { existing } else { [] }
+            list.push((s1_u, s0_u))
+            corner_edges.insert(u, list)
+        }
+        if vert_num_sectors[v.to_u64()] >= 3 && s0_v != s1_v {
+            let list = if corner_edges.lookup(v) is .Some(existing) { existing } else { [] }
+            list.push((s0_v, s1_v))
+            corner_edges.insert(v, list)
+        }
+    }
+
+    // Cap degree >= 3 corner polygons in topological fan order.
+    let ckeys = corner_edges.keys_view()
+    for ci in 0..ckeys.len() {
+        let vi = ckeys[ci]
+        let .Some(edges) = corner_edges.get_view(vi) else { continue }
+        if edges.len() < 3 {
+            continue
+        }
+        let used: Vec<bool> = Vec.filled(edges.len(), false)
+        let p_orig = solid_v(s, vi)
+        for start_i in 0..edges.len() {
+            if used[start_i] {
+                continue
+            }
+            used[start_i] = true
+            let cycle: Vec<u32> = [edges[start_i].0]
+            let cur = edges[start_i].1
+            let start_v = edges[start_i].0
+            let closed = false
+            for _step in 0..edges.len() {
+                if cur == start_v {
+                    closed = true
+                    break
+                }
+                cycle.push(cur)
+                let found = for j in 0..edges.len() {
+                    if !used[j] && edges[j].0 == cur {
+                        used[j] = true
+                        cur = edges[j].1
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !found {
+                    break
+                }
+            }
+            if !closed || cycle.len() < 3 {
+                continue
+            }
+            // Expand each cycle edge using the exact cached profile points for seamless stitching.
+            let full_loop: Vec<u32> = []
+            let clen = cycle.len()
+            for j in 0..clen {
+                let a = cycle[j]
+                let b = cycle[(j + 1) % clen]
+                let prof = get_bevel_profile(mut out, mut prof_cache, a, b, p_orig, n_seg)
+                for k in 0..(prof.len() - 1) {
+                    full_loop.push(prof[k])
+                }
+            }
+            let flen = full_loop.len()
+            if flen == 3 {
+                solid_push_f(mut out, full_loop[0], full_loop[1], full_loop[2], 0)
+            } else if flen >= 4 {
+                let ctr = Vec3.zero()
+                for j in 0..flen {
+                    ctr = v3_add(ctr, solid_v(out, full_loop[j]))
+                }
+                ctr = v3_scale(ctr, 1.0 / flen.to_f64())
+                // Gently puff the corner center outward toward original corner when segs > 1.
+                if n_seg > 1 {
+                    ctr = v3_lerp(ctr, p_orig, 0.35)
+                }
+                let cid = solid_push_v(mut out, ctr)
+                for j in 0..flen {
+                    solid_push_f(mut out, full_loop[j], full_loop[(j + 1) % flen], cid, 0)
+                }
+            }
+        }
+    }
+
+    let weld_eps = 1e-7 * std.f64.max(1.0, s.bbox().diagonal())
+    let welded = solid_weld(out, weld_eps)
+    let compacted = solid_compact(welded)
+    solid_orient_outward(mut compacted)
+    compacted
+}
+
 /// Bevel/fillet edges matching semantic selector `sel`.
-/// Supports real topological beveling/filleting on axis-aligned boxes across
-/// `.Vertical`, `.TopRim`/`.Top`, `.BottomRim`/`.Bottom`, `.OuterRim`/`.Horizontal`, and `.All`.
+/// Uses the exact analytical box bevel fast-path for axis-aligned boxes, and a
+/// general watertight sector-based polyhedral bevel/fillet for any other solid.
 pub fn bevel(s: PolySolid, sel: Selector, width: f64, segs: u32 = 1) -> PolySolid fails { Error } {
     if width <= 0.0 || !std.f64.is_finite(width) {
         fail make_error(.InvalidParameter, "bevel width must be > 0")
@@ -452,37 +907,38 @@ pub fn bevel(s: PolySolid, sel: Selector, width: f64, segs: u32 = 1) -> PolySoli
     if edges.len() == 0 {
         fail make_error(.EmptySelection, "bevel selector matched no edges")
     }
-    if !is_axis_aligned_box(s) {
-        fail make_error(.InvalidParameter, "bevel requires an axis-aligned box topology in v0.1")
-    }
-    let bb = s.bbox()
-    let out = match sel {
-        .Vertical => {
-            if try_bevel_vertical_prism(s, width, segs) is .Some(res) {
-                res
-            } else {
-                fail make_error(.InvalidParameter, "bevel width exceeds box extent")
+    let out = if is_axis_aligned_box(s) {
+        let bb = s.bbox()
+        match sel {
+            .Vertical => {
+                if try_bevel_vertical_prism(s, width, segs) is .Some(res) {
+                    res
+                } else {
+                    fail make_error(.InvalidParameter, "bevel width exceeds box extent")
+                }
+            }
+            .All => bevel_box_all(bb, width, segs),
+            .TopRim => bevel_box_rims(bb, width, segs, true, false)?,
+            .Top => bevel_box_rims(bb, width, segs, true, false)?,
+            .BottomRim => bevel_box_rims(bb, width, segs, false, true)?,
+            .Bottom => bevel_box_rims(bb, width, segs, false, true)?,
+            .OuterRim => bevel_box_rims(bb, width, segs, true, true)?,
+            .Horizontal => bevel_box_rims(bb, width, segs, true, true)?,
+            .Sides => bevel_box_all(bb, width, segs),
+            .Sharp(min_deg) => {
+                if min_deg <= 90 {
+                    bevel_box_all(bb, width, segs)
+                } else {
+                    fail make_error(.EmptySelection, "bevel selector matched no edges above angle threshold")
+                }
             }
         }
-        .All => bevel_box_all(bb, width, segs),
-        .TopRim => bevel_box_rims(bb, width, segs, true, false)?,
-        .Top => bevel_box_rims(bb, width, segs, true, false)?,
-        .BottomRim => bevel_box_rims(bb, width, segs, false, true)?,
-        .Bottom => bevel_box_rims(bb, width, segs, false, true)?,
-        .OuterRim => bevel_box_rims(bb, width, segs, true, true)?,
-        .Horizontal => bevel_box_rims(bb, width, segs, true, true)?,
-        .Sides => bevel_box_all(bb, width, segs),
-        .Sharp(min_deg) => {
-            if min_deg <= 90 {
-                bevel_box_all(bb, width, segs)
-            } else {
-                fail make_error(.EmptySelection, "bevel selector matched no edges above angle threshold")
-            }
-        }
+    } else {
+        bevel_polyhedral(s, sel, width, segs)?
     }
     solid_clear_analytic(mut out)
     let rep = verify_manifold(out)
-    if !rep.watertight || rep.non_manifold_edges > 0 {
+    if !rep.watertight || rep.open_edges > 0 || rep.non_manifold_edges > 0 {
         fail make_error(.NonManifold, "bevel failed watertight manifold verification")
     }
     out

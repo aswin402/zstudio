@@ -1,0 +1,561 @@
+namespace zcad
+
+// Topology-preserving mesh healing: degenerate removal, spatial welding,
+// duplicate/opposite face cancellation, non-manifold pruning, T-junction splitting,
+// and planar/best-fit boundary loop capping with hole bridging.
+
+/// Compute Newell best-fit unit normal and centroid for an ordered 3D vertex loop.
+priv fn loop_newell_normal(s: PolySolid, loop_v: [u32]) -> (Vec3, Vec3) {
+    let n = loop_v.len()
+    let norm = Vec3.zero()
+    let ctr = Vec3.zero()
+    for i in 0..n {
+        let p = solid_v(s, loop_v[i])
+        let q = solid_v(s, loop_v[(i + 1) % n])
+        norm = Vec3 {
+            x: norm.x + (p.y - q.y) * (p.z + q.z),
+            y: norm.y + (p.z - q.z) * (p.x + q.x),
+            z: norm.z + (p.x - q.x) * (p.y + q.y),
+        }
+        ctr = v3_add(ctr, p)
+    }
+    if n > 0 {
+        ctr = v3_scale(ctr, 1.0 / n.to_f64())
+    }
+    (v3_norm(norm), ctr)
+}
+
+/// Trace open boundary loops from directed half-edges missing their reverse.
+/// Returned loops follow the directed edge order needed by cap faces to match
+/// surrounding triangle winding.
+priv fn trace_open_boundary_loops(s: PolySolid) -> Vec<Vec<u32>> {
+    let dir_counts: Map<u64, u32> = Map.new()
+    for fi in 0..s.fa.len() {
+        let a = s.fa[fi]
+        let b = s.fb[fi]
+        let c = s.fc[fi]
+        let es: [u64; 3] = [edge_key_dir(a, b), edge_key_dir(b, c), edge_key_dir(c, a)]
+        for k in 0..3u64 {
+            let ek = es[k]
+            dir_counts.insert(ek, (dir_counts.lookup(ek) ?? 0) + 1)
+        }
+    }
+
+    // For every used directed edge (a, b) missing (b, a), the cap needs (b -> a).
+    let missing_edges: Vec<(u32, u32)> = []
+    let out_adj: Map<u32, Vec<u64>> = Map.new()
+    let dkeys = dir_counts.keys_view()
+    for i in 0..dkeys.len() {
+        let dk = dkeys[i]
+        let a = edge_key_a(dk)
+        let b = edge_key_b(dk)
+        if (dir_counts.lookup(edge_key_dir(b, a)) ?? 0) == 0 {
+            let eid = missing_edges.len()
+            missing_edges.push((b, a))
+            let list = if out_adj.lookup(b) is .Some(existing) {
+                existing
+            } else {
+                []
+            }
+            list.push(eid)
+            out_adj.insert(b, list)
+        }
+    }
+
+    let used: Vec<bool> = Vec.filled(missing_edges.len(), false)
+    let loops: Vec<Vec<u32>> = []
+    for start_eid in 0..missing_edges.len() {
+        if used[start_eid] {
+            continue
+        }
+        used[start_eid] = true
+        let (su, sv) = missing_edges[start_eid]
+        let lp: Vec<u32> = [su]
+        let prev = su
+        let cur = sv
+        let closed = false
+        let guard = missing_edges.len() + 2
+        let steps: u64 = 0
+        while steps < guard {
+            steps += 1
+            if cur == su {
+                closed = true
+                break
+            }
+            lp.push(cur)
+            let next_opt: Option<u64> = .None
+            if out_adj.get_view(cur) is .Some(cands) {
+                let best_dot = -2.0
+                let prev_dir = v3_norm(v3_sub(solid_v(s, cur), solid_v(s, prev)))
+                for ci in 0..cands.len() {
+                    let eid = cands[ci]
+                    if used[eid] {
+                        continue
+                    }
+                    let nxt = missing_edges[eid].1
+                    if cands.len() == 1 || v3_len_sq(prev_dir) <= 1e-12 {
+                        next_opt = .Some(eid)
+                        break
+                    }
+                    let nd = v3_norm(v3_sub(solid_v(s, nxt), solid_v(s, cur)))
+                    let d = v3_dot(prev_dir, nd)
+                    if next_opt is .None || d > best_dot {
+                        best_dot = d
+                        next_opt = .Some(eid)
+                    }
+                }
+            }
+            let .Some(chosen_eid) = next_opt else {
+                break
+            }
+            used[chosen_eid] = true
+            prev = cur
+            cur = missing_edges[chosen_eid].1
+        }
+        if closed && lp.len() >= 3 {
+            loops.push(lp)
+        }
+    }
+    loops
+}
+
+/// Cap a single ordered boundary loop `loop_v` using a triangle fan (3..=4 verts)
+/// or 2D projected ear-clipping (larger loops) onto its best-fit plane.
+priv fn cap_single_loop(mut s: PolySolid, loop_v: [u32], mat: u32) {
+    let k = loop_v.len()
+    if k < 3 {
+        return ()
+    }
+    if k == 3 {
+        solid_push_f(mut s, loop_v[0], loop_v[1], loop_v[2], mat)
+        return ()
+    }
+    if k == 4 {
+        let d02 = v3_dist_sq(solid_v(s, loop_v[0]), solid_v(s, loop_v[2]))
+        let d13 = v3_dist_sq(solid_v(s, loop_v[1]), solid_v(s, loop_v[3]))
+        if d02 <= d13 {
+            solid_push_f(mut s, loop_v[0], loop_v[1], loop_v[2], mat)
+            solid_push_f(mut s, loop_v[0], loop_v[2], loop_v[3], mat)
+        } else {
+            solid_push_f(mut s, loop_v[1], loop_v[2], loop_v[3], mat)
+            solid_push_f(mut s, loop_v[1], loop_v[3], loop_v[0], mat)
+        }
+        return ()
+    }
+
+    let (norm, ctr) = loop_newell_normal(s, loop_v)
+    if v3_len_sq(norm) <= 1e-16 {
+        let cid = solid_push_v(mut s, ctr)
+        for i in 0..k {
+            solid_push_f(mut s, loop_v[i], loop_v[(i + 1) % k], cid, mat)
+        }
+        return ()
+    }
+
+    let u = v3_ortho(norm)
+    let v = v3_norm(v3_cross(norm, u))
+    let pts2d: Vec<(f64, f64)> = Vec.with_capacity(k)
+    let ids: Vec<u32> = Vec.with_capacity(k)
+    for i in 0..k {
+        let d = v3_sub(solid_v(s, loop_v[i]), ctr)
+        pts2d.push((v3_dot(d, u), v3_dot(d, v)))
+        ids.push(loop_v[i])
+    }
+
+    let area = poly2d_signed_area(pts2d.view_of())
+    let tris = if area >= 0.0 {
+        earcut_2d(pts2d.view_of(), ids.view_of())
+    } else {
+        let rp: Vec<(f64, f64)> = Vec.with_capacity(k)
+        let ri: Vec<u32> = Vec.with_capacity(k)
+        for i in 0..k {
+            rp.push(pts2d[k - 1 - i])
+            ri.push(ids[k - 1 - i])
+        }
+        let raw_tris = earcut_2d(rp.view_of(), ri.view_of())
+        let flipped: Vec<(u32, u32, u32)> = Vec.with_capacity(raw_tris.len())
+        for ti in 0..raw_tris.len() {
+            let (a, b, c) = raw_tris[ti]
+            flipped.push((a, c, b))
+        }
+        flipped
+    }
+
+    if tris.len() == k - 2 {
+        for ti in 0..tris.len() {
+            let (a, b, c) = tris[ti]
+            solid_push_f(mut s, a, b, c, mat)
+        }
+    } else {
+        // Fallback centroid fan guarantees zero open boundary edges on warped loops.
+        let cid = solid_push_v(mut s, ctr)
+        for i in 0..k {
+            solid_push_f(mut s, loop_v[i], loop_v[(i + 1) % k], cid, mat)
+        }
+    }
+}
+
+/// Cap a set of boundary loops lying on a known oriented plane `(origin, n)`
+/// (handling nested outer/hole loops cleanly via `bridge_hole` + `earcut_2d`).
+priv fn cap_planar_loops_with_holes(
+    mut s: PolySolid,
+    loops: [Vec<u32>],
+    origin: Vec3,
+    n: Vec3,
+    mat: u32,
+) {
+    let nl = loops.len()
+    if nl == 0 {
+        return ()
+    }
+    if nl == 1 {
+        cap_single_loop(mut s, loops[0].view_of(), mat)
+        return ()
+    }
+    let u = v3_ortho(n)
+    let v = v3_norm(v3_cross(n, u))
+    let pts_list: Vec<Vec<(f64, f64)>> = Vec.with_capacity(nl)
+    let ids_list: Vec<Vec<u32>> = Vec.with_capacity(nl)
+    let areas: Vec<f64> = Vec.with_capacity(nl)
+    for i in 0..nl {
+        let lp = loops[i].view_of()
+        let p2: Vec<(f64, f64)> = Vec.with_capacity(lp.len())
+        let id_v: Vec<u32> = Vec.with_capacity(lp.len())
+        for j in 0..lp.len() {
+            let d = v3_sub(solid_v(s, lp[j]), origin)
+            p2.push((v3_dot(d, u), v3_dot(d, v)))
+            id_v.push(lp[j])
+        }
+        areas.push(std.f64.abs(poly2d_signed_area(p2.view_of())))
+        pts_list.push(p2)
+        ids_list.push(id_v)
+    }
+
+    // Compute nesting depth for each loop.
+    let depth: Vec<u64> = Vec.filled(nl, 0)
+    let parent_of: Vec<i64> = Vec.filled(nl, -1)
+    for i in 0..nl {
+        let p = pts_list[i][0]
+        let d_cnt: u64 = 0
+        let best_area = std.f64.INFINITY
+        let best_p: i64 = -1
+        for j in 0..nl {
+            if i != j && areas[j] > areas[i] && point_in_poly2d(p.0, p.1, pts_list[j].view_of()) {
+                d_cnt += 1
+                if areas[j] < best_area {
+                    best_area = areas[j]
+                    best_p = j.to_i64()
+                }
+            }
+        }
+        depth[i] = d_cnt
+        parent_of[i] = best_p
+    }
+
+    // For every outer loop (even depth), collect its direct holes (depth + 1) and triangulate.
+    for i in 0..nl {
+        if depth[i] % 2 != 0 {
+            continue
+        }
+        let outer_p = pts_list[i].clone()
+        let outer_id = ids_list[i].clone()
+        let orig_area = poly2d_signed_area(outer_p.view_of())
+        let was_cw = orig_area < 0.0
+        if was_cw {
+            let rev_p: Vec<(f64, f64)> = Vec.with_capacity(outer_p.len())
+            let rev_id: Vec<u32> = Vec.with_capacity(outer_id.len())
+            for k in 0..outer_p.len() {
+                rev_p.push(outer_p[outer_p.len() - 1 - k])
+                rev_id.push(outer_id[outer_id.len() - 1 - k])
+            }
+            outer_p = rev_p
+            outer_id = rev_id
+        }
+
+        // Gather direct hole indices sorted by descending rightmost X (required by Eberly's algorithm).
+        let hole_idxs: Vec<u64> = []
+        let hole_max_x: Vec<f64> = []
+        for j in 0..nl {
+            if parent_of[j] == i.to_i64() && depth[j] == depth[i] + 1 {
+                let mx = std.f64.NEG_INFINITY
+                let hp = pts_list[j].view_of()
+                for k in 0..hp.len() {
+                    if hp[k].0 > mx {
+                        mx = hp[k].0
+                    }
+                }
+                hole_idxs.push(j)
+                hole_max_x.push(mx)
+            }
+        }
+        // Simple insertion sort by descending max_x.
+        for a in 1..hole_idxs.len() {
+            let idx = hole_idxs[a]
+            let mx = hole_max_x[a]
+            let pos = a
+            while pos > 0 && hole_max_x[pos - 1] < mx {
+                hole_idxs[pos] = hole_idxs[pos - 1]
+                hole_max_x[pos] = hole_max_x[pos - 1]
+                pos -= 1
+            }
+            hole_idxs[pos] = idx
+            hole_max_x[pos] = mx
+        }
+
+        for hi in 0..hole_idxs.len() {
+            let hj = hole_idxs[hi]
+            let hp = pts_list[hj].clone()
+            let hid = ids_list[hj].clone()
+            if poly2d_signed_area(hp.view_of()) > 0.0 {
+                let rp: Vec<(f64, f64)> = Vec.with_capacity(hp.len())
+                let rid: Vec<u32> = Vec.with_capacity(hid.len())
+                for k in 0..hp.len() {
+                    rp.push(hp[hp.len() - 1 - k])
+                    rid.push(hid[hid.len() - 1 - k])
+                }
+                hp = rp
+                hid = rid
+            }
+            let (bp, bid) = bridge_hole(outer_p.view_of(), outer_id.view_of(), hp.view_of(), hid.view_of())
+            outer_p = bp
+            outer_id = bid
+        }
+
+        let tris = earcut_2d(outer_p.view_of(), outer_id.view_of())
+        for ti in 0..tris.len() {
+            let (a, b, c) = tris[ti]
+            if was_cw {
+                solid_push_f(mut s, a, c, b, mat)
+            } else {
+                solid_push_f(mut s, a, b, c, mat)
+            }
+        }
+    }
+}
+
+/// Remove faces referencing non-finite vertices, invalid vertex indices, or zero area.
+priv fn remove_degenerate_faces(mut s: PolySolid) {
+    let nv = s.vx.len().to_u32()
+    let nfa: Vec<u32> = Vec.with_capacity(s.fa.len())
+    let nfb: Vec<u32> = Vec.with_capacity(s.fa.len())
+    let nfc: Vec<u32> = Vec.with_capacity(s.fa.len())
+    let nfm: Vec<u32> = Vec.with_capacity(s.fa.len())
+    for fi in 0..s.fa.len() {
+        let a = s.fa[fi]
+        let b = s.fb[fi]
+        let c = s.fc[fi]
+        if a >= nv || b >= nv || c >= nv {
+            continue
+        }
+        if a == b || b == c || c == a {
+            continue
+        }
+        let pa = solid_v(s, a)
+        let pb = solid_v(s, b)
+        let pc = solid_v(s, c)
+        if !v3_finite(pa) || !v3_finite(pb) || !v3_finite(pc) {
+            continue
+        }
+        let cr = v3_cross(v3_sub(pb, pa), v3_sub(pc, pa))
+        let area2 = v3_len_sq(cr)
+        if !std.f64.is_finite(area2) || area2 <= 1e-20 {
+            continue
+        }
+        nfa.push(a)
+        nfb.push(b)
+        nfc.push(c)
+        nfm.push(s.fmat[fi])
+    }
+    s.fa = nfa
+    s.fb = nfb
+    s.fc = nfc
+    s.fmat = nfm
+}
+
+/// Iteratively drop excess faces on any non-manifold undirected edge (`count > 2`),
+/// preferring dangling faces (with open edges) and smallest-area faces.
+priv fn prune_non_manifold_faces(mut s: PolySolid) {
+    let max_drops = s.fa.len()
+    for _iter in 0..max_drops {
+        let nf = s.fa.len()
+        if nf == 0 {
+            break
+        }
+        let edge_map = build_edge_faces(s)
+        let dir_counts: Map<u64, u32> = Map.new()
+        for fi in 0..nf {
+            let a = s.fa[fi]
+            let b = s.fb[fi]
+            let c = s.fc[fi]
+            let es: [u64; 3] = [edge_key_dir(a, b), edge_key_dir(b, c), edge_key_dir(c, a)]
+            for k in 0..3u64 {
+                dir_counts.insert(es[k], (dir_counts.lookup(es[k]) ?? 0) + 1)
+            }
+        }
+        let bad_faces: Set<u64> = Set.new()
+        let ekeys = edge_map.keys_view()
+        for i in 0..ekeys.len() {
+            if edge_map.get_view(ekeys[i]) is .Some(fs) && fs.len() > 2 {
+                for j in 0..fs.len() {
+                    let _ = bad_faces.insert(fs[j])
+                }
+            }
+        }
+        if bad_faces.len() == 0 {
+            break
+        }
+        // Score each candidate face: highest open-edge count + dup-dir count, then smallest area.
+        let best_fi: u64 = 0
+        let best_score: i64 = -1
+        let best_area = std.f64.INFINITY
+        let bkeys = bad_faces.items_view()
+        for i in 0..bkeys.len() {
+            let fi = bkeys[i]
+            let a = s.fa[fi]
+            let b = s.fb[fi]
+            let c = s.fc[fi]
+            let open_cnt: i64 = 0
+            let dup_cnt: i64 = 0
+            let ds: [u64; 3] = [edge_key_dir(a, b), edge_key_dir(b, c), edge_key_dir(c, a)]
+            let rs: [u64; 3] = [edge_key_dir(b, a), edge_key_dir(c, b), edge_key_dir(a, c)]
+            for k in 0..3u64 {
+                if (dir_counts.lookup(rs[k]) ?? 0) == 0 {
+                    open_cnt += 1
+                }
+                if (dir_counts.lookup(ds[k]) ?? 0) > 1 {
+                    dup_cnt += 1
+                }
+            }
+            let score = open_cnt * 4 + dup_cnt * 2
+            let ar = solid_face_area(s, fi)
+            if score > best_score || (score == best_score && ar < best_area) {
+                best_score = score
+                best_area = ar
+                best_fi = fi
+            }
+        }
+
+        let nfa: Vec<u32> = Vec.with_capacity(nf - 1)
+        let nfb: Vec<u32> = Vec.with_capacity(nf - 1)
+        let nfc: Vec<u32> = Vec.with_capacity(nf - 1)
+        let nfm: Vec<u32> = Vec.with_capacity(nf - 1)
+        for fi in 0..nf {
+            if fi != best_fi {
+                nfa.push(s.fa[fi])
+                nfb.push(s.fb[fi])
+                nfc.push(s.fc[fi])
+                nfm.push(s.fmat[fi])
+            }
+        }
+        s.fa = nfa
+        s.fb = nfb
+        s.fc = nfc
+        s.fmat = nfm
+    }
+}
+
+/// Remove vertices whose coordinates are non-finite so `bbox()` and welding remain well-defined.
+priv fn sanitize_vertices_and_faces(s: PolySolid) -> PolySolid {
+    let out = PolySolid.new()
+    let nv = s.vx.len().to_u32()
+    let remap: Map<u32, u32> = Map.new()
+    for fi in 0..s.fa.len() {
+        let a = s.fa[fi]
+        let b = s.fb[fi]
+        let c = s.fc[fi]
+        if a >= nv || b >= nv || c >= nv || a == b || b == c || c == a {
+            continue
+        }
+        let pa = solid_v(s, a)
+        let pb = solid_v(s, b)
+        let pc = solid_v(s, c)
+        if !v3_finite(pa) || !v3_finite(pb) || !v3_finite(pc) {
+            continue
+        }
+        let cr = v3_cross(v3_sub(pb, pa), v3_sub(pc, pa))
+        let area2 = v3_len_sq(cr)
+        if !std.f64.is_finite(area2) || area2 <= 1e-20 {
+            continue
+        }
+        let na = if remap.lookup(a) is .Some(v) {
+            v
+        } else {
+            let id = solid_push_v(mut out, pa)
+            remap.insert(a, id)
+            id
+        }
+        let nb = if remap.lookup(b) is .Some(v) {
+            v
+        } else {
+            let id = solid_push_v(mut out, pb)
+            remap.insert(b, id)
+            id
+        }
+        let nc = if remap.lookup(c) is .Some(v) {
+            v
+        } else {
+            let id = solid_push_v(mut out, pc)
+            remap.insert(c, id)
+            id
+        }
+        solid_push_f(mut out, na, nb, nc, s.fmat[fi])
+    }
+    out
+}
+
+/// Topology-preserving mesh healing: removes degenerate/NaN faces, welds coincident vertices,
+/// cancels duplicate & opposite-winding faces, prunes non-manifold excess faces, resolves
+/// T-junctions, caps remaining open boundary loops, compacts vertices, and orients outward.
+pub fn repair(s: PolySolid) -> PolySolid fails { Error } {
+    // 1. Remove NaN/Inf/degenerate zero-area faces before computing bbox.
+    let cur = sanitize_vertices_and_faces(s)
+    if cur.fa.len() == 0 {
+        fail make_error(.DegenerateGeometry, "repair found no valid triangles")
+    }
+
+    let diag = cur.bbox().diagonal()
+    let weld_eps = 1e-6 * std.f64.max(1.0, diag)
+
+    // 2. Spatial-hashed vertex weld.
+    cur = solid_weld(cur, weld_eps)
+    remove_degenerate_faces(mut cur)
+
+    // 3. Cancel identical duplicate & opposite-winding identical faces.
+    cancel_dup_faces(mut cur)
+
+    // 4. Prune non-manifold excess faces.
+    prune_non_manifold_faces(mut cur)
+
+    // 5. Run T-junction splitting on open edges.
+    resolve_tjunctions(mut cur, weld_eps * 2.0)
+    cur = solid_weld(cur, weld_eps * 0.5)
+    cancel_dup_faces(mut cur)
+    remove_degenerate_faces(mut cur)
+
+    // 6. Trace and cap any remaining open boundary loops.
+    for _cap_pass in 0..2u32 {
+        let loops = trace_open_boundary_loops(cur)
+        if loops.len() == 0 {
+            break
+        }
+        let cap_mat = if cur.fmat.len() > 0 { cur.fmat[0] } else { 0u32 }
+        for li in 0..loops.len() {
+            cap_single_loop(mut cur, loops[li].view_of(), cap_mat)
+        }
+        cancel_dup_faces(mut cur)
+        prune_non_manifold_faces(mut cur)
+        resolve_tjunctions(mut cur, weld_eps * 2.0)
+    }
+
+    // 7. Compact unused vertices and orient outward.
+    let final_s = solid_compact(cur)
+    solid_clear_analytic(mut final_s)
+    solid_orient_outward(mut final_s)
+
+    // 8. Verify manifoldness.
+    let rep = verify_manifold(final_s)
+    if !rep.watertight || rep.open_edges > 0 || rep.non_manifold_edges > 0 {
+        fail make_error(.NonManifold, "repair could not produce a watertight 2-manifold mesh")
+    }
+    final_s
+}
