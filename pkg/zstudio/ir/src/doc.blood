@@ -25,8 +25,18 @@ pub enum LayerKind {
     Group,
     Box,
     Path(zvector.VectorPath),
-    Text { content: str, font_size: f32, split: Option<zfont.SplitMode>, align: zfont.TextAlign = .Left },
+    Text { content: str, font_size: f32, split: Option<zfont.SplitMode>, align: zfont.TextAlign = .Left, font_name: Option<str> = .None },
+    TextOnPath {
+        content: str,
+        path: zvector.VectorPath,
+        font_size: f32,
+        offset: f32 = 0.0,
+        letter_spacing: f32 = 0.0,
+        font_name: Option<str> = .None,
+    },
     Image(str),
+    Raster { path: str, image: zmedia.ImageRgba, fit: str = "cover", rx: f32 = 0.0 },
+    Svg { path: str, svg_text: str },
     Stage3D {
         solid_names: Vec<str>,
         camera_eye: zcad.Vec3,
@@ -48,6 +58,9 @@ pub struct Layer {
     pub stroke: Option<zvector.StrokeStyle>,
     pub opacity: f32 = 1.0,
     pub blend: zvector.BlendMode = .Normal,
+    pub effects: Vec<zvector.LayerEffect> = [],
+    pub clip_path: Option<zvector.VectorPath> = .None,
+    pub fill_rule: zvector.FillRule = .NonZero,
     pub tracks: Vec<zmotion.Track>,
     pub children: Vec<u32>,
 }
@@ -73,6 +86,7 @@ pub struct Document {
     pub comps: Vec<Composition>,
     pub overrides: OverridePatch,
     pub revision: u64,
+    pub fonts: std.OrderedMap<str, Vec<u8>> = std.OrderedMap.new(),
 }
 
 // --- Explicit deep-clone helpers for CoW snapshots & non-destructive evaluation ---
@@ -267,7 +281,58 @@ priv fn clone_paint(p: zvector.Paint) -> zvector.Paint {
         .ConicGradient { cx, cy, start_angle, stops } => .ConicGradient {
             cx, cy, start_angle, stops: clone_stops(stops.view_of()),
         },
+        .MeshGradient { rows, cols, x, y, w, h, colors } => {
+            let cs: Vec<zvector.Color> = Vec.with_capacity(colors.len())
+            for i in 0..colors.len() { cs.push(colors[i]) }
+            .MeshGradient { rows, cols, x, y, w, h, colors: cs }
+        }
     }
+}
+
+priv fn clone_effect(e: zvector.LayerEffect) -> zvector.LayerEffect {
+    match e {
+        .BoxBlur { radius } => .BoxBlur { radius },
+        .GaussianBlur { sigma } => .GaussianBlur { sigma },
+        .DropShadow(s) => .DropShadow(s),
+        .OuterGlow { color, radius, intensity } => .OuterGlow { color, radius, intensity },
+        .InnerGlow { color, radius, intensity } => .InnerGlow { color, radius, intensity },
+        .BackdropBlur { sigma } => .BackdropBlur { sigma },
+        .ColorMatrix { matrix } => .ColorMatrix { matrix: clone_f32_vec(matrix.view_of()) },
+    }
+}
+
+priv fn clone_effects(xs: [zvector.LayerEffect]) -> Vec<zvector.LayerEffect> {
+    let out: Vec<zvector.LayerEffect> = Vec.with_capacity(xs.len())
+    for i in 0..xs.len() {
+        out.push(clone_effect(xs[i]))
+    }
+    out
+}
+
+priv fn clone_opt_vpath(opt: Option<zvector.VectorPath>) -> Option<zvector.VectorPath> {
+    match opt {
+        .Some(p) => .Some(clone_vector_path(p)),
+        .None => .None,
+    }
+}
+
+priv fn clone_opt_str(opt: Option<str>) -> Option<str> {
+    match opt {
+        .Some(s) => .Some(s.clone()),
+        .None => .None,
+    }
+}
+
+priv fn clone_fonts_map(m: std.OrderedMap<str, Vec<u8>>) -> std.OrderedMap<str, Vec<u8>> {
+    let out: std.OrderedMap<str, Vec<u8>> = std.OrderedMap.with_capacity(m.len())
+    for i in 0..m.len() {
+        let k_opt = m.key_view_at(i)
+        let v_opt = m.value_view_at(i)
+        if k_opt is .Some(k) && v_opt is .Some(v) {
+            out.insert(k.to_owned(), clone_u8_vec(v.view_of()))
+        }
+    }
+    out
 }
 
 priv fn clone_opt_paint(p: Option<zvector.Paint>) -> Option<zvector.Paint> {
@@ -354,13 +419,32 @@ priv fn clone_layer_kind(k: LayerKind) -> LayerKind {
         .Group => .Group,
         .Box => .Box,
         .Path(p) => .Path(clone_vector_path(p)),
-        .Text { content, font_size, split, align } => .Text {
+        .Text { content, font_size, split, align, font_name } => .Text {
             content: content.clone(),
             font_size,
             split,
             align,
+            font_name: clone_opt_str(font_name),
+        },
+        .TextOnPath { content, path, font_size, offset, letter_spacing, font_name } => .TextOnPath {
+            content: content.clone(),
+            path: clone_vector_path(path),
+            font_size,
+            offset,
+            letter_spacing,
+            font_name: clone_opt_str(font_name),
         },
         .Image(src) => .Image(src.clone()),
+        .Raster { path, image, fit, rx } => .Raster {
+            path: path.clone(),
+            image: clone_image_rgba(image),
+            fit: fit.clone(),
+            rx,
+        },
+        .Svg { path, svg_text } => .Svg {
+            path: path.clone(),
+            svg_text: svg_text.clone(),
+        },
         .Stage3D { solid_names, camera_eye, camera_target, fov_deg, view, transparent, mode } => .Stage3D {
             solid_names: clone_str_vec(solid_names.view_of()),
             camera_eye,
@@ -386,6 +470,9 @@ priv fn clone_layer(l: Layer) -> Layer {
         stroke: clone_opt_stroke(l.stroke),
         opacity: l.opacity,
         blend: l.blend,
+        effects: clone_effects(l.effects.view_of()),
+        clip_path: clone_opt_vpath(l.clip_path),
+        fill_rule: l.fill_rule,
         tracks: clone_tracks(l.tracks.view_of()),
         children: clone_u32_vec(l.children.view_of()),
     }
@@ -608,6 +695,7 @@ priv fn clone_document(d: Document) -> Document {
         comps,
         overrides: clone_override_patch(d.overrides),
         revision: d.revision,
+        fonts: clone_fonts_map(d.fonts),
     }
 }
 
@@ -1236,6 +1324,25 @@ priv fn write_paint(mut w: std.json.Writer, p: zvector.Paint) {
             w.key("stops")
             write_stops(mut w, stops.view_of())
         }
+        .MeshGradient { rows, cols, x, y, w: mw, h: mh, colors } => {
+            w.field_str("kind", "mesh")
+            w.field_u64("rows", rows.to_u64())
+            w.field_u64("cols", cols.to_u64())
+            w.key("x")
+            write_f32_safe(mut w, x)
+            w.key("y")
+            write_f32_safe(mut w, y)
+            w.key("w")
+            write_f32_safe(mut w, mw)
+            w.key("h")
+            write_f32_safe(mut w, mh)
+            w.key("colors")
+            w.begin_array()
+            for i in 0..colors.len() {
+                write_color(mut w, colors[i])
+            }
+            w.end_array()
+        }
     }
     w.end_object()
 }
@@ -1263,6 +1370,23 @@ priv fn read_paint(node: std.json.DocNode) -> zvector.Paint fails { Error } {
             cy: (node.get("cy").map { move v => v.as_f64() ?? 0.0 } ?? 0.0).to_f32(),
             start_angle: (node.get("start_angle").map { move v => v.as_f64() ?? 0.0 } ?? 0.0).to_f32(),
             stops: match node.get("stops") { .Some(s) => read_stops(s)?, .None => [] },
+        }
+    } else if k == "mesh" {
+        let colors: Vec<zvector.Color> = []
+        if node.get("colors") is .Some(arr) && arr.is_array() {
+            let it = arr.elems()
+            while it.next(arr) is .Some(el) {
+                colors.push(read_color(el)?)
+            }
+        }
+        .MeshGradient {
+            rows: (node.get("rows").map { move v => v.as_u64() ?? 0 } ?? 0).to_u32(),
+            cols: (node.get("cols").map { move v => v.as_u64() ?? 0 } ?? 0).to_u32(),
+            x: (node.get("x").map { move v => v.as_f64() ?? 0.0 } ?? 0.0).to_f32(),
+            y: (node.get("y").map { move v => v.as_f64() ?? 0.0 } ?? 0.0).to_f32(),
+            w: (node.get("w").map { move v => v.as_f64() ?? 0.0 } ?? 0.0).to_f32(),
+            h: (node.get("h").map { move v => v.as_f64() ?? 0.0 } ?? 0.0).to_f32(),
+            colors,
         }
     } else {
         .Solid(match node.get("color") {
@@ -1452,6 +1576,125 @@ priv fn str_to_view_preset(s: str) -> zcad.ViewPreset {
     }
 }
 
+priv fn encode_hex(bytes: [u8]) -> str {
+    let b = std.text.Builder.new()
+    for i in 0..bytes.len() {
+        let v = bytes[i]
+        let hi = (v >> 4) & 0x0F
+        let lo = v & 0x0F
+        b.push_byte(if hi < 10 { 48 + hi } else { 87 + hi })
+        b.push_byte(if lo < 10 { 48 + lo } else { 87 + lo })
+    }
+    b.finish()
+}
+
+priv fn hex_val(c: u8) -> u8 {
+    if c >= 48 && c <= 57 { c - 48 }
+    else if c >= 97 && c <= 102 { c - 87 }
+    else if c >= 65 && c <= 70 { c - 55 }
+    else { 0 }
+}
+
+priv fn decode_hex(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.len() / 2)
+    let i: u64 = 0
+    while i + 1 < s.len() {
+        let b = (hex_val(s.byte(i)) << 4) | hex_val(s.byte(i + 1))
+        out.push(b)
+        i += 2
+    }
+    out
+}
+
+priv fn write_effect(mut w: std.json.Writer, e: zvector.LayerEffect) {
+    w.begin_object()
+    match e {
+        .BoxBlur { radius } => {
+            w.field_str("kind", "box_blur")
+            w.key("radius")
+            write_f32_safe(mut w, radius)
+        }
+        .GaussianBlur { sigma } => {
+            w.field_str("kind", "gaussian_blur")
+            w.key("sigma")
+            write_f32_safe(mut w, sigma)
+        }
+        .DropShadow(s) => {
+            w.field_str("kind", "drop_shadow")
+            w.key("color")
+            write_color(mut w, s.color)
+            w.key("offset_x")
+            write_f32_safe(mut w, s.offset_x)
+            w.key("offset_y")
+            write_f32_safe(mut w, s.offset_y)
+            w.key("blur_radius")
+            write_f32_safe(mut w, s.blur_radius)
+        }
+        .OuterGlow { color, radius, intensity } => {
+            w.field_str("kind", "outer_glow")
+            w.key("color")
+            write_color(mut w, color)
+            w.key("radius")
+            write_f32_safe(mut w, radius)
+            w.key("intensity")
+            write_f32_safe(mut w, intensity)
+        }
+        .InnerGlow { color, radius, intensity } => {
+            w.field_str("kind", "inner_glow")
+            w.key("color")
+            write_color(mut w, color)
+            w.key("radius")
+            write_f32_safe(mut w, radius)
+            w.key("intensity")
+            write_f32_safe(mut w, intensity)
+        }
+        .BackdropBlur { sigma } => {
+            w.field_str("kind", "backdrop_blur")
+            w.key("sigma")
+            write_f32_safe(mut w, sigma)
+        }
+        .ColorMatrix { matrix } => {
+            w.field_str("kind", "color_matrix")
+            w.key("matrix")
+            write_f32_array(mut w, matrix.view_of())
+        }
+    }
+    w.end_object()
+}
+
+priv fn read_effect(node: std.json.DocNode) -> zvector.LayerEffect fails { Error } {
+    let k = node.get("kind").map { move v => v.as_str() ?? "" } ?? ""
+    if k == "box_blur" {
+        .BoxBlur { radius: (node.get("radius").map { move v => v.as_f64() ?? 0.0 } ?? 0.0).to_f32() }
+    } else if k == "gaussian_blur" {
+        .GaussianBlur { sigma: (node.get("sigma").map { move v => v.as_f64() ?? 0.0 } ?? 0.0).to_f32() }
+    } else if k == "drop_shadow" {
+        .DropShadow(zvector.ShadowStyle {
+            color: match node.get("color") { .Some(c) => read_color(c)?, .None => zvector.Color.rgba(0.0, 0.0, 0.0, 0.5) },
+            offset_x: (node.get("offset_x").map { move v => v.as_f64() ?? 0.0 } ?? 0.0).to_f32(),
+            offset_y: (node.get("offset_y").map { move v => v.as_f64() ?? 0.0 } ?? 0.0).to_f32(),
+            blur_radius: (node.get("blur_radius").map { move v => v.as_f64() ?? 0.0 } ?? 0.0).to_f32(),
+        })
+    } else if k == "outer_glow" {
+        .OuterGlow {
+            color: match node.get("color") { .Some(c) => read_color(c)?, .None => zvector.Color.rgb(1.0, 1.0, 1.0) },
+            radius: (node.get("radius").map { move v => v.as_f64() ?? 0.0 } ?? 0.0).to_f32(),
+            intensity: (node.get("intensity").map { move v => v.as_f64() ?? 1.0 } ?? 1.0).to_f32(),
+        }
+    } else if k == "inner_glow" {
+        .InnerGlow {
+            color: match node.get("color") { .Some(c) => read_color(c)?, .None => zvector.Color.rgb(1.0, 1.0, 1.0) },
+            radius: (node.get("radius").map { move v => v.as_f64() ?? 0.0 } ?? 0.0).to_f32(),
+            intensity: (node.get("intensity").map { move v => v.as_f64() ?? 1.0 } ?? 1.0).to_f32(),
+        }
+    } else if k == "backdrop_blur" {
+        .BackdropBlur { sigma: (node.get("sigma").map { move v => v.as_f64() ?? 0.0 } ?? 0.0).to_f32() }
+    } else {
+        let matrix: Vec<f32> = match node.get("matrix") { .Some(m) => read_f32_array(m), .None => [] }
+        .ColorMatrix { matrix }
+    }
+}
+
 priv fn write_layer(mut w: std.json.Writer, l: Layer) {
     w.begin_object()
     w.field_str("name", l.name)
@@ -1466,7 +1709,7 @@ priv fn write_layer(mut w: std.json.Writer, l: Layer) {
             w.field_str("type", "path")
             w.field_str("svg_d", p.to_svg_d())
         }
-        .Text { content, font_size, split, align } => {
+        .Text { content, font_size, split, align, font_name } => {
             w.field_str("type", "text")
             w.field_str("content", content)
             w.key("font_size")
@@ -1482,10 +1725,42 @@ priv fn write_layer(mut w: std.json.Writer, l: Layer) {
                 .Center => "center",
                 .Right => "right",
             })
+            if font_name is .Some(fn_s) {
+                w.field_str("font_name", fn_s)
+            }
+        }
+        .TextOnPath { content, path, font_size, offset, letter_spacing, font_name } => {
+            w.field_str("type", "text_on_path")
+            w.field_str("content", content)
+            w.field_str("svg_d", path.to_svg_d())
+            w.key("font_size")
+            write_f32_safe(mut w, font_size)
+            w.key("offset")
+            write_f32_safe(mut w, offset)
+            w.key("letter_spacing")
+            write_f32_safe(mut w, letter_spacing)
+            if font_name is .Some(fn_s) {
+                w.field_str("font_name", fn_s)
+            }
         }
         .Image(src) => {
             w.field_str("type", "image")
             w.field_str("src", src)
+        }
+        .Raster { path, image, fit, rx } => {
+            w.field_str("type", "raster")
+            w.field_str("path", path)
+            w.field_str("fit", fit)
+            w.key("rx")
+            write_f32_safe(mut w, rx)
+            w.field_u64("width", image.width.to_u64())
+            w.field_u64("height", image.height.to_u64())
+            w.field_str("rgba_hex", encode_hex(image.pixels.view_of()))
+        }
+        .Svg { path, svg_text } => {
+            w.field_str("type", "svg")
+            w.field_str("path", path)
+            w.field_str("svg_text", svg_text)
         }
         .Stage3D { solid_names, camera_eye, camera_target, fov_deg, view, transparent, mode } => {
             w.field_str("type", "stage3d")
@@ -1541,6 +1816,20 @@ priv fn write_layer(mut w: std.json.Writer, l: Layer) {
     w.key("opacity")
     write_f32_safe(mut w, l.opacity)
     w.field_str("blend", blend_mode_name(l.blend))
+    if !l.effects.is_empty() {
+        w.key("effects")
+        w.begin_array()
+        for i in 0..l.effects.len() {
+            write_effect(mut w, l.effects[i])
+        }
+        w.end_array()
+    }
+    if l.clip_path is .Some(cp) {
+        w.field_str("clip_path", cp.to_svg_d())
+    }
+    if l.fill_rule is .EvenOdd {
+        w.field_str("fill_rule", "evenodd")
+    }
     w.key("tracks")
     w.begin_array()
     for i in 0..l.tracks.len() {
@@ -1597,14 +1886,52 @@ priv fn read_layer(node: std.json.DocNode) -> Layer fails { Error } {
                     }
                     .None => .Left,
                 }
+                let font_name: Option<str> = match kn.get("font_name") {
+                    .Some(fv) => fv.as_str(),
+                    .None => .None,
+                }
                 .Text {
                     content: kn.get("content").map { move v => v.as_str() ?? "" } ?? "",
                     font_size: (kn.get("font_size").map { move v => v.as_f64() ?? 16.0 } ?? 16.0).to_f32(),
                     split,
                     align,
+                    font_name,
+                }
+            } else if t == "text_on_path" {
+                let d = kn.get("svg_d").map { move v => v.as_str() ?? "" } ?? ""
+                let vp = zvector.VectorPath.from_svg_d(d) catch {
+                    zvector.Error { .. } => zvector.VectorPath.new()
+                }
+                let font_name: Option<str> = match kn.get("font_name") {
+                    .Some(fv) => fv.as_str(),
+                    .None => .None,
+                }
+                .TextOnPath {
+                    content: kn.get("content").map { move v => v.as_str() ?? "" } ?? "",
+                    path: vp,
+                    font_size: (kn.get("font_size").map { move v => v.as_f64() ?? 16.0 } ?? 16.0).to_f32(),
+                    offset: (kn.get("offset").map { move v => v.as_f64() ?? 0.0 } ?? 0.0).to_f32(),
+                    letter_spacing: (kn.get("letter_spacing").map { move v => v.as_f64() ?? 0.0 } ?? 0.0).to_f32(),
+                    font_name,
                 }
             } else if t == "image" {
                 .Image(kn.get("src").map { move v => v.as_str() ?? "" } ?? "")
+            } else if t == "raster" {
+                let rw = (kn.get("width").map { move v => v.as_u64() ?? 1 } ?? 1).to_u32()
+                let rh = (kn.get("height").map { move v => v.as_u64() ?? 1 } ?? 1).to_u32()
+                let hex = kn.get("rgba_hex").map { move v => v.as_str() ?? "" } ?? ""
+                let pixels = decode_hex(hex)
+                .Raster {
+                    path: kn.get("path").map { move v => v.as_str() ?? "" } ?? "",
+                    image: zmedia.ImageRgba { width: rw, height: rh, pixels },
+                    fit: kn.get("fit").map { move v => v.as_str() ?? "cover" } ?? "cover",
+                    rx: (kn.get("rx").map { move v => v.as_f64() ?? 0.0 } ?? 0.0).to_f32(),
+                }
+            } else if t == "svg" {
+                .Svg {
+                    path: kn.get("path").map { move v => v.as_str() ?? "" } ?? "",
+                    svg_text: kn.get("svg_text").map { move v => v.as_str() ?? "" } ?? "",
+                }
             } else if t == "stage3d" {
                 let solid_names: Vec<str> = []
                 if kn.get("solid_names") is .Some(arr) && arr.is_array() {
@@ -1681,6 +2008,22 @@ priv fn read_layer(node: std.json.DocNode) -> Layer fails { Error } {
     let opacity = (node.get("opacity").map { move v => v.as_f64() ?? 1.0 } ?? 1.0).to_f32()
     let blend_s = node.get("blend").map { move v => v.as_str() ?? "normal" } ?? "normal"
     let blend = parse_blend_mode(blend_s) ?? .Normal
+    let effects: Vec<zvector.LayerEffect> = []
+    if node.get("effects") is .Some(arr) && arr.is_array() {
+        let it = arr.elems()
+        while it.next(arr) is .Some(el) {
+            effects.push(read_effect(el)?)
+        }
+    }
+    let clip_path: Option<zvector.VectorPath> = match node.get("clip_path") {
+        .Some(cv) => match cv.as_str() {
+            .Some(d) => .Some(zvector.VectorPath.from_svg_d(d) catch { zvector.Error { .. } => zvector.VectorPath.new() }),
+            .None => .None,
+        }
+        .None => .None,
+    }
+    let fr_s = node.get("fill_rule").map { move v => v.as_str() ?? "nonzero" } ?? "nonzero"
+    let fill_rule: zvector.FillRule = if fr_s == "evenodd" { .EvenOdd } else { .NonZero }
     let tracks: Vec<zmotion.Track> = []
     if node.get("tracks") is .Some(arr) && arr.is_array() {
         let it = arr.elems()
@@ -1695,7 +2038,7 @@ priv fn read_layer(node: std.json.DocNode) -> Layer fails { Error } {
             children.push((el.as_u64() ?? 0).to_u32())
         }
     }
-    Layer { name, layout, kind, fill, stroke, opacity, blend, tracks, children }
+    Layer { name, layout, kind, fill, stroke, opacity, blend, effects, clip_path, fill_rule, tracks, children }
 }
 
 priv fn write_f64_array(mut w: std.json.Writer, xs: [f64]) {
@@ -2660,6 +3003,18 @@ priv fn write_document(mut w: std.json.Writer, d: Document) {
     w.key("overrides")
     write_override_patch(mut w, d.overrides)
     w.field_u64("revision", d.revision)
+    if d.fonts.len() > 0 {
+        w.key("fonts")
+        w.begin_object()
+        for i in 0..d.fonts.len() {
+            let k_opt = d.fonts.key_view_at(i)
+            let v_opt = d.fonts.value_view_at(i)
+            if k_opt is .Some(k) && v_opt is .Some(v) {
+                w.field_str(k, encode_hex(v.view_of()))
+            }
+        }
+        w.end_object()
+    }
     w.end_object()
 }
 
@@ -2698,5 +3053,14 @@ priv fn read_document(node: std.json.DocNode) -> Document fails { Error } {
         .None => OverridePatch.new(),
     }
     let revision = node.get("revision").map { move v => v.as_u64() ?? 0 } ?? 0
-    Document { brand, params, solids, comps, overrides, revision }
+    let fonts: std.OrderedMap<str, Vec<u8>> = std.OrderedMap.new()
+    if node.get("fonts") is .Some(fn_obj) && fn_obj.is_object() {
+        let it = fn_obj.fields()
+        while it.next(fn_obj) is .Some(f) {
+            if f.value.as_str() is .Some(hex_s) {
+                fonts.insert(f.key_str(), decode_hex(hex_s))
+            }
+        }
+    }
+    Document { brand, params, solids, comps, overrides, revision, fonts }
 }

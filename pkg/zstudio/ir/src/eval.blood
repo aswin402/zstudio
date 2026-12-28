@@ -304,8 +304,156 @@ priv fn solid_paint_color(fill: Option<zvector.Paint>, fallback: zvector.Color) 
         .Some(.LinearGradient { stops, .. }) => if stops.len() > 0 { stops[0].1 } else { fallback },
         .Some(.RadialGradient { stops, .. }) => if stops.len() > 0 { stops[0].1 } else { fallback },
         .Some(.ConicGradient { stops, .. }) => if stops.len() > 0 { stops[0].1 } else { fallback },
+        .Some(.MeshGradient { colors, .. }) => if colors.len() > 0 { colors[0] } else { fallback },
         .None => fallback,
     }
+}
+
+priv fn load_doc_fonts(doc: Document, mut canvas: zvector.Canvas2D) -> std.OrderedMap<str, u32> {
+    let map: std.OrderedMap<str, u32> = std.OrderedMap.new()
+    for i in 0..doc.fonts.len() {
+        let k_opt = doc.fonts.key_view_at(i)
+        let v_opt = doc.fonts.value_view_at(i)
+        if k_opt is .Some(name) && v_opt is .Some(bytes) {
+            match try zfont.Font.from_ttf(bytes.view_of()) {
+                .Ok(font) => {
+                    let idx = canvas.add_font(move font)
+                    map.insert(name.to_owned(), idx)
+                }
+                .Err(_) => (),
+            }
+        }
+    }
+    map
+}
+
+priv fn scale_effect(eff: zvector.LayerEffect, sc: f32) -> zvector.LayerEffect {
+    match eff {
+        .BoxBlur { radius } => .BoxBlur { radius: radius * sc },
+        .GaussianBlur { sigma } => .GaussianBlur { sigma: sigma * sc },
+        .DropShadow(sh) => .DropShadow(zvector.ShadowStyle {
+            color: sh.color,
+            offset_x: sh.offset_x * sc,
+            offset_y: sh.offset_y * sc,
+            blur_radius: sh.blur_radius * sc,
+        }),
+        .OuterGlow { color, radius, intensity } => .OuterGlow { color, radius: radius * sc, intensity },
+        .InnerGlow { color, radius, intensity } => .InnerGlow { color, radius: radius * sc, intensity },
+        .BackdropBlur { sigma } => .BackdropBlur { sigma: sigma * sc },
+        .ColorMatrix { matrix } => .ColorMatrix { matrix: clone_f32_vec(matrix.view_of()) },
+    }
+}
+
+priv fn attach_layer_effects_and_clip(
+    mut canvas: zvector.Canvas2D,
+    node_id: u32,
+    layer: Layer,
+    preview_scale: f32,
+) fails { Error } {
+    for i in 0..layer.effects.len() {
+        let se = scale_effect(layer.effects[i], preview_scale)
+        canvas.add_effect(node_id, move se) catch {
+            zvector.Error { detail, .. } => fail make_error(.EvalFailed, detail)
+        }
+    }
+    if layer.clip_path is .Some(cp) {
+        let mask = cp.transform(zvector.Transform2D.scale(preview_scale, preview_scale))
+        let cid = canvas.add_clip_mask(layer.name, move mask, zvector.Transform2D.identity(), 1.0)
+        canvas.append_child(cid, node_id) catch {
+            zvector.Error { detail, .. } => fail make_error(.EvalFailed, detail)
+        }
+    }
+}
+
+priv fn clone_zvector_node_into(
+    src: zvector.Canvas2D,
+    src_id: u32,
+    mut dst: zvector.Canvas2D,
+) -> u32 fails { Error } {
+    let sn = src.nodes[src_id.to_u64()]
+    match sn.kind {
+        .Shape { path, fill, fill_rule, stroke } => {
+            let f_opt: Option<zvector.Paint> = match fill {
+                .Some(p) => .Some(scale_paint(p, 1.0)),
+                .None => .None,
+            }
+            let s_opt: Option<zvector.StrokeStyle> = match stroke {
+                .Some(st) => .Some(clone_stroke(st)),
+                .None => .None,
+            }
+            dst.add_shape_styled(
+                sn.name,
+                clone_vector_path(path),
+                f_opt,
+                fill_rule,
+                s_opt,
+                sn.transform,
+                sn.opacity,
+                sn.blend,
+            )
+        }
+        .Group { children } => {
+            let gid = dst.add_group(sn.name, sn.transform, sn.opacity, sn.blend)
+            for i in 0..children.len() {
+                let ch = clone_zvector_node_into(src, children[i], mut dst)?
+                dst.append_child(gid, ch) catch {
+                    zvector.Error { detail, .. } => fail make_error(.EvalFailed, detail)
+                }
+            }
+            gid
+        }
+        .ClipMask { mask_path, children } => {
+            let cid = dst.add_clip_mask(sn.name, clone_vector_path(mask_path), sn.transform, sn.opacity)
+            for i in 0..children.len() {
+                let ch = clone_zvector_node_into(src, children[i], mut dst)?
+                dst.append_child(cid, ch) catch {
+                    zvector.Error { detail, .. } => fail make_error(.EvalFailed, detail)
+                }
+            }
+            cid
+        }
+        .Text { text, font_size, color, x, y, align, .. } => {
+            let tid = dst.add_text(text, x, y, font_size, color, align)
+            apply_canvas_node_style(mut dst, tid, sn.transform, sn.opacity, sn.blend)?
+            tid
+        }
+        .TextOnPath { text, path, font_size, color, offset, letter_spacing, .. } => {
+            let tid = dst.add_text_on_path(text, clone_vector_path(path), font_size, color, offset, letter_spacing, .None)
+            apply_canvas_node_style(mut dst, tid, sn.transform, sn.opacity, sn.blend)?
+            tid
+        }
+        .RasterPlate { image, x, y, width, height } => {
+            dst.add_raster(clone_image_rgba(image), x, y, width, height)
+        }
+    }
+}
+
+priv fn add_svg_layer_to_canvas(
+    mut canvas: zvector.Canvas2D,
+    svg_text: str,
+    name: str,
+    px: f32,
+    py: f32,
+    pw: f32,
+    ph: f32,
+    layer_xf: zvector.Transform2D,
+    opacity: f32,
+    blend: zvector.BlendMode,
+) -> Option<u32> fails { Error } {
+    let sub = zvector.import_svg(svg_text) catch { zvector.Error { .. } => return .None }
+    let sw = if sub.width > 0 { sub.width.to_f32() } else { 100.0 }
+    let sh = if sub.height > 0 { sub.height.to_f32() } else { 100.0 }
+    let sx = if pw > 0.0 { pw / sw } else { 1.0 }
+    let sy = if ph > 0.0 { ph / sh } else { 1.0 }
+    let fit_xf = layer_xf.mul(zvector.Transform2D.translate(px, py)).mul(zvector.Transform2D.scale(sx, sy))
+    let gid = canvas.add_group(name, fit_xf, opacity, blend)
+    for i in 0..sub.roots.len() {
+        let ch = clone_zvector_node_into(sub, sub.roots[i], mut canvas)?
+        canvas.append_child(gid, ch) catch {
+            zvector.Error { detail, .. } => fail make_error(.EvalFailed, detail)
+        }
+    }
+    .Some(gid)
 }
 
 priv fn apply_canvas_node_style(
@@ -458,6 +606,11 @@ priv fn scale_paint(p: zvector.Paint, sc: f32) -> zvector.Paint {
             let st: Vec<(f32, zvector.Color)> = Vec.with_capacity(stops.len())
             for i in 0..stops.len() { st.push(stops[i]) }
             .ConicGradient { cx: cx * sc, cy: cy * sc, start_angle, stops: st }
+        }
+        .MeshGradient { rows, cols, x, y, w, h, colors } => {
+            let cs: Vec<zvector.Color> = Vec.with_capacity(colors.len())
+            for i in 0..colors.len() { cs.push(colors[i]) }
+            .MeshGradient { rows, cols, x: x * sc, y: y * sc, w: w * sc, h: h * sc, colors: cs }
         }
     }
 }
@@ -782,6 +935,7 @@ pub fn render_frame_with(
     let last_mrt: Option<zcad.FrameMrt> = .None
     let last_stage_rect: Option<(f32, f32, f32, f32)> = .None
     let font = zfont.Font.builtin_sans()
+    let font_map = load_doc_fonts(doc, mut canvas)
 
     for ei in 0..entries.len() {
         let entry = entries[ei]
@@ -834,39 +988,58 @@ pub fn render_frame_with(
             .Group => {}
             .RecipeRef { .. } => {}
             .Image(_) => {}
+            .Raster { image, fit, rx, .. } => {
+                if pw <= 0.0 || ph <= 0.0 {
+                    continue
+                }
+                let rid = canvas.add_raster_fit(clone_image_rgba(image), px, py, pw, ph, fit, rx * preview_scale)
+                apply_canvas_node_style(mut canvas, rid, layer_xf, eff_opacity, layer.blend)?
+                attach_layer_effects_and_clip(mut canvas, rid, layer, preview_scale)?
+            }
+            .Svg { svg_text, .. } => {
+                if add_svg_layer_to_canvas(mut canvas, svg_text, layer.name, px, py, pw, ph, layer_xf, eff_opacity, layer.blend)? is .Some(gid) {
+                    attach_layer_effects_and_clip(mut canvas, gid, layer, preview_scale)?
+                }
+            }
             .Box => {
                 if pw <= 0.0 || ph <= 0.0 {
                     continue
                 }
                 let path = zvector.VectorPath.rect(px, py, pw, ph)
-                let _id = canvas.add_shape_styled(
+                let sid = canvas.add_shape_styled(
                     layer.name,
                     path,
                     scale_opt_paint(layer.fill, preview_scale),
-                    .NonZero,
+                    layer.fill_rule,
                     scale_opt_stroke(layer.stroke, preview_scale),
                     layer_xf,
                     eff_opacity,
                     layer.blend,
                 )
+                attach_layer_effects_and_clip(mut canvas, sid, layer, preview_scale)?
             }
             .Path(vp) => {
                 let xf = zvector.Transform2D.translate(px, py).mul(zvector.Transform2D.scale(preview_scale, preview_scale))
                 let moved = vp.transform(xf)
-                let _id = canvas.add_shape_styled(
+                let sid = canvas.add_shape_styled(
                     layer.name,
                     moved,
                     scale_opt_paint(layer.fill, preview_scale),
-                    .NonZero,
+                    layer.fill_rule,
                     scale_opt_stroke(layer.stroke, preview_scale),
                     layer_xf,
                     eff_opacity,
                     layer.blend,
                 )
+                attach_layer_effects_and_clip(mut canvas, sid, layer, preview_scale)?
             }
-            .Text { content, font_size, split, align } => {
+            .Text { content, font_size, split, align, font_name } => {
                 let col = solid_paint_color(layer.fill, zvector.Color.rgb(1.0, 1.0, 1.0))
                 let s_font = font_size * preview_scale
+                let fidx: Option<u32> = match font_name {
+                    .Some(fn_s) => font_map.get_cloned(fn_s),
+                    .None => .None,
+                }
                 let max_w: Option<f32> = if pw > 0.0 { .Some(pw) } else { .None }
                 let text_opts = zfont.TextOptions { size_px: s_font, max_width: max_w, align }
                 let anchor_x = match align {
@@ -887,14 +1060,39 @@ pub fn render_frame_with(
                                 col,
                                 .Left,
                             )
+                            if fidx is .Some(fi) {
+                                if canvas.nodes[tid.to_u64()].kind is .Text { text, font_size: fs, color, x, y, align: al, .. } {
+                                    canvas.nodes[tid.to_u64()].kind = .Text { text: text.clone(), font_size: fs, color, x, y, align: al, font_idx: .Some(fi) }
+                                }
+                            }
                             apply_canvas_node_style(mut canvas, tid, layer_xf, eff_opacity, layer.blend)?
+                            attach_layer_effects_and_clip(mut canvas, tid, layer, preview_scale)?
                         }
                     }
                     .None => {
                         let tid = canvas.add_text(content, anchor_x, py, s_font, col, align)
+                        if fidx is .Some(fi) {
+                            if canvas.nodes[tid.to_u64()].kind is .Text { text, font_size: fs, color, x, y, align: al, .. } {
+                                canvas.nodes[tid.to_u64()].kind = .Text { text: text.clone(), font_size: fs, color, x, y, align: al, font_idx: .Some(fi) }
+                            }
+                        }
                         apply_canvas_node_style(mut canvas, tid, layer_xf, eff_opacity, layer.blend)?
+                        attach_layer_effects_and_clip(mut canvas, tid, layer, preview_scale)?
                     }
                 }
+            }
+            .TextOnPath { content, path, font_size, offset, letter_spacing, font_name } => {
+                let col = solid_paint_color(layer.fill, zvector.Color.rgb(1.0, 1.0, 1.0))
+                let s_font = font_size * preview_scale
+                let fidx: Option<u32> = match font_name {
+                    .Some(fn_s) => font_map.get_cloned(fn_s),
+                    .None => .None,
+                }
+                let xf = zvector.Transform2D.translate(px, py).mul(zvector.Transform2D.scale(preview_scale, preview_scale))
+                let moved = path.transform(xf)
+                let tid = canvas.add_text_on_path(content, moved, s_font, col, offset, letter_spacing * preview_scale, fidx)
+                apply_canvas_node_style(mut canvas, tid, layer_xf, eff_opacity, layer.blend)?
+                attach_layer_effects_and_clip(mut canvas, tid, layer, preview_scale)?
             }
             .Stage3D { solid_names, camera_eye, camera_target, fov_deg, view, transparent, mode } => {
                 if pw <= 0.0 || ph <= 0.0 {
@@ -916,6 +1114,7 @@ pub fn render_frame_with(
                 let plate = clone_image_rgba(mrt.rgba)
                 let rid = canvas.add_raster(plate, px, py, pw, ph)
                 apply_canvas_node_style(mut canvas, rid, layer_xf, eff_opacity, layer.blend)?
+                attach_layer_effects_and_clip(mut canvas, rid, layer, preview_scale)?
                 last_mrt = .Some(mrt)
                 last_stage_rect = .Some((px, py, pw, ph))
             }
@@ -965,6 +1164,7 @@ pub fn render_frame_parallel(
     let last_mrt: Option<zcad.FrameMrt> = .None
     let last_stage_rect: Option<(f32, f32, f32, f32)> = .None
     let font = zfont.Font.builtin_sans()
+    let font_map = load_doc_fonts(doc, mut canvas)
 
     for ei in 0..entries.len() {
         let entry = entries[ei]
@@ -1017,39 +1217,58 @@ pub fn render_frame_parallel(
             .Group => {}
             .RecipeRef { .. } => {}
             .Image(_) => {}
+            .Raster { image, fit, rx, .. } => {
+                if pw <= 0.0 || ph <= 0.0 {
+                    continue
+                }
+                let rid = canvas.add_raster_fit(clone_image_rgba(image), px, py, pw, ph, fit, rx * preview_scale)
+                apply_canvas_node_style(mut canvas, rid, layer_xf, eff_opacity, layer.blend)?
+                attach_layer_effects_and_clip(mut canvas, rid, layer, preview_scale)?
+            }
+            .Svg { svg_text, .. } => {
+                if add_svg_layer_to_canvas(mut canvas, svg_text, layer.name, px, py, pw, ph, layer_xf, eff_opacity, layer.blend)? is .Some(gid) {
+                    attach_layer_effects_and_clip(mut canvas, gid, layer, preview_scale)?
+                }
+            }
             .Box => {
                 if pw <= 0.0 || ph <= 0.0 {
                     continue
                 }
                 let path = zvector.VectorPath.rect(px, py, pw, ph)
-                let _id = canvas.add_shape_styled(
+                let sid = canvas.add_shape_styled(
                     layer.name,
                     path,
                     scale_opt_paint(layer.fill, preview_scale),
-                    .NonZero,
+                    layer.fill_rule,
                     scale_opt_stroke(layer.stroke, preview_scale),
                     layer_xf,
                     eff_opacity,
                     layer.blend,
                 )
+                attach_layer_effects_and_clip(mut canvas, sid, layer, preview_scale)?
             }
             .Path(vp) => {
                 let xf = zvector.Transform2D.translate(px, py).mul(zvector.Transform2D.scale(preview_scale, preview_scale))
                 let moved = vp.transform(xf)
-                let _id = canvas.add_shape_styled(
+                let sid = canvas.add_shape_styled(
                     layer.name,
                     moved,
                     scale_opt_paint(layer.fill, preview_scale),
-                    .NonZero,
+                    layer.fill_rule,
                     scale_opt_stroke(layer.stroke, preview_scale),
                     layer_xf,
                     eff_opacity,
                     layer.blend,
                 )
+                attach_layer_effects_and_clip(mut canvas, sid, layer, preview_scale)?
             }
-            .Text { content, font_size, split, align } => {
+            .Text { content, font_size, split, align, font_name } => {
                 let col = solid_paint_color(layer.fill, zvector.Color.rgb(1.0, 1.0, 1.0))
                 let s_font = font_size * preview_scale
+                let fidx: Option<u32> = match font_name {
+                    .Some(fn_s) => font_map.get_cloned(fn_s),
+                    .None => .None,
+                }
                 let max_w: Option<f32> = if pw > 0.0 { .Some(pw) } else { .None }
                 let text_opts = zfont.TextOptions { size_px: s_font, max_width: max_w, align }
                 let anchor_x = match align {
@@ -1070,14 +1289,39 @@ pub fn render_frame_parallel(
                                 col,
                                 .Left,
                             )
+                            if fidx is .Some(fi) {
+                                if canvas.nodes[tid.to_u64()].kind is .Text { text, font_size: fs, color, x, y, align: al, .. } {
+                                    canvas.nodes[tid.to_u64()].kind = .Text { text: text.clone(), font_size: fs, color, x, y, align: al, font_idx: .Some(fi) }
+                                }
+                            }
                             apply_canvas_node_style(mut canvas, tid, layer_xf, eff_opacity, layer.blend)?
+                            attach_layer_effects_and_clip(mut canvas, tid, layer, preview_scale)?
                         }
                     }
                     .None => {
                         let tid = canvas.add_text(content, anchor_x, py, s_font, col, align)
+                        if fidx is .Some(fi) {
+                            if canvas.nodes[tid.to_u64()].kind is .Text { text, font_size: fs, color, x, y, align: al, .. } {
+                                canvas.nodes[tid.to_u64()].kind = .Text { text: text.clone(), font_size: fs, color, x, y, align: al, font_idx: .Some(fi) }
+                            }
+                        }
                         apply_canvas_node_style(mut canvas, tid, layer_xf, eff_opacity, layer.blend)?
+                        attach_layer_effects_and_clip(mut canvas, tid, layer, preview_scale)?
                     }
                 }
+            }
+            .TextOnPath { content, path, font_size, offset, letter_spacing, font_name } => {
+                let col = solid_paint_color(layer.fill, zvector.Color.rgb(1.0, 1.0, 1.0))
+                let s_font = font_size * preview_scale
+                let fidx: Option<u32> = match font_name {
+                    .Some(fn_s) => font_map.get_cloned(fn_s),
+                    .None => .None,
+                }
+                let xf = zvector.Transform2D.translate(px, py).mul(zvector.Transform2D.scale(preview_scale, preview_scale))
+                let moved = path.transform(xf)
+                let tid = canvas.add_text_on_path(content, moved, s_font, col, offset, letter_spacing * preview_scale, fidx)
+                apply_canvas_node_style(mut canvas, tid, layer_xf, eff_opacity, layer.blend)?
+                attach_layer_effects_and_clip(mut canvas, tid, layer, preview_scale)?
             }
             .Stage3D { solid_names, camera_eye, camera_target, fov_deg, view, transparent, mode } => {
                 if pw <= 0.0 || ph <= 0.0 {
@@ -1099,6 +1343,7 @@ pub fn render_frame_parallel(
                 let plate = clone_image_rgba(mrt.rgba)
                 let rid = canvas.add_raster(plate, px, py, pw, ph)
                 apply_canvas_node_style(mut canvas, rid, layer_xf, eff_opacity, layer.blend)?
+                attach_layer_effects_and_clip(mut canvas, rid, layer, preview_scale)?
                 last_mrt = .Some(mrt)
                 last_stage_rect = .Some((px, py, pw, ph))
             }

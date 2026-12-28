@@ -11,6 +11,7 @@ priv enum Value {
     DurationFrames(f64),
     Color(zvector.Color),
     Vec3(zcad.Vec3),
+    VPath(zvector.VectorPath),
     ShaderExpr { graph: zcad.ShaderGraph, root: u32 },
     List(Vec<Value>),
     Solid(zcad.PolySolid),
@@ -122,6 +123,11 @@ priv fn clone_value(v: Value) -> Value {
         .DurationFrames(f) => .DurationFrames(f),
         .Color(c) => .Color(c),
         .Vec3(vec) => .Vec3(vec),
+        .VPath(p) => {
+            let cmds: Vec<zfont.PathCommand> = Vec.with_capacity(p.commands.len())
+            for i in 0..p.commands.len() { cmds.push(p.commands[i]) }
+            .VPath(zvector.VectorPath { commands: cmds })
+        }
         .ShaderExpr { graph, root } => .ShaderExpr { graph: zcad.clone_shader_graph(graph), root },
         .List(items) => {
             let out: Vec<Value> = Vec.with_capacity(items.len())
@@ -287,6 +293,276 @@ priv fn is_multi_loop_sketch(v: Value) -> bool {
         }
     }
     false
+}
+
+priv fn clone_vpath(p: zvector.VectorPath) -> zvector.VectorPath {
+    let cmds: Vec<zfont.PathCommand> = Vec.with_capacity(p.commands.len())
+    for i in 0..p.commands.len() { cmds.push(p.commands[i]) }
+    zvector.VectorPath { commands: cmds }
+}
+
+priv fn value_to_vpath(v: Value, line: u32, col: u32, ctx: str) -> zvector.VectorPath fails { Error } {
+    match v {
+        .VPath(p) => clone_vpath(p),
+        .Str(d) => zvector.VectorPath.from_svg_d(d) catch {
+            zvector.Error { detail, .. } => fail make_error(.EvalError, line, col, "$ctx invalid path: $detail"),
+        },
+        .List(_) => {
+            let loops = value_to_sketch_loops(v, line, col, ctx)?
+            let d = sketch_loops_to_svg_d(loops.view_of(), line, col)?
+            zvector.VectorPath.from_svg_d(d) catch {
+                zvector.Error { detail, .. } => fail make_error(.EvalError, line, col, "$ctx invalid sketch path: $detail"),
+            }
+        }
+        _ => fail make_error(.TypeMismatch, line, col, "$ctx expects a vector path, SVG d string, or sketch2d"),
+    }
+}
+
+priv fn register_font_asset(mut env: Env, font_path: str) -> Option<str> {
+    let trimmed = font_path.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    match env.assets.get_view(trimmed) {
+        .Some(bytes_v) => {
+            let copy: Vec<u8> = Vec.with_capacity(bytes_v.len())
+            for i in 0..bytes_v.len() { copy.push(bytes_v[i]) }
+            env.commands.push(.RegisterFont { name: trimmed.clone(), bytes: copy })
+            .Some(trimmed.clone())
+        }
+        .None => .None,
+    }
+}
+
+priv fn parse_line_cap(s: str) -> zvector.LineCap {
+    let low = ascii_lower_str(s.trim())
+    if low == "round" { .Round } else if low == "square" { .Square } else { .Butt }
+}
+
+priv fn parse_line_join(s: str) -> zvector.LineJoin {
+    let low = ascii_lower_str(s.trim())
+    if low == "round" { .Round } else if low == "bevel" { .Bevel } else { .Miter }
+}
+
+priv fn parse_layer_fill_rule(evaled: [EvalArg], line: u32, col: u32, name: str) -> zvector.FillRule fails { Error } {
+    let fr = ascii_lower_str(opt_str(evaled, 99, "fill_rule", "nonzero", line, col, name)?.trim())
+    if fr == "evenodd" || fr == "even_odd" { .EvenOdd } else { .NonZero }
+}
+
+priv fn parse_layer_clip(evaled: [EvalArg], line: u32, col: u32, name: str) -> Option<zvector.VectorPath> fails { Error } {
+    match find_kw(evaled, "clip") {
+        .Some(cv) => .Some(value_to_vpath(cv, line, col, "$name clip")?),
+        .None => .None,
+    }
+}
+
+priv fn parse_layer_effects(evaled: [EvalArg], line: u32, col: u32, name: str) -> Vec<zvector.LayerEffect> fails { Error } {
+    let effs: Vec<zvector.LayerEffect> = []
+    match find_kw(evaled, "backdrop_blur") {
+        .Some(v) => {
+            let s = value_to_num(v, line, col, "$name backdrop_blur")?.to_f32()
+            if s > 0.0 { effs.push(.BackdropBlur { sigma: s }) }
+        }
+        .None => (),
+    }
+    match find_kw(evaled, "blur") {
+        .Some(v) => {
+            let s = value_to_num(v, line, col, "$name blur")?.to_f32()
+            if s > 0.0 { effs.push(.GaussianBlur { sigma: s }) }
+        }
+        .None => (),
+    }
+    match find_kw(evaled, "shadow") {
+        .Some(sv) => {
+            let col_s = value_to_color(sv, line, col, "$name shadow")?
+            let sx = opt_num(evaled, 99, "shadow_x", 0.0, line, col, name)?.to_f32()
+            let sy = opt_num(evaled, 99, "shadow_y", 12.0, line, col, name)?.to_f32()
+            let sb = opt_num(evaled, 99, "shadow_blur", 24.0, line, col, name)?.to_f32()
+            effs.push(.DropShadow(zvector.ShadowStyle { color: col_s, offset_x: sx, offset_y: sy, blur_radius: sb }))
+        }
+        .None => (),
+    }
+    match find_kw(evaled, "glow") {
+        .Some(gv) => {
+            let col_g = value_to_color(gv, line, col, "$name glow")?
+            let gb = opt_num(evaled, 99, "glow_blur", 16.0, line, col, name)?.to_f32()
+            let gi = opt_num(evaled, 99, "glow_intensity", 1.0, line, col, name)?.to_f32()
+            effs.push(.OuterGlow { color: col_g, radius: gb, intensity: gi })
+        }
+        .None => (),
+    }
+    match find_kw(evaled, "inner_glow") {
+        .Some(igv) => {
+            let col_ig = value_to_color(igv, line, col, "$name inner_glow")?
+            let igb = opt_num(evaled, 99, "inner_glow_blur", 10.0, line, col, name)?.to_f32()
+            let igi = opt_num(evaled, 99, "inner_glow_intensity", 1.0, line, col, name)?.to_f32()
+            effs.push(.InnerGlow { color: col_ig, radius: igb, intensity: igi })
+        }
+        .None => (),
+    }
+    effs
+}
+
+priv fn parse_layer_fill(
+    evaled: [EvalArg],
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    default_fill: Option<zvector.Paint>,
+    line: u32,
+    col: u32,
+    name: str,
+) -> Option<zvector.Paint> fails { Error } {
+    // 1. MeshGradient: mesh_colors=[["#c00","#c01"],["#c10","#c11"]]
+    match find_kw(evaled, "mesh_colors") {
+        .Some(.List(row_vals)) => {
+            let rows = row_vals.len().to_u32()
+            let cols: u32 = 0
+            let colors: Vec<zvector.Color> = []
+            for r in 0..row_vals.len() {
+                match row_vals[r] {
+                    .List(cv_list) => {
+                        if r == 0 { cols = cv_list.len().to_u32() }
+                        for c in 0..cv_list.len() {
+                            colors.push(value_to_color(cv_list[c], line, col, "$name mesh_colors")?)
+                        }
+                    }
+                    _ => fail make_error(.TypeMismatch, line, col, "$name mesh_colors must be a 2D list of colors"),
+                }
+            }
+            if rows > 0 && cols > 0 && colors.len() == rows.to_u64() * cols.to_u64() {
+                return .Some(.MeshGradient { rows, cols, x, y, w, h, colors })
+            }
+            fail make_error(.EvalError, line, col, "$name mesh_colors rows must have equal length")
+        }
+        .Some(_) => fail make_error(.TypeMismatch, line, col, "$name mesh_colors must be a 2D list of colors"),
+        .None => (),
+    }
+    // 2. Multi-stop gradient: grad_stops=[[0.0,"#a"],[0.5,"#b"],[1.0,"#c"]]
+    match find_kw(evaled, "grad_stops") {
+        .Some(.List(stop_vals)) => {
+            let stops: Vec<(f32, zvector.Color)> = []
+            for i in 0..stop_vals.len() {
+                match stop_vals[i] {
+                    .List(pair) => {
+                        if pair.len() != 2 {
+                            fail make_error(.EvalError, line, col, "$name grad_stops entries must be [offset, color]")
+                        }
+                        let off = value_to_num(pair[0], line, col, "$name grad_stops offset")?.to_f32()
+                        let sc = value_to_color(pair[1], line, col, "$name grad_stops color")?
+                        stops.push((off, sc))
+                    }
+                    _ => fail make_error(.TypeMismatch, line, col, "$name grad_stops entries must be [offset, color]"),
+                }
+            }
+            let gtype = ascii_lower_str(opt_str(evaled, 99, "grad_type", "linear", line, col, name)?.trim())
+            if gtype == "radial" {
+                let rad = max_f32_dsl(w, h) * 0.5
+                return .Some(.RadialGradient { cx: x + w * 0.5, cy: y + h * 0.5, r: rad, stops })
+            } else if gtype == "conic" {
+                return .Some(.ConicGradient { cx: x + w * 0.5, cy: y + h * 0.5, start_angle: 0.0, stops })
+            } else {
+                let gdir = ascii_lower_str(opt_str(evaled, 99, "grad_dir", "d", line, col, name)?.trim())
+                let (gx, gy): (f32, f32) = if gdir == "h" { (w, 0.0) } else if gdir == "v" { (0.0, h) } else { (w, h) }
+                return .Some(.LinearGradient { x0: x, y0: y, x1: x + gx, y1: y + gy, stops })
+            }
+        }
+        .Some(_) => fail make_error(.TypeMismatch, line, col, "$name grad_stops must be a list of [offset, color]"),
+        .None => (),
+    }
+    // 3. fill="none" or fill="#hex" (+ optional fill_to)
+    match find_kw(evaled, "fill") {
+        .Some(.Str(s)) if ascii_lower_str(s.trim()) == "none" => .None,
+        .Some(fv) => {
+            let base_col = value_to_color(fv, line, col, name)?
+            match find_kw(evaled, "fill_to") {
+                .Some(ftv) => {
+                    let end_col = value_to_color(ftv, line, col, name)?
+                    let gdir = ascii_lower_str(opt_str(evaled, 99, "grad_dir", "d", line, col, name)?.trim())
+                    let (gx, gy): (f32, f32) = if gdir == "h" { (w, 0.0) } else if gdir == "v" { (0.0, h) } else { (w, h) }
+                    .Some(.LinearGradient {
+                        x0: x, y0: y, x1: x + gx, y1: y + gy,
+                        stops: [(0.0f32, base_col), (1.0f32, end_col)],
+                    })
+                }
+                .None => .Some(.Solid(base_col)),
+            }
+        }
+        .None => default_fill,
+    }
+}
+
+priv fn max_f32_dsl(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+priv fn parse_layer_stroke(evaled: [EvalArg], default_w: f64, line: u32, col: u32, name: str) -> Option<zvector.StrokeStyle> fails { Error } {
+    match find_kw(evaled, "stroke") {
+        .Some(.Str(s)) if ascii_lower_str(s.trim()) == "none" => .None,
+        .Some(sv) => {
+            let sw = opt_num(evaled, 99, "stroke_w", default_w, line, col, name)?.to_f32()
+            let cap = parse_line_cap(opt_str(evaled, 99, "cap", "butt", line, col, name)?)
+            let join = parse_line_join(opt_str(evaled, 99, "join", "miter", line, col, name)?)
+            let dash_offset = opt_num(evaled, 99, "dash_offset", 0.0, line, col, name)?.to_f32()
+            let dash_array: Vec<f32> = []
+            match find_kw(evaled, "dash") {
+                .Some(.List(dvs)) => {
+                    for i in 0..dvs.len() {
+                        dash_array.push(value_to_num(dvs[i], line, col, "$name dash")?.to_f32())
+                    }
+                }
+                .Some(_) => fail make_error(.TypeMismatch, line, col, "$name dash must be a list of numbers"),
+                .None => (),
+            }
+            .Some(zvector.StrokeStyle {
+                paint: .Solid(value_to_color(sv, line, col, name)?),
+                width: sw,
+                cap,
+                join,
+                miter_limit: 4.0,
+                dash_array,
+                dash_offset,
+            })
+        }
+        .None => .None,
+    }
+}
+
+priv fn decode_image_asset(env: Env, path_str: str, line: u32, col: u32, name: str) -> zmedia.ImageRgba fails { Error } {
+    let .Some(bytes_v) = env.assets.get_view(path_str) else {
+        fail make_error(.EvalError, line, col, "$name asset '$path_str' not loaded")
+    }
+    let low = ascii_lower_str(path_str.trim())
+    if low.ends_with(".jpg") || low.ends_with(".jpeg") {
+        zmedia.decode_jpeg(bytes_v.view_of()) catch {
+            zmedia.Error { detail, .. } => fail make_error(.EvalError, line, col, "$name JPEG decode failed: $detail"),
+        }
+    } else if low.ends_with(".exr") {
+        let em = zcad.load_exr_env(bytes_v.view_of(), 1.0, 0.0) catch {
+            zcad.Error { detail, .. } => fail make_error(.EvalError, line, col, "$name EXR decode failed: $detail"),
+        }
+        let w = em.width
+        let h = em.height
+        let src = em.mips[0].view_of()
+        let pixels: Vec<u8> = Vec.with_capacity(w.to_u64() * h.to_u64() * 4)
+        for i in 0..(w.to_u64() * h.to_u64()) {
+            let off = i * 3
+            for c in 0..3u64 {
+                let lin = if off + c < src.len() { src[off + c] } else { 0.0 }
+                let tm = lin / (1.0 + (if lin < 0.0 { 0.0 } else { lin }))
+                let srgb = if tm <= 0.0031308 { tm * 12.92 } else { 1.055 * std.f32.pow(tm, 1.0 / 2.4) - 0.055 }
+                let cl = if srgb < 0.0 { 0.0f32 } else if srgb > 1.0 { 1.0f32 } else { srgb }
+                pixels.push((cl * 255.0 + 0.5).to_u32_sat().to_u8())
+            }
+            pixels.push(255)
+        }
+        zmedia.ImageRgba { width: w, height: h, pixels }
+    } else {
+        zmedia.decode_png(bytes_v.view_of()) catch {
+            zmedia.Error { detail, .. } => fail make_error(.EvalError, line, col, "$name PNG decode failed: $detail"),
+        }
+    }
 }
 
 priv fn value_to_sketch_loops(v: Value, line: u32, col: u32, ctx: str) -> Vec<Vec<(f64, f64)>> fails { Error } {
@@ -1825,6 +2101,158 @@ priv fn call_builtin(mut env: Env, name: str, args: [EvalArg], pipe_in: Option<V
             far,
         }))
         return .Null
+    }
+
+    // --- VectorCraft VectorPath constructors & exact Pathfinder pipe ops ---
+    if name == "vrect" {
+        let x = opt_num(args, 0, "x", 0.0, line, col, name)?.to_f32()
+        let y = opt_num(args, 1, "y", 0.0, line, col, name)?.to_f32()
+        let w = opt_num(args, 2, "w", 100.0, line, col, name)?.to_f32()
+        let h = opt_num(args, 3, "h", 100.0, line, col, name)?.to_f32()
+        let rx = opt_num(args, 4, "rx", 0.0, line, col, name)?.to_f32()
+        let p = if rx > 0.0 { zvector.VectorPath.rounded_rect(x, y, w, h, rx, rx) } else { zvector.VectorPath.rect(x, y, w, h) }
+        return .VPath(p)
+    }
+    if name == "vcircle" {
+        let cx = opt_num(args, 0, "cx", 0.0, line, col, name)?.to_f32()
+        let cy = opt_num(args, 1, "cy", 0.0, line, col, name)?.to_f32()
+        let r = opt_num(args, 2, "r", 50.0, line, col, name)?.to_f32()
+        return .VPath(zvector.VectorPath.circle(cx, cy, r))
+    }
+    if name == "vellipse" {
+        let cx = opt_num(args, 0, "cx", 0.0, line, col, name)?.to_f32()
+        let cy = opt_num(args, 1, "cy", 0.0, line, col, name)?.to_f32()
+        let rx = opt_num(args, 2, "rx", 50.0, line, col, name)?.to_f32()
+        let ry = opt_num(args, 3, "ry", 30.0, line, col, name)?.to_f32()
+        return .VPath(zvector.VectorPath.ellipse(cx, cy, rx, ry))
+    }
+    if name == "vstar" {
+        let cx = opt_num(args, 0, "cx", 0.0, line, col, name)?.to_f32()
+        let cy = opt_num(args, 1, "cy", 0.0, line, col, name)?.to_f32()
+        let outer = opt_num(args, 2, "outer", 60.0, line, col, name)?.to_f32()
+        let inner = opt_num(args, 3, "inner", 28.0, line, col, name)?.to_f32()
+        let pts = opt_num(args, 4, "points", 5.0, line, col, name)?.to_u32()
+        return .VPath(zvector.VectorPath.star(cx, cy, outer, inner, pts))
+    }
+    if name == "vpoly" {
+        let cx = opt_num(args, 0, "cx", 0.0, line, col, name)?.to_f32()
+        let cy = opt_num(args, 1, "cy", 0.0, line, col, name)?.to_f32()
+        let r = opt_num(args, 2, "r", 50.0, line, col, name)?.to_f32()
+        let sides = opt_num(args, 3, "sides", 6.0, line, col, name)?.to_u32()
+        return .VPath(zvector.VectorPath.polygon(cx, cy, r, sides))
+    }
+    if name == "vpath" {
+        let d = opt_str(args, 0, "d", "", line, col, name)?
+        let p = zvector.VectorPath.from_svg_d(d) catch {
+            zvector.Error { detail, .. } => fail make_error(.EvalError, line, col, "invalid SVG path: $detail"),
+        }
+        return .VPath(p)
+    }
+    if name == "text_path" {
+        let txt = opt_str(args, 0, "text", "", line, col, name)?
+        let sz = opt_num(args, 1, "size", 48.0, line, col, name)?.to_f32()
+        let x = opt_num(args, 2, "x", 0.0, line, col, name)?.to_f32()
+        let y = opt_num(args, 3, "y", 0.0, line, col, name)?.to_f32()
+        let font = match find_kw(args, "font") {
+            .Some(fv) => {
+                let fp = value_to_str(fv, line, col, name)?
+                match env.assets.get_view(fp.trim()) {
+                    .Some(bytes_v) => zfont.Font.from_ttf(bytes_v.view_of()) catch { zfont.Error { .. } => zfont.Font.builtin_sans() },
+                    .None => zfont.Font.builtin_sans(),
+                }
+            }
+            .None => zfont.Font.builtin_sans(),
+        }
+        return .VPath(zvector.text_to_path(font, txt, sz, x, y))
+    }
+    if name == "punite" || name == "punion" || name == "psub" || name == "pcut" || name == "pintersect" || name == "pxor" || name == "pexclude" {
+        let has_p2 = pipe_in is .Some(_)
+        let a_v = match pipe_in { .Some(v) => v, .None => get_pos(args, 0) ?? .Null }
+        let off: u64 = if has_p2 { 0 } else { 1 }
+        let .Some(b_v) = get_arg(args, off, "b") else {
+            fail make_error(.EvalError, line, col, "$name missing second vector path argument")
+        }
+        let pa = value_to_vpath(a_v, line, col, name)?
+        let pb = value_to_vpath(b_v, line, col, name)?
+        let res = if name == "punite" || name == "punion" {
+            zvector.path_union(pa, pb)
+        } else if name == "psub" || name == "pcut" {
+            zvector.path_subtract(pa, pb)
+        } else if name == "pintersect" {
+            zvector.path_intersect(pa, pb)
+        } else {
+            zvector.path_exclude(pa, pb)
+        }
+        return .VPath(res)
+    }
+    if name == "poffset" {
+        let has_p2 = pipe_in is .Some(_)
+        let a_v = match pipe_in { .Some(v) => v, .None => get_pos(args, 0) ?? .Null }
+        let off: u64 = if has_p2 { 0 } else { 1 }
+        let d = req_num(args, off, "d", line, col, name)?.to_f32()
+        let pa = value_to_vpath(a_v, line, col, name)?
+        return .VPath(zvector.path_offset(pa, d))
+    }
+    if name == "pexpand" {
+        let has_p2 = pipe_in is .Some(_)
+        let a_v = match pipe_in { .Some(v) => v, .None => get_pos(args, 0) ?? .Null }
+        let off: u64 = if has_p2 { 0 } else { 1 }
+        let w = req_num(args, off, "w", line, col, name)?.to_f32()
+        let cap = parse_line_cap(opt_str(args, 99, "cap", "round", line, col, name)?)
+        let join = parse_line_join(opt_str(args, 99, "join", "round", line, col, name)?)
+        let pa = value_to_vpath(a_v, line, col, name)?
+        return .VPath(zvector.expand_stroke(pa, w, cap, join))
+    }
+    if name == "prepeat_radial" {
+        let has_p2 = pipe_in is .Some(_)
+        let a_v = match pipe_in { .Some(v) => v, .None => get_pos(args, 0) ?? .Null }
+        let off: u64 = if has_p2 { 0 } else { 1 }
+        let n = req_num(args, off, "count", line, col, name)?.to_u32()
+        let cx = opt_num(args, off + 1, "cx", 0.0, line, col, name)?.to_f32()
+        let cy = opt_num(args, off + 2, "cy", 0.0, line, col, name)?.to_f32()
+        let pa = value_to_vpath(a_v, line, col, name)?
+        return .VPath(zvector.repeat_radial(pa, n, cx, cy))
+    }
+    if name == "prepeat_grid" {
+        let has_p2 = pipe_in is .Some(_)
+        let a_v = match pipe_in { .Some(v) => v, .None => get_pos(args, 0) ?? .Null }
+        let off: u64 = if has_p2 { 0 } else { 1 }
+        let cols = req_num(args, off, "cols", line, col, name)?.to_u32()
+        let rows = req_num(args, off + 1, "rows", line, col, name)?.to_u32()
+        let dx = req_num(args, off + 2, "dx", line, col, name)?.to_f32()
+        let dy = req_num(args, off + 3, "dy", line, col, name)?.to_f32()
+        let pa = value_to_vpath(a_v, line, col, name)?
+        return .VPath(zvector.repeat_grid(pa, cols, rows, dx, dy))
+    }
+    if name == "pmove" {
+        let has_p2 = pipe_in is .Some(_)
+        let a_v = match pipe_in { .Some(v) => v, .None => get_pos(args, 0) ?? .Null }
+        let off: u64 = if has_p2 { 0 } else { 1 }
+        let dx = req_num(args, off, "dx", line, col, name)?.to_f32()
+        let dy = req_num(args, off + 1, "dy", line, col, name)?.to_f32()
+        let pa = value_to_vpath(a_v, line, col, name)?
+        return .VPath(pa.transform(zvector.Transform2D.translate(dx, dy)))
+    }
+    if name == "prot" {
+        let has_p2 = pipe_in is .Some(_)
+        let a_v = match pipe_in { .Some(v) => v, .None => get_pos(args, 0) ?? .Null }
+        let off: u64 = if has_p2 { 0 } else { 1 }
+        let deg = req_num(args, off, "deg", line, col, name)?.to_f32()
+        let cx = opt_num(args, off + 1, "cx", 0.0, line, col, name)?.to_f32()
+        let cy = opt_num(args, off + 2, "cy", 0.0, line, col, name)?.to_f32()
+        let rad = deg * (std.f32.PI / 180.0)
+        let xf = zvector.Transform2D.translate(cx, cy).mul(zvector.Transform2D.rotate(rad)).mul(zvector.Transform2D.translate(-cx, -cy))
+        let pa = value_to_vpath(a_v, line, col, name)?
+        return .VPath(pa.transform(xf))
+    }
+    if name == "pscale" {
+        let has_p2 = pipe_in is .Some(_)
+        let a_v = match pipe_in { .Some(v) => v, .None => get_pos(args, 0) ?? .Null }
+        let off: u64 = if has_p2 { 0 } else { 1 }
+        let sx = req_num(args, off, "sx", line, col, name)?.to_f32()
+        let sy = opt_num(args, off + 1, "sy", sx.to_f64(), line, col, name)?.to_f32()
+        let pa = value_to_vpath(a_v, line, col, name)?
+        return .VPath(pa.transform(zvector.Transform2D.scale(sx, sy)))
     }
 
     // --- 2D Sketch & Curve Primitives / Modifiers / Booleans ---
@@ -3421,6 +3849,8 @@ priv fn eval_layer_call(
             .Shaded
         }
         let lname = opt_str(evaled.view_of(), 99, "name", "stage3d_$layer_counter", line, col, name)?
+        let effects = parse_layer_effects(evaled.view_of(), line, col, name)?
+        let clip_path = parse_layer_clip(evaled.view_of(), line, col, name)?
         comp.layers.push(zstudio.ir.Layer {
             name: lname,
             layout: zlayout.Style {
@@ -3443,6 +3873,266 @@ priv fn eval_layer_call(
             stroke: .None,
             opacity,
             blend: .Normal,
+            effects,
+            clip_path,
+            tracks: [],
+            children: [],
+        })
+        layer_seq_tags.push(seq_tag)
+        return true
+    }
+
+    if name == "image" {
+        let img_path = opt_str(evaled.view_of(), 0, "path", "", line, col, name)?
+        let img = decode_image_asset(env, img_path.trim(), line, col, name)?
+        let x = opt_num(evaled.view_of(), 99, "x", 0.0, line, col, name)?.to_f32()
+        let y = opt_num(evaled.view_of(), 99, "y", 0.0, line, col, name)?.to_f32()
+        let w = opt_num(evaled.view_of(), 99, "w", img.width.to_f64(), line, col, name)?.to_f32()
+        let h = opt_num(evaled.view_of(), 99, "h", img.height.to_f64(), line, col, name)?.to_f32()
+        let fit = opt_str(evaled.view_of(), 99, "fit", "cover", line, col, name)?
+        let rx = opt_num(evaled.view_of(), 99, "rx", 0.0, line, col, name)?.to_f32()
+        let blend_val: zvector.BlendMode = match find_kw(evaled.view_of(), "blend") {
+            .Some(bv) => parse_blend_mode_name(value_to_str(bv, line, col, name)?, line, col)?,
+            .None => .Normal,
+        }
+        let opacity = opt_num(evaled.view_of(), 99, "opacity", 1.0, line, col, name)?.to_f32()
+        let z_idx = opt_num(evaled.view_of(), 99, "z", 5.0, line, col, name)?.to_i32()
+        let lname = opt_str(evaled.view_of(), 99, "name", "image_$layer_counter", line, col, name)?
+        let effects = parse_layer_effects(evaled.view_of(), line, col, name)?
+        let clip_path = parse_layer_clip(evaled.view_of(), line, col, name)?
+        comp.layers.push(zstudio.ir.Layer {
+            name: lname,
+            layout: zlayout.Style {
+                position: .Absolute,
+                inset: zlayout.Edges { top: y, left: x },
+                width: .Px(w),
+                height: .Px(h),
+                z_index: z_idx,
+            },
+            kind: .Raster { path: img_path, image: img, fit, rx },
+            fill: .None,
+            stroke: .None,
+            opacity,
+            blend: blend_val,
+            effects,
+            clip_path,
+            tracks: [],
+            children: [],
+        })
+        layer_seq_tags.push(seq_tag)
+        return true
+    }
+
+    if name == "svg" {
+        let svg_path = opt_str(evaled.view_of(), 0, "path", "", line, col, name)?
+        let inline_txt = opt_str(evaled.view_of(), 99, "text", "", line, col, name)?
+        let svg_text = if !inline_txt.is_empty() {
+            inline_txt
+        } else {
+            let .Some(bytes_v) = env.assets.get_view(svg_path.trim()) else {
+                fail make_error(.EvalError, line, col, "svg asset '$svg_path' not loaded")
+            }
+            std.text.from_utf8_slice(bytes_v.view_of()) catch {
+                std.Malformed { .. } => fail make_error(.EvalError, line, col, "svg asset '$svg_path' is not valid UTF-8"),
+            }
+        }
+        let x = opt_num(evaled.view_of(), 99, "x", 0.0, line, col, name)?.to_f32()
+        let y = opt_num(evaled.view_of(), 99, "y", 0.0, line, col, name)?.to_f32()
+        let w = opt_num(evaled.view_of(), 99, "w", 100.0, line, col, name)?.to_f32()
+        let h = opt_num(evaled.view_of(), 99, "h", 100.0, line, col, name)?.to_f32()
+        let blend_val: zvector.BlendMode = match find_kw(evaled.view_of(), "blend") {
+            .Some(bv) => parse_blend_mode_name(value_to_str(bv, line, col, name)?, line, col)?,
+            .None => .Normal,
+        }
+        let opacity = opt_num(evaled.view_of(), 99, "opacity", 1.0, line, col, name)?.to_f32()
+        let z_idx = opt_num(evaled.view_of(), 99, "z", 5.0, line, col, name)?.to_i32()
+        let lname = opt_str(evaled.view_of(), 99, "name", "svg_$layer_counter", line, col, name)?
+        let effects = parse_layer_effects(evaled.view_of(), line, col, name)?
+        let clip_path = parse_layer_clip(evaled.view_of(), line, col, name)?
+        comp.layers.push(zstudio.ir.Layer {
+            name: lname,
+            layout: zlayout.Style {
+                position: .Absolute,
+                inset: zlayout.Edges { top: y, left: x },
+                width: .Px(w),
+                height: .Px(h),
+                z_index: z_idx,
+            },
+            kind: .Svg { path: svg_path, svg_text },
+            fill: .None,
+            stroke: .None,
+            opacity,
+            blend: blend_val,
+            effects,
+            clip_path,
+            tracks: [],
+            children: [],
+        })
+        layer_seq_tags.push(seq_tag)
+        return true
+    }
+
+    if name == "text_on_path" {
+        let content = opt_str(evaled.view_of(), 0, "text", "", line, col, name)?
+        let .Some(pv) = find_kw(evaled.view_of(), "path") else {
+            fail make_error(.EvalError, line, col, "text_on_path requires path=... argument")
+        }
+        let vp = value_to_vpath(pv, line, col, name)?
+        let size = opt_num(evaled.view_of(), 99, "size", 24.0, line, col, name)?.to_f32()
+        let offset = opt_num(evaled.view_of(), 99, "offset", 0.0, line, col, name)?.to_f32()
+        let spacing = opt_num(evaled.view_of(), 99, "spacing", 0.0, line, col, name)?.to_f32()
+        let col_val = match find_kw(evaled.view_of(), "color") {
+            .Some(cv) => value_to_color(cv, line, col, name)?,
+            .None => zvector.Color.rgb(1.0, 1.0, 1.0),
+        }
+        let font_name: Option<str> = match find_kw(evaled.view_of(), "font") {
+            .Some(fv) => register_font_asset(mut env, value_to_str(fv, line, col, name)?),
+            .None => .None,
+        }
+        let x = opt_num(evaled.view_of(), 99, "x", 0.0, line, col, name)?.to_f32()
+        let y = opt_num(evaled.view_of(), 99, "y", 0.0, line, col, name)?.to_f32()
+        let opacity = opt_num(evaled.view_of(), 99, "opacity", 1.0, line, col, name)?.to_f32()
+        let z_idx = opt_num(evaled.view_of(), 99, "z", 10.0, line, col, name)?.to_i32()
+        let lname = opt_str(evaled.view_of(), 99, "name", "text_on_path_$layer_counter", line, col, name)?
+        let effects = parse_layer_effects(evaled.view_of(), line, col, name)?
+        let clip_path = parse_layer_clip(evaled.view_of(), line, col, name)?
+        comp.layers.push(zstudio.ir.Layer {
+            name: lname,
+            layout: zlayout.Style {
+                position: .Absolute,
+                inset: zlayout.Edges { top: y, left: x },
+                z_index: z_idx,
+            },
+            kind: .TextOnPath { content, path: vp, font_size: size, offset, letter_spacing: spacing, font_name },
+            fill: .Some(.Solid(col_val)),
+            stroke: .None,
+            opacity,
+            blend: .Normal,
+            effects,
+            clip_path,
+            tracks: [],
+            children: [],
+        })
+        layer_seq_tags.push(seq_tag)
+        return true
+    }
+
+    if name == "star" {
+        let cx = opt_num(evaled.view_of(), 99, "cx", 0.0, line, col, name)?.to_f32()
+        let cy = opt_num(evaled.view_of(), 99, "cy", 0.0, line, col, name)?.to_f32()
+        let outer = opt_num(evaled.view_of(), 99, "outer", 50.0, line, col, name)?.to_f32()
+        let inner = opt_num(evaled.view_of(), 99, "inner", 22.0, line, col, name)?.to_f32()
+        let points = opt_num(evaled.view_of(), 99, "points", 5.0, line, col, name)?.to_u32()
+        let has_stroke = find_kw(evaled.view_of(), "stroke").is_some()
+        let def_fill: Option<zvector.Paint> = if has_stroke { .None } else { .Some(.Solid(zvector.Color.rgb(0.98, 0.75, 0.14))) }
+        let fill_opt = parse_layer_fill(evaled.view_of(), 0.0, 0.0, outer * 2.0, outer * 2.0, def_fill, line, col, name)?
+        let stroke_opt = parse_layer_stroke(evaled.view_of(), 2.0, line, col, name)?
+        let blend_val: zvector.BlendMode = match find_kw(evaled.view_of(), "blend") {
+            .Some(bv) => parse_blend_mode_name(value_to_str(bv, line, col, name)?, line, col)?,
+            .None => .Normal,
+        }
+        let opacity = opt_num(evaled.view_of(), 99, "opacity", 1.0, line, col, name)?.to_f32()
+        let z_idx = opt_num(evaled.view_of(), 99, "z", 5.0, line, col, name)?.to_i32()
+        let lname = opt_str(evaled.view_of(), 99, "name", "star_$layer_counter", line, col, name)?
+        let effects = parse_layer_effects(evaled.view_of(), line, col, name)?
+        let clip_path = parse_layer_clip(evaled.view_of(), line, col, name)?
+        let fill_rule = parse_layer_fill_rule(evaled.view_of(), line, col, name)?
+        comp.layers.push(zstudio.ir.Layer {
+            name: lname,
+            layout: zlayout.Style {
+                position: .Absolute,
+                inset: zlayout.Edges { top: cy - outer, left: cx - outer },
+                width: .Px(outer * 2.0),
+                height: .Px(outer * 2.0),
+                z_index: z_idx,
+            },
+            kind: .Path(zvector.VectorPath.star(outer, outer, outer, inner, points)),
+            fill: fill_opt,
+            stroke: stroke_opt,
+            opacity,
+            blend: blend_val,
+            effects,
+            clip_path,
+            fill_rule,
+            tracks: [],
+            children: [],
+        })
+        layer_seq_tags.push(seq_tag)
+        return true
+    }
+
+    if name == "polygon" {
+        let cx = opt_num(evaled.view_of(), 99, "cx", 0.0, line, col, name)?.to_f32()
+        let cy = opt_num(evaled.view_of(), 99, "cy", 0.0, line, col, name)?.to_f32()
+        let r = opt_num(evaled.view_of(), 99, "r", 50.0, line, col, name)?.to_f32()
+        let sides = opt_num(evaled.view_of(), 99, "sides", 6.0, line, col, name)?.to_u32()
+        let has_stroke = find_kw(evaled.view_of(), "stroke").is_some()
+        let def_fill: Option<zvector.Paint> = if has_stroke { .None } else { .Some(.Solid(zvector.Color.rgb(0.22, 0.74, 0.97))) }
+        let fill_opt = parse_layer_fill(evaled.view_of(), 0.0, 0.0, r * 2.0, r * 2.0, def_fill, line, col, name)?
+        let stroke_opt = parse_layer_stroke(evaled.view_of(), 2.0, line, col, name)?
+        let blend_val: zvector.BlendMode = match find_kw(evaled.view_of(), "blend") {
+            .Some(bv) => parse_blend_mode_name(value_to_str(bv, line, col, name)?, line, col)?,
+            .None => .Normal,
+        }
+        let opacity = opt_num(evaled.view_of(), 99, "opacity", 1.0, line, col, name)?.to_f32()
+        let z_idx = opt_num(evaled.view_of(), 99, "z", 5.0, line, col, name)?.to_i32()
+        let lname = opt_str(evaled.view_of(), 99, "name", "polygon_$layer_counter", line, col, name)?
+        let effects = parse_layer_effects(evaled.view_of(), line, col, name)?
+        let clip_path = parse_layer_clip(evaled.view_of(), line, col, name)?
+        let fill_rule = parse_layer_fill_rule(evaled.view_of(), line, col, name)?
+        comp.layers.push(zstudio.ir.Layer {
+            name: lname,
+            layout: zlayout.Style {
+                position: .Absolute,
+                inset: zlayout.Edges { top: cy - r, left: cx - r },
+                width: .Px(r * 2.0),
+                height: .Px(r * 2.0),
+                z_index: z_idx,
+            },
+            kind: .Path(zvector.VectorPath.polygon(r, r, r, sides)),
+            fill: fill_opt,
+            stroke: stroke_opt,
+            opacity,
+            blend: blend_val,
+            effects,
+            clip_path,
+            fill_rule,
+            tracks: [],
+            children: [],
+        })
+        layer_seq_tags.push(seq_tag)
+        return true
+    }
+
+    if name == "line" {
+        let x0 = opt_num(evaled.view_of(), 99, "x0", 0.0, line, col, name)?.to_f32()
+        let y0 = opt_num(evaled.view_of(), 99, "y0", 0.0, line, col, name)?.to_f32()
+        let x1 = opt_num(evaled.view_of(), 99, "x1", 100.0, line, col, name)?.to_f32()
+        let y1 = opt_num(evaled.view_of(), 99, "y1", 0.0, line, col, name)?.to_f32()
+        let stroke_opt = parse_layer_stroke(evaled.view_of(), 2.0, line, col, name)?
+        let final_stroke: Option<zvector.StrokeStyle> = match stroke_opt {
+            .Some(st) => .Some(st),
+            .None => .Some(zvector.StrokeStyle { paint: .Solid(zvector.Color.rgb(1.0, 1.0, 1.0)), width: 2.0 }),
+        }
+        let blend_val: zvector.BlendMode = match find_kw(evaled.view_of(), "blend") {
+            .Some(bv) => parse_blend_mode_name(value_to_str(bv, line, col, name)?, line, col)?,
+            .None => .Normal,
+        }
+        let opacity = opt_num(evaled.view_of(), 99, "opacity", 1.0, line, col, name)?.to_f32()
+        let z_idx = opt_num(evaled.view_of(), 99, "z", 5.0, line, col, name)?.to_i32()
+        let lname = opt_str(evaled.view_of(), 99, "name", "line_$layer_counter", line, col, name)?
+        let effects = parse_layer_effects(evaled.view_of(), line, col, name)?
+        let clip_path = parse_layer_clip(evaled.view_of(), line, col, name)?
+        comp.layers.push(zstudio.ir.Layer {
+            name: lname,
+            layout: zlayout.Style { position: .Absolute, z_index: z_idx },
+            kind: .Path(zvector.VectorPath { commands: [.MoveTo(x0, y0), .LineTo(x1, y1)] }),
+            fill: .None,
+            stroke: final_stroke,
+            opacity,
+            blend: blend_val,
+            effects,
+            clip_path,
             tracks: [],
             children: [],
         })
@@ -3478,6 +4168,12 @@ priv fn eval_layer_call(
         let opacity = opt_num(evaled.view_of(), 99, "opacity", 1.0, line, col, name)?.to_f32()
         let z_idx = opt_num(evaled.view_of(), 99, "z", 10.0, line, col, name)?.to_i32()
         let lname = opt_str(evaled.view_of(), 99, "name", "text_$layer_counter", line, col, name)?
+        let font_name: Option<str> = match find_kw(evaled.view_of(), "font") {
+            .Some(fv) => register_font_asset(mut env, value_to_str(fv, line, col, name)?),
+            .None => .None,
+        }
+        let effects = parse_layer_effects(evaled.view_of(), line, col, name)?
+        let clip_path = parse_layer_clip(evaled.view_of(), line, col, name)?
         comp.layers.push(zstudio.ir.Layer {
             name: lname,
             layout: zlayout.Style {
@@ -3492,11 +4188,14 @@ priv fn eval_layer_call(
                 font_size: size,
                 split: split_opt,
                 align: align_val,
+                font_name,
             },
             fill: .Some(.Solid(col_val)),
             stroke: .None,
             opacity,
             blend: .Normal,
+            effects,
+            clip_path,
             tracks: [],
             children: [],
         })
@@ -3522,41 +4221,12 @@ priv fn eval_layer_call(
             .Some(ryv) => value_to_num(ryv, line, col, name)?.to_f32(),
             .None => rx,
         }
-        let base_col = match find_kw(evaled.view_of(), "fill") {
-            .Some(fv) => value_to_color(fv, line, col, name)?,
-            .None => zvector.Color.rgb(0.22, 0.74, 0.97),
-        }
-        let fill_opt: Option<zvector.Paint> = match find_kw(evaled.view_of(), "fill_to") {
-            .Some(ftv) => {
-                let end_col = value_to_color(ftv, line, col, name)?
-                let gdir = ascii_lower_str(opt_str(evaled.view_of(), 99, "grad_dir", "d", line, col, name)?.trim())
-                let (gx, gy): (f32, f32) = if gdir == "h" {
-                    (w, 0.0)
-                } else if gdir == "v" {
-                    (0.0, h)
-                } else {
-                    (w, h)
-                }
-                .Some(.LinearGradient {
-                    x0: x,
-                    y0: y,
-                    x1: x + gx,
-                    y1: y + gy,
-                    stops: [(0.0f32, base_col), (1.0f32, end_col)],
-                })
-            }
-            .None => .Some(.Solid(base_col)),
-        }
-        let stroke_opt: Option<zvector.StrokeStyle> = match find_kw(evaled.view_of(), "stroke") {
-            .Some(sv) => {
-                let sw = opt_num(evaled.view_of(), 99, "stroke_w", 1.0, line, col, name)?.to_f32()
-                .Some(zvector.StrokeStyle {
-                    paint: .Solid(value_to_color(sv, line, col, name)?),
-                    width: sw,
-                })
-            }
-            .None => .None,
-        }
+        let has_stroke = find_kw(evaled.view_of(), "stroke").is_some()
+        let def_rect_fill: Option<zvector.Paint> = if has_stroke { .None } else { .Some(.Solid(zvector.Color.rgb(0.22, 0.74, 0.97))) }
+        let g_x = if rx > 0.0 || ry > 0.0 { 0.0f32 } else { x }
+        let g_y = if rx > 0.0 || ry > 0.0 { 0.0f32 } else { y }
+        let fill_opt = parse_layer_fill(evaled.view_of(), g_x, g_y, w, h, def_rect_fill, line, col, name)?
+        let stroke_opt = parse_layer_stroke(evaled.view_of(), 1.0, line, col, name)?
         let blend_val: zvector.BlendMode = match find_kw(evaled.view_of(), "blend") {
             .Some(bv) => parse_blend_mode_name(value_to_str(bv, line, col, name)?, line, col)?,
             .None => .Normal,
@@ -3564,6 +4234,9 @@ priv fn eval_layer_call(
         let opacity = opt_num(evaled.view_of(), 99, "opacity", 1.0, line, col, name)?.to_f32()
         let z_idx = opt_num(evaled.view_of(), 99, "z", 5.0, line, col, name)?.to_i32()
         let lname = opt_str(evaled.view_of(), 99, "name", "rect_$layer_counter", line, col, name)?
+        let effects = parse_layer_effects(evaled.view_of(), line, col, name)?
+        let clip_path = parse_layer_clip(evaled.view_of(), line, col, name)?
+        let fill_rule = parse_layer_fill_rule(evaled.view_of(), line, col, name)?
         let kind: zstudio.ir.LayerKind = if rx > 0.0 || ry > 0.0 {
             .Path(zvector.VectorPath.rounded_rect(0.0, 0.0, w, h, rx, ry))
         } else {
@@ -3583,6 +4256,9 @@ priv fn eval_layer_call(
             stroke: stroke_opt,
             opacity,
             blend: blend_val,
+            effects,
+            clip_path,
+            fill_rule,
             tracks: [],
             children: [],
         })
@@ -3598,20 +4274,9 @@ priv fn eval_layer_call(
             fail make_error(.EvalError, line, col, "circle radius 'r' must be > 0")
         }
         let has_stroke = find_kw(evaled.view_of(), "stroke").is_some()
-        let fill_opt: Option<zvector.Paint> = match find_kw(evaled.view_of(), "fill") {
-            .Some(fv) => .Some(.Solid(value_to_color(fv, line, col, name)?)),
-            .None => if has_stroke { .None } else { .Some(.Solid(zvector.Color.rgb(0.22, 0.74, 0.97))) },
-        }
-        let stroke_opt: Option<zvector.StrokeStyle> = match find_kw(evaled.view_of(), "stroke") {
-            .Some(sv) => {
-                let sw = opt_num(evaled.view_of(), 99, "stroke_w", 1.0, line, col, name)?.to_f32()
-                .Some(zvector.StrokeStyle {
-                    paint: .Solid(value_to_color(sv, line, col, name)?),
-                    width: sw,
-                })
-            }
-            .None => .None,
-        }
+        let def_circ_fill: Option<zvector.Paint> = if has_stroke { .None } else { .Some(.Solid(zvector.Color.rgb(0.22, 0.74, 0.97))) }
+        let fill_opt = parse_layer_fill(evaled.view_of(), 0.0, 0.0, r * 2.0, r * 2.0, def_circ_fill, line, col, name)?
+        let stroke_opt = parse_layer_stroke(evaled.view_of(), 1.0, line, col, name)?
         let blend_val: zvector.BlendMode = match find_kw(evaled.view_of(), "blend") {
             .Some(bv) => parse_blend_mode_name(value_to_str(bv, line, col, name)?, line, col)?,
             .None => .Normal,
@@ -3619,6 +4284,9 @@ priv fn eval_layer_call(
         let opacity = opt_num(evaled.view_of(), 99, "opacity", 1.0, line, col, name)?.to_f32()
         let z_idx = opt_num(evaled.view_of(), 99, "z", 5.0, line, col, name)?.to_i32()
         let lname = opt_str(evaled.view_of(), 99, "name", "circle_$layer_counter", line, col, name)?
+        let effects = parse_layer_effects(evaled.view_of(), line, col, name)?
+        let clip_path = parse_layer_clip(evaled.view_of(), line, col, name)?
+        let fill_rule = parse_layer_fill_rule(evaled.view_of(), line, col, name)?
         comp.layers.push(zstudio.ir.Layer {
             name: lname,
             layout: zlayout.Style {
@@ -3633,6 +4301,9 @@ priv fn eval_layer_call(
             stroke: stroke_opt,
             opacity,
             blend: blend_val,
+            effects,
+            clip_path,
+            fill_rule,
             tracks: [],
             children: [],
         })
@@ -3649,20 +4320,9 @@ priv fn eval_layer_call(
             fail make_error(.EvalError, line, col, "ellipse radii 'rx' and 'ry' must be > 0")
         }
         let has_stroke = find_kw(evaled.view_of(), "stroke").is_some()
-        let fill_opt: Option<zvector.Paint> = match find_kw(evaled.view_of(), "fill") {
-            .Some(fv) => .Some(.Solid(value_to_color(fv, line, col, name)?)),
-            .None => if has_stroke { .None } else { .Some(.Solid(zvector.Color.rgb(0.22, 0.74, 0.97))) },
-        }
-        let stroke_opt: Option<zvector.StrokeStyle> = match find_kw(evaled.view_of(), "stroke") {
-            .Some(sv) => {
-                let sw = opt_num(evaled.view_of(), 99, "stroke_w", 1.0, line, col, name)?.to_f32()
-                .Some(zvector.StrokeStyle {
-                    paint: .Solid(value_to_color(sv, line, col, name)?),
-                    width: sw,
-                })
-            }
-            .None => .None,
-        }
+        let def_ell_fill: Option<zvector.Paint> = if has_stroke { .None } else { .Some(.Solid(zvector.Color.rgb(0.22, 0.74, 0.97))) }
+        let fill_opt = parse_layer_fill(evaled.view_of(), 0.0, 0.0, rx * 2.0, ry * 2.0, def_ell_fill, line, col, name)?
+        let stroke_opt = parse_layer_stroke(evaled.view_of(), 1.0, line, col, name)?
         let blend_val: zvector.BlendMode = match find_kw(evaled.view_of(), "blend") {
             .Some(bv) => parse_blend_mode_name(value_to_str(bv, line, col, name)?, line, col)?,
             .None => .Normal,
@@ -3670,6 +4330,9 @@ priv fn eval_layer_call(
         let opacity = opt_num(evaled.view_of(), 99, "opacity", 1.0, line, col, name)?.to_f32()
         let z_idx = opt_num(evaled.view_of(), 99, "z", 5.0, line, col, name)?.to_i32()
         let lname = opt_str(evaled.view_of(), 99, "name", "ellipse_$layer_counter", line, col, name)?
+        let effects = parse_layer_effects(evaled.view_of(), line, col, name)?
+        let clip_path = parse_layer_clip(evaled.view_of(), line, col, name)?
+        let fill_rule = parse_layer_fill_rule(evaled.view_of(), line, col, name)?
         comp.layers.push(zstudio.ir.Layer {
             name: lname,
             layout: zlayout.Style {
@@ -3684,6 +4347,9 @@ priv fn eval_layer_call(
             stroke: stroke_opt,
             opacity,
             blend: blend_val,
+            effects,
+            clip_path,
+            fill_rule,
             tracks: [],
             children: [],
         })
@@ -3842,35 +4508,29 @@ priv fn eval_layer_call(
     }
 
     if name == "path" {
-        let d = match find_kw(evaled.view_of(), "poly") {
-            .Some(pv) => {
-                let loops = value_to_sketch_loops(pv, line, col, "path poly")?
-                sketch_loops_to_svg_d(loops.view_of(), line, col)?
-            }
-            .None => opt_str(evaled.view_of(), 0, "d", "", line, col, name)?,
-        }
-        let vp = zvector.VectorPath.from_svg_d(d) catch {
-            zvector.Error { detail, .. } => fail make_error(.EvalError, line, col, "invalid SVG path: $detail"),
-        }
-        let fill_opt: Option<zvector.Paint> = match find_kw(evaled.view_of(), "fill") {
-            .Some(fv) => .Some(.Solid(value_to_color(fv, line, col, name)?)),
-            .None => .None,
-        }
-        let stroke_opt: Option<zvector.StrokeStyle> = match find_kw(evaled.view_of(), "stroke") {
-            .Some(sv) => {
-                let sw = opt_num(evaled.view_of(), 99, "stroke_w", 2.0, line, col, name)?.to_f32()
-                .Some(zvector.StrokeStyle {
-                    paint: .Solid(value_to_color(sv, line, col, name)?),
-                    width: sw,
-                })
-            }
-            .None => .None,
+        let vp: zvector.VectorPath = match find_kw(evaled.view_of(), "poly") {
+            .Some(pv) => value_to_vpath(pv, line, col, "path poly")?,
+            .None => match get_arg(evaled.view_of(), 0, "d") {
+                .Some(v) => value_to_vpath(v, line, col, name)?,
+                .None => zvector.VectorPath.new(),
+            },
         }
         let x = opt_num(evaled.view_of(), 99, "x", 0.0, line, col, name)?.to_f32()
         let y = opt_num(evaled.view_of(), 99, "y", 0.0, line, col, name)?.to_f32()
+        let gw = opt_num(evaled.view_of(), 99, "w", comp.width.to_f64(), line, col, name)?.to_f32()
+        let gh = opt_num(evaled.view_of(), 99, "h", comp.height.to_f64(), line, col, name)?.to_f32()
+        let fill_opt = parse_layer_fill(evaled.view_of(), 0.0, 0.0, gw, gh, .None, line, col, name)?
+        let stroke_opt = parse_layer_stroke(evaled.view_of(), 2.0, line, col, name)?
+        let blend_val: zvector.BlendMode = match find_kw(evaled.view_of(), "blend") {
+            .Some(bv) => parse_blend_mode_name(value_to_str(bv, line, col, name)?, line, col)?,
+            .None => .Normal,
+        }
         let opacity = opt_num(evaled.view_of(), 99, "opacity", 1.0, line, col, name)?.to_f32()
         let z_idx = opt_num(evaled.view_of(), 99, "z", 5.0, line, col, name)?.to_i32()
         let lname = opt_str(evaled.view_of(), 99, "name", "path_$layer_counter", line, col, name)?
+        let effects = parse_layer_effects(evaled.view_of(), line, col, name)?
+        let clip_path = parse_layer_clip(evaled.view_of(), line, col, name)?
+        let fill_rule = parse_layer_fill_rule(evaled.view_of(), line, col, name)?
         comp.layers.push(zstudio.ir.Layer {
             name: lname,
             layout: zlayout.Style {
@@ -3882,7 +4542,10 @@ priv fn eval_layer_call(
             fill: fill_opt,
             stroke: stroke_opt,
             opacity,
-            blend: .Normal,
+            blend: blend_val,
+            effects,
+            clip_path,
+            fill_rule,
             tracks: [],
             children: [],
         })
@@ -4300,12 +4963,18 @@ pub fn collect_load_paths(source: str) -> Vec<str> {
     let seen: Set<str> = Set.new()
     for i in 0..prog.exprs.len() {
         if prog.exprs[i].kind is .Call { name, args } && args.len() >= 1 {
-            if name == "load" {
-                let a_idx = args[0].value.index.to_u64()
-                if a_idx < prog.exprs.len() {
-                    if prog.exprs[a_idx].kind is .Str(p) && !p.is_empty() {
-                        if seen.insert(p.clone()) {
-                            out.push(p.clone())
+            if name == "load" || name == "image" || name == "svg" {
+                let first_is_path = match args[0].name {
+                    .None => true,
+                    .Some(kw) => kw == "path",
+                }
+                if first_is_path {
+                    let a_idx = args[0].value.index.to_u64()
+                    if a_idx < prog.exprs.len() {
+                        if prog.exprs[a_idx].kind is .Str(p) && !p.is_empty() {
+                            if seen.insert(p.clone()) {
+                                out.push(p.clone())
+                            }
                         }
                     }
                 }
@@ -4315,6 +4984,18 @@ pub fn collect_load_paths(source: str) -> Vec<str> {
                     if prog.exprs[a_idx].kind is .Str(p) && !p.is_empty() {
                         let low = ascii_lower_str(p.trim())
                         if low.ends_with(".hdr") || low.ends_with(".rgbe") || low.ends_with(".exr") {
+                            if seen.insert(p.clone()) {
+                                out.push(p.clone())
+                            }
+                        }
+                    }
+                }
+            }
+            for ai in 0..args.len() {
+                if args[ai].name is .Some(kw) && kw == "font" {
+                    let a_idx = args[ai].value.index.to_u64()
+                    if a_idx < prog.exprs.len() {
+                        if prog.exprs[a_idx].kind is .Str(p) && !p.is_empty() {
                             if seen.insert(p.clone()) {
                                 out.push(p.clone())
                             }

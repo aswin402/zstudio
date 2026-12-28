@@ -1,0 +1,932 @@
+namespace zvector
+
+// VectorCraft-inspired 2D path operations: exact planar polygon booleans (edge-splitting + winding
+// classification + oriented cycle stitching), polygon offsetting, stroke expansion, text outlines,
+// and radial/grid repeaters.
+
+@derive(Copy)
+priv struct Pt2 {
+    x: f64,
+    y: f64,
+}
+
+@derive(Copy)
+priv struct Seg2 {
+    p0: Pt2,
+    p1: Pt2,
+}
+
+priv struct PolyRing {
+    pts: Vec<Pt2>,
+    closed: bool,
+}
+
+@derive(Copy, Eq)
+priv enum BoolOp {
+    Union,
+    Subtract,
+    Intersect,
+    Exclude,
+}
+
+priv fn pt_dist2(a: Pt2, b: Pt2) -> f64 {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    dx * dx + dy * dy
+}
+
+priv fn min_f64(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+priv fn flatten_cubic_f64(
+    p0: Pt2,
+    p1: Pt2,
+    p2: Pt2,
+    p3: Pt2,
+    tol: f64,
+    depth: u32,
+    mut out: Vec<Pt2>,
+) {
+    if depth >= 9 {
+        out.push(p3)
+        return
+    }
+    let ux = 3.0 * p1.x - 2.0 * p0.x - p3.x
+    let uy = 3.0 * p1.y - 2.0 * p0.y - p3.y
+    let vx = 3.0 * p2.x - 2.0 * p3.x - p0.x
+    let vy = 3.0 * p2.y - 2.0 * p3.y - p0.y
+    let max_d2 = max_f64(ux * ux + uy * uy, vx * vx + vy * vy)
+    if max_d2 <= 16.0 * tol * tol {
+        out.push(p3)
+        return
+    }
+    let m01 = Pt2 { x: (p0.x + p1.x) * 0.5, y: (p0.y + p1.y) * 0.5 }
+    let m12 = Pt2 { x: (p1.x + p2.x) * 0.5, y: (p1.y + p2.y) * 0.5 }
+    let m23 = Pt2 { x: (p2.x + p3.x) * 0.5, y: (p2.y + p3.y) * 0.5 }
+    let m012 = Pt2 { x: (m01.x + m12.x) * 0.5, y: (m01.y + m12.y) * 0.5 }
+    let m123 = Pt2 { x: (m12.x + m23.x) * 0.5, y: (m12.y + m23.y) * 0.5 }
+    let mid = Pt2 { x: (m012.x + m123.x) * 0.5, y: (m012.y + m123.y) * 0.5 }
+    flatten_cubic_f64(p0, m01, m012, mid, tol, depth + 1, mut out)
+    flatten_cubic_f64(mid, m123, m23, p3, tol, depth + 1, mut out)
+}
+
+priv fn dedup_ring(pts: [Pt2], closed: bool) -> Vec<Pt2> {
+    let out: Vec<Pt2> = []
+    for p in pts {
+        if out.len() == 0 || pt_dist2(out[out.len() - 1], p) > 1e-8 {
+            out.push(p)
+        }
+    }
+    if closed && out.len() > 1 && pt_dist2(out[out.len() - 1], out[0]) <= 1e-8 {
+        let _last = out.pop() catch { NotFound { .. } => Pt2 { x: 0.0, y: 0.0 } }
+    }
+    out
+}
+
+priv fn flatten_path_subpaths(path: VectorPath, tol: f64, force_close: bool) -> Vec<PolyRing> {
+    let rings: Vec<PolyRing> = []
+    let cur: Vec<Pt2> = []
+    let cx: f64 = 0.0
+    let cy: f64 = 0.0
+    let has_open = false
+
+    for cmd in path.commands {
+        match cmd {
+            .MoveTo(x, y) => {
+                if has_open {
+                    let clean = dedup_ring(cur, force_close)
+                    if (force_close && clean.len() >= 3) || (!force_close && clean.len() >= 2) {
+                        rings.push(PolyRing { pts: clean, closed: force_close })
+                    }
+                    cur = []
+                } else {
+                    cur = []
+                }
+                cx = x.to_f64()
+                cy = y.to_f64()
+                cur.push(Pt2 { x: cx, y: cy })
+                has_open = true
+            }
+            .LineTo(x, y) => {
+                cx = x.to_f64()
+                cy = y.to_f64()
+                cur.push(Pt2 { x: cx, y: cy })
+            }
+            .QuadTo(qx, qy, x, y) => {
+                let p0 = Pt2 { x: cx, y: cy }
+                let qp = Pt2 { x: qx.to_f64(), y: qy.to_f64() }
+                let p3 = Pt2 { x: x.to_f64(), y: y.to_f64() }
+                let t: f64 = 2.0 / 3.0
+                let p1 = Pt2 { x: p0.x + (qp.x - p0.x) * t, y: p0.y + (qp.y - p0.y) * t }
+                let p2 = Pt2 { x: p3.x + (qp.x - p3.x) * t, y: p3.y + (qp.y - p3.y) * t }
+                flatten_cubic_f64(p0, p1, p2, p3, tol, 0, mut cur)
+                cx = p3.x
+                cy = p3.y
+            }
+            .CubicTo(x1, y1, x2, y2, x, y) => {
+                let p0 = Pt2 { x: cx, y: cy }
+                let p1 = Pt2 { x: x1.to_f64(), y: y1.to_f64() }
+                let p2 = Pt2 { x: x2.to_f64(), y: y2.to_f64() }
+                let p3 = Pt2 { x: x.to_f64(), y: y.to_f64() }
+                flatten_cubic_f64(p0, p1, p2, p3, tol, 0, mut cur)
+                cx = p3.x
+                cy = p3.y
+            }
+            .Close => {
+                if has_open {
+                    let clean = dedup_ring(cur, true)
+                    if clean.len() >= 3 {
+                        rings.push(PolyRing { pts: clean, closed: true })
+                    }
+                    cur = []
+                    has_open = false
+                }
+            }
+        }
+    }
+    if has_open {
+        let clean = dedup_ring(cur, force_close)
+        if (force_close && clean.len() >= 3) || (!force_close && clean.len() >= 2) {
+            rings.push(PolyRing { pts: clean, closed: force_close })
+        }
+    }
+    rings
+}
+
+priv fn rings_to_segs(rings: [PolyRing]) -> Vec<Seg2> {
+    let segs: Vec<Seg2> = []
+    for r in rings {
+        let n = r.pts.len()
+        if n < 2 {
+            continue
+        }
+        let lim = if r.closed { n } else { n - 1 }
+        for i in 0..lim {
+            let p0 = r.pts[i]
+            let p1 = r.pts[(i + 1) % n]
+            if pt_dist2(p0, p1) > 1e-8 {
+                segs.push(Seg2 { p0, p1 })
+            }
+        }
+    }
+    segs
+}
+
+priv fn rings_to_path(rings: [PolyRing]) -> VectorPath {
+    let cmds: Vec<zfont.PathCommand> = []
+    for r in rings {
+        if r.pts.len() < 2 {
+            continue
+        }
+        cmds.push(.MoveTo(r.pts[0].x.to_f32(), r.pts[0].y.to_f32()))
+        for i in 1..r.pts.len() {
+            cmds.push(.LineTo(r.pts[i].x.to_f32(), r.pts[i].y.to_f32()))
+        }
+        if r.closed {
+            cmds.push(.Close)
+        }
+    }
+    VectorPath { commands: cmds }
+}
+
+priv fn ring_signed_area2(pts: [Pt2]) -> f64 {
+    let n = pts.len()
+    let sum: f64 = 0.0
+    for i in 0..n {
+        let a = pts[i]
+        let b = pts[(i + 1) % n]
+        sum += a.x * b.y - b.x * a.y
+    }
+    sum
+}
+
+priv fn winding_contains(segs: [Seg2], px: f64, py: f64) -> bool {
+    let wn: i32 = 0
+    for s in segs {
+        let x0 = s.p0.x
+        let y0 = s.p0.y
+        let x1 = s.p1.x
+        let y1 = s.p1.y
+        if y0 <= py {
+            if y1 > py {
+                let cross = (x1 - x0) * (py - y0) - (px - x0) * (y1 - y0)
+                if cross > 0.0 {
+                    wn += 1
+                }
+            }
+        } else {
+            if y1 <= py {
+                let cross = (x1 - x0) * (py - y0) - (px - x0) * (y1 - y0)
+                if cross < 0.0 {
+                    wn -= 1
+                }
+            }
+        }
+    }
+    wn != 0
+}
+
+priv fn seg_aabb_overlap(a: Seg2, b: Seg2, eps: f64) -> bool {
+    let ax0 = min_f64(a.p0.x, a.p1.x) - eps
+    let ax1 = max_f64(a.p0.x, a.p1.x) + eps
+    let ay0 = min_f64(a.p0.y, a.p1.y) - eps
+    let ay1 = max_f64(a.p0.y, a.p1.y) + eps
+    let bx0 = min_f64(b.p0.x, b.p1.x) - eps
+    let bx1 = max_f64(b.p0.x, b.p1.x) + eps
+    let by0 = min_f64(b.p0.y, b.p1.y) - eps
+    let by1 = max_f64(b.p0.y, b.p1.y) + eps
+    !(ax1 < bx0 || bx1 < ax0 || ay1 < by0 || by1 < ay0)
+}
+
+priv fn push_unique_t(mut ts: Vec<f64>, t: f64) {
+    if t <= 1e-7 || t >= 1.0 - 1e-7 {
+        return
+    }
+    for existing in ts {
+        if abs_f64(existing - t) < 1e-6 {
+            return
+        }
+    }
+    ts.push(t)
+}
+
+priv fn collect_seg_splits(a: Seg2, b: Seg2, mut ta: Vec<f64>, mut tb: Vec<f64>) {
+    if !seg_aabb_overlap(a, b, 1e-5) {
+        return
+    }
+    let rx = a.p1.x - a.p0.x
+    let ry = a.p1.y - a.p0.y
+    let sx = b.p1.x - b.p0.x
+    let sy = b.p1.y - b.p0.y
+    let rxs = rx * sy - ry * sx
+    let qpx = b.p0.x - a.p0.x
+    let qpy = b.p0.y - a.p0.y
+
+    if abs_f64(rxs) > 1e-10 {
+        let t = (qpx * sy - qpy * sx) / rxs
+        let u = (qpx * ry - qpy * rx) / rxs
+        if t >= -1e-6 && t <= 1.0 + 1e-6 && u >= -1e-6 && u <= 1.0 + 1e-6 {
+            push_unique_t(mut ta, clamp_f64(t, 0.0, 1.0))
+            push_unique_t(mut tb, clamp_f64(u, 0.0, 1.0))
+        }
+    } else {
+        // Collinear check: project endpoints onto the other segment.
+        let rlen2 = rx * rx + ry * ry
+        let slen2 = sx * sx + sy * sy
+        let dist_cross = abs_f64(qpx * ry - qpy * rx)
+        if rlen2 > 1e-10 && dist_cross <= 1e-5 * std.f64.sqrt(rlen2) {
+            let t0 = ((b.p0.x - a.p0.x) * rx + (b.p0.y - a.p0.y) * ry) / rlen2
+            let t1 = ((b.p1.x - a.p0.x) * rx + (b.p1.y - a.p0.y) * ry) / rlen2
+            push_unique_t(mut ta, t0)
+            push_unique_t(mut ta, t1)
+        }
+        if slen2 > 1e-10 && dist_cross <= 1e-5 * std.f64.sqrt(rlen2) {
+            let u0 = ((a.p0.x - b.p0.x) * sx + (a.p0.y - b.p0.y) * sy) / slen2
+            let u1 = ((a.p1.x - b.p0.x) * sx + (a.p1.y - b.p0.y) * sy) / slen2
+            push_unique_t(mut tb, u0)
+            push_unique_t(mut tb, u1)
+        }
+    }
+}
+
+priv fn sort_f64_vec(mut v: Vec<f64>) {
+    let n = v.len()
+    for i in 1..n {
+        let key = v[i]
+        let j = i
+        while j > 0 && v[j - 1] > key {
+            v[j] = v[j - 1]
+            j -= 1
+        }
+        v[j] = key
+    }
+}
+
+priv fn pt_seg_dist2(px: f64, py: f64, s: Seg2) -> f64 {
+    let dx = s.p1.x - s.p0.x
+    let dy = s.p1.y - s.p0.y
+    let len2 = dx * dx + dy * dy
+    if len2 < 1e-12 {
+        let ex = px - s.p0.x
+        let ey = py - s.p0.y
+        return ex * ex + ey * ey
+    }
+    let t = clamp_f64(((px - s.p0.x) * dx + (py - s.p0.y) * dy) / len2, 0.0, 1.0)
+    let cx = s.p0.x + t * dx
+    let cy = s.p0.y + t * dy
+    let ex = px - cx
+    let ey = py - cy
+    ex * ex + ey * ey
+}
+
+priv fn quant_key(p: Pt2) -> (i64, i64) {
+    (std.f64.round(p.x * 1000.0).to_i64(), std.f64.round(p.y * 1000.0).to_i64())
+}
+
+priv fn same_undirected(a: Seg2, b: Seg2) -> bool {
+    let d1 = pt_dist2(a.p0, b.p0) + pt_dist2(a.p1, b.p1)
+    if d1 < 1e-6 {
+        return true
+    }
+    let d2 = pt_dist2(a.p0, b.p1) + pt_dist2(a.p1, b.p0)
+    d2 < 1e-6
+}
+
+priv fn eval_bool_op(op: BoolOp, in_a: bool, in_b: bool) -> bool {
+    match op {
+        .Union => in_a || in_b,
+        .Subtract => in_a && !in_b,
+        .Intersect => in_a && in_b,
+        .Exclude => in_a != in_b,
+    }
+}
+
+priv fn simplify_closed_ring(pts: [Pt2]) -> Vec<Pt2> {
+    let n = pts.len()
+    if n <= 3 {
+        let out: Vec<Pt2> = []
+        for p in pts { out.push(p) }
+        return out
+    }
+    let out: Vec<Pt2> = []
+    for i in 0..n {
+        let prev = pts[(i + n - 1) % n]
+        let cur = pts[i]
+        let next = pts[(i + 1) % n]
+        let dx1 = cur.x - prev.x
+        let dy1 = cur.y - prev.y
+        let dx2 = next.x - cur.x
+        let dy2 = next.y - cur.y
+        let l1 = std.f64.sqrt(dx1 * dx1 + dy1 * dy1)
+        let l2 = std.f64.sqrt(dx2 * dx2 + dy2 * dy2)
+        if l1 < 1e-5 || l2 < 1e-5 {
+            continue
+        }
+        let cross = abs_f64(dx1 * dy2 - dy1 * dx2)
+        let dot = dx1 * dx2 + dy1 * dy2
+        if cross < 1e-4 * l1 * l2 && dot > 0.0 {
+            continue
+        }
+        out.push(cur)
+    }
+    if out.len() >= 3 {
+        out
+    } else {
+        let raw: Vec<Pt2> = []
+        for p in pts { raw.push(p) }
+        raw
+    }
+}
+
+priv fn path_boolean(a: VectorPath, b: VectorPath, op: BoolOp) -> VectorPath {
+    let rings_a = flatten_path_subpaths(a, 0.35, true)
+    let rings_b = flatten_path_subpaths(b, 0.35, true)
+    let segs_a = rings_to_segs(rings_a)
+    let segs_b = rings_to_segs(rings_b)
+
+    if segs_a.len() == 0 && segs_b.len() == 0 {
+        return VectorPath.new()
+    }
+    if segs_a.len() == 0 {
+        return match op {
+            .Union => rings_to_path(rings_b),
+            .Exclude => rings_to_path(rings_b),
+            _ => VectorPath.new(),
+        }
+    }
+    if segs_b.len() == 0 {
+        return match op {
+            .Union => rings_to_path(rings_a),
+            .Subtract => rings_to_path(rings_a),
+            .Exclude => rings_to_path(rings_a),
+            .Intersect => VectorPath.new(),
+        }
+    }
+
+    // Collect all segments into one list for intersection splitting (both cross-set and self-split).
+    let all_segs: Vec<Seg2> = Vec.with_capacity(segs_a.len() + segs_b.len())
+    for s in segs_a { all_segs.push(s) }
+    for s in segs_b { all_segs.push(s) }
+    let n_all = all_segs.len()
+
+    let splits: Vec<Vec<f64>> = Vec.with_capacity(n_all)
+    for _ in 0..n_all {
+        splits.push([0.0, 1.0])
+    }
+
+    for i in 0..n_all {
+        for j in (i + 1)..n_all {
+            let si = all_segs[i]
+            let sj = all_segs[j]
+            let ta_tmp: Vec<f64> = []
+            let tb_tmp: Vec<f64> = []
+            collect_seg_splits(si, sj, mut ta_tmp, mut tb_tmp)
+            for t in ta_tmp {
+                push_unique_t(mut splits[i], t)
+            }
+            for t in tb_tmp {
+                push_unique_t(mut splits[j], t)
+            }
+        }
+    }
+
+    // Build atomic sub-segments and deduplicate undirected coincident edges.
+    let sub_segs: Vec<Seg2> = []
+    let seen_map: Map<(i64, i64, i64, i64), Vec<u64>> = Map.new()
+    for i in 0..n_all {
+        sort_f64_vec(mut splits[i])
+        let ts = splits[i]
+        let s = all_segs[i]
+        let dx = s.p1.x - s.p0.x
+        let dy = s.p1.y - s.p0.y
+        for k in 0..(ts.len() - 1) {
+            let t0 = ts[k]
+            let t1 = ts[k + 1]
+            if t1 - t0 < 1e-6 {
+                continue
+            }
+            let p0 = Pt2 { x: s.p0.x + dx * t0, y: s.p0.y + dy * t0 }
+            let p1 = Pt2 { x: s.p0.x + dx * t1, y: s.p0.y + dy * t1 }
+            if pt_dist2(p0, p1) < 1e-7 {
+                continue
+            }
+            let cand = Seg2 { p0, p1 }
+            let k0 = quant_key(p0)
+            let k1 = quant_key(p1)
+            let key = if k0.0 < k1.0 || (k0.0 == k1.0 && k0.1 <= k1.1) {
+                (k0.0, k0.1, k1.0, k1.1)
+            } else {
+                (k1.0, k1.1, k0.0, k0.1)
+            }
+            let dup = false
+            match seen_map.get_view(key) {
+                .Some(idxs) => {
+                    for eidx in idxs {
+                        if same_undirected(sub_segs[eidx], cand) {
+                            dup = true
+                            break
+                        }
+                    }
+                }
+                .None => (),
+            }
+            if !dup {
+                let new_idx = sub_segs.len()
+                sub_segs.push(cand)
+                let list: Vec<u64> = match seen_map.lookup(key) {
+                    .Some(existing) => existing,
+                    .None => [],
+                }
+                list.push(new_idx)
+                seen_map.insert(key, list)
+            }
+        }
+    }
+
+    // Classify left/right side of each atomic segment and keep boundary edges oriented with
+    // the result interior on their positive (left) side.
+    let boundary: Vec<Seg2> = []
+    for ei in 0..sub_segs.len() {
+        let e = sub_segs[ei]
+        let dx = e.p1.x - e.p0.x
+        let dy = e.p1.y - e.p0.y
+        let elen = std.f64.sqrt(dx * dx + dy * dy)
+        if elen < 1e-5 {
+            continue
+        }
+        let mx = (e.p0.x + e.p1.x) * 0.5
+        let my = (e.p0.y + e.p1.y) * 0.5
+        // Pick a safe perpendicular offset smaller than distance to any other segment.
+        let min_d2: f64 = 1.0
+        for oi in 0..sub_segs.len() {
+            if oi == ei {
+                continue
+            }
+            let d2 = pt_seg_dist2(mx, my, sub_segs[oi])
+            if d2 > 1e-10 && d2 < min_d2 {
+                min_d2 = d2
+            }
+        }
+        let eps = clamp_f64(std.f64.sqrt(min_d2) * 0.25, 1e-5, 0.02)
+        let nx = (-dy / elen) * eps
+        let ny = (dx / elen) * eps
+        let in_l = eval_bool_op(
+            op,
+            winding_contains(segs_a, mx + nx, my + ny),
+            winding_contains(segs_b, mx + nx, my + ny),
+        )
+        let in_r = eval_bool_op(
+            op,
+            winding_contains(segs_a, mx - nx, my - ny),
+            winding_contains(segs_b, mx - nx, my - ny),
+        )
+        if in_l && !in_r {
+            boundary.push(e)
+        } else if !in_l && in_r {
+            boundary.push(Seg2 { p0: e.p1, p1: e.p0 })
+        }
+    }
+
+    if boundary.len() == 0 {
+        return VectorPath.new()
+    }
+
+    // Build adjacency map from quantized start vertex -> outgoing boundary edge indices.
+    let adj: Map<(i64, i64), Vec<u64>> = Map.new()
+    for i in 0..boundary.len() {
+        let sk = quant_key(boundary[i].p0)
+        let list: Vec<u64> = match adj.lookup(sk) {
+            .Some(existing) => existing,
+            .None => [],
+        }
+        list.push(i)
+        adj.insert(sk, list)
+    }
+
+    let used: Vec<bool> = Vec.filled(boundary.len(), false)
+    let out_rings: Vec<PolyRing> = []
+
+    for start_i in 0..boundary.len() {
+        if used[start_i] {
+            continue
+        }
+        let ring_pts: Vec<Pt2> = []
+        let cur_i = start_i
+        let start_key = quant_key(boundary[start_i].p0)
+        let steps: u64 = 0
+        let max_steps = boundary.len() + 2
+
+        while steps < max_steps {
+            if used[cur_i] {
+                break
+            }
+            used[cur_i] = true
+            let seg = boundary[cur_i]
+            ring_pts.push(seg.p0)
+            let ek = quant_key(seg.p1)
+            if ek.0 == start_key.0 && ek.1 == start_key.1 && ring_pts.len() >= 3 {
+                break
+            }
+            let next_opt: Option<u64> = .None
+            match adj.get_view(ek) {
+                .Some(cands) => {
+                    let in_dx = seg.p1.x - seg.p0.x
+                    let in_dy = seg.p1.y - seg.p0.y
+                    let in_ang = std.f64.atan2(in_dy, in_dx)
+                    let best_turn: f64 = 1e9
+                    for ci in cands {
+                        if used[ci] {
+                            continue
+                        }
+                        let cs = boundary[ci]
+                        let out_ang = std.f64.atan2(cs.p1.y - cs.p0.y, cs.p1.x - cs.p0.x)
+                        // Prefer tightest consistent left-turn angle to avoid crossing at pinch vertices.
+                        let turn = in_ang - out_ang
+                        while turn <= 0.0 { turn += std.f64.TAU }
+                        while turn > std.f64.TAU { turn -= std.f64.TAU }
+                        if turn < best_turn {
+                            best_turn = turn
+                            next_opt = .Some(ci)
+                        }
+                    }
+                }
+                .None => (),
+            }
+            match next_opt {
+                .Some(ni) => cur_i = ni,
+                .None => break,
+            }
+            steps += 1
+        }
+        if ring_pts.len() >= 3 {
+            let simp = simplify_closed_ring(ring_pts)
+            if simp.len() >= 3 && abs_f64(ring_signed_area2(simp)) > 1e-4 {
+                out_rings.push(PolyRing { pts: simp, closed: true })
+            }
+        }
+    }
+
+    rings_to_path(out_rings)
+}
+
+/// Boolean union (`A ∪ B`) of two closed vector paths.
+pub fn path_union(a: VectorPath, b: VectorPath) -> VectorPath {
+    path_boolean(a, b, .Union)
+}
+
+/// Boolean difference (`A \ B`) of two closed vector paths.
+pub fn path_subtract(a: VectorPath, b: VectorPath) -> VectorPath {
+    path_boolean(a, b, .Subtract)
+}
+
+/// Boolean intersection (`A ∩ B`) of two closed vector paths.
+pub fn path_intersect(a: VectorPath, b: VectorPath) -> VectorPath {
+    path_boolean(a, b, .Intersect)
+}
+
+/// Boolean symmetric difference / XOR (`A ⊕ B`) of two closed vector paths.
+pub fn path_exclude(a: VectorPath, b: VectorPath) -> VectorPath {
+    path_boolean(a, b, .Exclude)
+}
+
+priv fn intersect_lines_f64(p0: Pt2, d0: Pt2, p1: Pt2, d1: Pt2) -> Option<Pt2> {
+    let denom = d0.x * d1.y - d0.y * d1.x
+    if abs_f64(denom) < 1e-9 {
+        return .None
+    }
+    let t = ((p1.x - p0.x) * d1.y - (p1.y - p0.y) * d1.x) / denom
+    .Some(Pt2 { x: p0.x + d0.x * t, y: p0.y + d0.y * t })
+}
+
+priv fn offset_single_ring(pts_in: [Pt2], delta: f64, miter_limit: f64) -> Option<PolyRing> {
+    let n = pts_in.len()
+    if n < 3 {
+        return .None
+    }
+    // Ensure positive signed area so outward normal in Y-down coords is (dy/len, -dx/len).
+    let pts: Vec<Pt2> = []
+    let area2 = ring_signed_area2(pts_in)
+    if abs_f64(area2) < 1e-6 {
+        return .None
+    }
+    if area2 > 0.0 {
+        for p in pts_in { pts.push(p) }
+    } else {
+        for i in 0..n { pts.push(pts_in[n - 1 - i]) }
+    }
+
+    let out: Vec<Pt2> = []
+    let max_miter = abs_f64(delta) * miter_limit
+    for i in 0..n {
+        let p_prev = pts[(i + n - 1) % n]
+        let p_cur = pts[i]
+        let p_next = pts[(i + 1) % n]
+
+        let dx0 = p_cur.x - p_prev.x
+        let dy0 = p_cur.y - p_prev.y
+        let l0 = std.f64.sqrt(dx0 * dx0 + dy0 * dy0)
+        let dx1 = p_next.x - p_cur.x
+        let dy1 = p_next.y - p_cur.y
+        let l1 = std.f64.sqrt(dx1 * dx1 + dy1 * dy1)
+        if l0 < 1e-6 || l1 < 1e-6 {
+            continue
+        }
+        let n0 = Pt2 { x: (dy0 / l0) * delta, y: (-dx0 / l0) * delta }
+        let n1 = Pt2 { x: (dy1 / l1) * delta, y: (-dx1 / l1) * delta }
+        let a0 = Pt2 { x: p_cur.x + n0.x, y: p_cur.y + n0.y }
+        let a1 = Pt2 { x: p_cur.x + n1.x, y: p_cur.y + n1.y }
+        let d0 = Pt2 { x: dx0 / l0, y: dy0 / l0 }
+        let d1 = Pt2 { x: dx1 / l1, y: dy1 / l1 }
+        match intersect_lines_f64(a0, d0, a1, d1) {
+            .Some(m) => {
+                if std.f64.sqrt(pt_dist2(p_cur, m)) <= max_miter {
+                    out.push(m)
+                } else {
+                    out.push(a0)
+                    out.push(a1)
+                }
+            }
+            .None => out.push(a0),
+        }
+    }
+    if out.len() < 3 {
+        return .None
+    }
+    // Check if shrinking inverted the ring.
+    let new_area2 = ring_signed_area2(out)
+    if new_area2 <= 1e-4 {
+        return .None
+    }
+    .Some(PolyRing { pts: out, closed: true })
+}
+
+/// Offset closed vector path contours outward (`delta > 0`) or inward (`delta < 0`) with miter-clamped bevel joins.
+pub fn path_offset(path: VectorPath, delta: f32) -> VectorPath {
+    if abs_f32(delta) < 1e-5 {
+        return clone_path(path)
+    }
+    let rings = flatten_path_subpaths(path, 0.35, true)
+    let out_rings: Vec<PolyRing> = []
+    for r in rings {
+        match offset_single_ring(r.pts, delta.to_f64(), 4.0) {
+            .Some(or) => out_rings.push(or),
+            .None => (),
+        }
+    }
+    rings_to_path(out_rings)
+}
+
+priv fn push_round_arc(mut out: Vec<Pt2>, cx: f64, cy: f64, r: f64, a0: f64, a1: f64, steps: u32) {
+    for i in 0u32..=steps {
+        let t = i.to_f64() / steps.to_f64()
+        let a = a0 + (a1 - a0) * t
+        out.push(Pt2 { x: cx + std.f64.cos(a) * r, y: cy + std.f64.sin(a) * r })
+    }
+}
+
+priv fn expand_open_subpath(pts: [Pt2], hw: f64, cap: LineCap, join: LineJoin) -> Option<PolyRing> {
+    let n = pts.len()
+    if n < 2 {
+        return .None
+    }
+    let left: Vec<Pt2> = []
+    let right: Vec<Pt2> = []
+    let miter_limit: f64 = 4.0
+
+    for i in 0..n {
+        if i == 0 {
+            let dx = pts[1].x - pts[0].x
+            let dy = pts[1].y - pts[0].y
+            let len = std.f64.sqrt(dx * dx + dy * dy)
+            if len < 1e-6 { continue }
+            let tx = dx / len
+            let ty = dy / len
+            let nx = -ty * hw
+            let ny = tx * hw
+            let ext = if cap is .Square { hw } else { 0.0 }
+            let bx = pts[0].x - tx * ext
+            let by = pts[0].y - ty * ext
+            left.push(Pt2 { x: bx + nx, y: by + ny })
+            right.push(Pt2 { x: bx - nx, y: by - ny })
+        } else if i == n - 1 {
+            let dx = pts[n - 1].x - pts[n - 2].x
+            let dy = pts[n - 1].y - pts[n - 2].y
+            let len = std.f64.sqrt(dx * dx + dy * dy)
+            if len < 1e-6 { continue }
+            let tx = dx / len
+            let ty = dy / len
+            let nx = -ty * hw
+            let ny = tx * hw
+            let ext = if cap is .Square { hw } else { 0.0 }
+            let bx = pts[n - 1].x + tx * ext
+            let by = pts[n - 1].y + ty * ext
+            left.push(Pt2 { x: bx + nx, y: by + ny })
+            right.push(Pt2 { x: bx - nx, y: by - ny })
+        } else {
+            let dx0 = pts[i].x - pts[i - 1].x
+            let dy0 = pts[i].y - pts[i - 1].y
+            let l0 = std.f64.sqrt(dx0 * dx0 + dy0 * dy0)
+            let dx1 = pts[i + 1].x - pts[i].x
+            let dy1 = pts[i + 1].y - pts[i].y
+            let l1 = std.f64.sqrt(dx1 * dx1 + dy1 * dy1)
+            if l0 < 1e-6 || l1 < 1e-6 { continue }
+            let d0 = Pt2 { x: dx0 / l0, y: dy0 / l0 }
+            let d1 = Pt2 { x: dx1 / l1, y: dy1 / l1 }
+            let n0 = Pt2 { x: -d0.y * hw, y: d0.x * hw }
+            let n1 = Pt2 { x: -d1.y * hw, y: d1.x * hw }
+            if join is .Miter {
+                match intersect_lines_f64(
+                    Pt2 { x: pts[i].x + n0.x, y: pts[i].y + n0.y }, d0,
+                    Pt2 { x: pts[i].x + n1.x, y: pts[i].y + n1.y }, d1,
+                ) {
+                    .Some(ml) => {
+                        if std.f64.sqrt(pt_dist2(pts[i], ml)) <= hw * miter_limit {
+                            left.push(ml)
+                        } else {
+                            left.push(Pt2 { x: pts[i].x + n0.x, y: pts[i].y + n0.y })
+                            left.push(Pt2 { x: pts[i].x + n1.x, y: pts[i].y + n1.y })
+                        }
+                    }
+                    .None => left.push(Pt2 { x: pts[i].x + n0.x, y: pts[i].y + n0.y }),
+                }
+                match intersect_lines_f64(
+                    Pt2 { x: pts[i].x - n0.x, y: pts[i].y - n0.y }, d0,
+                    Pt2 { x: pts[i].x - n1.x, y: pts[i].y - n1.y }, d1,
+                ) {
+                    .Some(mr) => {
+                        if std.f64.sqrt(pt_dist2(pts[i], mr)) <= hw * miter_limit {
+                            right.push(mr)
+                        } else {
+                            right.push(Pt2 { x: pts[i].x - n0.x, y: pts[i].y - n0.y })
+                            right.push(Pt2 { x: pts[i].x - n1.x, y: pts[i].y - n1.y })
+                        }
+                    }
+                    .None => right.push(Pt2 { x: pts[i].x - n0.x, y: pts[i].y - n0.y }),
+                }
+            } else {
+                left.push(Pt2 { x: pts[i].x + n0.x, y: pts[i].y + n0.y })
+                left.push(Pt2 { x: pts[i].x + n1.x, y: pts[i].y + n1.y })
+                right.push(Pt2 { x: pts[i].x - n0.x, y: pts[i].y - n0.y })
+                right.push(Pt2 { x: pts[i].x - n1.x, y: pts[i].y - n1.y })
+            }
+        }
+    }
+
+    if left.len() < 2 || right.len() < 2 {
+        return .None
+    }
+    let out: Vec<Pt2> = []
+    for p in left { out.push(p) }
+    if cap is .Round {
+        let end_p = pts[n - 1]
+        let a_start = std.f64.atan2(left[left.len() - 1].y - end_p.y, left[left.len() - 1].x - end_p.x)
+        push_round_arc(mut out, end_p.x, end_p.y, hw, a_start, a_start - std.f64.PI, 8)
+    }
+    for i in 0..right.len() {
+        out.push(right[right.len() - 1 - i])
+    }
+    if cap is .Round {
+        let start_p = pts[0]
+        let a_start = std.f64.atan2(right[0].y - start_p.y, right[0].x - start_p.x)
+        push_round_arc(mut out, start_p.x, start_p.y, hw, a_start, a_start - std.f64.PI, 8)
+    }
+    .Some(PolyRing { pts: out, closed: true })
+}
+
+/// Expand an open or closed vector stroke centerline into a filled closed outline `VectorPath`.
+pub fn expand_stroke(path: VectorPath, width: f32, cap: LineCap, join: LineJoin) -> VectorPath {
+    let hw = (width * 0.5).to_f64()
+    if hw <= 1e-5 {
+        return VectorPath.new()
+    }
+    let subpaths = flatten_path_subpaths(path, 0.35, false)
+    let out_rings: Vec<PolyRing> = []
+    for sp in subpaths {
+        if sp.closed && sp.pts.len() >= 3 {
+            let ml = if join is .Miter { 4.0 } else { 1.0 }
+            let outer = offset_single_ring(sp.pts, hw, ml)
+            let inner = offset_single_ring(sp.pts, -hw, ml)
+            match outer {
+                .Some(or) => out_rings.push(or),
+                .None => (),
+            }
+            match inner {
+                .Some(ir) => {
+                    // Reverse inner ring so NonZero fill carves out the hollow center.
+                    let rev: Vec<Pt2> = []
+                    for i in 0..ir.pts.len() {
+                        rev.push(ir.pts[ir.pts.len() - 1 - i])
+                    }
+                    out_rings.push(PolyRing { pts: rev, closed: true })
+                }
+                .None => (),
+            }
+        } else {
+            match expand_open_subpath(sp.pts, hw, cap, join) {
+                .Some(or) => out_rings.push(or),
+                .None => (),
+            }
+        }
+    }
+    rings_to_path(out_rings)
+}
+
+/// Extract combined vector outlines for all glyphs in `text` positioned at `(x, y)` baseline-left.
+pub fn text_to_path(font: zfont.Font, text: str, size_px: f32, x: f32, y: f32) -> VectorPath {
+    let opts = zfont.TextOptions { size_px, align: .Left }
+    let layout = font.layout_text(text, opts)
+    let cmds: Vec<zfont.PathCommand> = []
+    for g in layout.glyphs {
+        let outline = font.outline(g.glyph_id, size_px) catch { zfont.Error { .. } => continue }
+        let gx = x + g.x
+        let gy = y + g.y
+        for cmd in outline.commands {
+            match cmd {
+                .MoveTo(px, py) => cmds.push(.MoveTo(gx + px, gy - py)),
+                .LineTo(px, py) => cmds.push(.LineTo(gx + px, gy - py)),
+                .QuadTo(qx, qy, px, py) => cmds.push(.QuadTo(gx + qx, gy - qy, gx + px, gy - py)),
+                .CubicTo(x1, y1, x2, y2, px, py) => cmds.push(.CubicTo(gx + x1, gy - y1, gx + x2, gy - y2, gx + px, gy - py)),
+                .Close => cmds.push(.Close),
+            }
+        }
+    }
+    VectorPath { commands: cmds }
+}
+
+/// Repeat `path` `count` times uniformly rotated around `(cx, cy)`.
+pub fn repeat_radial(path: VectorPath, count: u32, cx: f32, cy: f32) -> VectorPath {
+    if count == 0 {
+        return VectorPath.new()
+    }
+    let cmds: Vec<zfont.PathCommand> = Vec.with_capacity(path.commands.len() * count.to_u64())
+    for i in 0u32..count {
+        let ang = std.f32.TAU * (i.to_f32() / count.to_f32())
+        let xf = Transform2D.translate(cx, cy)
+            .mul(Transform2D.rotate(ang))
+            .mul(Transform2D.translate(-cx, -cy))
+        let inst = path.transform(xf)
+        for c in inst.commands {
+            cmds.push(c)
+        }
+    }
+    VectorPath { commands: cmds }
+}
+
+/// Repeat `path` in a `cols × rows` grid spaced by `(dx, dy)`.
+pub fn repeat_grid(path: VectorPath, cols: u32, rows: u32, dx: f32, dy: f32) -> VectorPath {
+    if cols == 0 || rows == 0 {
+        return VectorPath.new()
+    }
+    let cmds: Vec<zfont.PathCommand> = Vec.with_capacity(path.commands.len() * (cols.to_u64() * rows.to_u64()))
+    for r in 0u32..rows {
+        for c in 0u32..cols {
+            let xf = Transform2D.translate(c.to_f32() * dx, r.to_f32() * dy)
+            let inst = path.transform(xf)
+            for cmd in inst.commands {
+                cmds.push(cmd)
+            }
+        }
+    }
+    VectorPath { commands: cmds }
+}
