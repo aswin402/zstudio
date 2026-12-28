@@ -30,6 +30,25 @@ pub enum ViewportMode {
     Top,
     Front,
     Right,
+    Bottom,
+}
+
+/// Timeline playback loop behavior.
+@derive(Copy, Eq)
+pub enum PlaybackLoop {
+    Loop,
+    PingPong,
+    Once,
+}
+
+/// Active quick-export output format.
+@derive(Copy, Eq)
+pub enum ExportFormat {
+    Png,
+    Glb,
+    Step,
+    Stl,
+    Svg,
 }
 
 /// All UI, timeline, inspector, and host-event messages routed through `apply_msg`.
@@ -39,13 +58,29 @@ pub enum StudioMsg {
     StepFrame(i64),
     JumpFrame(u64),
     ScrubRatio(f32),
+    ScrubStart(f32),
+    ScrubMove(f32),
+    ScrubEnd,
     SetViewportMode(u64),
     SetRenderMode(u64),
+    CycleRenderMode,
     SetSectionRatio(f32),
     CamPointerDown(f32, f32, bool, f32, f32),
     CamPointerMove(f32, f32),
     CamPointerUp,
+    CamDoubleClick,
     CamWheel(f32),
+    SnapAxis(f64, f64),
+    FocusSelected,
+    ToggleIsolate,
+    ToggleTurntable,
+    TurntableTick,
+    ToggleHud,
+    ToggleDopesheet,
+    CycleLoopMode,
+    CyclePlaySpeed,
+    JumpPrevKeyframe,
+    JumpNextKeyframe,
     ResetCamera,
     CycleEnv,
     SetTab(u64),
@@ -57,6 +92,8 @@ pub enum StudioMsg {
     SetSolidMetallic(f32),
     SetSolidRoughness(f32),
     SetSolidClearcoat(f32),
+    SetParamNumber(u64, f32),
+    CycleExportFormat,
     Undo,
     Redo,
     Checkpoint,
@@ -66,6 +103,14 @@ pub enum StudioMsg {
     PlaybackTick,
     WatchTick,
     Quit,
+}
+
+/// Extracted animated track summary for the expandable Blender dopesheet drawer.
+pub struct DopesheetTrack {
+    pub label: str,
+    pub key_frames: Vec<u64>,
+    pub start_frame: u64,
+    pub end_frame: u64,
 }
 
 /// Full reactive state for both Studio and read-only Player modes.
@@ -93,6 +138,17 @@ pub struct StudioState {
     pub last_drag_y: f32,
     pub vp_disp_w: f32,
     pub vp_disp_h: f32,
+    pub gizmo_dragging: bool,
+    pub isolated_solid: Option<u64>,
+    pub focus_solid: Option<u64>,
+    pub turntable_playing: bool,
+    pub hud_visible: bool,
+    pub dopesheet_open: bool,
+    pub loop_mode: PlaybackLoop,
+    pub play_forward: bool,
+    pub play_speed_idx: u64,
+    pub scrubbing_timeline: bool,
+    pub export_format: ExportFormat,
     pub env_override: Option<zcad.EnvPreset>,
     pub section_ratio: f32,
     pub active_tab: StudioTab,
@@ -113,7 +169,10 @@ pub struct StudioState {
     pub viewport_object_id: Vec<u32>,
     pub viewport_mrt_w: u32,
     pub viewport_mrt_h: u32,
+    pub viewport_stage_rect: Option<(f32, f32, f32, f32)>,
     pub viewport_dirty: bool,
+    pub frame_cache: Map<u64, zmedia.ImageRgba>,
+    pub frame_cache_sig: u64,
     pub last_render_ms: f64,
     pub lint_findings: Vec<zstudio.ir.LintFinding>,
     pub status_text: str,
@@ -136,6 +195,21 @@ pub fn fnv1a64(bytes: [u8]) -> u64 {
         h = (h ^ bytes[i].to_u64()).wrapping_mul(prime)
     }
     h
+}
+
+/// Wrap any angle in degrees cleanly into `(-180.0, 180.0]`.
+pub fn wrap_deg_180(deg: f64) -> f64 {
+    if !std.f64.is_finite(deg) {
+        return 0.0
+    }
+    let m = deg % 360.0
+    if m > 180.0 {
+        m - 360.0
+    } else if m <= -180.0 {
+        m + 360.0
+    } else {
+        m
+    }
 }
 
 /// Built-in hybrid 2D+3D showcase `.zs` script loaded when launching without a file argument.
@@ -195,6 +269,20 @@ pub fn empty_rgba() -> zmedia.ImageRgba {
     }
 }
 
+/// Deep-clone a `zmedia.ImageRgba` buffer for RAM playback caching.
+pub fn clone_image_rgba(img: zmedia.ImageRgba) -> zmedia.ImageRgba {
+    let n = img.pixels.len()
+    let px: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n {
+        px.push(img.pixels[i])
+    }
+    zmedia.ImageRgba {
+        width: img.width,
+        height: img.height,
+        pixels: px,
+    }
+}
+
 /// Convert `ViewportMode` to its `ui.kit.segments` index.
 pub fn viewport_mode_index(mode: ViewportMode) -> u64 {
     match mode {
@@ -204,6 +292,7 @@ pub fn viewport_mode_index(mode: ViewportMode) -> u64 {
         .Top => 3,
         .Front => 4,
         .Right => 5,
+        .Bottom => 6,
     }
 }
 
@@ -221,12 +310,14 @@ pub fn viewport_mode_from_index(idx: u64) -> ViewportMode {
         .Front
     } else if idx == 5 {
         .Right
+    } else if idx == 6 {
+        .Bottom
     } else {
         .Iso
     }
 }
 
-/// Parse a CLI view string (`2d|iso|quad|top|front|right`).
+/// Parse a CLI view string (`2d|iso|quad|top|front|right|bottom`).
 pub fn viewport_mode_from_name(raw: str) -> Option<ViewportMode> {
     let trimmed = raw.trim()
     let b = std.bytes.Bytes.with_capacity(trimmed.len())
@@ -251,6 +342,8 @@ pub fn viewport_mode_from_name(raw: str) -> Option<ViewportMode> {
         .Some(.Front)
     } else if key == "right" {
         .Some(.Right)
+    } else if key == "bottom" {
+        .Some(.Bottom)
     } else {
         .None
     }
@@ -265,17 +358,134 @@ pub fn view_preset_for_mode(mode: ViewportMode) -> zcad.ViewPreset {
         .Top => .Top,
         .Front => .Front,
         .Right => .Right,
+        .Bottom => .Bottom,
     }
 }
 
-/// Map a diagnostic mode index (`0=Shaded, 1=Wireframe, 2=Section`) to `zcad.RenderMode`.
+/// Map a diagnostic mode index (`0=Shaded, 1=Clay, 2=Wireframe, 3=Section`) to `zcad.RenderMode`.
 pub fn render_mode_from_index(idx: u64) -> zcad.RenderMode {
     if idx == 1 {
-        .Wireframe
+        .Clay
     } else if idx == 2 {
+        .Wireframe
+    } else if idx == 3 {
         .Section
     } else {
         .Shaded
+    }
+}
+
+/// Cycle shading mode: `Shaded -> Clay -> Wireframe -> Section -> Shaded`.
+pub fn next_render_mode(mode: zcad.RenderMode) -> zcad.RenderMode {
+    match mode {
+        .Shaded => .Clay,
+        .Clay => .Wireframe,
+        .Wireframe => .Section,
+        .Section => .Shaded,
+    }
+}
+
+/// Compact display label for a `zcad.RenderMode`.
+pub fn render_mode_label(mode: zcad.RenderMode) -> str {
+    match mode {
+        .Shaded => "Shaded",
+        .Clay => "Clay",
+        .Wireframe => "Wireframe",
+        .Section => "Section",
+    }
+}
+
+/// Compact numeric index for a `zcad.RenderMode`.
+pub fn render_mode_index(mode: zcad.RenderMode) -> u64 {
+    match mode {
+        .Shaded => 0,
+        .Clay => 1,
+        .Wireframe => 2,
+        .Section => 3,
+    }
+}
+
+/// Cycle playback loop mode: `Loop -> PingPong -> Once -> Loop`.
+pub fn next_loop_mode(mode: PlaybackLoop) -> PlaybackLoop {
+    match mode {
+        .Loop => .PingPong,
+        .PingPong => .Once,
+        .Once => .Loop,
+    }
+}
+
+/// Compact display label for `PlaybackLoop`.
+pub fn loop_mode_label(mode: PlaybackLoop) -> str {
+    match mode {
+        .Loop => "Loop",
+        .PingPong => "Ping",
+        .Once => "Once",
+    }
+}
+
+/// Playback speed multiplier for speed index (`0 -> 0.5x`, `1 -> 1.0x`, `2 -> 2.0x`).
+pub fn play_speed_value(idx: u64) -> f64 {
+    if idx == 0 {
+        0.5
+    } else if idx == 2 {
+        2.0
+    } else {
+        1.0
+    }
+}
+
+/// Compact display label for playback speed index.
+pub fn play_speed_label(idx: u64) -> str {
+    if idx == 0 {
+        "0.5x"
+    } else if idx == 2 {
+        "2x"
+    } else {
+        "1x"
+    }
+}
+
+/// Cycle quick-export format: `Png -> Glb -> Step -> Stl -> Svg -> Png`.
+pub fn next_export_format(fmt: ExportFormat) -> ExportFormat {
+    match fmt {
+        .Png => .Glb,
+        .Glb => .Step,
+        .Step => .Stl,
+        .Stl => .Svg,
+        .Svg => .Png,
+    }
+}
+
+/// Short uppercase pill label for `ExportFormat`.
+pub fn export_format_label(fmt: ExportFormat) -> str {
+    match fmt {
+        .Png => "PNG",
+        .Glb => "GLB",
+        .Step => "STEP",
+        .Stl => "STL",
+        .Svg => "SVG",
+    }
+}
+
+/// File extension (with leading dot) for `ExportFormat`.
+pub fn export_format_ext(fmt: ExportFormat) -> str {
+    match fmt {
+        .Png => ".png",
+        .Glb => ".glb",
+        .Step => ".step",
+        .Stl => ".stl",
+        .Svg => ".svg",
+    }
+}
+
+/// Default output filename for `ExportFormat`.
+pub fn export_format_filename(fmt: ExportFormat) -> str {
+    match fmt {
+        .Png => "zstudio_preview.png",
+        .Glb => "zstudio_export.glb",
+        .Step => "zstudio_export.step",
+        .Stl => "zstudio_export.stl",
+        .Svg => "zstudio_blueprint.svg",
     }
 }
 
@@ -368,4 +578,13 @@ pub fn format_fixed1(val: f64) -> str {
     let frac = scaled % 10
     let prefix = if neg && scaled > 0 { "-" } else { "" }
     "${prefix}${whole}.${frac}"
+}
+
+/// Format compact face/triangle counts (`850` or `4.2k`).
+pub fn format_count_short(n: u64) -> str {
+    if n >= 1000 {
+        "${format_fixed1(n.to_f64() / 1000.0)}k"
+    } else {
+        "$n"
+    }
 }

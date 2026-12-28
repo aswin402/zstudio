@@ -611,6 +611,8 @@ priv fn parse_view_preset(s: str, line: u32, col: u32) -> zcad.ViewPreset fails 
         .Right
     } else if k == "top" {
         .Top
+    } else if k == "bottom" {
+        .Bottom
     } else if k == "quad" {
         .Quad
     } else {
@@ -675,9 +677,31 @@ priv struct PendingAnim {
     prop: str,
     from_val: f64,
     to_val: f64,
+    keys: Vec<(f64, f64)>,
+    yoyo: bool,
+    repeat: u64,
     ease: zmotion.Easing,
     rel_start_sec: Option<f64>,
     dur_sec: Option<f64>,
+}
+
+priv fn parse_csv_f64s(inner: str, line: u32, col: u32, ctx: str) -> Vec<f64> fails { Error } {
+    let parts = inner.split(",")
+    let out: Vec<f64> = []
+    for i in 0..parts.len() {
+        let p = parts[i].trim()
+        if p.is_empty() {
+            continue
+        }
+        let v = std.num.parse_f64(p) catch {
+            Malformed => fail make_error(.EvalError, line, col, "invalid number '$p' in $ctx")
+        }
+        if !std.f64.is_finite(v) {
+            fail make_error(.EvalError, line, col, "non-finite number '$p' in $ctx")
+        }
+        out.push(v)
+    }
+    out
 }
 
 priv fn parse_easing_name(raw: str, line: u32, col: u32) -> zmotion.Easing fails { Error } {
@@ -706,10 +730,170 @@ priv fn parse_easing_name(raw: str, line: u32, col: u32) -> zmotion.Easing fails
         .InOutQuint
     } else if k == "in_out_expo" {
         .InOutExpo
+    } else if k == "in_out_sine" {
+        .InOutSine
+    } else if k == "out_back" {
+        .OutBack
+    } else if k == "in_out_back" {
+        .InOutBack
+    } else if k == "out_elastic" {
+        .OutElastic
+    } else if k == "out_bounce" {
+        .OutBounce
     } else if k == "spring" {
-        .Spring { stiffness: 180.0, damping: 18.0, mass: 1.0 }
+        .Spring { stiffness: 180.0, damping: 16.0, mass: 1.0 }
+    } else if k.starts_with("spring(") && k.ends_with(")") {
+        let inner = k[7..(k.len() - 1)].clone()
+        let vals = parse_csv_f64s(inner, line, col, "spring(...)")?
+        if vals.len() != 2 && vals.len() != 3 {
+            fail make_error(.EvalError, line, col, "spring(...) expects 2 or 3 arguments: (stiffness, damping[, mass])")
+        }
+        let m = if vals.len() == 3 { vals[2] } else { 1.0 }
+        if vals[0] <= 0.0 || m <= 0.0 {
+            fail make_error(.EvalError, line, col, "spring stiffness and mass must be > 0")
+        }
+        .Spring { stiffness: vals[0], damping: std.f64.max(vals[1], 0.0), mass: m }
+    } else if (k.starts_with("bezier(") || k.starts_with("cubic_bezier(") || k.starts_with("cubic-bezier(")) && k.ends_with(")") {
+        let open_len: u64 = if k.starts_with("bezier(") { 7 } else { 13 }
+        let inner = k[open_len..(k.len() - 1)].clone()
+        let vals = parse_csv_f64s(inner, line, col, "bezier(...)")?
+        if vals.len() != 4 {
+            fail make_error(.EvalError, line, col, "bezier(...) expects 4 arguments: (x1, y1, x2, y2)")
+        }
+        .CubicBezier(vals[0], vals[1], vals[2], vals[3])
     } else {
         fail make_error(.EvalError, line, col, "unknown easing '$raw'")
+    }
+}
+
+priv fn is_named_solid(env: Env, name: str) -> bool {
+    match env.vars.get_view(name) {
+        .Some(.Solid(_)) => true,
+        _ => false,
+    }
+}
+
+priv fn find_stage3d_target(
+    comp: zstudio.ir.Composition,
+    layer_seq_tags: [Option<str>],
+    seq_name_opt: Option<str>,
+    solid_name: str,
+) -> Option<u64> {
+    // 1. Prefer a Stage3D layer in the enclosing sequence containing solid_name (or any Stage3D in seq).
+    if seq_name_opt is .Some(sn) {
+        let in_seq_any: Option<u64> = .None
+        let li = comp.layers.len()
+        while li > 0 {
+            li -= 1
+            if layer_seq_tags[li] is .Some(tsn) && tsn == sn {
+                if comp.layers[li].kind is .Stage3D { solid_names, .. } {
+                    for si in 0..solid_names.len() {
+                        if solid_names[si] == solid_name {
+                            return .Some(li)
+                        }
+                    }
+                    if in_seq_any is .None {
+                        in_seq_any = .Some(li)
+                    }
+                }
+            }
+        }
+        if in_seq_any is .Some(_) {
+            return in_seq_any
+        }
+    }
+    // 2. Fall back to the last Stage3D layer containing solid_name, else last Stage3D layer in comp.
+    let any_stage: Option<u64> = .None
+    let li = comp.layers.len()
+    while li > 0 {
+        li -= 1
+        if comp.layers[li].kind is .Stage3D { solid_names, .. } {
+            for si in 0..solid_names.len() {
+                if solid_names[si] == solid_name {
+                    return .Some(li)
+                }
+            }
+            if any_stage is .None {
+                any_stage = .Some(li)
+            }
+        }
+    }
+    any_stage
+}
+
+priv fn stage3d_has_solid(comp: zstudio.ir.Composition, solid_name: str) -> bool {
+    for li in 0..comp.layers.len() {
+        if comp.layers[li].kind is .Stage3D { solid_names, .. } {
+            for si in 0..solid_names.len() {
+                if solid_names[si] == solid_name {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn merge_track_keyframes(mut layer: zstudio.ir.Layer, prop: str, new_kfs: [zmotion.Keyframe]) {
+    let existing_idx: Option<u64> = .None
+    for ti in 0..layer.tracks.len() {
+        if layer.tracks[ti].property == prop && layer.tracks[ti].blend == .Replace {
+            existing_idx = .Some(ti)
+            break
+        }
+    }
+    let merged: Vec<zmotion.Keyframe> = []
+    if existing_idx is .Some(ei) {
+        let old = layer.tracks[ei].keyframes.view_of()
+        for oi in 0..old.len() {
+            // Skip exact-tick collisions overridden by the newer anim.
+            let dup = for ni in 0..new_kfs.len() {
+                if new_kfs[ni].tick.value == old[oi].tick.value {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !dup {
+                merged.push(old[oi])
+            }
+        }
+    }
+    for ni in 0..new_kfs.len() {
+        let kf = new_kfs[ni]
+        // Deduplicate within new_kfs keeping last occurrence at exact tick.
+        let replaced = for mi in 0..merged.len() {
+            if merged[mi].tick.value == kf.tick.value {
+                merged[mi] = kf
+                break true
+            }
+        } else {
+            false
+        }
+        if !replaced {
+            merged.push(kf)
+        }
+    }
+    merged.sort_by { a, b =>
+        if a.tick.value < b.tick.value {
+            .Less
+        } else if a.tick.value > b.tick.value {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    match existing_idx {
+        .Some(ei) => {
+            layer.tracks[ei].keyframes = merged
+        }
+        .None => {
+            layer.tracks.push(zmotion.Track {
+                property: prop.clone(),
+                blend: .Replace,
+                keyframes: merged,
+            })
+        }
     }
 }
 
@@ -3227,7 +3411,9 @@ priv fn eval_layer_call(
         let z_idx = opt_num(evaled.view_of(), 99, "z", 0.0, line, col, name)?.to_i32()
         let transparent = opt_bool(evaled.view_of(), 99, "transparent", false, line, col, name)?
         let mode_s = ascii_lower_str(opt_str(evaled.view_of(), 99, "mode", "shaded", line, col, name)?.trim())
-        let mode: zcad.RenderMode = if mode_s == "wireframe" {
+        let mode: zcad.RenderMode = if mode_s == "clay" {
+            .Clay
+        } else if mode_s == "wireframe" {
             .Wireframe
         } else if mode_s == "section" {
             .Section
@@ -3539,18 +3725,28 @@ priv fn eval_layer_call(
 
     if name == "anim" {
         let pos0 = get_pos(evaled.view_of(), 0)
+        let pos1 = get_pos(evaled.view_of(), 1)
+        let pos2 = get_pos(evaled.view_of(), 2)
         let pos3 = get_pos(evaled.view_of(), 3)
-        let layer_exists = match pos0 {
-            .Some(.Str(s)) => for li in 0..comp.layers.len() {
-                if comp.layers[li].name == s {
-                    break true
+        let keys_arg = find_kw(evaled.view_of(), "keys")
+        let target_exists = match pos0 {
+            .Some(.Str(s)) => {
+                let hit_layer = for li in 0..comp.layers.len() {
+                    if comp.layers[li].name == s {
+                        break true
+                    }
+                } else {
+                    false
                 }
-            } else {
-                false
-            },
+                hit_layer || is_named_solid(env, s) || stage3d_has_solid(comp, s)
+            }
             _ => false,
         }
-        let has_explicit_layer = (find_kw(evaled.view_of(), "layer") is .Some(_)) || pos3 is .Some(_) || layer_exists
+        let keys_with_two_strs = keys_arg.is_some() && (pos1 is .Some(.Str(_))) && pos2 is .None
+        let has_explicit_layer = (find_kw(evaled.view_of(), "layer") is .Some(_))
+            || pos3 is .Some(_)
+            || target_exists
+            || keys_with_two_strs
         let layer_name_opt: Option<str> = if has_explicit_layer {
             .Some(opt_str(evaled.view_of(), 0, "layer", "", line, col, name)?)
         } else {
@@ -3566,14 +3762,48 @@ priv fn eval_layer_call(
         if prop.is_empty() {
             fail make_error(.EvalError, line, col, "anim requires a property name")
         }
-        let from_val = match get_arg(evaled.view_of(), off + 1, "from") {
-            .Some(v) => value_to_num(v, line, col, "anim from")?,
-            .None => fail make_error(.EvalError, line, col, "anim missing from value"),
+        let keys: Vec<(f64, f64)> = []
+        let from_val: f64 = 0.0
+        let to_val: f64 = 0.0
+        match keys_arg {
+            .Some(.List(items)) => {
+                if items.len() < 2 {
+                    fail make_error(.EvalError, line, col, "anim keys requires at least 2 [t_frac, value] pairs")
+                }
+                for ki in 0..items.len() {
+                    match items[ki] {
+                        .List(pair) => {
+                            if pair.len() != 2 {
+                                fail make_error(.EvalError, line, col, "anim keys entry must be [t_frac, value]")
+                            }
+                            let tf = std.f64.clamp(value_to_num(pair[0], line, col, "anim keys t_frac")?, 0.0, 1.0)
+                            let kv = value_to_num(pair[1], line, col, "anim keys value")?
+                            keys.push((tf, kv))
+                        }
+                        _ => fail make_error(.TypeMismatch, line, col, "anim keys entry must be a [t_frac, value] list"),
+                    }
+                }
+                from_val = keys[0].1
+                to_val = keys[keys.len() - 1].1
+            }
+            .Some(_) => fail make_error(.TypeMismatch, line, col, "anim keys must be a list of [t_frac, value] pairs"),
+            .None => {
+                from_val = match get_arg(evaled.view_of(), off + 1, "from") {
+                    .Some(v) => value_to_num(v, line, col, "anim from")?,
+                    .None => fail make_error(.EvalError, line, col, "anim missing from value"),
+                }
+                to_val = match get_arg(evaled.view_of(), off + 2, "to") {
+                    .Some(v) => value_to_num(v, line, col, "anim to")?,
+                    .None => fail make_error(.EvalError, line, col, "anim missing to value"),
+                }
+            }
         }
-        let to_val = match get_arg(evaled.view_of(), off + 2, "to") {
-            .Some(v) => value_to_num(v, line, col, "anim to")?,
-            .None => fail make_error(.EvalError, line, col, "anim missing to value"),
+        let yoyo = opt_bool(evaled.view_of(), 99, "yoyo", false, line, col, name)?
+        let repeat_raw = std.f64.round(opt_num(evaled.view_of(), 99, "repeat", 1.0, line, col, name)?).to_i64()
+        if repeat_raw < 1 || repeat_raw > 16 {
+            fail make_error(.EvalError, line, col, "anim repeat must be in 1..=16")
         }
+        let repeat = repeat_raw.to_u64()
         let ease_name = opt_str(evaled.view_of(), 99, "ease", "in_out_cubic", line, col, name)?
         let ease = parse_easing_name(ease_name, line, col)?
         let start_arg: Option<Value> = match find_kw(evaled.view_of(), "start") {
@@ -3601,6 +3831,9 @@ priv fn eval_layer_call(
             prop,
             from_val,
             to_val,
+            keys,
+            yoyo,
+            repeat,
             ease,
             rel_start_sec,
             dur_sec,
@@ -3901,6 +4134,7 @@ priv fn eval_root_stmt(prog: Program, mut env: Env, sid: StmtId) fails { Error }
             }
             for ai in 0..pending_anims.len() {
                 let pa = pending_anims[ai]
+                let eff_prop = pa.prop.clone()
                 let target_idx_opt: Option<u64> = match pa.layer_name {
                     .Some(tname) => {
                         let found: Option<u64> = .None
@@ -3908,6 +4142,15 @@ priv fn eval_root_stmt(prog: Program, mut env: Env, sid: StmtId) fails { Error }
                             if comp.layers[li].name == tname {
                                 found = .Some(li)
                                 break
+                            }
+                        }
+                        if found is .None && (is_named_solid(env, tname) || stage3d_has_solid(comp, tname)) {
+                            let s_target = find_stage3d_target(comp, layer_seq_tags.view_of(), pa.seq_name, tname)
+                            if s_target is .Some(_) {
+                                eff_prop = "part.${tname}.${pa.prop}"
+                                found = s_target
+                            } else {
+                                fail make_error(.UnknownSymbol, snode.line, snode.col, "anim target 3D solid '$tname' requires a stage3d layer in comp")
                             }
                         }
                         found
@@ -3947,22 +4190,82 @@ priv fn eval_root_stmt(prog: Program, mut env: Env, sid: StmtId) fails { Error }
                 if end_tick <= start_tick {
                     end_tick = start_tick + 1
                 }
-                comp.layers[ti].tracks.push(zmotion.Track {
-                    property: pa.prop.clone(),
-                    blend: .Replace,
-                    keyframes: [
-                        zmotion.Keyframe {
-                            tick: zmotion.Tick { value: start_tick },
+                let total_span = end_tick - start_tick
+                let cycles = std.num.clamp(pa.repeat, 1u64, 16u64)
+                let new_kfs: Vec<zmotion.Keyframe> = []
+                for ci in 0..cycles {
+                    let c_start = start_tick + (total_span * ci) / cycles
+                    let c_end = start_tick + (total_span * (ci + 1)) / cycles
+                    let c_span = std.num.max(c_end - c_start, 1u64)
+                    let is_last_cycle = ci + 1 == cycles
+                    if !pa.keys.is_empty() {
+                        let kn = pa.keys.len()
+                        if pa.yoyo {
+                            for ki in 0..kn {
+                                let (tf, kv) = pa.keys[ki]
+                                let kt = c_start + std.f64.round(std.f64.clamp(tf, 0.0, 1.0) * 0.5 * c_span.to_f64()).to_u64()
+                                new_kfs.push(zmotion.Keyframe {
+                                    tick: zmotion.Tick { value: kt },
+                                    value: kv,
+                                    easing: pa.ease,
+                                })
+                            }
+                            let ri = kn - 1
+                            while ri > 0 {
+                                ri -= 1
+                                let (tf, kv) = pa.keys[ri]
+                                let rev_f = 0.5 + (1.0 - std.f64.clamp(tf, 0.0, 1.0)) * 0.5
+                                let kt = c_start + std.f64.round(rev_f * c_span.to_f64()).to_u64()
+                                let e_out: zmotion.Easing = if ri == 0 && is_last_cycle { .Hold } else { pa.ease }
+                                new_kfs.push(zmotion.Keyframe {
+                                    tick: zmotion.Tick { value: kt },
+                                    value: kv,
+                                    easing: e_out,
+                                })
+                            }
+                        } else {
+                            for ki in 0..kn {
+                                let (tf, kv) = pa.keys[ki]
+                                let kt = c_start + std.f64.round(std.f64.clamp(tf, 0.0, 1.0) * c_span.to_f64()).to_u64()
+                                let e_out: zmotion.Easing = if ki + 1 == kn && is_last_cycle { .Hold } else { pa.ease }
+                                new_kfs.push(zmotion.Keyframe {
+                                    tick: zmotion.Tick { value: kt },
+                                    value: kv,
+                                    easing: e_out,
+                                })
+                            }
+                        }
+                    } else if pa.yoyo {
+                        let c_mid = c_start + std.num.max(c_span / 2, 1u64)
+                        new_kfs.push(zmotion.Keyframe {
+                            tick: zmotion.Tick { value: c_start },
                             value: pa.from_val,
                             easing: pa.ease,
-                        },
-                        zmotion.Keyframe {
-                            tick: zmotion.Tick { value: end_tick },
+                        })
+                        new_kfs.push(zmotion.Keyframe {
+                            tick: zmotion.Tick { value: c_mid },
                             value: pa.to_val,
-                            easing: .Hold,
-                        },
-                    ],
-                })
+                            easing: pa.ease,
+                        })
+                        new_kfs.push(zmotion.Keyframe {
+                            tick: zmotion.Tick { value: c_end },
+                            value: pa.from_val,
+                            easing: if is_last_cycle { .Hold } else { pa.ease },
+                        })
+                    } else {
+                        new_kfs.push(zmotion.Keyframe {
+                            tick: zmotion.Tick { value: c_start },
+                            value: pa.from_val,
+                            easing: pa.ease,
+                        })
+                        new_kfs.push(zmotion.Keyframe {
+                            tick: zmotion.Tick { value: c_end },
+                            value: pa.to_val,
+                            easing: if is_last_cycle { .Hold } else { pa.ease },
+                        })
+                    }
+                }
+                merge_track_keyframes(mut comp.layers[ti], eff_prop, new_kfs.view_of())
             }
             env.commands.push(.UpsertComp(comp))
         }

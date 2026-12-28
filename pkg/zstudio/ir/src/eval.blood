@@ -1,10 +1,33 @@
 namespace zstudio.ir
 
-/// Output bundle returned by `render_frame`.
+/// Interactive camera override parameters for `render_frame_with`.
+@derive(Copy)
+pub struct OrbitCamOverride {
+    pub yaw_deg: f64,
+    pub pitch_deg: f64,
+    pub zoom: f64,
+    pub pan_x: f64,
+    pub pan_y: f64,
+}
+
+/// Interactive preview and viewport override options for `render_frame_with`.
+pub struct FrameRenderOptions {
+    pub include_svg: bool = false,
+    pub fast_preview: bool = false,
+    pub camera_override: Option<OrbitCamOverride> = .None,
+    pub render_mode_override: Option<zcad.RenderMode> = .None,
+    pub section_z_override: Option<f64> = .None,
+    pub env_override: Option<zcad.EnvPreset> = .None,
+    pub isolate_part: Option<str> = .None,
+    pub focus_part: Option<str> = .None,
+}
+
+/// Output bundle returned by `render_frame` / `render_frame_with`.
 pub struct RenderResult {
     pub rgba: zmedia.ImageRgba,
     pub svg: Option<str>,
     pub mrt: Option<zcad.FrameMrt>,
+    pub stage_rect: Option<(f32, f32, f32, f32)> = .None,
 }
 
 @derive(Copy)
@@ -237,6 +260,7 @@ priv fn preset_camera_for(bb: zcad.BBox3, view: zcad.ViewPreset, aspect: f64) ->
         .Left => (zcad.Vec3.new(-1.0, 0.0, 0.0), up_z),
         .Right => (zcad.Vec3.new(1.0, 0.0, 0.0), up_z),
         .Top => (zcad.Vec3.new(0.0, -1e-3, 1.0), up_y),
+        .Bottom => (zcad.Vec3.new(0.0, 1e-3, -1.0), up_y),
         .Iso => (zcad.Vec3.new(0.68, -0.72, 0.55), up_z),
         .Quad => (zcad.Vec3.new(0.68, -0.72, 0.55), up_z),
     }
@@ -301,13 +325,127 @@ priv fn apply_canvas_node_style(
     }
 }
 
-/// Deterministically evaluate and composite one frame of `comp_name` at `tick`.
+priv fn has_track_prefix(tracks: [zmotion.Track], prefix: str) -> bool {
+    for i in 0..tracks.len() {
+        if tracks[i].property.starts_with(prefix) {
+            return true
+        }
+    }
+    false
+}
+
+/// Apply per-part 3D transform and material animation tracks (`part.<name>.*`).
+priv fn apply_per_part_tracks(
+    mut scene: zcad.Scene3D,
+    tracks: [zmotion.Track],
+    eval_tick: zmotion.Tick,
+) {
+    for pi in 0..scene.parts.len() {
+        let pname = scene.parts[pi].0
+        let pfx = "part.${pname}."
+        if !has_track_prefix(tracks, pfx) {
+            continue
+        }
+        let solid = clone_solid(scene.parts[pi].1)
+        let orig_bb = solid.bbox()
+        let pc = if orig_bb.is_valid() { orig_bb.center() } else { zcad.Vec3.zero() }
+
+        let p_sc = "part.${pname}.scale"
+        let p_sx = "part.${pname}.scale_x"
+        let p_sy = "part.${pname}.scale_y"
+        let p_sz = "part.${pname}.scale_z"
+        let p_rx = "part.${pname}.rot_x"
+        let p_ry = "part.${pname}.rot_y"
+        let p_rz = "part.${pname}.rot_z"
+        let p_mx = "part.${pname}.move_x"
+        let p_my = "part.${pname}.move_y"
+        let p_mz = "part.${pname}.move_z"
+
+        let su = eval_prop(tracks, p_sc, eval_tick, 1.0)
+        let sx = eval_prop(tracks, p_sx, eval_tick, su)
+        let sy = eval_prop(tracks, p_sy, eval_tick, su)
+        let sz = eval_prop(tracks, p_sz, eval_tick, su)
+        let rx = eval_prop(tracks, p_rx, eval_tick, 0.0)
+        let ry = eval_prop(tracks, p_ry, eval_tick, 0.0)
+        let rz = eval_prop(tracks, p_rz, eval_tick, 0.0)
+        let mx = eval_prop(tracks, p_mx, eval_tick, 0.0)
+        let my = eval_prop(tracks, p_my, eval_tick, 0.0)
+        let mz = eval_prop(tracks, p_mz, eval_tick, 0.0)
+
+        let need_scale = std.f64.abs(sx - 1.0) > 1e-6 || std.f64.abs(sy - 1.0) > 1e-6 || std.f64.abs(sz - 1.0) > 1e-6
+        let need_rot = std.f64.abs(rx) > 1e-6 || std.f64.abs(ry) > 1e-6 || std.f64.abs(rz) > 1e-6
+        let need_move = std.f64.abs(mx) > 1e-6 || std.f64.abs(my) > 1e-6 || std.f64.abs(mz) > 1e-6
+
+        if need_scale || need_rot {
+            solid = zcad.translate(solid, zcad.Vec3.new(-pc.x, -pc.y, -pc.z))
+            if need_scale && std.f64.abs(sx) > 1e-6 && std.f64.abs(sy) > 1e-6 && std.f64.abs(sz) > 1e-6 {
+                solid = zcad.scale_xyz(solid, sx, sy, sz) catch { zcad.Error { .. } => solid }
+            }
+            if std.f64.abs(rx) > 1e-6 {
+                solid = zcad.rotate_deg(solid, .X, rx)
+            }
+            if std.f64.abs(ry) > 1e-6 {
+                solid = zcad.rotate_deg(solid, .Y, ry)
+            }
+            if std.f64.abs(rz) > 1e-6 {
+                solid = zcad.rotate_deg(solid, .Z, rz)
+            }
+            solid = zcad.translate(solid, zcad.Vec3.new(pc.x + mx, pc.y + my, pc.z + mz))
+        } else if need_move {
+            solid = zcad.translate(solid, zcad.Vec3.new(mx, my, mz))
+        }
+
+        let pm_metal = "part.${pname}.metallic"
+        let pm_rough = "part.${pname}.roughness"
+        let pm_em = "part.${pname}.emissive_strength"
+        let pm_cc = "part.${pname}.clearcoat"
+        let pm_tr = "part.${pname}.transmission"
+        let has_mat_anim = has_track_prop(tracks, pm_metal)
+            || has_track_prop(tracks, pm_rough)
+            || has_track_prop(tracks, pm_em)
+            || has_track_prop(tracks, pm_cc)
+            || has_track_prop(tracks, pm_tr)
+        if has_mat_anim {
+            let base_slot: u64 = if !solid.fmat.is_empty() { solid.fmat[0].to_u64() } else { 0 }
+            let mat = if base_slot < scene.materials.len() {
+                clone_material(scene.materials[base_slot])
+            } else if !scene.materials.is_empty() {
+                clone_material(scene.materials[0])
+            } else {
+                zcad.Material.default_metal()
+            }
+            if has_track_prop(tracks, pm_metal) {
+                mat.metallic = clamp_f32(eval_prop(tracks, pm_metal, eval_tick, mat.metallic.to_f64()).to_f32(), 0.0, 1.0)
+            }
+            if has_track_prop(tracks, pm_rough) {
+                mat.roughness = clamp_f32(eval_prop(tracks, pm_rough, eval_tick, mat.roughness.to_f64()).to_f32(), 0.02, 1.0)
+            }
+            if has_track_prop(tracks, pm_em) {
+                mat.emissive_strength = std.f32.max(eval_prop(tracks, pm_em, eval_tick, mat.emissive_strength.to_f64()).to_f32(), 0.0)
+            }
+            if has_track_prop(tracks, pm_cc) {
+                mat.clearcoat = clamp_f32(eval_prop(tracks, pm_cc, eval_tick, mat.clearcoat.to_f64()).to_f32(), 0.0, 1.0)
+            }
+            if has_track_prop(tracks, pm_tr) {
+                mat.transmission = clamp_f32(eval_prop(tracks, pm_tr, eval_tick, mat.transmission.to_f64()).to_f32(), 0.0, 1.0)
+            }
+            let new_slot = scene.materials.len().to_u32()
+            scene.materials.push(mat)
+            for fi in 0..solid.fmat.len() {
+                solid.fmat[fi] = new_slot
+            }
+        }
+        scene.parts[pi] = (pname.clone(), solid)
+    }
+}
+
+/// Deterministically evaluate and composite one frame of `comp_name` at `tick` with interactive overrides.
 /// Non-destructive: never mutates `doc`.
-pub fn render_frame(
+pub fn render_frame_with(
     doc: Document,
     comp_name: str,
     tick: zmotion.Tick,
-    include_svg: bool,
+    options: FrameRenderOptions,
 ) -> RenderResult fails { Error } {
     let .Some(ci) = find_comp_index(doc, comp_name) else {
         fail make_error(.UnknownComp, "unknown composition '$comp_name'")
@@ -417,6 +555,7 @@ pub fn render_frame(
     }
 
     let last_mrt: Option<zcad.FrameMrt> = .None
+    let last_stage_rect: Option<(f32, f32, f32, f32)> = .None
     let font = zfont.Font.builtin_sans()
 
     for ei in 0..entries.len() {
@@ -508,7 +647,7 @@ pub fn render_frame(
             .Text { content, font_size, split, align } => {
                 let col = solid_paint_color(layer.fill, zvector.Color.rgb(1.0, 1.0, 1.0))
                 let max_w: Option<f32> = if pw > 0.0 { .Some(pw) } else { .None }
-                let opts = zfont.TextOptions { size_px: font_size, max_width: max_w, align }
+                let text_opts = zfont.TextOptions { size_px: font_size, max_width: max_w, align }
                 let anchor_x = match align {
                     .Left => px,
                     .Center => if pw > 0.0 { px + pw * 0.5 } else { px },
@@ -516,7 +655,7 @@ pub fn render_frame(
                 }
                 match split {
                     .Some(mode) => {
-                        let spans = font.split_text(content, mode, opts)
+                        let spans = font.split_text(content, mode, text_opts)
                         for si in 0..spans.len() {
                             let sp = spans[si]
                             let tid = canvas.add_text(
@@ -541,9 +680,46 @@ pub fn render_frame(
                     continue
                 }
                 let stage_scene = resolve_effective_stage_scene(doc, solid_names.view_of())?
-                let rw = std.num.max(std.f32.round(pw).to_u32(), 1)
-                let rh = std.num.max(std.f32.round(ph).to_u32(), 1)
+                if options.isolate_part is .Some(iso_name) {
+                    let filtered: Vec<(str, zcad.PolySolid)> = []
+                    for pi in 0..stage_scene.parts.len() {
+                        if stage_scene.parts[pi].0 == iso_name {
+                            filtered.push((stage_scene.parts[pi].0.clone(), clone_solid(stage_scene.parts[pi].1)))
+                        }
+                    }
+                    if !filtered.is_empty() {
+                        stage_scene.parts = filtered
+                    }
+                }
+                if options.env_override is .Some(ep) {
+                    stage_scene.env_preset = ep
+                    stage_scene.custom_env = .None
+                }
+                // Compute stable camera framing bboxes BEFORE per-part animation transforms so spinning parts never jitter the camera.
+                let base_bb = stage_scene_bbox(stage_scene)
+                let focus_bb = base_bb
+                if options.focus_part is .Some(fp_name) {
+                    for pi in 0..stage_scene.parts.len() {
+                        if stage_scene.parts[pi].0 == fp_name {
+                            let pbb = stage_scene.parts[pi].1.bbox()
+                            if pbb.is_valid() {
+                                focus_bb = pbb
+                            }
+                            break
+                        }
+                    }
+                }
+
+                let full_rw = std.num.max(std.f32.round(pw).to_u32(), 1)
+                let full_rh = std.num.max(std.f32.round(ph).to_u32(), 1)
+                let rw = if options.fast_preview { std.num.max(full_rw / 2, 160) } else { full_rw }
+                let rh = if options.fast_preview { std.num.max(full_rh / 2, 90) } else { full_rh }
+                if rw > full_rw { rw = full_rw }
+                if rh > full_rh { rh = full_rh }
+
                 let trv = tracks.view_of()
+                apply_per_part_tracks(mut stage_scene, trv, eval_tick)
+
                 let rot_x_deg = eval_prop_any(trv, ["rotation_x", "rotate_x"], eval_tick, 0.0)
                 let rot_y_deg = eval_prop_any(trv, ["rotation_y", "rotate_y", "camera_orbit_deg"], eval_tick, 0.0)
                 let rot_z_deg = eval_prop_any(trv, ["rotation_z", "rotate_z"], eval_tick, 0.0)
@@ -559,69 +735,84 @@ pub fn render_frame(
                     stage_scene.env_rotation_deg += eval_prop(trv, "env_rot", eval_tick, 0.0).to_f32()
                 }
                 stage_scene.time_sec = eval_prop(trv, "shader_time", eval_tick, eval_tick.to_seconds()).to_f32()
-                let sec_z_opt: Option<f64> = if has_track_prop(trv, "section_z") {
-                    .Some(eval_prop(trv, "section_z", eval_tick, 0.0))
-                } else {
-                    .None
+                let sec_z_opt: Option<f64> = match options.section_z_override {
+                    .Some(sz) => .Some(sz),
+                    .None => if has_track_prop(trv, "section_z") {
+                        .Some(eval_prop(trv, "section_z", eval_tick, 0.0))
+                    } else {
+                        .None
+                    },
                 }
                 let bloom_str: f32 = if has_track_prop(trv, "bloom") {
                     std.f32.max(eval_prop(trv, "bloom", eval_tick, 0.20).to_f32(), 0.0)
                 } else {
                     0.20
                 }
-                let eff_mode = if sec_z_opt.is_some() && mode == .Shaded { zcad.RenderMode.Section } else { mode }
+                let base_mode = match options.render_mode_override {
+                    .Some(rm) => rm,
+                    .None => mode,
+                }
+                let eff_mode = if sec_z_opt.is_some() && base_mode == .Shaded { zcad.RenderMode.Section } else { base_mode }
                 let rcfg = zcad.RenderConfig {
                     mode: eff_mode,
                     transparent_bg: transparent,
+                    fast_preview: options.fast_preview,
                     section_z: sec_z_opt,
                     bloom_strength: bloom_str,
                 }
-                let mrt = if has_studio_cam {
-                    let bb = stage_scene_bbox(stage_scene)
-                    let yaw = eval_prop(trv, "camera_yaw", eval_tick, -43.0)
-                    let pitch = eval_prop(trv, "camera_pitch", eval_tick, 28.0)
-                    let zoom = eval_prop(trv, "camera_zoom", eval_tick, 1.0)
-                    let pan_x = eval_prop(trv, "camera_pan_x", eval_tick, 0.0)
-                    let pan_y = eval_prop(trv, "camera_pan_y", eval_tick, 0.0)
-                    let (cam_eye, cam_tgt, cam_up, cam_fov) = zcad.orbit_camera(bb, yaw, pitch, zoom, pan_x, pan_y)
-                    zcad.render_camera_with(stage_scene, rw, rh, cam_eye, cam_tgt, cam_up, cam_fov, rcfg) catch {
-                        zcad.Error { detail, .. } => fail make_error(.EvalFailed, detail)
+                let mrt = match options.camera_override {
+                    .Some(ov) => {
+                        let (cam_eye, cam_tgt, cam_up, cam_fov) = zcad.orbit_camera(focus_bb, ov.yaw_deg, ov.pitch_deg, ov.zoom, ov.pan_x, ov.pan_y)
+                        zcad.render_camera_with(stage_scene, rw, rh, cam_eye, cam_tgt, cam_up, cam_fov, rcfg) catch {
+                            zcad.Error { detail, .. } => fail make_error(.EvalFailed, detail)
+                        }
                     }
-                } else {
-                    match view {
-                        .Some(vp) => {
-                            if has_orbit {
-                                let bb = stage_scene_bbox(stage_scene)
-                                let aspect = rw.to_f64() / rh.to_f64()
-                                let (base_eye, base_target, base_fov) = preset_camera_for(bb, vp, aspect)
-                                let orb_eye = orbit_camera_eye(base_eye, base_target, rot_x_deg, rot_y_deg, rot_z_deg)
-                                let up = camera_up_for(orb_eye, base_target)
-                                zcad.render_camera_with(stage_scene, rw, rh, orb_eye, base_target, up, base_fov, rcfg) catch {
-                                    zcad.Error { detail, .. } => fail make_error(.EvalFailed, detail)
+                    .None => if has_studio_cam {
+                        let yaw = eval_prop(trv, "camera_yaw", eval_tick, -43.0)
+                        let pitch = eval_prop(trv, "camera_pitch", eval_tick, 28.0)
+                        let zoom = eval_prop(trv, "camera_zoom", eval_tick, 1.0)
+                        let pan_x = eval_prop(trv, "camera_pan_x", eval_tick, 0.0)
+                        let pan_y = eval_prop(trv, "camera_pan_y", eval_tick, 0.0)
+                        let (cam_eye, cam_tgt, cam_up, cam_fov) = zcad.orbit_camera(base_bb, yaw, pitch, zoom, pan_x, pan_y)
+                        zcad.render_camera_with(stage_scene, rw, rh, cam_eye, cam_tgt, cam_up, cam_fov, rcfg) catch {
+                            zcad.Error { detail, .. } => fail make_error(.EvalFailed, detail)
+                        }
+                    } else {
+                        match view {
+                            .Some(vp) => {
+                                if has_orbit {
+                                    let aspect = rw.to_f64() / rh.to_f64()
+                                    let (base_eye, base_target, base_fov) = preset_camera_for(base_bb, vp, aspect)
+                                    let orb_eye = orbit_camera_eye(base_eye, base_target, rot_x_deg, rot_y_deg, rot_z_deg)
+                                    let up = camera_up_for(orb_eye, base_target)
+                                    zcad.render_camera_with(stage_scene, rw, rh, orb_eye, base_target, up, base_fov, rcfg) catch {
+                                        zcad.Error { detail, .. } => fail make_error(.EvalFailed, detail)
+                                    }
+                                } else {
+                                    zcad.render_studio_with(stage_scene, rw, rh, vp, rcfg) catch {
+                                        zcad.Error { detail, .. } => fail make_error(.EvalFailed, detail)
+                                    }
                                 }
-                            } else {
-                                zcad.render_studio_with(stage_scene, rw, rh, vp, rcfg) catch {
+                            }
+                            .None => {
+                                let orb_eye = if has_orbit {
+                                    orbit_camera_eye(camera_eye, camera_target, rot_x_deg, rot_y_deg, rot_z_deg)
+                                } else {
+                                    camera_eye
+                                }
+                                let up = camera_up_for(orb_eye, camera_target)
+                                zcad.render_camera_with(stage_scene, rw, rh, orb_eye, camera_target, up, fov_deg, rcfg) catch {
                                     zcad.Error { detail, .. } => fail make_error(.EvalFailed, detail)
                                 }
                             }
                         }
-                        .None => {
-                            let orb_eye = if has_orbit {
-                                orbit_camera_eye(camera_eye, camera_target, rot_x_deg, rot_y_deg, rot_z_deg)
-                            } else {
-                                camera_eye
-                            }
-                            let up = camera_up_for(orb_eye, camera_target)
-                            zcad.render_camera_with(stage_scene, rw, rh, orb_eye, camera_target, up, fov_deg, rcfg) catch {
-                                zcad.Error { detail, .. } => fail make_error(.EvalFailed, detail)
-                            }
-                        }
-                    }
+                    },
                 }
                 let plate = clone_image_rgba(mrt.rgba)
                 let rid = canvas.add_raster(plate, px, py, pw, ph)
                 apply_canvas_node_style(mut canvas, rid, layer_xf, eff_opacity, layer.blend)?
                 last_mrt = .Some(mrt)
+                last_stage_rect = .Some((px, py, pw, ph))
             }
         }
     }
@@ -629,13 +820,24 @@ pub fn render_frame(
     let rgba = zvector.render_rgba(canvas) catch {
         zvector.Error { detail, .. } => fail make_error(.EvalFailed, detail)
     }
-    let svg: Option<str> = if include_svg {
+    let svg: Option<str> = if options.include_svg {
         .Some(zvector.export_svg(canvas))
     } else {
         .None
     }
 
-    RenderResult { rgba, svg, mrt: last_mrt }
+    RenderResult { rgba, svg, mrt: last_mrt, stage_rect: last_stage_rect }
+}
+
+/// Deterministically evaluate and composite one frame of `comp_name` at `tick`.
+/// Non-destructive: never mutates `doc`.
+pub fn render_frame(
+    doc: Document,
+    comp_name: str,
+    tick: zmotion.Tick,
+    include_svg: bool,
+) -> RenderResult fails { Error } {
+    render_frame_with(doc, comp_name, tick, FrameRenderOptions { include_svg })?
 }
 
 /// Render a deterministic frame sequence `[start_frame, end_frame)` for `comp_name`.

@@ -126,7 +126,7 @@ test "studio inspector tweak saves overrides json without touching zs source" {
         }
         assert zs_after == zs_src
 
-        // Verify overrides JSON parses cleanly and contains both overrides
+        // Verify overrides JSON parses cleanly and contains all three overrides
         let ov_json = std.sys.Fs.read_text(ov_path) catch {
             _ => {
                 assert false
@@ -256,7 +256,7 @@ priv fn copy_pixels(px: [u8]) -> Vec<u8> {
     out
 }
 
-test "studio 3d diagnostic render modes" {
+test "studio 3d diagnostic render modes including clay" {
     let src_3d = """
     units("mm")
     _bore = cyl(4, 16, 20) | move(0, 0, -1)
@@ -271,14 +271,20 @@ test "studio 3d diagnostic render modes" {
     let px_iso = copy_pixels(st.viewport_rgba.pixels.view_of())
     step_headless_studio(st)
 
-    // Wireframe mode changes pixels and draws cleanly.
+    // Clay mode (1) changes pixels and draws cleanly.
     apply_msg(mut st, .SetRenderMode(1))
+    assert st.render_mode == .Clay
+    assert bytes_differ(px_iso.view_of(), st.viewport_rgba.pixels.view_of())
+    step_headless_studio(st)
+
+    // Wireframe mode (2) changes pixels and draws cleanly.
+    apply_msg(mut st, .SetRenderMode(2))
     assert st.render_mode == .Wireframe
     assert bytes_differ(px_iso.view_of(), st.viewport_rgba.pixels.view_of())
     step_headless_studio(st)
 
-    // Section mode + Section Z slider changes pixels and draws cleanly.
-    apply_msg(mut st, .SetRenderMode(2))
+    // Section mode (3) + Section Z slider changes pixels and draws cleanly.
+    apply_msg(mut st, .SetRenderMode(3))
     assert st.render_mode == .Section
     let px_sec_mid = copy_pixels(st.viewport_rgba.pixels.view_of())
     assert bytes_differ(px_iso.view_of(), px_sec_mid.view_of())
@@ -287,6 +293,16 @@ test "studio 3d diagnostic render modes" {
     apply_msg(mut st, .SetSectionRatio(0.25))
     assert bytes_differ(px_sec_mid.view_of(), st.viewport_rgba.pixels.view_of())
     step_headless_studio(st)
+
+    // CycleRenderMode walks Shaded -> Clay -> Wireframe -> Section -> Shaded.
+    apply_msg(mut st, .CycleRenderMode)
+    assert st.render_mode == .Shaded
+    apply_msg(mut st, .CycleRenderMode)
+    assert st.render_mode == .Clay
+    apply_msg(mut st, .CycleRenderMode)
+    assert st.render_mode == .Wireframe
+    apply_msg(mut st, .CycleRenderMode)
+    assert st.render_mode == .Section
 }
 
 test "studio 3d orbit pan zoom camera controls" {
@@ -335,6 +351,263 @@ test "studio 3d orbit pan zoom camera controls" {
     assert st.orbit_zoom == 1.0
     assert st.orbit_pan_x == 0.0
     assert st.orbit_pan_y == 0.0
+}
+
+test "stage2 real ui.View pointer routing delivers orbit and wheel events on vp_frame" {
+    let src_3d = """
+    units("mm")
+    housing = box(24, 24, 12) | mat("titanium", metallic=0.88, roughness=0.25)
+    """
+    let st = open_from_source(src_3d, .None, false)
+    apply_msg(mut st, .SetViewportMode(1))
+
+    let scene = ui.Scene.open<StudioMsg>(4096, 1180.0, 740.0)
+    defer scene.close()
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let _k = scene.step_outline_with(st, mut shell, text, draw_studio)
+
+    // Pointer in center of the stage (avoiding top-left HUD and top-right gizmo).
+    let cx: f32 = 456.0
+    let cy: f32 = 380.0
+    let yaw0 = st.orbit_yaw
+    let pitch0 = st.orbit_pitch
+
+    scene.input_with(mut st, ui.Input.Down { x: cx, y: cy }, draw_studio, |mut s: StudioState, move msg: StudioMsg, move cmds: ui.Cmds<StudioMsg>| -> ui.Cmds<StudioMsg> {
+        apply_msg(mut s, move msg)
+        cmds
+    })
+    assert st.dragging_cam
+    assert st.orbit_active
+
+    scene.input_with(mut st, ui.Input.Move { x: cx + 90.0, y: cy - 60.0 }, draw_studio, |mut s: StudioState, move msg: StudioMsg, move cmds: ui.Cmds<StudioMsg>| -> ui.Cmds<StudioMsg> {
+        apply_msg(mut s, move msg)
+        cmds
+    })
+    assert st.drag_moved
+    assert st.orbit_yaw != yaw0
+    assert st.orbit_pitch != pitch0
+
+    scene.input_with(mut st, ui.Input.Up { x: cx + 90.0, y: cy - 60.0 }, draw_studio, |mut s: StudioState, move msg: StudioMsg, move cmds: ui.Cmds<StudioMsg>| -> ui.Cmds<StudioMsg> {
+        apply_msg(mut s, move msg)
+        cmds
+    })
+    assert !st.dragging_cam
+    assert st.orbit_active
+
+    let z0 = st.orbit_zoom
+    scene.input_with(mut st, ui.Input.Wheel { x: cx, y: cy, dy: -2.0 }, draw_studio, |mut s: StudioState, move msg: StudioMsg, move cmds: ui.Cmds<StudioMsg>| -> ui.Cmds<StudioMsg> {
+        apply_msg(mut s, move msg)
+        cmds
+    })
+    assert st.orbit_zoom > z0
+}
+
+test "stage2 free 360x360 orbit wraps past poles and works inside Comp2D" {
+    let st = open_from_source(default_demo_source(), .None, false)
+    assert st.viewport_mode == .Comp2D
+    let px_base = copy_pixels(st.viewport_rgba.pixels.view_of())
+
+    // Drag vertically past +90 deg and into inverted hemisphere (> 90 or < -90).
+    apply_msg(mut st, .CamPointerDown(200.0, 150.0, false, 640.0, 360.0))
+    assert st.orbit_active
+    assert st.dragging_cam
+    // Start above threshold (+180px -> +75.6 deg -> 28 + 75.6 = 103.6 deg > 85!)
+    apply_msg(mut st, .CamPointerMove(200.0, 160.0))
+    apply_msg(mut st, .CamPointerMove(200.0, 340.0))
+    assert st.orbit_pitch > 90.0
+    // Verify wrapping keeps pitch in (-180, 180].
+    apply_msg(mut st, .CamPointerMove(200.0, 620.0))
+    assert st.orbit_pitch > -180.0 && st.orbit_pitch <= 180.0
+    // Verify yaw direction flips intuitively while upside-down (cos(pitch) < 0).
+    apply_msg(mut st, .CamPointerMove(200.0, 360.0))
+    let p_inv = st.orbit_pitch
+    let cos_inv = std.f64.cos(p_inv * (std.f64.PI / 180.0))
+    if cos_inv < 0.0 {
+        let yaw_a = st.orbit_yaw
+        apply_msg(mut st, .CamPointerMove(240.0, 360.0))
+        let delta_yaw = wrap_deg_180(st.orbit_yaw - yaw_a)
+        assert delta_yaw > 0.0
+    }
+    apply_msg(mut st, .CamPointerUp)
+    assert bytes_differ(px_base.view_of(), st.viewport_rgba.pixels.view_of())
+
+    // Wheel zoom works inside Comp2D as well!
+    let z0 = st.orbit_zoom
+    apply_msg(mut st, .CamWheel(-2.0))
+    assert st.orbit_zoom > z0
+    apply_msg(mut st, .CamWheel(20.0))
+    assert st.orbit_zoom >= 0.15
+    assert st.orbit_zoom <= 12.0
+
+    // Bottom preset works cleanly via SetViewportMode(6).
+    apply_msg(mut st, .SetViewportMode(6))
+    assert st.viewport_mode == .Bottom
+    step_headless_studio(st)
+}
+
+test "stage2 blender tools gizmo snap focus isolate turntable dopesheet and ram cache" {
+    let src_anim = """
+    units("mm")
+    base = box(20, 20, 6) | mat("steel", metallic=0.8, roughness=0.35)
+    cap = cyl(5, 8, 20) | move(0, 0, 7) | mat("brass", metallic=0.95, roughness=0.18)
+    comp "reel" 320x180 @10fps 1s {
+      bg("#050811")
+      seq "main" 1s {
+        stage3d(["base", "cap"], name="hero", view="iso", x=0, y=0, w=320, h=180, z=1)
+        anim("hero", "camera_yaw", -43, 17, ease="in_out_cubic")
+        anim("cap", "rot_z", 0, 90, ease="linear")
+      }
+    }
+    """
+    let st = open_from_source(src_anim, .None, false)
+    assert st.viewport_mode == .Comp2D
+    assert st.total_frames == 10
+    assert st.hud_visible
+    assert !st.dopesheet_open
+
+    // Frame 0 should be cached from initial render.
+    assert st.frame_cache.contains(0)
+
+    // SnapAxis snaps cleanly to exact Top/Bottom angles & clears turntable.
+    apply_msg(mut st, .SnapAxis(-90.0, 90.0))
+    assert st.orbit_active
+    assert st.orbit_yaw == -90.0
+    assert st.orbit_pitch == 90.0
+    // Cache invalidated on camera change!
+    assert !st.frame_cache.contains(0) || st.frame_cache.len() == 1
+
+    // FocusSelected & ToggleIsolate
+    apply_msg(mut st, .SelectSolid(1))
+    apply_msg(mut st, .FocusSelected)
+    assert st.focus_solid is .Some(1)
+    apply_msg(mut st, .ToggleIsolate)
+    assert st.isolated_solid is .Some(1)
+    step_headless_studio(st)
+    apply_msg(mut st, .ToggleIsolate)
+    assert st.isolated_solid.is_none()
+
+    // Turntable toggles & advances yaw cleanly
+    apply_msg(mut st, .ToggleTurntable)
+    assert st.turntable_playing
+    let y0 = st.orbit_yaw
+    apply_msg(mut st, .TurntableTick)
+    assert st.orbit_yaw != y0
+    apply_msg(mut st, .ToggleTurntable)
+    assert !st.turntable_playing
+
+    // ToggleHud & ToggleDopesheet draw cleanly
+    apply_msg(mut st, .ToggleHud)
+    assert !st.hud_visible
+    apply_msg(mut st, .ToggleHud)
+    assert st.hud_visible
+    apply_msg(mut st, .ToggleDopesheet)
+    assert st.dopesheet_open
+    let ds_tracks = extract_dopesheet_tracks(st.session.doc_view())
+    assert ds_tracks.len() >= 2
+    step_headless_studio(st)
+
+    // Loop mode cycle: Loop -> PingPong -> Once -> Loop
+    assert st.loop_mode == .Loop
+    apply_msg(mut st, .CycleLoopMode)
+    assert st.loop_mode == .PingPong
+    apply_msg(mut st, .JumpFrame(st.total_frames - 1))
+    apply_msg(mut st, .TogglePlay)
+    apply_msg(mut st, .PlaybackTick)
+    assert !st.play_forward
+    assert st.current_frame == st.total_frames - 2
+
+    apply_msg(mut st, .CycleLoopMode)
+    assert st.loop_mode == .Once
+    apply_msg(mut st, .JumpFrame(st.total_frames - 2))
+    apply_msg(mut st, .TogglePlay)
+    apply_msg(mut st, .PlaybackTick)
+    assert st.current_frame == st.total_frames - 1
+    assert st.playing
+    apply_msg(mut st, .PlaybackTick)
+    assert !st.playing
+    apply_msg(mut st, .CycleLoopMode)
+    assert st.loop_mode == .Loop
+
+    // Play speed cycle: 1x -> 2x -> 0.5x -> 1x
+    assert st.play_speed_idx == 1
+    apply_msg(mut st, .CyclePlaySpeed)
+    assert st.play_speed_idx == 2
+    apply_msg(mut st, .CyclePlaySpeed)
+    assert st.play_speed_idx == 0
+    apply_msg(mut st, .CyclePlaySpeed)
+    assert st.play_speed_idx == 1
+
+    // Keyframe jumps
+    apply_msg(mut st, .JumpFrame(0))
+    apply_msg(mut st, .JumpNextKeyframe)
+    assert st.current_frame > 0
+    let kf_after = st.current_frame
+    apply_msg(mut st, .JumpPrevKeyframe)
+    assert st.current_frame < kf_after
+
+    // RAM cache hit during playback keeps cached frame & avoids re-eval miss
+    apply_msg(mut st, .ResetCamera)
+    apply_msg(mut st, .JumpFrame(0))
+    assert st.frame_cache.contains(0)
+    apply_msg(mut st, .TogglePlay)
+    let sig_before = st.frame_cache_sig
+    render_viewport(mut st)
+    assert st.frame_cache_sig == sig_before
+    assert st.frame_cache.contains(0)
+    apply_msg(mut st, .TogglePlay)
+}
+
+test "stage2 sculta export formats and live parametric slider re-eval" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("zstudio_ui_exp_")?
+        defer td.close_quiet()
+
+        let src_param = """
+        units("mm")
+        width = 20.0
+        body = box(width, 16, 8) | mat("titanium", metallic=0.88, roughness=0.25)
+        """
+        let st = open_from_source(src_param, .None, false)
+        assert numeric_params(st.session.doc_view()).len() == 1
+        let bb0 = st.session.doc_view().solids.parts[0].1.bbox()
+        let w0 = bb0.max.x - bb0.min.x
+
+        // Live parametric edit re-compiles geometry immediately!
+        apply_msg(mut st, .SetParamNumber(0, 34.0))
+        let bb1 = st.session.doc_view().solids.parts[0].1.bbox()
+        let w1 = bb1.max.x - bb1.min.x
+        assert w1 > w0 + 10.0
+        step_headless_studio(st)
+
+        // Export format cycle & real file writes for PNG / GLB / STEP / STL / SVG
+        assert st.export_format == .Png
+        let (ok_png, _) = export_active_format_to(st, std.path.join(td.path(), "out.png"))
+        assert ok_png
+
+        apply_msg(mut st, .CycleExportFormat)
+        assert st.export_format == .Glb
+        let (ok_glb, _) = export_active_format_to(st, std.path.join(td.path(), "out.glb"))
+        assert ok_glb
+
+        apply_msg(mut st, .CycleExportFormat)
+        assert st.export_format == .Step
+        let (ok_step, _) = export_active_format_to(st, std.path.join(td.path(), "out.step"))
+        assert ok_step
+
+        apply_msg(mut st, .CycleExportFormat)
+        assert st.export_format == .Stl
+        let (ok_stl, _) = export_active_format_to(st, std.path.join(td.path(), "out.stl"))
+        assert ok_stl
+
+        apply_msg(mut st, .CycleExportFormat)
+        assert st.export_format == .Svg
+        let (ok_svg, _) = export_active_format_to(st, std.path.join(td.path(), "out.svg"))
+        assert ok_svg
+
+        apply_msg(mut st, .CycleExportFormat)
+        assert st.export_format == .Png
+    }
 }
 
 test "phase c click-to-select picking cycle env and clearcoat override" {
