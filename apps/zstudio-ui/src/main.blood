@@ -5,6 +5,8 @@ priv struct LaunchOpts {
     player_mode: bool,
     dopesheet_open: bool,
     graph_open: bool,
+    graph_track: Option<u64>,
+    gizmo_mode: Option<GizmoMode>,
     color_tab: bool,
     scope_mode: Option<ScopeMode>,
     proxy_half: bool,
@@ -23,7 +25,7 @@ priv fn usage_text() -> str {
     """
     zstudio-ui - live-reloading native desktop Studio & read-only Player
     Usage:
-      zstudio-ui [file.zs] [--player] [--dopesheet] [--graph] [--color] [--scope histogram|parade|waveform|vectorscope] [--proxy] [--watch] [--bridge [state.json]] [--split] [--view 2d|iso|quad|top|front|right|bottom] [--at <sec>] [--screenshot <path.png>] [--help]
+      zstudio-ui [file.zs] [--player] [--dopesheet] [--graph] [--graph-track <idx>] [--gizmo move|rotate|scale] [--color] [--scope histogram|parade|waveform|vectorscope] [--proxy] [--watch] [--bridge [state.json]] [--split] [--view 2d|iso|quad|top|front|right|bottom] [--at <sec>] [--screenshot <path.png>] [--help]
     """
 }
 
@@ -44,6 +46,8 @@ priv fn parse_args(args: [str]) -> LaunchOpts {
         player_mode: false,
         dopesheet_open: false,
         graph_open: false,
+        graph_track: .None,
+        gizmo_mode: .None,
         color_tab: false,
         scope_mode: .None,
         proxy_half: false,
@@ -69,6 +73,52 @@ priv fn parse_args(args: [str]) -> LaunchOpts {
             opts.dopesheet_open = true
         } else if a == "--graph" {
             opts.graph_open = true
+        } else if a == "--graph-track" && i + 1 < args.len() {
+            i += 1
+            let gi = std.num.parse_u64(args[i].trim()) catch {
+                std.Malformed { .. } => {
+                    opts.error = .Some("invalid --graph-track index '${args[i]}'")
+                    return opts
+                }
+                std.Overflow => {
+                    opts.error = .Some("overflow in --graph-track index '${args[i]}'")
+                    return opts
+                }
+            }
+            opts.graph_open = true
+            opts.graph_track = .Some(gi)
+        } else if a.starts_with("--graph-track=") {
+            let raw = a[14..a.len()]
+            let gi = std.num.parse_u64(raw.trim()) catch {
+                std.Malformed { .. } => {
+                    opts.error = .Some("invalid --graph-track index '$raw'")
+                    return opts
+                }
+                std.Overflow => {
+                    opts.error = .Some("overflow in --graph-track index '$raw'")
+                    return opts
+                }
+            }
+            opts.graph_open = true
+            opts.graph_track = .Some(gi)
+        } else if a == "--gizmo" && i + 1 < args.len() {
+            i += 1
+            match gizmo_mode_from_name(args[i]) {
+                .Some(gm) => { opts.gizmo_mode = .Some(gm) }
+                .None => {
+                    opts.error = .Some("unknown gizmo '${args[i]}' (expected off|move|rotate|scale)")
+                    return opts
+                }
+            }
+        } else if a.starts_with("--gizmo=") {
+            let raw = a[8..a.len()]
+            match gizmo_mode_from_name(raw) {
+                .Some(gm) => { opts.gizmo_mode = .Some(gm) }
+                .None => {
+                    opts.error = .Some("unknown gizmo '$raw' (expected off|move|rotate|scale)")
+                    return opts
+                }
+            }
         } else if a == "--color" {
             opts.color_tab = true
         } else if a == "--scope" && i + 1 < args.len() {
@@ -190,7 +240,7 @@ priv fn frame_interval_ms(fps: zmotion.FrameRate, speed_idx: u64) -> i64 {
     std.num.clamp<i64>(scaled, 16, 2000)
 }
 
-priv fn run_app(opts: LaunchOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.tasks.Tasks, ui.WindowHost } {
+priv fn run_app(opts: LaunchOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.tasks.Tasks, ui.WindowHost, AudioShim } {
     let state = match opts.file_path {
         .Some(path) => {
             let exists = std.sys.Fs.exists(path) catch {
@@ -209,9 +259,16 @@ priv fn run_app(opts: LaunchOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
     if opts.graph_open {
         state.graph_open = true
         state.dopesheet_open = false
+        if opts.graph_track is .Some(gi) {
+            state.selected_graph_track = .Some(gi)
+            state.selected_kf_idx = 0
+        }
     } else if opts.dopesheet_open {
         state.dopesheet_open = true
         state.graph_open = false
+    }
+    if opts.gizmo_mode is .Some(gm) {
+        state.gizmo_mode = gm
     }
     if opts.color_tab {
         state.active_tab = .Color
@@ -302,6 +359,9 @@ priv fn run_app(opts: LaunchOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
         "ZStudio — ${project_title(state)}"
     }
 
+    let prev_audio_playing = false
+    let prev_audio_muted = state.audio_muted
+    let prev_audio_frame = state.current_frame
     let window_opened = false
     while r.next(
         mut state,
@@ -330,11 +390,35 @@ priv fn run_app(opts: LaunchOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
     ) {
         if !window_opened {
             if !r.is_open(StudioWin.Main) {
+                audio_output_stop()
                 std.sys.Stdio.eprintln("zstudio-ui: failed to open native window (on Linux install wgpu-native v29 into /usr/local/{include/webgpu,lib} via scripts/build-ui-linux.sh, or pass --screenshot <out.png>)")
                 return 2
             }
             window_opened = true
         }
+        // Synchronize live non-blocking audio playback (zero-block, safe no-op if unavailable)
+        let cur_playing = state.playing
+        let cur_muted = state.audio_muted
+        let cur_frame = state.current_frame
+        let jumped = cur_playing && (
+            if cur_frame >= prev_audio_frame {
+                cur_frame - prev_audio_frame > 3
+            } else {
+                prev_audio_frame - cur_frame > 3
+            }
+        )
+        if cur_muted || !cur_playing {
+            if prev_audio_playing && !prev_audio_muted {
+                audio_output_stop()
+            }
+        } else if !prev_audio_playing || prev_audio_muted || jumped {
+            if state.cached_audio_buf is .Some(abuf) && audio_output_available() {
+                let _ = audio_output_play_from_frame(abuf, cur_frame, state.fps)
+            }
+        }
+        prev_audio_playing = cur_playing
+        prev_audio_muted = cur_muted
+        prev_audio_frame = cur_frame
         if state.pending_save {
             state.pending_save = false
             let _ = save_overrides_atomic(mut state)
@@ -398,6 +482,7 @@ priv fn run_app(opts: LaunchOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
             break
         }
     }
+    audio_output_stop()
     let final_img = state.viewport_img
     if !final_img.is_none() {
         let _ = r.with_window(StudioWin.Main, |mut w: ui.Window| {
@@ -413,17 +498,19 @@ pub fn main() -> u8 {
         provide { std.os.Libc } {
             provide { std.tasks.PoolTasks } {
                 provide { ui.WindowHost } {
-                    let args = std.os.args()
-                    let opts = parse_args(args.view_of())
-                    if opts.show_help {
-                        let _ = write_stdout_line(usage_text())
-                        return 0
+                    provide { AudioShim } {
+                        let args = std.os.args()
+                        let opts = parse_args(args.view_of())
+                        if opts.show_help {
+                            let _ = write_stdout_line(usage_text())
+                            return 0
+                        }
+                        if opts.error is .Some(err) {
+                            std.sys.Stdio.eprintln("zstudio-ui: $err")
+                            return 1
+                        }
+                        run_app(opts)
                     }
-                    if opts.error is .Some(err) {
-                        std.sys.Stdio.eprintln("zstudio-ui: $err")
-                        return 1
-                    }
-                    run_app(opts)
                 }
             }
         }

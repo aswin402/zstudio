@@ -588,6 +588,72 @@ pub fn numeric_params(doc: zstudio.ir.Document) -> Vec<(str, f64)> {
     out
 }
 
+priv fn clone_audio_buffer(a: zmedia.AudioBuffer) -> zmedia.AudioBuffer {
+    let n = a.samples.len()
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        out.push(a.samples[i])
+    }
+    zmedia.AudioBuffer {
+        sample_rate: a.sample_rate,
+        channels: a.channels,
+        samples: out,
+    }
+}
+
+priv fn clone_track(tr: zmotion.Track) -> zmotion.Track {
+    let kfs: Vec<zmotion.Keyframe> = Vec.with_capacity(tr.keyframes.len())
+    for i in 0..tr.keyframes.len() {
+        kfs.push(tr.keyframes[i])
+    }
+    zmotion.Track {
+        property: tr.property.clone(),
+        blend: tr.blend,
+        keyframes: kfs,
+    }
+}
+
+priv fn parse_comp_track_override_key(comp_name: str, path: str) -> Option<(str, str)> {
+    let prefix = "comp(${comp_name}).track("
+    if !path.starts_with(prefix) || !path.ends_with(")") {
+        return .None
+    }
+    let inner = path[prefix.len()..(path.len() - 1)]
+    let dot_pos = inner.find(".") catch { NotFound => return .None }
+    let target = inner[0..dot_pos].trim()
+    let prop = inner[(dot_pos + 1)..inner.len()].trim()
+    if target.is_empty() || prop.is_empty() {
+        return .None
+    }
+    .Some((target.clone(), prop.clone()))
+}
+
+priv fn resolve_track_target_and_prop(layer_name: str, prop: str) -> (str, str) {
+    if prop.starts_with("part.") {
+        let rest = prop[5..prop.len()]
+        match try rest.find(".") {
+            .Ok(dot_i) => (rest[0..dot_i].clone(), rest[(dot_i + 1)..rest.len()].clone()),
+            .Err(_) => (layer_name.clone(), prop.clone()),
+        }
+    } else if layer_name == "__grade_anim" && prop.starts_with("grade_") {
+        ("grade", prop[6..prop.len()].clone())
+    } else if layer_name == "__vfx_anim" && prop.starts_with("vfx_") {
+        ("vfx", prop[4..prop.len()].clone())
+    } else {
+        (layer_name.clone(), prop.clone())
+    }
+}
+
+priv fn find_track_override(doc: zstudio.ir.Document, comp_name: str, target: str, prop: str) -> Option<zmotion.Track> {
+    let key = "comp(${comp_name}).track(${target}.${prop})"
+    if doc.overrides.entries.get_view(key) is .Some(val) {
+        if val is .Text(json_str) {
+            return zstudio.ir.decode_track_override_json(prop, json_str)
+        }
+    }
+    .None
+}
+
 priv fn format_track_label(layer_name: str, property: str) -> str {
     if property.starts_with("part.") {
         let rest = property[5..property.len()]
@@ -609,7 +675,8 @@ priv fn is_hold_visibility_wrapper(tr: zmotion.Track) -> bool {
     false
 }
 
-/// Extract real animated tracks from `doc.comps[0].layers` (skipping Hold visibility wrappers).
+/// Extract real animated tracks from `doc.comps[0].layers` (overlaying live `comp(...).track(...)` overrides
+/// and skipping Hold visibility wrappers).
 pub fn extract_dopesheet_tracks(doc: zstudio.ir.Document) -> Vec<DopesheetTrack> {
     let out: Vec<DopesheetTrack> = []
     if doc.comps.len() == 0 {
@@ -618,10 +685,24 @@ pub fn extract_dopesheet_tracks(doc: zstudio.ir.Document) -> Vec<DopesheetTrack>
     let comp = doc.comps[0]
     let total_fr = zmotion.Tick.to_frame(zmotion.Tick { value: comp.duration_ticks }, comp.fps)
     let max_fr = if total_fr > 0 { total_fr - 1 } else { 0 }
+    let seen_ov: Set<str> = Set.new()
     for li in 0..comp.layers.len() {
         let layer = comp.layers[li]
         for ti in 0..layer.tracks.len() {
-            let tr = layer.tracks[ti]
+            let base_tr = layer.tracks[ti]
+            let (target, sub_prop) = resolve_track_target_and_prop(layer.name, base_tr.property)
+            let ov_key = "${target}.${sub_prop}"
+            let tr = match find_track_override(doc, comp.name, target, sub_prop) {
+                .Some(ov_tr) => {
+                    let _ = seen_ov.insert(ov_key)
+                    zmotion.Track {
+                        property: base_tr.property.clone(),
+                        blend: ov_tr.blend,
+                        keyframes: ov_tr.keyframes,
+                    }
+                }
+                .None => clone_track(base_tr),
+            }
             if tr.keyframes.is_empty() || is_hold_visibility_wrapper(tr) {
                 continue
             }
@@ -653,11 +734,125 @@ pub fn extract_dopesheet_tracks(doc: zstudio.ir.Document) -> Vec<DopesheetTrack>
             })
         }
     }
+    // Append any brand-new track overrides not present in base layers
+    let entries = doc.overrides.entries
+    for i in 0..entries.len() {
+        let .Some(path) = entries.key_view_at(i) else { continue }
+        let .Some(val) = entries.value_view_at(i) else { continue }
+        let .Some((target, prop)) = parse_comp_track_override_key(comp.name, path) else { continue }
+        let ov_key = "${target}.${prop}"
+        if seen_ov.contains(ov_key) {
+            continue
+        }
+        if val is .Text(json_str) {
+            if zstudio.ir.decode_track_override_json(prop, json_str) is .Some(tr) {
+                if tr.keyframes.is_empty() {
+                    continue
+                }
+                let frames: Vec<u64> = []
+                let min_f = max_fr
+                let max_f: u64 = 0
+                for ki in 0..tr.keyframes.len() {
+                    let kf = zmotion.Tick.to_frame(tr.keyframes[ki].tick, comp.fps)
+                    let f = if kf > max_fr { max_fr } else { kf }
+                    if f < min_f { min_f = f }
+                    if f > max_f { max_f = f }
+                    frames.push(f)
+                }
+                frames.sort()
+                out.push(DopesheetTrack {
+                    label: "${target} · ${prop}",
+                    key_frames: frames,
+                    start_frame: min_f,
+                    end_frame: max_f,
+                })
+            }
+        }
+    }
     out
 }
 
-/// Sample up to 5 real animated tracks (96 samples each) via `zmotion.evaluate_tracks`
-/// for the interactive Bezier Graph Editor drawer.
+priv struct GraphCurveMeta {
+    label: str,
+    layer_name: str,
+    track_target: str,
+    property: str,
+}
+
+priv fn build_graph_curve_data(
+    move meta: GraphCurveMeta,
+    tr: zmotion.Track,
+    dur: u64,
+) -> GraphCurveData {
+    let n_samples: u32 = 96
+    let sampled = zmotion.sample_track_curve(tr, zmotion.Tick { value: 0 }, zmotion.Tick { value: dur }, n_samples)
+    let raw_samples: Vec<f32> = Vec.with_capacity(sampled.len())
+    let min_v: f32 = 0.0
+    let max_v: f32 = 0.0
+    let has_val = false
+    for si in 0..sampled.len() {
+        let ev = sampled[si].1
+        let rf = if std.f64.is_finite(ev) { ev.to_f32() } else { 0.0 }
+        if !has_val {
+            min_v = rf
+            max_v = rf
+            has_val = true
+        } else {
+            if rf < min_v { min_v = rf }
+            if rf > max_v { max_v = rf }
+        }
+        raw_samples.push(rf)
+    }
+    let kf_raw: Vec<(f32, f32)> = Vec.with_capacity(tr.keyframes.len())
+    for ki in 0..tr.keyframes.len() {
+        let kt = tr.keyframes[ki].tick
+        let kv = tr.keyframes[ki].value
+        let rf = if std.f64.is_finite(kv) { kv.to_f32() } else { 0.0 }
+        if !has_val {
+            min_v = rf
+            max_v = rf
+            has_val = true
+        } else {
+            if rf < min_v { min_v = rf }
+            if rf > max_v { max_v = rf }
+        }
+        let x_frac: f32 = if dur > 0 {
+            std.f64.clamp(kt.value.to_f64() / dur.to_f64(), 0.0, 1.0).to_f32()
+        } else {
+            0.0
+        }
+        kf_raw.push((x_frac, rf))
+    }
+    if max_v - min_v < 1e-4 {
+        min_v -= 0.5
+        max_v += 0.5
+    }
+    let span = max_v - min_v
+    let samples: Vec<f32> = Vec.with_capacity(raw_samples.len())
+    for si in 0..raw_samples.len() {
+        samples.push(std.f32.clamp((raw_samples[si] - min_v) / span, 0.0, 1.0))
+    }
+    let kf_pts: Vec<(f32, f32)> = Vec.with_capacity(kf_raw.len())
+    for ki in 0..kf_raw.len() {
+        let (xf, rf) = kf_raw[ki]
+        kf_pts.push((xf, std.f32.clamp((rf - min_v) / span, 0.0, 1.0)))
+    }
+    GraphCurveData {
+        label: meta.label,
+        layer_name: meta.layer_name,
+        track_target: meta.track_target,
+        property: meta.property,
+        track_raw: clone_track(tr),
+        samples,
+        raw_samples,
+        kf_pts,
+        min_val: min_v,
+        max_val: max_v,
+    }
+}
+
+/// Sample up to 5 real animated tracks (96 samples each) via `zmotion.sample_track_curve`
+/// (overlaying live `comp(...).track(...)` overrides) for the interactive Bezier Graph Editor drawer.
 pub fn extract_graph_curves(doc: zstudio.ir.Document) -> Vec<GraphCurveData> {
     let out: Vec<GraphCurveData> = []
     if doc.comps.len() == 0 {
@@ -665,8 +860,7 @@ pub fn extract_graph_curves(doc: zstudio.ir.Document) -> Vec<GraphCurveData> {
     }
     let comp = doc.comps[0]
     let dur = comp.duration_ticks
-    let n_samples: u64 = 96
-    let denom_f: f64 = (n_samples - 1).to_f64()
+    let seen_ov: Set<str> = Set.new()
 
     for li in 0..comp.layers.len() {
         let layer = comp.layers[li]
@@ -674,73 +868,61 @@ pub fn extract_graph_curves(doc: zstudio.ir.Document) -> Vec<GraphCurveData> {
             if out.len() >= 5 {
                 return out
             }
-            let tr = layer.tracks[ti]
-            if tr.keyframes.is_empty() || is_hold_visibility_wrapper(tr) {
+            let base_tr = layer.tracks[ti]
+            let (target, sub_prop) = resolve_track_target_and_prop(layer.name, base_tr.property)
+            let ov_key = "${target}.${sub_prop}"
+            let has_ov = false
+            let tr = match find_track_override(doc, comp.name, target, sub_prop) {
+                .Some(ov_tr) => {
+                    has_ov = true
+                    let _ = seen_ov.insert(ov_key)
+                    zmotion.Track {
+                        property: base_tr.property.clone(),
+                        blend: ov_tr.blend,
+                        keyframes: ov_tr.keyframes,
+                    }
+                }
+                .None => clone_track(base_tr),
+            }
+            if tr.keyframes.is_empty() || (!has_ov && is_hold_visibility_wrapper(tr)) {
                 continue
             }
-            let single_slice = layer.tracks.view_of()[ti..ti + 1]
-            let raw_samples: Vec<f32> = Vec.with_capacity(n_samples)
-            let min_v: f32 = 0.0
-            let max_v: f32 = 0.0
-            let has_val = false
-            for si in 0..n_samples {
-                let frac = si.to_f64() / denom_f
-                let tick_val = if dur == 0 { 0u64 } else { std.f64.round(frac * dur.to_f64()).to_u64() }
-                let ev = zmotion.evaluate_tracks(single_slice, zmotion.Tick { value: tick_val }, 0.0)
-                let rf = if std.f64.is_finite(ev) { ev.to_f32() } else { 0.0 }
-                if !has_val {
-                    min_v = rf
-                    max_v = rf
-                    has_val = true
-                } else {
-                    if rf < min_v { min_v = rf }
-                    if rf > max_v { max_v = rf }
-                }
-                raw_samples.push(rf)
-            }
-            // Include evaluated keyframe points in bounds so amber dots never clip.
-            let kf_raw: Vec<(f32, f32)> = Vec.with_capacity(tr.keyframes.len())
-            for ki in 0..tr.keyframes.len() {
-                let kt = tr.keyframes[ki].tick
-                let ev = zmotion.evaluate_tracks(single_slice, kt, 0.0)
-                let rf = if std.f64.is_finite(ev) { ev.to_f32() } else { 0.0 }
-                if !has_val {
-                    min_v = rf
-                    max_v = rf
-                    has_val = true
-                } else {
-                    if rf < min_v { min_v = rf }
-                    if rf > max_v { max_v = rf }
-                }
-                let x_frac: f32 = if dur > 0 {
-                    std.f64.clamp(kt.value.to_f64() / dur.to_f64(), 0.0, 1.0).to_f32()
-                } else {
-                    0.0
-                }
-                kf_raw.push((x_frac, rf))
-            }
-            if max_v - min_v < 1e-4 {
-                min_v -= 0.5
-                max_v += 0.5
-            }
-            let span = max_v - min_v
-            let samples: Vec<f32> = Vec.with_capacity(n_samples)
-            for si in 0..n_samples {
-                samples.push(std.f32.clamp((raw_samples[si] - min_v) / span, 0.0, 1.0))
-            }
-            let kf_pts: Vec<(f32, f32)> = Vec.with_capacity(kf_raw.len())
-            for ki in 0..kf_raw.len() {
-                let (xf, rf) = kf_raw[ki]
-                kf_pts.push((xf, std.f32.clamp((rf - min_v) / span, 0.0, 1.0)))
-            }
-            out.push(GraphCurveData {
+            let meta = GraphCurveMeta {
                 label: format_track_label(layer.name, tr.property),
-                samples,
-                raw_samples,
-                kf_pts,
-                min_val: min_v,
-                max_val: max_v,
-            })
+                layer_name: layer.name.clone(),
+                track_target: target,
+                property: sub_prop,
+            }
+            let curve = build_graph_curve_data(move meta, tr, dur)
+            out.push(curve)
+        }
+    }
+    // Also expose any newly overridden tracks not originally present on a base layer.
+    let entries = doc.overrides.entries
+    for i in 0..entries.len() {
+        if out.len() >= 5 {
+            break
+        }
+        let .Some(path) = entries.key_view_at(i) else { continue }
+        let .Some(val) = entries.value_view_at(i) else { continue }
+        let .Some((target, prop)) = parse_comp_track_override_key(comp.name, path) else { continue }
+        let ov_key = "${target}.${prop}"
+        if seen_ov.contains(ov_key) {
+            continue
+        }
+        if val is .Text(json_str) {
+            if zstudio.ir.decode_track_override_json(prop, json_str) is .Some(tr) {
+                if tr.keyframes.is_empty() {
+                    continue
+                }
+                let meta = GraphCurveMeta {
+                    label: "${target} · ${prop}",
+                    layer_name: target.clone(),
+                    track_target: target,
+                    property: prop,
+                }
+                out.push(build_graph_curve_data(move meta, tr, dur))
+            }
         }
     }
     out
@@ -886,15 +1068,18 @@ pub fn ensure_doc_caches(mut state: StudioState) {
                 }
                 state.cached_beat_frames = beat_frames
                 state.cached_audio_bpm = bpm_val
+                state.cached_audio_buf = .Some(clone_audio_buffer(audio))
             }
             .Err(_) => {
                 state.cached_waveform_peaks = []
+                state.cached_audio_buf = .None
                 state.cached_beat_frames = []
                 state.cached_audio_bpm = 0.0
             }
         }
     } else {
         state.cached_waveform_peaks = []
+        state.cached_audio_buf = .None
         state.cached_beat_frames = []
         state.cached_audio_bpm = 0.0
     }
@@ -1567,30 +1752,88 @@ pub fn render_viewport(mut state: StudioState) {
     }
 }
 
-priv fn load_assets_for_source(source: str, project_path: str) -> std.OrderedMap<str, Vec<u8>> needs { std.sys.Fs } {
-    let assets: std.OrderedMap<str, Vec<u8>> = std.OrderedMap.new()
-    let load_paths = zstudio.dsl.collect_load_paths(source)
-    for lpi in 0..load_paths.len() {
-        let lp = load_paths[lpi].clone()
-        let resolved = if lp.starts_with("/") {
-            lp.clone()
+priv fn ascii_lower_str(raw: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let ch = raw.byte(i)
+        if ch >= 65 && ch <= 90 {
+            b.push_byte(ch + 32)
         } else {
-            let parent_res = try std.path.parent(project_path)
-            match parent_res {
-                .Ok(dir) => std.path.join(dir, lp),
-                .Err(_) => lp.clone(),
-            }
-        }
-        let r1 = try std.sys.Fs.read(resolved)
-        if r1 is .Ok(bytes) {
-            assets.insert(lp, bytes)
-        } else {
-            let r2 = try std.sys.Fs.read(lp)
-            if r2 is .Ok(bytes) {
-                assets.insert(lp, bytes)
-            }
+            b.push_byte(ch)
         }
     }
+    b.to_str() catch { std.Malformed { .. } => raw.clone() }
+}
+
+priv fn read_asset_candidates(lp: str, base_file: str, root_file: str) -> Option<(str, Vec<u8>)> needs { std.sys.Fs } {
+    let cands: Vec<str> = []
+    if lp.starts_with("/") {
+        cands.push(lp.clone())
+    } else {
+        if (try std.path.parent(base_file)) is .Ok(dir) {
+            if !dir.is_empty() {
+                cands.push(std.path.join(dir, lp))
+            }
+        }
+        if base_file != root_file {
+            if (try std.path.parent(root_file)) is .Ok(rdir) {
+                if !rdir.is_empty() {
+                    let rc = std.path.join(rdir, lp)
+                    if !cands.contains(rc) {
+                        cands.push(rc)
+                    }
+                }
+            }
+        }
+        if !cands.contains(lp) {
+            cands.push(lp.clone())
+        }
+    }
+    for ci in 0..cands.len() {
+        let cand = cands[ci]
+        if (try std.sys.Fs.read(cand)) is .Ok(bytes) {
+            return .Some((cand.clone(), bytes))
+        }
+    }
+    .None
+}
+
+priv fn load_assets_recursive(
+    source: str,
+    base_file: str,
+    root_file: str,
+    depth: u32,
+    mut visited_imports: Set<str>,
+    mut assets: std.OrderedMap<str, Vec<u8>>,
+) needs { std.sys.Fs } {
+    if depth > 6 {
+        return ()
+    }
+    let load_paths = zstudio.dsl.collect_load_paths(source)
+    for lpi in 0..load_paths.len() {
+        let lp = load_paths[lpi]
+        if assets.contains(lp) {
+            continue
+        }
+        if read_asset_candidates(lp, base_file, root_file) is .Some((resolved_path, bytes)) {
+            let lower_lp = ascii_lower_str(lp.trim())
+            if lower_lp.ends_with(".zs") && depth < 6 {
+                if visited_imports.insert(resolved_path.clone()) {
+                    if (try std.text.from_utf8_slice(bytes.view_of())) is .Ok(sub_src) {
+                        load_assets_recursive(sub_src, resolved_path, root_file, depth + 1, mut visited_imports, mut assets)
+                    }
+                }
+            }
+            assets.insert(lp.clone(), bytes)
+        }
+    }
+}
+
+priv fn load_assets_for_source(source: str, project_path: str) -> std.OrderedMap<str, Vec<u8>> needs { std.sys.Fs } {
+    let assets: std.OrderedMap<str, Vec<u8>> = std.OrderedMap.new()
+    let visited: Set<str> = Set.new()
+    let _ = visited.insert(project_path.clone())
+    load_assets_recursive(source, project_path, project_path, 0, mut visited, mut assets)
     assets
 }
 
@@ -1689,6 +1932,22 @@ priv fn init_from_source(source: str, project_path: Option<str>, read_only: bool
         vp_disp_w: 0.0,
         vp_disp_h: 0.0,
         gizmo_dragging: false,
+        gizmo_mode: .Off,
+        gizmo_axis: .Free,
+        gizmo_drag_start_x: 0.0,
+        gizmo_drag_start_y: 0.0,
+        gizmo_drag_started: false,
+        gizmo_base_dx: 0.0,
+        gizmo_base_dy: 0.0,
+        gizmo_base_rot: 0.0,
+        gizmo_base_scale: 1.0,
+        gizmo_base_mx: 0.0,
+        gizmo_base_my: 0.0,
+        gizmo_base_rz: 0.0,
+        gizmo_base_sscale: 1.0,
+        gizmo_snap_x: .None,
+        gizmo_snap_y: .None,
+        gizmo_delta_badge: .None,
         isolated_solid: .None,
         focus_solid: .None,
         turntable_playing: false,
@@ -1696,6 +1955,13 @@ priv fn init_from_source(source: str, project_path: Option<str>, read_only: bool
         dopesheet_open: false,
         graph_open: false,
         selected_graph_track: .None,
+        selected_kf_idx: 0,
+        graph_drag_target: .None,
+        graph_drag_started: false,
+        graph_drag_min_v: 0.0,
+        graph_drag_max_v: 1.0,
+        graph_drag_track_base: .None,
+        audio_muted: false,
         loop_mode: .Loop,
         play_forward: true,
         play_speed_idx: 1,
@@ -1745,6 +2011,7 @@ priv fn init_from_source(source: str, project_path: Option<str>, read_only: bool
         cached_dopesheet_tracks: [],
         cached_graph_curves: [],
         cached_waveform_peaks: [],
+        cached_audio_buf: .None,
         cached_beat_frames: [],
         cached_audio_bpm: 0.0,
         cached_kf_frames: [],
@@ -1887,6 +2154,22 @@ priv fn empty_disk_state(zs_path: str, read_only: bool) -> StudioState needs { s
         vp_disp_w: 0.0,
         vp_disp_h: 0.0,
         gizmo_dragging: false,
+        gizmo_mode: .Off,
+        gizmo_axis: .Free,
+        gizmo_drag_start_x: 0.0,
+        gizmo_drag_start_y: 0.0,
+        gizmo_drag_started: false,
+        gizmo_base_dx: 0.0,
+        gizmo_base_dy: 0.0,
+        gizmo_base_rot: 0.0,
+        gizmo_base_scale: 1.0,
+        gizmo_base_mx: 0.0,
+        gizmo_base_my: 0.0,
+        gizmo_base_rz: 0.0,
+        gizmo_base_sscale: 1.0,
+        gizmo_snap_x: .None,
+        gizmo_snap_y: .None,
+        gizmo_delta_badge: .None,
         isolated_solid: .None,
         focus_solid: .None,
         turntable_playing: false,
@@ -1894,6 +2177,13 @@ priv fn empty_disk_state(zs_path: str, read_only: bool) -> StudioState needs { s
         dopesheet_open: false,
         graph_open: false,
         selected_graph_track: .None,
+        selected_kf_idx: 0,
+        graph_drag_target: .None,
+        graph_drag_started: false,
+        graph_drag_min_v: 0.0,
+        graph_drag_max_v: 1.0,
+        graph_drag_track_base: .None,
+        audio_muted: false,
         loop_mode: .Loop,
         play_forward: true,
         play_speed_idx: 1,
@@ -1943,6 +2233,7 @@ priv fn empty_disk_state(zs_path: str, read_only: bool) -> StudioState needs { s
         cached_dopesheet_tracks: [],
         cached_graph_curves: [],
         cached_waveform_peaks: [],
+        cached_audio_buf: .None,
         cached_beat_frames: [],
         cached_audio_bpm: 0.0,
         cached_kf_frames: [],
@@ -2379,13 +2670,14 @@ priv fn encode_and_write_video(
 ) -> (bool, str) needs { std.sys.Fs } {
     let encoded: Vec<u8> = match fmt {
         .Mp4 => {
-            zmedia.encode_mp4_mjpeg(
+            zmedia.encode_mp4_h264(
                 frames,
                 audio_opt,
                 zmedia.Mp4Options {
                     fps_num: comp.fps.num,
                     fps_den: comp.fps.den,
-                    jpeg_quality: 88u8,
+                    qp: 24u8,
+                    codec: .H264,
                 },
             ) catch {
                 zmedia.Error { detail, .. } => return (false, "MP4 export error: $detail"),
@@ -2420,6 +2712,34 @@ priv fn encode_and_write_video(
         std.sys.IoError { .. } => return (false, "Video write failed"),
     }
     (true, "Exported $out_path (${frames.len()}f)")
+}
+
+priv fn encode_and_write_video_parallel(
+    fmt: ExportFormat,
+    comp: zstudio.ir.Composition,
+    frames: [zmedia.ImageRgba],
+    audio_opt: Option<zmedia.AudioBuffer>,
+    out_path: str,
+) -> (bool, str) needs { std.sys.Fs, std.tasks.Tasks } {
+    if fmt == .Mp4 {
+        let encoded = zmedia.encode_mp4_h264_parallel(
+            frames,
+            audio_opt,
+            zmedia.Mp4Options {
+                fps_num: comp.fps.num,
+                fps_den: comp.fps.den,
+                qp: 24u8,
+                codec: .H264,
+            },
+        ) catch {
+            zmedia.Error { detail, .. } => return (false, "MP4 export error: $detail"),
+        }
+        std.sys.Fs.write_atomic(out_path, encoded.view_of()) catch {
+            std.sys.IoError { .. } => return (false, "Video write failed"),
+        }
+        return (true, "Exported $out_path (${frames.len()}f)")
+    }
+    encode_and_write_video(fmt, comp, frames, audio_opt, out_path)
 }
 
 priv fn export_video_to(state: StudioState, out_path: str) -> (bool, str) needs { std.sys.Fs } {
@@ -2473,7 +2793,7 @@ priv fn export_video_parallel_to(state: StudioState, out_path: str) -> (bool, st
     } else {
         .None
     }
-    encode_and_write_video(state.export_format, comp, frames.view_of(), audio_opt, out_path)
+    encode_and_write_video_parallel(state.export_format, comp, frames.view_of(), audio_opt, out_path)
 }
 
 /// Export the active scene in `state.export_format` (`PNG`/`JPG`/`SVG`/`PDF`/`MP4`/`MKV`/`GIF`/`GLB`/`STEP`/`STL`) to `out_path`.
@@ -2663,6 +2983,473 @@ pub fn export_active_format(state: StudioState) -> (bool, str) needs { std.sys.F
 /// Export using the active format's default output filename on all available CPU cores.
 pub fn export_active_format_parallel(state: StudioState) -> (bool, str) needs { std.sys.Fs, std.tasks.Tasks } {
     export_active_format_parallel_to(state, export_format_filename(state.export_format))
+}
+
+/// Compute display-space `(pad_x, pad_y, usable_w, usable_h)` for the Graph Editor curve canvas.
+pub fn graph_canvas_layout(canvas_w: f32, canvas_h: f32) -> (f32, f32, f32, f32) {
+    let pad_x: f32 = 12.0
+    let pad_y: f32 = 14.0
+    let uw = std.num.max<f32>(20.0, canvas_w - pad_x * 2.0)
+    let uh = std.num.max<f32>(20.0, canvas_h - pad_y * 2.0)
+    (pad_x, pad_y, uw, uh)
+}
+
+priv fn resolve_layer_direct_ov(
+    doc: zstudio.ir.Document,
+    comp_name: str,
+    layer_name: str,
+) -> (f64, f64, f64, f64) {
+    let dx: f64 = find_override_number(doc, "comp(${comp_name}).layer(${layer_name}).dx").unwrap_or(0.0).to_f64()
+    let dy: f64 = find_override_number(doc, "comp(${comp_name}).layer(${layer_name}).dy").unwrap_or(0.0).to_f64()
+    let rot: f64 = find_override_number(doc, "comp(${comp_name}).layer(${layer_name}).rot").unwrap_or(0.0).to_f64()
+    let sc_raw: f64 = find_override_number(doc, "comp(${comp_name}).layer(${layer_name}).scale").unwrap_or(1.0).to_f64()
+    let sc = if std.f64.is_finite(sc_raw) && sc_raw > 1e-4 { sc_raw } else { 1.0 }
+    (dx, dy, rot, sc)
+}
+
+priv fn resolve_solid_direct_ov(
+    doc: zstudio.ir.Document,
+    solid_name: str,
+) -> (f64, f64, f64, f64) {
+    let mx: f64 = find_override_number(doc, "solid(${solid_name}).move_x").unwrap_or(0.0).to_f64()
+    let my: f64 = find_override_number(doc, "solid(${solid_name}).move_y").unwrap_or(0.0).to_f64()
+    let rz: f64 = find_override_number(doc, "solid(${solid_name}).rot_z").unwrap_or(0.0).to_f64()
+    let sc_raw: f64 = find_override_number(doc, "solid(${solid_name}).scale").unwrap_or(1.0).to_f64()
+    let sc = if std.f64.is_finite(sc_raw) && sc_raw > 1e-4 { sc_raw } else { 1.0 }
+    (mx, my, rz, sc)
+}
+
+priv fn eval_dim_px(dim: zlayout.Dimension, parent_px: f32, fallback_px: f32) -> f32 {
+    match dim {
+        .Px(v) => if std.f32.is_finite(v) { v } else { fallback_px },
+        .Percent(p) => if std.f32.is_finite(p) { parent_px * (p / 100.0) } else { fallback_px },
+        _ => fallback_px,
+    }
+}
+
+priv fn eval_single_track_val(tr: zmotion.Track, tick: zmotion.Tick, fallback: f64) -> f64 {
+    if tr.keyframes.is_empty() {
+        return fallback
+    }
+    let pts = zmotion.sample_track_curve(tr, tick, tick, 1)
+    if !pts.is_empty() && std.f64.is_finite(pts[0].1) {
+        pts[0].1
+    } else {
+        fallback
+    }
+}
+
+priv fn eval_layer_track_val(doc: zstudio.ir.Document, comp: zstudio.ir.Composition, layer: zstudio.ir.Layer, prop: str, tick: zmotion.Tick, fallback: f64) -> f64 {
+    if find_track_override(doc, comp.name, layer.name, prop) is .Some(ov_tr) {
+        return eval_single_track_val(ov_tr, tick, fallback)
+    }
+    for ti in 0..layer.tracks.len() {
+        let tr = layer.tracks[ti]
+        if tr.property == prop && !tr.keyframes.is_empty() {
+            return eval_single_track_val(tr, tick, fallback)
+        }
+    }
+    fallback
+}
+
+priv fn comp_px_to_disp(px: f32, py: f32, cw: f32, ch: f32, disp: ui.Size, zoom: f32, pan_x: f32, pan_y: f32) -> (f32, f32) {
+    let u = if cw > 1.0 { px / cw } else { 0.5 }
+    let vv = if ch > 1.0 { py / ch } else { 0.5 }
+    let z = std.f32.clamp(zoom, 1.0, 6.0)
+    let vu = (u - (0.5 + clamp_2d_pan(pan_x, z))) * z + 0.5
+    let vvv = (vv - (0.5 + clamp_2d_pan(pan_y, z))) * z + 0.5
+    (vu * disp.w, vvv * disp.h)
+}
+
+priv fn project_world_pt(
+    p: zcad.Vec3,
+    eye: zcad.Vec3,
+    target: zcad.Vec3,
+    up_hint: zcad.Vec3,
+    fov_deg: f64,
+    disp: ui.Size,
+) -> Option<(f32, f32)> {
+    let fx = target.x - eye.x
+    let fy = target.y - eye.y
+    let fz = target.z - eye.z
+    let flen = std.f64.sqrt(fx * fx + fy * fy + fz * fz)
+    if flen < 1e-8 {
+        return .None
+    }
+    let fnx = fx / flen
+    let fny = fy / flen
+    let fnz = fz / flen
+    let rx = fny * up_hint.z - fnz * up_hint.y
+    let ry = fnz * up_hint.x - fnx * up_hint.z
+    let rz = fnx * up_hint.y - fny * up_hint.x
+    let rlen = std.f64.sqrt(rx * rx + ry * ry + rz * rz)
+    if rlen < 1e-8 {
+        return .None
+    }
+    let rnx = rx / rlen
+    let rny = ry / rlen
+    let rnz = rz / rlen
+    let ux = rny * fnz - rnz * fny
+    let uy = rnz * fnx - rnx * fnz
+    let uz = rnx * fny - rny * fnx
+    let dx = p.x - eye.x
+    let dy = p.y - eye.y
+    let dz = p.z - eye.z
+    let cz = dx * fnx + dy * fny + dz * fnz
+    if cz <= 1e-4 {
+        return .None
+    }
+    let cx = dx * rnx + dy * rny + dz * rnz
+    let cy = dx * ux + dy * uy + dz * uz
+    let aspect = if disp.h > 1.0 { (disp.w / disp.h).to_f64() } else { 16.0 / 9.0 }
+    let half_tan_y = std.f64.tan(fov_deg * (std.f64.PI / 360.0))
+    let half_tan_x = half_tan_y * aspect
+    let ndc_x = cx / (cz * half_tan_x)
+    let ndc_y = cy / (cz * half_tan_y)
+    let sx = ((ndc_x * 0.5) + 0.5).to_f32() * disp.w
+    let sy = (0.5 - (ndc_y * 0.5)).to_f32() * disp.h
+    .Some((sx, sy))
+}
+
+/// Compute screen-space anchor, optional 2D selection bounding box, arrow arm length, and rotation ring radius
+/// for the active selected 2D layer (in `Comp2D` mode) or 3D solid (in 3D single-camera modes).
+pub fn compute_gizmo_geom(state: StudioState, disp: ui.Size) -> Option<GizmoGeom> {
+    if disp.w < 16.0 || disp.h < 16.0 {
+        return .None
+    }
+    let doc = state.session.doc_view()
+    if state.viewport_mode == .Comp2D && doc.comps.len() > 0 && state.outliner_kind == .Layers {
+        let comp = doc.comps[0]
+        if comp.layers.is_empty() {
+            return .None
+        }
+        let li = if state.selected_layer < comp.layers.len() { state.selected_layer } else { 0 }
+        let layer = comp.layers[li]
+        let cw = if comp.width > 0 { comp.width.to_f32() } else { 640.0 }
+        let ch = if comp.height > 0 { comp.height.to_f32() } else { 360.0 }
+        let tick = zmotion.Tick.from_frame(state.current_frame, comp.fps)
+        let (ov_dx, ov_dy, _ov_rot, ov_scale) = resolve_layer_direct_ov(doc, comp.name, layer.name)
+        let tx = eval_layer_track_val(doc, comp, layer, "x", tick, 0.0) + ov_dx
+        let ty = eval_layer_track_val(doc, comp, layer, "y", tick, 0.0) + ov_dy
+        let sc = eval_layer_track_val(doc, comp, layer, "scale", tick, 1.0) * ov_scale
+        let sc_f = std.f32.clamp(sc.to_f32(), 0.05, 8.0)
+
+        let base_x = if std.f32.is_finite(layer.layout.inset.left) { layer.layout.inset.left } else { 0.0 }
+        let base_y = if std.f32.is_finite(layer.layout.inset.top) { layer.layout.inset.top } else { 0.0 }
+        let is_stage3d = match layer.kind {
+            .Stage3D { .. } => true,
+            _ => false,
+        }
+        let fallback_w: f32 = if is_stage3d { cw } else { cw * 0.36 }
+        let fallback_h: f32 = if is_stage3d { ch } else { ch * 0.16 }
+        let base_w = eval_dim_px(layer.layout.width, cw, fallback_w)
+        let base_h = eval_dim_px(layer.layout.height, ch, fallback_h)
+        let lx = base_x + tx.to_f32()
+        let ly = base_y + ty.to_f32()
+        let cx_c = lx + base_w * 0.5
+        let cy_c = ly + base_h * 0.5
+        let hw = base_w * 0.5 * sc_f
+        let hh = base_h * 0.5 * sc_f
+
+        let (x0, y0) = comp_px_to_disp(cx_c - hw, cy_c - hh, cw, ch, disp, state.canvas2d_zoom, state.canvas2d_pan_x, state.canvas2d_pan_y)
+        let (x1, y1) = comp_px_to_disp(cx_c + hw, cy_c + hh, cw, ch, disp, state.canvas2d_zoom, state.canvas2d_pan_x, state.canvas2d_pan_y)
+        let cx = (x0 + x1) * 0.5
+        let cy = (y0 + y1) * 0.5
+        let min_dim = std.f32.min(disp.w, disp.h)
+        let arm = std.f32.clamp(min_dim * 0.16, 40.0, 64.0)
+        let ring_r = std.f32.clamp(min_dim * 0.14, 34.0, 56.0)
+        return .Some(GizmoGeom {
+            cx,
+            cy,
+            box_x0: x0,
+            box_y0: y0,
+            box_x1: x1,
+            box_y1: y1,
+            arm,
+            ring_r,
+            is_2d: true,
+            has_box: true,
+        })
+    }
+
+    if doc.solids.parts.len() > 0 && state.viewport_mode != .Quad {
+        let si = if state.selected_solid < doc.solids.parts.len() { state.selected_solid } else { 0 }
+        let sname = doc.solids.parts[si].0.clone()
+        let part_bb = match state.cached_eff_scene {
+            .Some(sc) => match find_part_bbox_by_name(sc, .Some(sname)) {
+                .Some(b) => b,
+                .None => doc.solids.parts[si].1.bbox(),
+            },
+            .None => doc.solids.parts[si].1.bbox(),
+        }
+        let scene_bb = state.cached_scene_bb
+        let cam_bb = match state.cached_eff_scene {
+            .Some(sc) => match find_part_bbox_by_name(sc, solid_name_opt(doc, state.focus_solid)) {
+                .Some(fbb) => fbb,
+                .None => scene_bb,
+            },
+            .None => scene_bb,
+        }
+        let (yaw, pitch) = if state.orbit_active {
+            (state.orbit_yaw, state.orbit_pitch)
+        } else {
+            zcad.orbit_angles_for_preset(view_preset_for_mode(state.viewport_mode))
+        }
+        let (eye, target, up, fov) = zcad.orbit_camera(
+            cam_bb,
+            yaw,
+            pitch,
+            if state.orbit_active { state.orbit_zoom } else { 1.0 },
+            if state.orbit_active { state.orbit_pan_x } else { 0.0 },
+            if state.orbit_active { state.orbit_pan_y } else { 0.0 },
+        )
+        let center3 = if part_bb.is_valid() { part_bb.center() } else { cam_bb.center() }
+        let .Some((cx, cy)) = project_world_pt(center3, eye, target, up, fov, disp) else {
+            return .None
+        }
+        let proj_r: f32 = 52.0
+        if part_bb.is_valid() {
+            let rad = std.f64.max(0.5, part_bb.diagonal() * 0.5)
+            let edge = zcad.Vec3 { x: center3.x + rad, y: center3.y, z: center3.z }
+            if project_world_pt(edge, eye, target, up, fov, disp) is .Some((ex, ey)) {
+                let d = std.f32.sqrt((ex - cx) * (ex - cx) + (ey - cy) * (ey - cy))
+                proj_r = std.f32.clamp(d, 38.0, 96.0)
+            }
+        }
+        let arm = std.f32.clamp(proj_r * 0.85, 42.0, 68.0)
+        let ring_r = std.f32.clamp(proj_r * 0.78, 36.0, 58.0)
+        return .Some(GizmoGeom {
+            cx,
+            cy,
+            box_x0: cx - proj_r,
+            box_y0: cy - proj_r,
+            box_x1: cx + proj_r,
+            box_y1: cy + proj_r,
+            arm,
+            ring_r,
+            is_2d: false,
+            has_box: false,
+        })
+    }
+    .None
+}
+
+priv fn point_seg_dist_sq(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let abx = bx - ax
+    let aby = by - ay
+    let len2 = abx * abx + aby * aby
+    if len2 < 1e-4 {
+        let dx = px - ax
+        let dy = py - ay
+        return dx * dx + dy * dy
+    }
+    let t = std.f32.clamp(((px - ax) * abx + (py - ay) * aby) / len2, 0.0, 1.0)
+    let cx = ax + abx * t
+    let cy = ay + aby * t
+    let dx = px - cx
+    let dy = py - cy
+    dx * dx + dy * dy
+}
+
+/// Hit-test the active transform gizmo handles before falling through to camera orbit/pan.
+pub fn hit_test_transform_gizmo(mode: GizmoMode, gm: GizmoGeom, x: f32, y: f32) -> Option<GizmoAxis> {
+    if mode == .Off {
+        return .None
+    }
+    let dx = x - gm.cx
+    let dy = y - gm.cy
+    let dist = std.f32.sqrt(dx * dx + dy * dy)
+    match mode {
+        .Off => .None,
+        .Move => {
+            if std.f32.abs(dx) <= 13.0 && std.f32.abs(dy) <= 13.0 {
+                .Some(.Free)
+            } else if point_seg_dist_sq(x, y, gm.cx, gm.cy, gm.cx + gm.arm + 10.0, gm.cy) <= 100.0 {
+                .Some(.X)
+            } else if point_seg_dist_sq(x, y, gm.cx, gm.cy, gm.cx, gm.cy - gm.arm - 10.0) <= 100.0 {
+                .Some(.Y)
+            } else if gm.is_2d && gm.has_box && x >= gm.box_x0 && x <= gm.box_x1 && y >= gm.box_y0 && y <= gm.box_y1 {
+                .Some(.Free)
+            } else {
+                .None
+            }
+        }
+        .Rotate => {
+            let hx = gm.cx + gm.ring_r
+            let hy = gm.cy
+            let hd2 = (x - hx) * (x - hx) + (y - hy) * (y - hy)
+            if hd2 <= 196.0 || std.f32.abs(dist - gm.ring_r) <= 11.0 {
+                .Some(.Uniform)
+            } else {
+                .None
+            }
+        }
+        .Scale => {
+            let sx = gm.cx + gm.arm
+            let sy = gm.cy - gm.arm
+            let diag_d2 = (x - sx) * (x - sx) + (y - sy) * (y - sy)
+            if diag_d2 <= 196.0 {
+                .Some(.Uniform)
+            } else if point_seg_dist_sq(x, y, gm.cx, gm.cy, gm.cx + gm.arm + 8.0, gm.cy) <= 100.0 {
+                .Some(.X)
+            } else if point_seg_dist_sq(x, y, gm.cx, gm.cy, gm.cx, gm.cy - gm.arm - 8.0) <= 100.0 {
+                .Some(.Y)
+            } else if std.f32.abs(dx) <= 13.0 && std.f32.abs(dy) <= 13.0 {
+                .Some(.Uniform)
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+priv fn apply_override_cmds_batch(mut state: StudioState, cmds: [zstudio.ir.Command], replace_last: bool) -> bool {
+    if cmds.is_empty() {
+        return false
+    }
+    if replace_last {
+        state.session.undo() catch {
+            zstudio.ir.Error { detail, .. } => {
+                state.status_text = "Drag undo error: $detail"
+                return false
+            }
+        }
+    }
+    let _ = state.session.apply_batch(cmds, false) catch {
+        zstudio.ir.Error { detail, .. } => {
+            state.status_text = "Override error: $detail"
+            return false
+        }
+    }
+    if !replace_last {
+        state.undo_count += 1
+        state.redo_count = 0
+    }
+    state.dirty_overrides = true
+    state.toast_text = .None
+    ensure_doc_caches(mut state)
+    schedule_interactive_render(mut state, 100)
+    true
+}
+
+priv fn commit_graph_track_override(
+    mut state: StudioState,
+    curve_idx: u64,
+    edited_track: zmotion.Track,
+    replace_last: bool,
+) -> bool {
+    if state.read_only {
+        return false
+    }
+    let doc = state.session.doc_view()
+    if doc.comps.len() == 0 || curve_idx >= state.cached_graph_curves.len() {
+        return false
+    }
+    let comp_name = doc.comps[0].name.clone()
+    let cv = state.cached_graph_curves[curve_idx]
+    let path = "comp(${comp_name}).track(${cv.track_target}.${cv.property})"
+    let json = zstudio.ir.encode_track_override_json(edited_track)
+    let cmd = zstudio.ir.Command.SetOverride { path, value: .Text(json) }
+    apply_override_cmds_batch(mut state, [cmd], replace_last)
+}
+
+/// Compute screen coordinates `(kx, ky)` of a normalized keyframe `(t_norm, v_norm)` inside the Graph Editor canvas.
+pub fn graph_kf_screen_pt(t_norm: f32, v_norm: f32, canvas_w: f32, canvas_h: f32) -> (f32, f32) {
+    let (pad_x, pad_y, uw, uh) = graph_canvas_layout(canvas_w, canvas_h)
+    let kx = pad_x + std.f32.clamp(t_norm, 0.0, 1.0) * uw
+    let ky = pad_y + (1.0 - std.f32.clamp(v_norm, 0.0, 1.0)) * uh
+    (kx, ky)
+}
+
+/// Compute screen-space Bezier tangent handle coordinates `(p0x, p0y, h1x, h1y, h2x, h2y, p3x, p3y)`
+/// for segment `[kf_idx -> kf_idx + 1]` on `curve`.
+pub fn graph_bezier_segment_pts(
+    curve: GraphCurveData,
+    kf_idx: u64,
+    canvas_w: f32,
+    canvas_h: f32,
+) -> Option<(f32, f32, f32, f32, f32, f32, f32, f32)> {
+    let n = curve.kf_pts.len()
+    if n < 2 || kf_idx + 1 >= n || kf_idx >= curve.track_raw.keyframes.len() {
+        return .None
+    }
+    let (t0, v0) = curve.kf_pts[kf_idx]
+    let (t1, v1) = curve.kf_pts[kf_idx + 1]
+    let (p0x, p0y) = graph_kf_screen_pt(t0, v0, canvas_w, canvas_h)
+    let (p3x, p3y) = graph_kf_screen_pt(t1, v1, canvas_w, canvas_h)
+    let (bx1, by1, bx2, by2) = zmotion.get_keyframe_bezier_handles(curve.track_raw.keyframes[kf_idx].easing)
+    let dx = p3x - p0x
+    let dy = p3y - p0y
+    let h1x = p0x + bx1.to_f32() * dx
+    let h1y = std.f32.clamp(p0y + by1.to_f32() * dy, 6.0, canvas_h - 6.0)
+    let h2x = p0x + bx2.to_f32() * dx
+    let h2y = std.f32.clamp(p0y + by2.to_f32() * dy, 6.0, canvas_h - 6.0)
+    .Some((p0x, p0y, h1x, h1y, h2x, h2y, p3x, p3y))
+}
+
+priv fn hit_test_graph_target(
+    state: StudioState,
+    x: f32,
+    y: f32,
+    canvas_w: f32,
+    canvas_h: f32,
+) -> (Option<u64>, GraphDragTarget) {
+    let curves = state.cached_graph_curves.view_of()
+    if curves.is_empty() {
+        return (.None, .Scrub)
+    }
+    if state.selected_graph_track is .Some(gi) && gi < curves.len() {
+        let cv = curves[gi]
+        let n_kf = cv.kf_pts.len()
+        if n_kf >= 2 {
+            let seg_i = if state.selected_kf_idx + 1 < n_kf { state.selected_kf_idx } else { n_kf - 2 }
+            if graph_bezier_segment_pts(cv, seg_i, canvas_w, canvas_h) is .Some((_p0x, _p0y, h1x, h1y, h2x, h2y, _p3x, _p3y)) {
+                let d1 = (x - h1x) * (x - h1x) + (y - h1y) * (y - h1y)
+                let d2 = (x - h2x) * (x - h2x) + (y - h2y) * (y - h2y)
+                if d1 <= 121.0 {
+                    return (.Some(gi), .HandleOut(seg_i))
+                }
+                if d2 <= 121.0 {
+                    return (.Some(gi), .HandleIn(seg_i))
+                }
+            }
+        }
+        for ki in 0..n_kf {
+            let (tf, vn) = cv.kf_pts[ki]
+            let (kx, ky) = graph_kf_screen_pt(tf, vn, canvas_w, canvas_h)
+            let d2 = (x - kx) * (x - kx) + (y - ky) * (y - ky)
+            if d2 <= 121.0 {
+                return (.Some(gi), .Keyframe(ki))
+            }
+        }
+        return (.Some(gi), .Scrub)
+    }
+    // Not isolated yet: clicking a keyframe diamond on track 0 auto-isolates track 0!
+    let cv0 = curves[0]
+    for ki in 0..cv0.kf_pts.len() {
+        let (tf, vn) = cv0.kf_pts[ki]
+        let (kx, ky) = graph_kf_screen_pt(tf, vn, canvas_w, canvas_h)
+        let d2 = (x - kx) * (x - kx) + (y - ky) * (y - ky)
+        if d2 <= 121.0 {
+            return (.Some(0u64), .Keyframe(ki))
+        }
+    }
+    (.None, .Scrub)
+}
+
+priv fn signed_int_str(n: i64) -> str {
+    if n > 0 { "+$n" } else { "$n" }
+}
+
+priv fn snap_coord_to_guides(val_disp: f32, disp_len: f32) -> (f32, Option<f32>) {
+    let fracs: [f32; 3] = [0.5, 0.333333, 0.666667]
+    for fi in 0..3u64 {
+        let target = fracs[fi] * disp_len
+        if std.f32.abs(val_disp - target) <= 6.0 {
+            return (target, .Some(fracs[fi]))
+        }
+    }
+    (val_disp, .None)
 }
 
 priv fn scrub_frame_from_ratio(total_frames: u64, ratio: f32) -> u64 {
@@ -3299,7 +4086,442 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
                 state.selected_graph_track = .None
             } else {
                 state.selected_graph_track = .Some(idx)
+                state.selected_kf_idx = 0
             }
+        }
+        .GraphSelectKeyframe(kf_idx) => {
+            state.selected_kf_idx = kf_idx
+        }
+        .GraphAddKey => {
+            if state.read_only {
+                return ()
+            }
+            ensure_doc_caches(mut state)
+            let curves = state.cached_graph_curves.view_of()
+            if curves.is_empty() {
+                return ()
+            }
+            let gi: u64 = match state.selected_graph_track {
+                .Some(si) => if si < curves.len() { si } else { 0u64 },
+                .None => 0u64,
+            }
+            state.selected_graph_track = .Some(gi)
+            let tr = clone_track(curves[gi].track_raw)
+            let tick = zmotion.Tick.from_frame(state.current_frame, state.fps)
+            let val = eval_single_track_val(tr, tick, 0.0)
+            let new_idx = zmotion.insert_or_update_keyframe(mut tr, tick, val, .InOutCubic)
+            state.selected_kf_idx = new_idx
+            if commit_graph_track_override(mut state, gi, tr, false) {
+                state.toast_text = .Some("Keyframe @ f${state.current_frame + 1}")
+                state.status_text = "Inserted keyframe #${new_idx}"
+            }
+        }
+        .GraphDeleteKey => {
+            if state.read_only {
+                return ()
+            }
+            ensure_doc_caches(mut state)
+            let curves = state.cached_graph_curves.view_of()
+            if curves.is_empty() {
+                return ()
+            }
+            let gi: u64 = match state.selected_graph_track {
+                .Some(si) => if si < curves.len() { si } else { 0u64 },
+                .None => 0u64,
+            }
+            state.selected_graph_track = .Some(gi)
+            let tr = clone_track(curves[gi].track_raw)
+            if tr.keyframes.is_empty() {
+                return ()
+            }
+            let del_i = if state.selected_kf_idx < tr.keyframes.len() { state.selected_kf_idx } else { tr.keyframes.len() - 1 }
+            if zmotion.delete_keyframe_at(mut tr, del_i) {
+                let next_sel = if tr.keyframes.is_empty() { 0u64 } else if del_i >= tr.keyframes.len() { tr.keyframes.len() - 1 } else { del_i }
+                state.selected_kf_idx = next_sel
+                if commit_graph_track_override(mut state, gi, tr, false) {
+                    state.toast_text = .Some("Deleted keyframe")
+                    state.status_text = "Deleted keyframe #${del_i}"
+                }
+            }
+        }
+        .GraphPointerDown(x, y, canvas_w, canvas_h) => {
+            ensure_doc_caches(mut state)
+            let (pad_x, _pad_y, uw, _uh) = graph_canvas_layout(canvas_w, canvas_h)
+            let (track_opt, target) = hit_test_graph_target(state, x, y, canvas_w, canvas_h)
+            match target {
+                .Scrub | .None => {
+                    let r = std.f32.clamp((x - pad_x) / uw, 0.0, 1.0)
+                    state.graph_drag_target = .Scrub
+                    state.graph_drag_started = false
+                    state.graph_drag_track_base = .None
+                    state.playing = false
+                    state.scrubbing_timeline = true
+                    state.current_frame = scrub_frame_from_ratio(state.total_frames, r)
+                    schedule_interactive_render(mut state, 100)
+                }
+                .Keyframe(ki) => {
+                    if track_opt is .Some(gi) && gi < state.cached_graph_curves.len() {
+                        let cv = state.cached_graph_curves[gi]
+                        state.selected_graph_track = .Some(gi)
+                        state.selected_kf_idx = ki
+                        state.graph_drag_target = .Keyframe(ki)
+                        state.graph_drag_started = false
+                        state.graph_drag_min_v = cv.min_val
+                        state.graph_drag_max_v = cv.max_val
+                        state.graph_drag_track_base = .Some(clone_track(cv.track_raw))
+                        state.playing = false
+                    }
+                }
+                .HandleOut(ki) | .HandleIn(ki) => {
+                    if track_opt is .Some(gi) && gi < state.cached_graph_curves.len() {
+                        let cv = state.cached_graph_curves[gi]
+                        state.selected_graph_track = .Some(gi)
+                        state.selected_kf_idx = ki
+                        state.graph_drag_target = target
+                        state.graph_drag_started = false
+                        state.graph_drag_min_v = cv.min_val
+                        state.graph_drag_max_v = cv.max_val
+                        state.graph_drag_track_base = .Some(clone_track(cv.track_raw))
+                        state.playing = false
+                    }
+                }
+            }
+        }
+        .GraphPointerMove(x, y, canvas_w, canvas_h) => {
+            let (pad_x, pad_y, uw, uh) = graph_canvas_layout(canvas_w, canvas_h)
+            match state.graph_drag_target {
+                .None => {}
+                .Scrub => {
+                    let r = std.f32.clamp((x - pad_x) / uw, 0.0, 1.0)
+                    let next_f = scrub_frame_from_ratio(state.total_frames, r)
+                    if next_f != state.current_frame {
+                        state.current_frame = next_f
+                        schedule_interactive_render(mut state, 100)
+                    }
+                }
+                .Keyframe(ki) => {
+                    if state.read_only {
+                        return ()
+                    }
+                    let .Some(gi) = state.selected_graph_track else { return () }
+                    let .Some(base_tr) = state.graph_drag_track_base else { return () }
+                    let doc = state.session.doc_view()
+                    if doc.comps.len() == 0 {
+                        return ()
+                    }
+                    let dur = doc.comps[0].duration_ticks
+                    let t_norm = std.f32.clamp((x - pad_x) / uw, 0.0, 1.0)
+                    let v_norm = std.f32.clamp(1.0 - (y - pad_y) / uh, 0.0, 1.0)
+                    let new_tick = zmotion.Tick { value: std.f64.round(t_norm.to_f64() * dur.to_f64()).to_u64() }
+                    let span = std.num.max<f32>(1e-4, state.graph_drag_max_v - state.graph_drag_min_v)
+                    let new_val = (state.graph_drag_min_v + v_norm * span).to_f64()
+                    let tr = clone_track(base_tr)
+                    let moved_idx = zmotion.move_keyframe_at(mut tr, ki, new_tick, new_val)
+                    state.selected_kf_idx = moved_idx
+                    let replace = state.graph_drag_started
+                    if commit_graph_track_override(mut state, gi, tr, replace) {
+                        state.graph_drag_started = true
+                        state.status_text = "Key #${moved_idx} -> ${format_fixed2(new_val)}"
+                    }
+                }
+                .HandleOut(ki) | .HandleIn(ki) => {
+                    if state.read_only {
+                        return ()
+                    }
+                    let .Some(gi) = state.selected_graph_track else { return () }
+                    let .Some(base_tr) = state.graph_drag_track_base else { return () }
+                    if ki + 1 >= base_tr.keyframes.len() {
+                        return ()
+                    }
+                    let doc = state.session.doc_view()
+                    if doc.comps.len() == 0 {
+                        return ()
+                    }
+                    let dur = std.num.max<u64>(1, doc.comps[0].duration_ticks).to_f64()
+                    let span = std.num.max<f32>(1e-4, state.graph_drag_max_v - state.graph_drag_min_v)
+                    let k0 = base_tr.keyframes[ki]
+                    let k1 = base_tr.keyframes[ki + 1]
+                    let (p0x, p0y) = graph_kf_screen_pt((k0.tick.value.to_f64() / dur).to_f32(), (k0.value.to_f32() - state.graph_drag_min_v) / span, canvas_w, canvas_h)
+                    let (p3x, p3y) = graph_kf_screen_pt((k1.tick.value.to_f64() / dur).to_f32(), (k1.value.to_f32() - state.graph_drag_min_v) / span, canvas_w, canvas_h)
+                    let dx = p3x - p0x
+                    let dy = p3y - p0y
+                    if std.f32.abs(dx) < 1.0 {
+                        return ()
+                    }
+                    let (bx1, by1, bx2, by2) = zmotion.get_keyframe_bezier_handles(k0.easing)
+                    let eff_dy = if std.f32.abs(dy) < 2.0 { -1.0 * uh } else { dy }
+                    let nx1 = bx1
+                    let ny1 = by1
+                    let nx2 = bx2
+                    let ny2 = by2
+                    if state.graph_drag_target is .HandleOut(_) {
+                        nx1 = std.f64.clamp(((x - p0x) / dx).to_f64(), 0.0, 1.0)
+                        ny1 = std.f64.clamp(((y - p0y) / eff_dy).to_f64(), -2.0, 3.0)
+                    } else {
+                        nx2 = std.f64.clamp(((x - p0x) / dx).to_f64(), 0.0, 1.0)
+                        ny2 = std.f64.clamp(((y - p0y) / eff_dy).to_f64(), -2.0, 3.0)
+                    }
+                    let tr = clone_track(base_tr)
+                    if zmotion.set_keyframe_bezier_at(mut tr, ki, nx1, ny1, nx2, ny2) {
+                        let replace = state.graph_drag_started
+                        if commit_graph_track_override(mut state, gi, tr, replace) {
+                            state.graph_drag_started = true
+                            state.status_text = "bezier(${format_fixed2(nx1)}, ${format_fixed2(ny1)}, ${format_fixed2(nx2)}, ${format_fixed2(ny2)})"
+                        }
+                    }
+                }
+            }
+        }
+        .GraphPointerUp => {
+            let was_scrub = state.graph_drag_target is .Scrub
+            state.graph_drag_target = .None
+            state.graph_drag_started = false
+            state.graph_drag_track_base = .None
+            if was_scrub || state.scrubbing_timeline {
+                state.scrubbing_timeline = false
+                schedule_hd_render(mut state)
+            } else {
+                schedule_hd_render(mut state)
+            }
+        }
+        .SetGizmoMode(mode) => {
+            state.gizmo_mode = if state.gizmo_mode == mode && mode != .Off { .Off } else { mode }
+            state.gizmo_dragging = false
+            state.gizmo_drag_started = false
+            state.gizmo_snap_x = .None
+            state.gizmo_snap_y = .None
+            state.gizmo_delta_badge = .None
+            state.status_text = if state.gizmo_mode == .Off {
+                "Gizmo off"
+            } else {
+                "Gizmo -> ${gizmo_mode_label(state.gizmo_mode)}"
+            }
+        }
+        .GizmoPointerDown(x, y, axis, disp_w, disp_h) => {
+            if state.read_only || state.gizmo_mode == .Off {
+                return ()
+            }
+            let doc = state.session.doc_view()
+            state.gizmo_dragging = true
+            state.gizmo_drag_started = false
+            state.gizmo_axis = axis
+            state.gizmo_drag_start_x = x
+            state.gizmo_drag_start_y = y
+            state.vp_disp_w = disp_w
+            state.vp_disp_h = disp_h
+            state.gizmo_snap_x = .None
+            state.gizmo_snap_y = .None
+            state.gizmo_delta_badge = .None
+            if state.viewport_mode == .Comp2D && doc.comps.len() > 0 && state.outliner_kind == .Layers {
+                let comp = doc.comps[0]
+                if !comp.layers.is_empty() {
+                    let li = if state.selected_layer < comp.layers.len() { state.selected_layer } else { 0 }
+                    let (dx, dy, rot, sc) = resolve_layer_direct_ov(doc, comp.name, comp.layers[li].name)
+                    state.gizmo_base_dx = dx
+                    state.gizmo_base_dy = dy
+                    state.gizmo_base_rot = rot
+                    state.gizmo_base_scale = sc
+                }
+            } else if doc.solids.parts.len() > 0 {
+                let si = if state.selected_solid < doc.solids.parts.len() { state.selected_solid } else { 0 }
+                let (mx, my, rz, sc) = resolve_solid_direct_ov(doc, doc.solids.parts[si].0)
+                state.gizmo_base_mx = mx
+                state.gizmo_base_my = my
+                state.gizmo_base_rz = rz
+                state.gizmo_base_sscale = sc
+            }
+        }
+        .GizmoPointerMove(x, y) => {
+            if !state.gizmo_dragging || state.read_only {
+                return ()
+            }
+            let doc = state.session.doc_view()
+            let dw = if state.vp_disp_w > 1.0 { state.vp_disp_w } else { 640.0 }
+            let dh = if state.vp_disp_h > 1.0 { state.vp_disp_h } else { 360.0 }
+            let raw_dx = x - state.gizmo_drag_start_x
+            let raw_dy = y - state.gizmo_drag_start_y
+            let replace = state.gizmo_drag_started
+
+            if state.viewport_mode == .Comp2D && doc.comps.len() > 0 && state.outliner_kind == .Layers {
+                let comp = doc.comps[0]
+                if comp.layers.is_empty() {
+                    return ()
+                }
+                let li = if state.selected_layer < comp.layers.len() { state.selected_layer } else { 0 }
+                let cname = comp.name.clone()
+                let lname = comp.layers[li].name.clone()
+                let cw = if comp.width > 0 { comp.width.to_f32() } else { 640.0 }
+                let ch = if comp.height > 0 { comp.height.to_f32() } else { 360.0 }
+                let zoom = std.f32.clamp(state.canvas2d_zoom, 1.0, 6.0)
+                let scale_x = cw / (dw * zoom)
+                let scale_y = ch / (dh * zoom)
+
+                match state.gizmo_mode {
+                    .Off => {}
+                    .Move => {
+                        let ddx: f64 = if state.gizmo_axis == .Y { 0.0 } else { (raw_dx * scale_x).to_f64() }
+                        let ddy: f64 = if state.gizmo_axis == .X { 0.0 } else { (raw_dy * scale_y).to_f64() }
+                        let next_dx = state.gizmo_base_dx + ddx
+                        let next_dy = state.gizmo_base_dy + ddy
+
+                        // Figma smart snap guides (6px threshold to 33.3%, 50%, 66.7%)
+                        let snap_x: Option<f32> = .None
+                        let snap_y: Option<f32> = .None
+                        if compute_gizmo_geom(state, ui.Size { w: dw, h: dh }) is .Some(gm) {
+                            let cur_disp_x = gm.cx + ((next_dx - state.gizmo_base_dx) / scale_x.to_f64()).to_f32() - ((resolve_layer_direct_ov(doc, cname, lname).0 - state.gizmo_base_dx) / scale_x.to_f64()).to_f32()
+                            let cur_disp_y = gm.cy + ((next_dy - state.gizmo_base_dy) / scale_y.to_f64()).to_f32() - ((resolve_layer_direct_ov(doc, cname, lname).1 - state.gizmo_base_dy) / scale_y.to_f64()).to_f32()
+                            if state.gizmo_axis != .Y {
+                                let (sx_val, sx_opt) = snap_coord_to_guides(cur_disp_x, dw)
+                                if sx_opt.is_some() {
+                                    next_dx += ((sx_val - cur_disp_x) * scale_x).to_f64()
+                                    snap_x = sx_opt
+                                }
+                            }
+                            if state.gizmo_axis != .X {
+                                let (sy_val, sy_opt) = snap_coord_to_guides(cur_disp_y, dh)
+                                if sy_opt.is_some() {
+                                    next_dy += ((sy_val - cur_disp_y) * scale_y).to_f64()
+                                    snap_y = sy_opt
+                                }
+                            }
+                        }
+                        state.gizmo_snap_x = snap_x
+                        state.gizmo_snap_y = snap_y
+                        let ix = std.f64.round(next_dx).to_i64()
+                        let iy = std.f64.round(next_dy).to_i64()
+                        let badge = "dx ${signed_int_str(ix)}  dy ${signed_int_str(iy)}"
+                        state.gizmo_delta_badge = .Some(badge.clone())
+                        let cmds: Vec<zstudio.ir.Command> = [
+                            .SetOverride { path: "comp(${cname}).layer(${lname}).dx", value: .Number(next_dx) },
+                            .SetOverride { path: "comp(${cname}).layer(${lname}).dy", value: .Number(next_dy) },
+                        ]
+                        if apply_override_cmds_batch(mut state, cmds.view_of(), replace) {
+                            state.gizmo_drag_started = true
+                            state.status_text = badge
+                        }
+                    }
+                    .Rotate => {
+                        let delta_deg = (raw_dx * 0.65).to_f64()
+                        let next_rot = state.gizmo_base_rot + delta_deg
+                        let r_int = std.f64.round(next_rot).to_i64()
+                        let badge = "rot ${signed_int_str(r_int)}°"
+                        state.gizmo_snap_x = .None
+                        state.gizmo_snap_y = .None
+                        state.gizmo_delta_badge = .Some(badge.clone())
+                        let cmd = zstudio.ir.Command.SetOverride {
+                            path: "comp(${cname}).layer(${lname}).rot",
+                            value: .Number(next_rot),
+                        }
+                        if apply_override_cmds_batch(mut state, [cmd], replace) {
+                            state.gizmo_drag_started = true
+                            state.status_text = badge
+                        }
+                    }
+                    .Scale => {
+                        let factor_d = match state.gizmo_axis {
+                            .X => raw_dx * 0.008,
+                            .Y => -raw_dy * 0.008,
+                            _ => (raw_dx - raw_dy) * 0.006,
+                        }
+                        let next_sc = std.f64.clamp(state.gizmo_base_scale * std.f64.exp(factor_d.to_f64()), 0.1, 8.0)
+                        let badge = "scale ${format_fixed2(next_sc)}×"
+                        state.gizmo_snap_x = .None
+                        state.gizmo_snap_y = .None
+                        state.gizmo_delta_badge = .Some(badge.clone())
+                        let cmd = zstudio.ir.Command.SetOverride {
+                            path: "comp(${cname}).layer(${lname}).scale",
+                            value: .Number(next_sc),
+                        }
+                        if apply_override_cmds_batch(mut state, [cmd], replace) {
+                            state.gizmo_drag_started = true
+                            state.status_text = badge
+                        }
+                    }
+                }
+            } else if doc.solids.parts.len() > 0 {
+                let si = if state.selected_solid < doc.solids.parts.len() { state.selected_solid } else { 0 }
+                let sname = doc.solids.parts[si].0.clone()
+                let bb_diag = if state.cached_scene_bb.is_valid() {
+                    std.f64.max(1.0, state.cached_scene_bb.diagonal())
+                } else {
+                    40.0
+                }
+                let unit_per_px = bb_diag / std.f64.max(120.0, dh.to_f64())
+                match state.gizmo_mode {
+                    .Off => {}
+                    .Move => {
+                        let dmx: f64 = if state.gizmo_axis == .Y { 0.0 } else { raw_dx.to_f64() * unit_per_px }
+                        let dmy: f64 = if state.gizmo_axis == .X { 0.0 } else { -raw_dy.to_f64() * unit_per_px }
+                        let next_mx = state.gizmo_base_mx + dmx
+                        let next_my = state.gizmo_base_my + dmy
+                        let badge = "x ${format_fixed1(next_mx)}  y ${format_fixed1(next_my)}"
+                        state.gizmo_snap_x = .None
+                        state.gizmo_snap_y = .None
+                        state.gizmo_delta_badge = .Some(badge.clone())
+                        let cmds: Vec<zstudio.ir.Command> = [
+                            .SetOverride { path: "solid(${sname}).move_x", value: .Number(next_mx) },
+                            .SetOverride { path: "solid(${sname}).move_y", value: .Number(next_my) },
+                        ]
+                        if apply_override_cmds_batch(mut state, cmds.view_of(), replace) {
+                            state.gizmo_drag_started = true
+                            state.status_text = badge
+                        }
+                    }
+                    .Rotate => {
+                        let next_rz = state.gizmo_base_rz + (raw_dx * 0.65).to_f64()
+                        let r_int = std.f64.round(next_rz).to_i64()
+                        let badge = "rot_z ${signed_int_str(r_int)}°"
+                        state.gizmo_snap_x = .None
+                        state.gizmo_snap_y = .None
+                        state.gizmo_delta_badge = .Some(badge.clone())
+                        let cmd = zstudio.ir.Command.SetOverride {
+                            path: "solid(${sname}).rot_z",
+                            value: .Number(next_rz),
+                        }
+                        if apply_override_cmds_batch(mut state, [cmd], replace) {
+                            state.gizmo_drag_started = true
+                            state.status_text = badge
+                        }
+                    }
+                    .Scale => {
+                        let factor_d = match state.gizmo_axis {
+                            .X => raw_dx * 0.008,
+                            .Y => -raw_dy * 0.008,
+                            _ => (raw_dx - raw_dy) * 0.006,
+                        }
+                        let next_sc = std.f64.clamp(state.gizmo_base_sscale * std.f64.exp(factor_d.to_f64()), 0.1, 8.0)
+                        let badge = "scale ${format_fixed2(next_sc)}×"
+                        state.gizmo_snap_x = .None
+                        state.gizmo_snap_y = .None
+                        state.gizmo_delta_badge = .Some(badge.clone())
+                        let cmd = zstudio.ir.Command.SetOverride {
+                            path: "solid(${sname}).scale",
+                            value: .Number(next_sc),
+                        }
+                        if apply_override_cmds_batch(mut state, [cmd], replace) {
+                            state.gizmo_drag_started = true
+                            state.status_text = badge
+                        }
+                    }
+                }
+            }
+        }
+        .GizmoPointerUp => {
+            let was_dragging = state.gizmo_dragging
+            state.gizmo_dragging = false
+            state.gizmo_drag_started = false
+            state.gizmo_snap_x = .None
+            state.gizmo_snap_y = .None
+            state.gizmo_delta_badge = .None
+            if was_dragging {
+                schedule_hd_render(mut state)
+            }
+        }
+        .ToggleMute => {
+            state.audio_muted = !state.audio_muted
+            let lbl = if state.audio_muted { "Audio muted" } else { "Audio unmuted" }
+            state.toast_text = .Some(lbl.clone())
+            state.status_text = lbl
         }
         .CycleLoopMode => {
             state.loop_mode = next_loop_mode(state.loop_mode)
