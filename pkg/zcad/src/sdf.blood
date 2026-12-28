@@ -452,6 +452,150 @@ priv fn taubin_smooth_once(mut s: PolySolid, lambda: f64, mu: f64) {
     }
 }
 
+/// Evaluate combined SDF scalar value for Newton level-set projection.
+priv fn eval_combined_sdf_val(
+    a: PolySolid,
+    bvh_a: TriBvh,
+    pdata_a: MeshSdfData,
+    has_b: bool,
+    b_solid: PolySolid,
+    bvh_b: TriBvh,
+    pdata_b: MeshSdfData,
+    op: SdfOp,
+    radius: f64,
+    p: Vec3,
+) -> f64 {
+    let (da, _ma) = eval_mesh_sdf_fast(a, bvh_a, pdata_a, p)
+    if !has_b {
+        return da
+    }
+    match op {
+        .Remesh => da,
+        .SmoothUnion => {
+            let (db, _mb) = eval_mesh_sdf_fast(b_solid, bvh_b, pdata_b, p)
+            smin_cubic(da, db, radius)
+        }
+        .SmoothCut => {
+            let (db, _mb) = eval_mesh_sdf_fast(b_solid, bvh_b, pdata_b, p)
+            smax_cubic(da, -db, radius)
+        }
+        .SmoothIntersect => {
+            let (db, _mb) = eval_mesh_sdf_fast(b_solid, bvh_b, pdata_b, p)
+            smax_cubic(da, db, radius)
+        }
+    }
+}
+
+/// 2-step analytical gradient (Newton) projection locking extracted Marching Tetrahedra
+/// vertices onto the exact mathematical `f(p) = 0` C2 level set.
+priv fn project_vertices_to_sdf(
+    mut out: PolySolid,
+    a: PolySolid,
+    bvh_a: TriBvh,
+    pdata_a: MeshSdfData,
+    has_b: bool,
+    b_solid: PolySolid,
+    bvh_b: TriBvh,
+    pdata_b: MeshSdfData,
+    op: SdfOp,
+    radius: f64,
+    cell: f64,
+) {
+    let h = std.f64.max(cell * 0.25, 1e-6)
+    let max_step = cell * 0.45
+    let inv_2h = 0.5 / h
+    let nv = out.vx.len()
+    for vi in 0..nv {
+        let p = solid_v(out, vi.to_u32())
+        for _step in 0..2u32 {
+            let f0 = eval_combined_sdf_val(a, bvh_a, pdata_a, has_b, b_solid, bvh_b, pdata_b, op, radius, p)
+            if std.f64.abs(f0) <= cell * 1e-4 {
+                break
+            }
+            let fx1 = eval_combined_sdf_val(a, bvh_a, pdata_a, has_b, b_solid, bvh_b, pdata_b, op, radius, Vec3 { x: p.x + h, y: p.y, z: p.z })
+            let fx0 = eval_combined_sdf_val(a, bvh_a, pdata_a, has_b, b_solid, bvh_b, pdata_b, op, radius, Vec3 { x: p.x - h, y: p.y, z: p.z })
+            let fy1 = eval_combined_sdf_val(a, bvh_a, pdata_a, has_b, b_solid, bvh_b, pdata_b, op, radius, Vec3 { x: p.x, y: p.y + h, z: p.z })
+            let fy0 = eval_combined_sdf_val(a, bvh_a, pdata_a, has_b, b_solid, bvh_b, pdata_b, op, radius, Vec3 { x: p.x, y: p.y - h, z: p.z })
+            let fz1 = eval_combined_sdf_val(a, bvh_a, pdata_a, has_b, b_solid, bvh_b, pdata_b, op, radius, Vec3 { x: p.x, y: p.y, z: p.z + h })
+            let fz0 = eval_combined_sdf_val(a, bvh_a, pdata_a, has_b, b_solid, bvh_b, pdata_b, op, radius, Vec3 { x: p.x, y: p.y, z: p.z - h })
+            let grad = Vec3 {
+                x: (fx1 - fx0) * inv_2h,
+                y: (fy1 - fy0) * inv_2h,
+                z: (fz1 - fz0) * inv_2h,
+            }
+            let g2 = v3_len_sq(grad)
+            if g2 <= 1e-12 {
+                break
+            }
+            let step_v = v3_scale(grad, -f0 / g2)
+            let slen = v3_len(step_v)
+            if slen > max_step {
+                step_v = v3_scale(step_v, max_step / slen)
+            }
+            p = v3_add(p, step_v)
+        }
+        out.vx[vi] = p.x
+        out.vy[vi] = p.y
+        out.vz[vi] = p.z
+    }
+}
+
+/// Eliminate isolated 1-triangle material sliver islands along smooth SDF boundaries.
+priv fn clean_material_jaggies(mut s: PolySolid) {
+    let nf = s.fa.len()
+    if nf < 4 {
+        return ()
+    }
+    let edge_faces = build_edge_faces(s)
+    let next_mat: Vec<u32> = Vec.with_capacity(nf)
+    for fi in 0..nf {
+        next_mat.push(s.fmat[fi])
+    }
+    for fi in 0..nf {
+        let my_m = s.fmat[fi]
+        let a = s.fa[fi]
+        let b = s.fb[fi]
+        let c = s.fc[fi]
+        let eks: [u64; 3] = [edge_key_undir(a, b), edge_key_undir(b, c), edge_key_undir(c, a)]
+        let all_same_other = true
+        let other_m: u32 = my_m
+        let seen_nbs: u64 = 0
+        for k in 0..3u64 {
+            let .Some(fs) = edge_faces.get_view(eks[k]) else {
+                all_same_other = false
+                break
+            }
+            let nb_found = false
+            for j in 0..fs.len() {
+                if fs[j] != fi {
+                    let nm = s.fmat[fs[j]]
+                    if nm == my_m {
+                        all_same_other = false
+                    } else if seen_nbs == 0 {
+                        other_m = nm
+                    } else if nm != other_m {
+                        all_same_other = false
+                    }
+                    seen_nbs += 1
+                    nb_found = true
+                }
+            }
+            if !nb_found {
+                all_same_other = false
+            }
+            if !all_same_other {
+                break
+            }
+        }
+        if all_same_other && seen_nbs == 3 && other_m != my_m {
+            next_mat[fi] = other_m
+        }
+    }
+    for fi in 0..nf {
+        s.fmat[fi] = next_mat[fi]
+    }
+}
+
 /// Core Marching Tetrahedra SDF extractor shared by smooth booleans and voxel remeshing.
 priv fn run_sdf_grid(
     a: PolySolid,
@@ -563,8 +707,12 @@ priv fn run_sdf_grid(
         fail make_error(.BooleanFailed, "SDF isosurface extraction produced an empty mesh")
     }
 
-    // 1 gentle non-shrinking Taubin smoothing pass.
-    taubin_smooth_once(mut out, 0.35, -0.36)
+    // 2-step analytical Newton projection onto the exact C2 level set f(p) = 0,
+    // followed by 2 fold-safe non-shrinking Taubin smoothing passes.
+    let avg_cell = (dx + dy + dz) / 3.0
+    project_vertices_to_sdf(mut out, a, bvh_a, pdata_a, has_b, b_solid, bvh_b, pdata_b, op, radius, avg_cell)
+    taubin_smooth_once(mut out, 0.38, -0.39)
+    taubin_smooth_once(mut out, 0.38, -0.39)
 
     // Assign per-triangle materials from closest operand SDF.
     for fi in 0..out.fa.len() {
@@ -587,10 +735,12 @@ priv fn run_sdf_grid(
         }
         out.fmat[fi] = mat
     }
+    clean_material_jaggies(mut out)
 
     let final_s = solid_compact(out)
     solid_clear_analytic(mut final_s)
     solid_orient_outward(mut final_s)
+    final_s.smooth_angle_deg = 60.0
     let rep = verify_manifold(final_s)
     if !rep.watertight || rep.open_edges > 0 || rep.non_manifold_edges > 0 {
         fail make_error(.NonManifold, "SDF isosurface failed watertight manifold verification")
@@ -599,16 +749,16 @@ priv fn run_sdf_grid(
 }
 
 priv fn compute_iso_grid_dims(bb: BBox3, resolution: u32) -> (u64, u64, u64) {
-    let res = std.num.clamp(resolution, 12u32, 64u32).to_u64()
+    let res = std.num.clamp(resolution, 12u32, 80u32).to_u64()
     let sz = bb.size()
     let max_dim = std.f64.max(sz.x, std.f64.max(sz.y, sz.z))
     if max_dim <= 1e-12 {
         return (12, 12, 12)
     }
     let step = max_dim / (res - 1).to_f64()
-    let nx = std.num.clamp(std.f64.ceil(sz.x / step).to_u64() + 1, 10u64, 64u64)
-    let ny = std.num.clamp(std.f64.ceil(sz.y / step).to_u64() + 1, 10u64, 64u64)
-    let nz = std.num.clamp(std.f64.ceil(sz.z / step).to_u64() + 1, 10u64, 64u64)
+    let nx = std.num.clamp(std.f64.ceil(sz.x / step).to_u64() + 1, 10u64, 80u64)
+    let ny = std.num.clamp(std.f64.ceil(sz.y / step).to_u64() + 1, 10u64, 80u64)
+    let nz = std.num.clamp(std.f64.ceil(sz.z / step).to_u64() + 1, 10u64, 80u64)
     (nx, ny, nz)
 }
 
@@ -621,7 +771,7 @@ pub fn smooth_union(a: PolySolid, b: PolySolid, radius: f64, resolution: u32 = 3
         fail make_error(.DegenerateGeometry, "smooth_union requires non-empty solids")
     }
     let raw_bb = a.bbox().union(b.bbox())
-    let res_f = std.num.clamp(resolution, 12u32, 64u32).to_f64()
+    let res_f = std.num.clamp(resolution, 12u32, 80u32).to_f64()
     let pad = radius * 0.65 + raw_bb.diagonal() * (2.0 / res_f)
     let bb = raw_bb.expand(pad)
     let (nx, ny, nz) = compute_iso_grid_dims(bb, resolution)
@@ -637,7 +787,7 @@ pub fn smooth_cut(a: PolySolid, b: PolySolid, radius: f64, resolution: u32 = 32)
         fail make_error(.DegenerateGeometry, "smooth_cut requires non-empty solids")
     }
     let raw_bb = a.bbox()
-    let res_f = std.num.clamp(resolution, 12u32, 64u32).to_f64()
+    let res_f = std.num.clamp(resolution, 12u32, 80u32).to_f64()
     let pad = radius * 0.4 + raw_bb.diagonal() * (2.0 / res_f)
     let bb = raw_bb.expand(pad)
     let (nx, ny, nz) = compute_iso_grid_dims(bb, resolution)
@@ -663,7 +813,7 @@ pub fn smooth_intersect(a: PolySolid, b: PolySolid, radius: f64, resolution: u32
         min: v3_min(inter_min, inter_max),
         max: v3_max(inter_min, inter_max),
     }
-    let res_f = std.num.clamp(resolution, 12u32, 64u32).to_f64()
+    let res_f = std.num.clamp(resolution, 12u32, 80u32).to_f64()
     let pad = radius * 0.5 + std.f64.max(raw_bb.diagonal(), 1.0) * (2.0 / res_f)
     let bb = raw_bb.expand(pad)
     let (nx, ny, nz) = compute_iso_grid_dims(bb, resolution)
@@ -671,7 +821,7 @@ pub fn smooth_intersect(a: PolySolid, b: PolySolid, radius: f64, resolution: u32
 }
 
 /// Isotropic watertight voxel remeshing via Marching Tetrahedra.
-/// Grid resolution is safely clamped to `[12..=64]` per axis.
+/// Grid resolution is safely clamped to `[12..=80]` per axis.
 pub fn remesh(s: PolySolid, voxel_size: f64) -> PolySolid fails { Error } {
     if voxel_size <= 0.0 || !std.f64.is_finite(voxel_size) {
         fail make_error(.InvalidParameter, "remesh voxel_size must be > 0")
@@ -683,9 +833,9 @@ pub fn remesh(s: PolySolid, voxel_size: f64) -> PolySolid fails { Error } {
     let pad = voxel_size * 2.0
     let bb = raw_bb.expand(pad)
     let sz = bb.size()
-    let nx = std.num.clamp(std.f64.ceil(sz.x / voxel_size).to_u64() + 1, 12u64, 64u64)
-    let ny = std.num.clamp(std.f64.ceil(sz.y / voxel_size).to_u64() + 1, 12u64, 64u64)
-    let nz = std.num.clamp(std.f64.ceil(sz.z / voxel_size).to_u64() + 1, 12u64, 64u64)
+    let nx = std.num.clamp(std.f64.ceil(sz.x / voxel_size).to_u64() + 1, 12u64, 80u64)
+    let ny = std.num.clamp(std.f64.ceil(sz.y / voxel_size).to_u64() + 1, 12u64, 80u64)
+    let nz = std.num.clamp(std.f64.ceil(sz.z / voxel_size).to_u64() + 1, 12u64, 80u64)
     run_sdf_grid(s, false, PolySolid.new(), .Remesh, 0.0, bb, nx, ny, nz)?
 }
 
@@ -805,6 +955,7 @@ pub fn bisect(s: PolySolid, normal: Vec3, offset: f64 = 0.0) -> PolySolid fails 
     }
 
     let final_s = solid_compact(clipped)
+    final_s.smooth_angle_deg = s.smooth_angle_deg
     solid_clear_analytic(mut final_s)
     solid_orient_outward(mut final_s)
     let rep = verify_manifold(final_s)

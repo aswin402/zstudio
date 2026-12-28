@@ -21,10 +21,10 @@ _spoke_y = cyl(3.4, 21.0, 20, rot=[90, 0, 0]) | mat("copper", metallic=0.94, rou
 _bowl = sphere(6.0, 20, 14, at=[0, 0, 8.8]) | mat("steel", metallic=0.94, roughness=0.16)
 
 organic_core = _orb
-  | smooth_add(_spoke_x, k=3.0, res=30)
-  | smooth_add(_spoke_y, k=3.0, res=30)
-  | smooth_cut(_bowl, k=1.8, res=30)
-  | smooth(55)
+  | smooth_add(_spoke_x, k=3.0, res=44)
+  | smooth_add(_spoke_y, k=3.0, res=44)
+  | smooth_cut(_bowl, k=1.8, res=44)
+  | smooth(60)
   | align_z0(5.2)
 
 // 3. Twin parallel-transport 3D Bezier swept hexagonal ribbons orbiting the sculpture
@@ -37,13 +37,13 @@ ribbon_a = sweep(regpoly2d(6, 1.35), _arc_a, scale_end=0.55, twist=140)
 ribbon_b = sweep(regpoly2d(6, 1.35), _arc_b, scale_end=0.55, twist=-140)
   | mat("copper", metallic=0.94, roughness=0.20)
 
-comp "sculpt_studio" 640x360 @30fps 2s {
+comp "sculpt_studio" 1280x720 @30fps 2s {
   bg("#070b14")
   seq "hero" 2s {
-    rect(name="bg_grad", x=0, y=0, w=640, h=360, fill="#09101f", fill_to="#1b2440", grad_dir="d", z=0)
-    rect(name="card", x=22, y=22, w=596, h=316, rx=14, fill="#0d1526", fill_to="#16233b", grad_dir="d", stroke="#273957", stroke_w=1.5, z=1)
-    text("ORGANIC SDF + SWEEP", name="title", size=22, x=40, y=38, w=320, h=30, color="#f8fafc", z=6)
-    text("C2 SMOOTH BOOLEANS  ·  BEZIER SWEEP  ·  CURVED BEVEL", name="sub", size=10, x=40, y=70, w=400, h=16, color="#fbbf24", z=6)
-    stage3d(["pedestal", "organic_core", "ribbon_a", "ribbon_b"], view="iso", transparent=true, x=140, y=42, w=460, h=290, z=4)
+    rect(name="bg_grad", x=0, y=0, w=1280, h=720, fill="#09101f", fill_to="#1b2440", grad_dir="d", z=0)
+    rect(name="card", x=44, y=44, w=1192, h=632, rx=28, fill="#0d1526", fill_to="#16233b", grad_dir="d", stroke="#273957", stroke_w=3, z=1)
+    text("ORGANIC SDF + SWEEP", name="title", size=44, x=80, y=76, w=640, h=60, color="#f8fafc", z=6)
+    text("C2 SMOOTH BOOLEANS  ·  BEZIER SWEEP  ·  CURVED BEVEL", name="sub", size=20, x=80, y=140, w=800, h=32, color="#fbbf24", z=6)
+    stage3d(["pedestal", "organic_core", "ribbon_a", "ribbon_b"], view="iso", transparent=true, x=280, y=84, w=920, h=580, z=4)
   }
 }
