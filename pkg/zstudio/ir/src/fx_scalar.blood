@@ -1,0 +1,567 @@
+namespace zstudio.ir
+
+// Pure-Blood scalar EffectCraft compositing helpers used by `render_frame_with` /
+// `render_frame` so non-`Tasks` rendering stays strictly `caps: []` and works on
+// both the native and VM engines without spawning scheduler fibers.
+
+priv fn fxs_srgb_to_linear(c: f32) -> f32 {
+    let x = clamp_f32(c, 0.0, 1.0)
+    if x <= 0.04045 {
+        x / 12.92
+    } else {
+        std.f32.pow((x + 0.055) / 1.055, 2.4)
+    }
+}
+
+priv fn fxs_linear_to_srgb(c: f32) -> f32 {
+    let x = clamp_f32(c, 0.0, 1.0)
+    if x <= 0.0031308 {
+        x * 12.92
+    } else {
+        1.055 * std.f32.pow(x, 1.0 / 2.4) - 0.055
+    }
+}
+
+priv fn fxs_to_u8(v: f32) -> u8 {
+    let c = clamp_f32(v, 0.0, 1.0)
+    std.f32.round(c * 255.0).to_u8()
+}
+
+priv fn fxs_linear_to_rgba8(r: f32, g: f32, b: f32, a: f32) -> (u8, u8, u8, u8) {
+    (
+        fxs_to_u8(fxs_linear_to_srgb(r)),
+        fxs_to_u8(fxs_linear_to_srgb(g)),
+        fxs_to_u8(fxs_linear_to_srgb(b)),
+        fxs_to_u8(a),
+    )
+}
+
+priv fn fxs_lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+priv fn fxs_smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+    let d = e1 - e0
+    if std.f32.abs(d) < 1e-6 {
+        return if x >= e1 { 1.0 } else { 0.0 }
+    }
+    let t = clamp_f32((x - e0) / d, 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+priv fn fxs_sample_bilinear(px: [u8], w: u32, h: u32, fx: f32, fy: f32) -> (f32, f32, f32, f32) {
+    if w == 0 || h == 0 {
+        return (0.0, 0.0, 0.0, 0.0)
+    }
+    let wf = w.to_f32()
+    let hf = h.to_f32()
+    let cx = clamp_f32(fx, 0.0, wf - 1.0)
+    let cy = clamp_f32(fy, 0.0, hf - 1.0)
+    let x0 = std.f32.floor(cx).to_u64()
+    let y0 = std.f32.floor(cy).to_u64()
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let x1 = if x0 + 1 < wu { x0 + 1 } else { x0 }
+    let y1 = if y0 + 1 < hu { y0 + 1 } else { y0 }
+    let tx = cx - x0.to_f32()
+    let ty = cy - y0.to_f32()
+    let inv255: f32 = 1.0 / 255.0
+
+    let i00 = (y0 * wu + x0) * 4
+    let i10 = (y0 * wu + x1) * 4
+    let i01 = (y1 * wu + x0) * 4
+    let i11 = (y1 * wu + x1) * 4
+
+    let r0 = fxs_lerp(px[i00].to_f32(), px[i10].to_f32(), tx)
+    let g0 = fxs_lerp(px[i00 + 1].to_f32(), px[i10 + 1].to_f32(), tx)
+    let b0 = fxs_lerp(px[i00 + 2].to_f32(), px[i10 + 2].to_f32(), tx)
+    let a0 = fxs_lerp(px[i00 + 3].to_f32(), px[i10 + 3].to_f32(), tx)
+
+    let r1 = fxs_lerp(px[i01].to_f32(), px[i11].to_f32(), tx)
+    let g1 = fxs_lerp(px[i01 + 1].to_f32(), px[i11 + 1].to_f32(), tx)
+    let b1 = fxs_lerp(px[i01 + 2].to_f32(), px[i11 + 2].to_f32(), tx)
+    let a1 = fxs_lerp(px[i01 + 3].to_f32(), px[i11 + 3].to_f32(), tx)
+
+    (
+        fxs_lerp(r0, r1, ty) * inv255,
+        fxs_lerp(g0, g1, ty) * inv255,
+        fxs_lerp(b0, b1, ty) * inv255,
+        fxs_lerp(a0, a1, ty) * inv255,
+    )
+}
+
+@overflow(wrap)
+priv fn fxs_hash_u32(v: u32) -> u32 {
+    let x = v
+    x ^= x >> 16
+    x *= 0x7feb352du32
+    x ^= x >> 15
+    x *= 0x846ca68bu32
+    x ^= x >> 16
+    x
+}
+
+@overflow(wrap)
+priv fn fxs_noise_hash3(ix: i32, iy: i32, iz: i32, seed: u32) -> u32 {
+    let h = seed ^ (ix.to_u32() * 374761393u32) ^ (iy.to_u32() * 668265263u32) ^ (iz.to_u32() * 2147483647u32)
+    fxs_hash_u32(h)
+}
+
+priv fn fxs_noise_grad3(h: u32, x: f32, y: f32, z: f32) -> f32 {
+    let k = h & 15u32
+    let u = if k < 8u32 { x } else { y }
+    let v = if k < 4u32 {
+        y
+    } else if k == 12u32 || k == 14u32 {
+        x
+    } else {
+        z
+    }
+    let su = if (k & 1u32) == 0u32 { u } else { -u }
+    let sv = if (k & 2u32) == 0u32 { v } else { -v }
+    su + sv
+}
+
+priv fn fxs_fade(t: f32) -> f32 {
+    t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+}
+
+priv fn fxs_grad_noise_3d(x: f32, y: f32, z: f32, seed: u32) -> f32 {
+    let fx0 = std.f32.floor(x)
+    let fy0 = std.f32.floor(y)
+    let fz0 = std.f32.floor(z)
+    let ix = fx0.to_i32()
+    let iy = fy0.to_i32()
+    let iz = fz0.to_i32()
+    let rx = x - fx0
+    let ry = y - fy0
+    let rz = z - fz0
+    let u = fxs_fade(rx)
+    let v = fxs_fade(ry)
+    let w = fxs_fade(rz)
+
+    let g000 = fxs_noise_grad3(fxs_noise_hash3(ix, iy, iz, seed), rx, ry, rz)
+    let g100 = fxs_noise_grad3(fxs_noise_hash3(ix + 1, iy, iz, seed), rx - 1.0, ry, rz)
+    let g010 = fxs_noise_grad3(fxs_noise_hash3(ix, iy + 1, iz, seed), rx, ry - 1.0, rz)
+    let g110 = fxs_noise_grad3(fxs_noise_hash3(ix + 1, iy + 1, iz, seed), rx - 1.0, ry - 1.0, rz)
+    let g001 = fxs_noise_grad3(fxs_noise_hash3(ix, iy, iz + 1, seed), rx, ry, rz - 1.0)
+    let g101 = fxs_noise_grad3(fxs_noise_hash3(ix + 1, iy, iz + 1, seed), rx - 1.0, ry, rz - 1.0)
+    let g011 = fxs_noise_grad3(fxs_noise_hash3(ix, iy + 1, iz + 1, seed), rx, ry - 1.0, rz - 1.0)
+    let g111 = fxs_noise_grad3(fxs_noise_hash3(ix + 1, iy + 1, iz + 1, seed), rx - 1.0, ry - 1.0, rz - 1.0)
+
+    let x00 = fxs_lerp(g000, g100, u)
+    let x10 = fxs_lerp(g010, g110, u)
+    let x01 = fxs_lerp(g001, g101, u)
+    let x11 = fxs_lerp(g011, g111, u)
+    fxs_lerp(fxs_lerp(x00, x10, v), fxs_lerp(x01, x11, v), w)
+}
+
+priv fn fxs_fbm_3d(x: f32, y: f32, z: f32, octaves: u32, seed: u32) -> f32 {
+    let oct = if octaves < 1u32 { 1u32 } else if octaves > 8u32 { 8u32 } else { octaves }
+    let sum: f32 = 0.0
+    let amp: f32 = 0.5
+    let norm: f32 = 0.0
+    let freq: f32 = 1.0
+    for oi in 0u32..oct {
+        sum += fxs_grad_noise_3d(x * freq, y * freq, z * freq, seed + oi * 197u32) * amp
+        norm += amp
+        freq *= 2.02
+        amp *= 0.5
+    }
+    if norm > 1e-5 { sum / norm } else { 0.0 }
+}
+
+priv fn fxs_ridged_3d(x: f32, y: f32, z: f32, octaves: u32, seed: u32) -> f32 {
+    let oct = if octaves < 1u32 { 1u32 } else if octaves > 8u32 { 8u32 } else { octaves }
+    let sum: f32 = 0.0
+    let amp: f32 = 0.5
+    let norm: f32 = 0.0
+    let freq: f32 = 1.0
+    for oi in 0u32..oct {
+        let n = 1.0 - std.f32.abs(fxs_grad_noise_3d(x * freq, y * freq, z * freq, seed + oi * 251u32))
+        sum += n * n * amp
+        norm += amp
+        freq *= 2.07
+        amp *= 0.5
+    }
+    if norm > 1e-5 { clamp_f32(sum / norm, 0.0, 1.0) } else { 0.0 }
+}
+
+priv fn fxs_turbulent_3d(x: f32, y: f32, z: f32, octaves: u32, seed: u32) -> f32 {
+    let oct = if octaves < 1u32 { 1u32 } else if octaves > 8u32 { 8u32 } else { octaves }
+    let sum: f32 = 0.0
+    let amp: f32 = 0.5
+    let norm: f32 = 0.0
+    let freq: f32 = 1.0
+    for oi in 0u32..oct {
+        sum += std.f32.abs(fxs_grad_noise_3d(x * freq, y * freq, z * freq, seed + oi * 313u32)) * amp
+        norm += amp
+        freq *= 2.03
+        amp *= 0.5
+    }
+    if norm > 1e-5 { clamp_f32(sum / norm, 0.0, 1.0) } else { 0.0 }
+}
+
+priv fn fxs_accumulate_linear(frames: [zmedia.ImageRgba]) -> zmedia.ImageRgba fails { Error } {
+    if frames.is_empty() {
+        fail make_error(.EvalFailed, "accumulate requires at least one frame")
+    }
+    let w = frames[0].width
+    let h = frames[0].height
+    let n = frames.len()
+    let wt = 1.0 / n.to_f32()
+    let total = w.to_u64() * h.to_u64() * 4
+    let out_px: Vec<u8> = Vec.filled(total, 0)
+    let inv255: f32 = 1.0 / 255.0
+    for p in 0..(w.to_u64() * h.to_u64()) {
+        let off = p * 4
+        let ar: f32 = 0.0
+        let ag: f32 = 0.0
+        let ab: f32 = 0.0
+        let aa: f32 = 0.0
+        for fi in 0..n {
+            let px = frames[fi].pixels.view_of()
+            let a = px[off + 3].to_f32() * inv255
+            let aw = a * wt
+            ar += fxs_srgb_to_linear(px[off].to_f32() * inv255) * aw
+            ag += fxs_srgb_to_linear(px[off + 1].to_f32() * inv255) * aw
+            ab += fxs_srgb_to_linear(px[off + 2].to_f32() * inv255) * aw
+            aa += aw
+        }
+        let (or, og, ob): (f32, f32, f32) = if aa > 1e-5 {
+            let inv_a = 1.0 / aa
+            (ar * inv_a, ag * inv_a, ab * inv_a)
+        } else {
+            (0.0, 0.0, 0.0)
+        }
+        let (r8, g8, b8, a8) = fxs_linear_to_rgba8(or, og, ob, aa)
+        out_px[off] = r8
+        out_px[off + 1] = g8
+        out_px[off + 2] = b8
+        out_px[off + 3] = a8
+    }
+    zmedia.ImageRgba { width: w, height: h, pixels: out_px }
+}
+
+priv fn fxs_composite_echo(frames: [zmedia.ImageRgba], decay: f32, blend: zvector.EchoBlend) -> zmedia.ImageRgba fails { Error } {
+    if frames.is_empty() {
+        fail make_error(.EvalFailed, "echo requires at least one frame")
+    }
+    let w = frames[0].width
+    let h = frames[0].height
+    let n = frames.len()
+    if n == 1 {
+        return clone_image_rgba(frames[0])
+    }
+    let d = clamp_f32(decay, 0.0, 1.0)
+    let weights: Vec<f32> = Vec.with_capacity(n)
+    for fi in 0..n {
+        weights.push(std.f32.pow(d, (n - 1 - fi).to_f32()))
+    }
+    let total = w.to_u64() * h.to_u64() * 4
+    let out_px: Vec<u8> = Vec.filled(total, 0)
+    let inv255: f32 = 1.0 / 255.0
+    for p in 0..(w.to_u64() * h.to_u64()) {
+        let off = p * 4
+        let pr: f32 = 0.0
+        let pg: f32 = 0.0
+        let pb: f32 = 0.0
+        let pa: f32 = 0.0
+        for fi in 0..n {
+            let wt = weights[fi]
+            if wt <= 1e-5 { continue }
+            let px = frames[fi].pixels.view_of()
+            let sa = px[off + 3].to_f32() * inv255 * wt
+            if sa <= 1e-5 { continue }
+            let sr = fxs_srgb_to_linear(px[off].to_f32() * inv255) * sa
+            let sg = fxs_srgb_to_linear(px[off + 1].to_f32() * inv255) * sa
+            let sb = fxs_srgb_to_linear(px[off + 2].to_f32() * inv255) * sa
+            match blend {
+                .Normal => {
+                    let inv = 1.0 - sa
+                    pr = sr + pr * inv
+                    pg = sg + pg * inv
+                    pb = sb + pb * inv
+                    pa = sa + pa * inv
+                }
+                .Screen => {
+                    pr = sr + pr - sr * pr
+                    pg = sg + pg - sg * pg
+                    pb = sb + pb - sb * pb
+                    pa = sa + pa * (1.0 - sa)
+                }
+                .Add => {
+                    pr = pr + sr
+                    pg = pg + sg
+                    pb = pb + sb
+                    pa = std.f32.min(1.0, pa + sa)
+                }
+            }
+        }
+        let (or, og, ob): (f32, f32, f32) = if pa > 1e-5 {
+            let inv_a = 1.0 / pa
+            (pr * inv_a, pg * inv_a, pb * inv_a)
+        } else {
+            (0.0, 0.0, 0.0)
+        }
+        let (r8, g8, b8, a8) = fxs_linear_to_rgba8(or, og, ob, pa)
+        out_px[off] = r8
+        out_px[off + 1] = g8
+        out_px[off + 2] = b8
+        out_px[off + 3] = a8
+    }
+    zmedia.ImageRgba { width: w, height: h, pixels: out_px }
+}
+
+priv fn fxs_apply_track_matte(src: zmedia.ImageRgba, matte: zmedia.ImageRgba, mode: zvector.TrackMatteMode) -> zmedia.ImageRgba {
+    let w = src.width
+    let h = src.height
+    if w == 0 || h == 0 { return clone_image_rgba(src) }
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let mw = matte.width
+    let mh = matte.height
+    let same = mw == w && mh == h
+    let inv255: f32 = 1.0 / 255.0
+    let out_px: Vec<u8> = Vec.filled(wu * hu * 4, 0)
+    let src_v = src.pixels.view_of()
+    let mat_v = matte.pixels.view_of()
+    let wf = std.f32.max(w.to_f32(), 1.0)
+    let hf = std.f32.max(h.to_f32(), 1.0)
+    let mwf = mw.to_f32()
+    let mhf = mh.to_f32()
+    for y in 0..hu {
+        for x in 0..wu {
+            let off = (y * wu + x) * 4
+            let (mr, mg, mb, ma): (f32, f32, f32, f32) = if mw == 0 || mh == 0 {
+                (0.0, 0.0, 0.0, 0.0)
+            } else if same {
+                (
+                    mat_v[off].to_f32() * inv255,
+                    mat_v[off + 1].to_f32() * inv255,
+                    mat_v[off + 2].to_f32() * inv255,
+                    mat_v[off + 3].to_f32() * inv255,
+                )
+            } else {
+                let fx = ((x.to_f32() + 0.5) / wf) * mwf - 0.5
+                let fy = ((y.to_f32() + 0.5) / hf) * mhf - 0.5
+                fxs_sample_bilinear(mat_v, mw, mh, fx, fy)
+            }
+            let raw_m = match mode {
+                .Alpha => ma,
+                .AlphaInv => 1.0 - ma,
+                .Luma => 0.2126 * mr + 0.7152 * mg + 0.0722 * mb,
+                .LumaInv => 1.0 - (0.2126 * mr + 0.7152 * mg + 0.0722 * mb),
+            }
+            let m = clamp_f32(raw_m, 0.0, 1.0)
+            out_px[off] = src_v[off]
+            out_px[off + 1] = src_v[off + 1]
+            out_px[off + 2] = src_v[off + 2]
+            out_px[off + 3] = fxs_to_u8(src_v[off + 3].to_f32() * inv255 * m)
+        }
+    }
+    zmedia.ImageRgba { width: w, height: h, pixels: out_px }
+}
+
+priv fn fxs_rgb_to_cbcr(r: f32, g: f32, b: f32) -> (f32, f32) {
+    (-0.1146 * r - 0.3854 * g + 0.5 * b, 0.5 * r - 0.4542 * g - 0.0458 * b)
+}
+
+priv fn fxs_apply_chroma_key(img: zmedia.ImageRgba, params: zvector.ChromaKeyParams) -> zmedia.ImageRgba {
+    let w = img.width
+    let h = img.height
+    if w == 0 || h == 0 { return clone_image_rgba(img) }
+    let kr = clamp_f32(params.key_color.r, 0.0, 1.0)
+    let kg = clamp_f32(params.key_color.g, 0.0, 1.0)
+    let kb = clamp_f32(params.key_color.b, 0.0, 1.0)
+    let (kcb, kcr) = fxs_rgb_to_cbcr(kr, kg, kb)
+    let axis: u8 = if kg >= kr && kg >= kb { 1 } else if kb >= kr && kb >= kg { 2 } else { 0 }
+    let tol = std.f32.max(params.tolerance, 0.0)
+    let soft = std.f32.max(params.softness, 1e-4)
+    let spill = clamp_f32(params.spill, 0.0, 1.0)
+    let inv255: f32 = 1.0 / 255.0
+    let npix = w.to_u64() * h.to_u64()
+    let out_px: Vec<u8> = Vec.filled(npix * 4, 0)
+    let src_v = img.pixels.view_of()
+    for p in 0..npix {
+        let off = p * 4
+        let r = src_v[off].to_f32() * inv255
+        let g = src_v[off + 1].to_f32() * inv255
+        let b = src_v[off + 2].to_f32() * inv255
+        let a = src_v[off + 3].to_f32() * inv255
+        let (pcb, pcr) = fxs_rgb_to_cbcr(r, g, b)
+        let dcb = pcb - kcb
+        let dcr = pcr - kcr
+        let dist = std.f32.sqrt(dcb * dcb + dcr * dcr)
+        let matte = fxs_smoothstep(tol, tol + soft, dist)
+        if spill > 1e-4 {
+            if axis == 1 {
+                let lim = std.f32.max(r, b)
+                if g > lim { g = fxs_lerp(g, lim, spill) }
+            } else if axis == 2 {
+                let lim = std.f32.max(r, g)
+                if b > lim { b = fxs_lerp(b, lim, spill) }
+            } else {
+                let lim = std.f32.max(g, b)
+                if r > lim { r = fxs_lerp(r, lim, spill) }
+            }
+        }
+        out_px[off] = fxs_to_u8(r)
+        out_px[off + 1] = fxs_to_u8(g)
+        out_px[off + 2] = fxs_to_u8(b)
+        out_px[off + 3] = fxs_to_u8(a * matte)
+    }
+    zmedia.ImageRgba { width: w, height: h, pixels: out_px }
+}
+
+priv fn fxs_apply_turbulent_displace(img: zmedia.ImageRgba, params: zvector.TurbulentDisplaceParams) -> zmedia.ImageRgba {
+    let w = img.width
+    let h = img.height
+    if w == 0 || h == 0 || std.f32.abs(params.amount) < 1e-4 { return clone_image_rgba(img) }
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let inv_sz = 1.0 / std.f32.max(params.size, 1.0)
+    let out_px: Vec<u8> = Vec.filled(wu * hu * 4, 0)
+    let src_v = img.pixels.view_of()
+    for y in 0..hu {
+        let fy = y.to_f32()
+        let ny = fy * inv_sz
+        for x in 0..wu {
+            let fx = x.to_f32()
+            let nx = fx * inv_sz
+            let dx = fxs_fbm_3d(nx, ny, params.evolution, params.octaves, params.seed) * params.amount
+            let dy = fxs_fbm_3d(nx + 37.1, ny + 19.7, params.evolution + 11.3, params.octaves, params.seed + 1013u32) * params.amount
+            let (r, g, b, a) = fxs_sample_bilinear(src_v, w, h, fx + dx, fy + dy)
+            let off = (y * wu + x) * 4
+            out_px[off] = fxs_to_u8(r)
+            out_px[off + 1] = fxs_to_u8(g)
+            out_px[off + 2] = fxs_to_u8(b)
+            out_px[off + 3] = fxs_to_u8(a)
+        }
+    }
+    zmedia.ImageRgba { width: w, height: h, pixels: out_px }
+}
+
+priv fn fxs_render_fractal_noise(width: u32, height: u32, params: zvector.FractalNoiseParams) -> zmedia.ImageRgba {
+    if width == 0 || height == 0 { return zmedia.ImageRgba { width, height, pixels: [] } }
+    let wu = width.to_u64()
+    let hu = height.to_u64()
+    let inv_sc = 1.0 / std.f32.max(params.scale, 1.0)
+    let ar = fxs_srgb_to_linear(params.color_a.r)
+    let ag = fxs_srgb_to_linear(params.color_a.g)
+    let ab = fxs_srgb_to_linear(params.color_a.b)
+    let aa = clamp_f32(params.color_a.a, 0.0, 1.0)
+    let br = fxs_srgb_to_linear(params.color_b.r)
+    let bg = fxs_srgb_to_linear(params.color_b.g)
+    let bb = fxs_srgb_to_linear(params.color_b.b)
+    let ba = clamp_f32(params.color_b.a, 0.0, 1.0)
+    let out_px: Vec<u8> = Vec.filled(wu * hu * 4, 0)
+    for y in 0..hu {
+        let ny = y.to_f32() * inv_sc
+        for x in 0..wu {
+            let nx = x.to_f32() * inv_sc
+            let raw = match params.kind {
+                .Fbm => fxs_fbm_3d(nx, ny, params.evolution, params.octaves, params.seed) * 0.5 + 0.5,
+                .Ridged => fxs_ridged_3d(nx, ny, params.evolution, params.octaves, params.seed),
+                .Turbulent => fxs_turbulent_3d(nx, ny, params.evolution, params.octaves, params.seed),
+            }
+            let t = clamp_f32((raw - 0.5) * params.contrast + 0.5 + params.brightness, 0.0, 1.0)
+            let (r8, g8, b8, a8) = fxs_linear_to_rgba8(
+                fxs_lerp(ar, br, t),
+                fxs_lerp(ag, bg, t),
+                fxs_lerp(ab, bb, t),
+                fxs_lerp(aa, ba, t),
+            )
+            let off = (y * wu + x) * 4
+            out_px[off] = r8
+            out_px[off + 1] = g8
+            out_px[off + 2] = b8
+            out_px[off + 3] = a8
+        }
+    }
+    zmedia.ImageRgba { width, height, pixels: out_px }
+}
+
+priv fn fxs_apply_corner_pin(src: zmedia.ImageRgba, out_w: u32, out_h: u32, pin: zvector.CornerPinParams) -> zmedia.ImageRgba {
+    let wu = out_w.to_u64()
+    let hu = out_h.to_u64()
+    let out_px: Vec<u8> = Vec.filled(wu * hu * 4, 0)
+    if out_w == 0 || out_h == 0 || src.width == 0 || src.height == 0 {
+        return zmedia.ImageRgba { width: out_w, height: out_h, pixels: out_px }
+    }
+    let dx1 = pin.tr_x - pin.br_x
+    let dx2 = pin.bl_x - pin.br_x
+    let dx3 = pin.tl_x - pin.tr_x + pin.br_x - pin.bl_x
+    let dy1 = pin.tr_y - pin.br_y
+    let dy2 = pin.bl_y - pin.br_y
+    let dy3 = pin.tl_y - pin.tr_y + pin.br_y - pin.bl_y
+    let det_g = dx1 * dy2 - dx2 * dy1
+    if std.f32.abs(det_g) < 1e-5 { return zmedia.ImageRgba { width: out_w, height: out_h, pixels: out_px } }
+    let inv_dg = 1.0 / det_g
+    let g = (dx3 * dy2 - dx2 * dy3) * inv_dg
+    let h = (dx1 * dy3 - dx3 * dy1) * inv_dg
+    if 1.0 + g <= 1e-4 || 1.0 + h <= 1e-4 || 1.0 + g + h <= 1e-4 {
+        return zmedia.ImageRgba { width: out_w, height: out_h, pixels: out_px }
+    }
+    let a = pin.tr_x - pin.tl_x + g * pin.tr_x
+    let b = pin.bl_x - pin.tl_x + h * pin.bl_x
+    let c = pin.tl_x
+    let d = pin.tr_y - pin.tl_y + g * pin.tr_y
+    let e = pin.bl_y - pin.tl_y + h * pin.bl_y
+    let f = pin.tl_y
+    let c00 = e - f * h
+    let c01 = c * h - b
+    let c02 = b * f - c * e
+    let c10 = f * g - d
+    let c11 = a - c * g
+    let c12 = c * d - a * f
+    let c20 = d * h - e * g
+    let c21 = b * g - a * h
+    let c22 = a * e - b * d
+    let h_det = a * c00 + b * c10 + c * c20
+    if std.f32.abs(h_det) < 1e-6 { return zmedia.ImageRgba { width: out_w, height: out_h, pixels: out_px } }
+    let inv_det = 1.0 / h_det
+    let m00 = c00 * inv_det
+    let m01 = c01 * inv_det
+    let m02 = c02 * inv_det
+    let m10 = c10 * inv_det
+    let m11 = c11 * inv_det
+    let m12 = c12 * inv_det
+    let m20 = c20 * inv_det
+    let m21 = c21 * inv_det
+    let m22 = c22 * inv_det
+
+    let src_v = src.pixels.view_of()
+    let sw = src.width
+    let sh = src.height
+    let swf = sw.to_f32()
+    let shf = sh.to_f32()
+    for y in 0..hu {
+        let py = y.to_f32() + 0.5
+        for x in 0..wu {
+            let px = x.to_f32() + 0.5
+            let q = m20 * px + m21 * py + m22
+            if q <= 1e-6 { continue }
+            let inv_q = 1.0 / q
+            let u = (m00 * px + m01 * py + m02) * inv_q
+            let v = (m10 * px + m11 * py + m12) * inv_q
+            if u < -0.15 || u > 1.15 || v < -0.15 || v > 1.15 { continue }
+            let dux = (m00 - u * m20) * inv_q
+            let duy = (m01 - u * m21) * inv_q
+            let dvx = (m10 - v * m20) * inv_q
+            let dvy = (m11 - v * m21) * inv_q
+            let du_px = std.f32.max(std.f32.sqrt(dux * dux + duy * duy), 1e-4)
+            let dv_px = std.f32.max(std.f32.sqrt(dvx * dvx + dvy * dvy), 1e-4)
+            let cov = clamp_f32(std.f32.min(u, 1.0 - u) / du_px + 0.5, 0.0, 1.0)
+                * clamp_f32(std.f32.min(v, 1.0 - v) / dv_px + 0.5, 0.0, 1.0)
+            if cov <= 1e-4 { continue }
+            let (r, g_c, b_c, a_c) = fxs_sample_bilinear(src_v, sw, sh, u * swf - 0.5, v * shf - 0.5)
+            let off = (y * wu + x) * 4
+            out_px[off] = fxs_to_u8(r)
+            out_px[off + 1] = fxs_to_u8(g_c)
+            out_px[off + 2] = fxs_to_u8(b_c)
+            out_px[off + 3] = fxs_to_u8(a_c * cov)
+        }
+    }
+    zmedia.ImageRgba { width: out_w, height: out_h, pixels: out_px }
+}
