@@ -1,0 +1,756 @@
+namespace zmedia
+
+// Pure-Blood procedural cinematic SFX/drum synthesizer, studio DSP mastering effects,
+// real-time Hann-windowed FFT spectrum analyzer, and waveform peak extraction.
+
+/// Procedural sound-effect and drum synthesizer preset.
+@derive(Copy, Eq)
+pub enum SfxKind {
+    Impact,
+    Whoosh,
+    Riser,
+    Kick,
+    Snare,
+    HiHat,
+    Chime,
+    SubDrop,
+    Chord,
+}
+
+/// Biquad filter response type.
+@derive(Copy, Eq)
+pub enum FilterKind {
+    LowPass,
+    HighPass,
+    BandPass,
+}
+
+/// Normalized frequency-band spectrum snapshot for audio-reactive rendering.
+pub struct AudioSpectrum {
+    pub bands: Vec<f32>,
+    pub bass: f32,
+    pub mid: f32,
+    pub high: f32,
+    pub energy: f32,
+}
+
+/// Positive peak envelope buckets for timeline waveform visualization.
+pub struct WaveformPeaks {
+    pub buckets: Vec<f32>,
+    pub max_peak: f32,
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+priv fn ascii_lower_trim(s: str) -> str {
+    let t = s.trim()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(t.len())
+    for i in 0..t.len() {
+        out.push_byte(ascii_lower_byte(t.byte(i)))
+    }
+    out.to_str() catch { std.Malformed => t.clone() }
+}
+
+/// Parse an `SfxKind` name (case-insensitive).
+pub fn parse_sfx_kind(name: str) -> Option<SfxKind> {
+    let k = ascii_lower_trim(name)
+    if k == "impact" || k == "boom" || k == "hit" {
+        .Some(.Impact)
+    } else if k == "whoosh" || k == "swoosh" || k == "sweep" {
+        .Some(.Whoosh)
+    } else if k == "riser" || k == "build" || k == "swell" {
+        .Some(.Riser)
+    } else if k == "kick" || k == "bd" {
+        .Some(.Kick)
+    } else if k == "snare" || k == "sd" || k == "clap" {
+        .Some(.Snare)
+    } else if k == "hihat" || k == "hi_hat" || k == "hi-hat" || k == "hat" || k == "hh" {
+        .Some(.HiHat)
+    } else if k == "chime" || k == "bell" || k == "ding" {
+        .Some(.Chime)
+    } else if k == "sub_drop" || k == "subdrop" || k == "sub-drop" || k == "sub" {
+        .Some(.SubDrop)
+    } else if k == "chord" || k == "pad" || k == "triad" {
+        .Some(.Chord)
+    } else {
+        .None
+    }
+}
+
+priv fn tanh_f64(x: f64) -> f64 {
+    if x > 20.0 {
+        1.0
+    } else if x < -20.0 {
+        -1.0
+    } else if x >= 0.0 {
+        let e = std.f64.exp(-2.0 * x)
+        (1.0 - e) / (1.0 + e)
+    } else {
+        let e = std.f64.exp(2.0 * x)
+        (e - 1.0) / (e + 1.0)
+    }
+}
+
+@overflow(wrap)
+priv fn xorshift64_next(mut state: u64) -> f64 {
+    let x = state
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    state = x
+    let u = ((x >> 11).to_f64()) * (1.0 / 9007199254740992.0)
+    u * 2.0 - 1.0
+}
+
+priv fn sanitize_f64(x: f64) -> f64 {
+    if x == x && x > -1e9 && x < 1e9 { x } else { 0.0 }
+}
+
+priv fn make_biquad(kind: FilterKind, cutoff_hz: f64, q: f64, sample_rate: u32) -> Biquad {
+    let sr = std.f64.max(sample_rate.to_f64(), 1.0)
+    let fc = std.f64.clamp(cutoff_hz, 20.0, sr * 0.48)
+    let eff_q = std.f64.clamp(q, 0.1, 20.0)
+    let w0 = std.f64.TAU * fc / sr
+    let cos_w0 = std.f64.cos(w0)
+    let sin_w0 = std.f64.sin(w0)
+    let alpha = sin_w0 / (2.0 * eff_q)
+    let a0 = 1.0 + alpha
+    match kind {
+        .LowPass => {
+            let b1 = 1.0 - cos_w0
+            let b0 = b1 * 0.5
+            Biquad {
+                b0: b0 / a0,
+                b1: b1 / a0,
+                b2: b0 / a0,
+                a1: (-2.0 * cos_w0) / a0,
+                a2: (1.0 - alpha) / a0,
+                x1: 0.0,
+                x2: 0.0,
+                y1: 0.0,
+                y2: 0.0,
+            }
+        }
+        .HighPass => {
+            let b0 = (1.0 + cos_w0) * 0.5
+            let b1 = -(1.0 + cos_w0)
+            Biquad {
+                b0: b0 / a0,
+                b1: b1 / a0,
+                b2: b0 / a0,
+                a1: (-2.0 * cos_w0) / a0,
+                a2: (1.0 - alpha) / a0,
+                x1: 0.0,
+                x2: 0.0,
+                y1: 0.0,
+                y2: 0.0,
+            }
+        }
+        .BandPass => {
+            Biquad {
+                b0: alpha / a0,
+                b1: 0.0,
+                b2: -alpha / a0,
+                a1: (-2.0 * cos_w0) / a0,
+                a2: (1.0 - alpha) / a0,
+                x1: 0.0,
+                x2: 0.0,
+                y1: 0.0,
+                y2: 0.0,
+            }
+        }
+    }
+}
+
+priv fn biquad_update_coeffs(mut bq: Biquad, kind: FilterKind, cutoff_hz: f64, q: f64, sample_rate: u32) {
+    let next = make_biquad(kind, cutoff_hz, q, sample_rate)
+    bq.b0 = next.b0
+    bq.b1 = next.b1
+    bq.b2 = next.b2
+    bq.a1 = next.a1
+    bq.a2 = next.a2
+}
+
+priv fn edge_envelope(i: u64, frames: u64, fade_in: u64, fade_out: u64) -> f64 {
+    let e: f64 = 1.0
+    if fade_in > 0 && i < fade_in {
+        e *= i.to_f64() / fade_in.to_f64()
+    }
+    if fade_out > 0 && frames > i {
+        let rem = frames - 1 - i
+        if rem < fade_out {
+            e *= rem.to_f64() / fade_out.to_f64()
+        }
+    }
+    e
+}
+
+/// Synthesize a deterministic stereo PCM sound effect or drum hit.
+pub fn synthesize_sfx(
+    kind: SfxKind,
+    duration_s: f64,
+    sample_rate: u32 = 48000,
+    freq_hz: f64 = 110.0,
+    gain: f32 = 0.65,
+) -> AudioBuffer fails { Error } {
+    if sample_rate == 0 {
+        fail make_error(.InvalidParameter, "sample_rate must be > 0")
+    }
+    if !(duration_s > 0.0) || !(duration_s == duration_s) || duration_s > 120.0 {
+        fail make_error(.InvalidParameter, "duration_s must be in (0, 120]")
+    }
+    let sr = sample_rate.to_f64()
+    let frames = std.num.max(std.f64.round(duration_s * sr).to_u64(), 1)
+    let dur = frames.to_f64() / sr
+    let f_base = std.f64.clamp(if freq_hz > 0.0 && freq_hz == freq_hz { freq_hz } else { 110.0 }, 20.0, sr * 0.4)
+    let out_gain = std.f64.clamp(gain.to_f64(), 0.0, 4.0)
+    let samples: Vec<f32> = Vec.with_capacity(frames * 2)
+
+    let rng_l: u64 = 0x9E3779B97F4A7C15u64
+    let rng_r: u64 = 0xD1B54A32D192ED03u64
+    let fade_in = std.num.min(std.num.max((sr * 0.002).to_u64(), 1), frames / 2)
+    let fade_out = std.num.min(std.num.max((sr * 0.008).to_u64(), 1), frames / 2)
+
+    match kind {
+        .Impact => {
+            let phase: f64 = 0.0
+            let bq_l = make_biquad(.LowPass, 2400.0, 0.8, sample_rate)
+            let bq_r = make_biquad(.LowPass, 2400.0, 0.8, sample_rate)
+            for i in 0..frames {
+                let t = i.to_f64() / sr
+                let u = i.to_f64() / frames.to_f64()
+                let f = 34.0 + (150.0 - 34.0) * std.f64.exp(-t * 18.0)
+                phase += std.f64.TAU * f / sr
+                let sub = std.f64.sin(phase) * std.f64.exp(-t * (4.2 / std.f64.max(dur, 0.15)))
+                let crack_env = std.f64.exp(-t * 26.0)
+                let nl = biquad_step(mut bq_l, xorshift64_next(mut rng_l)) * crack_env * 0.65
+                let nr = biquad_step(mut bq_r, xorshift64_next(mut rng_r)) * crack_env * 0.65
+                let tail = std.f64.sin(phase * 0.5) * std.f64.exp(-u * 3.8) * 0.25
+                let env = edge_envelope(i, frames, fade_in, fade_out)
+                let sl = tanh_f64((sub * 0.85 + nl + tail) * 1.15) * out_gain * env
+                let sr_v = tanh_f64((sub * 0.85 + nr + tail) * 1.15) * out_gain * env
+                samples.push(sanitize_f64(sl).to_f32())
+                samples.push(sanitize_f64(sr_v).to_f32())
+            }
+        }
+        .Whoosh => {
+            let bp_l = make_biquad(.BandPass, 220.0, 2.2, sample_rate)
+            let bp_r = make_biquad(.BandPass, 220.0, 2.2, sample_rate)
+            let lp_pink_l: f64 = 0.0
+            let lp_pink_r: f64 = 0.0
+            for i in 0..frames {
+                let u = i.to_f64() / std.num.max(frames - 1, 1).to_f64()
+                let cutoff = if u < 0.5 {
+                    let k = u * 2.0
+                    220.0 * std.f64.pow(2600.0 / 220.0, k * k)
+                } else {
+                    let k = (u - 0.5) * 2.0
+                    2600.0 * std.f64.pow(400.0 / 2600.0, k)
+                }
+                if i % 32 == 0 {
+                    biquad_update_coeffs(mut bp_l, .BandPass, cutoff, 2.1, sample_rate)
+                    biquad_update_coeffs(mut bp_r, .BandPass, cutoff * 1.04, 2.1, sample_rate)
+                }
+                let wl = xorshift64_next(mut rng_l)
+                let wr = xorshift64_next(mut rng_r)
+                lp_pink_l = lp_pink_l * 0.90 + wl * 0.25
+                lp_pink_r = lp_pink_r * 0.90 + wr * 0.25
+                let fl = biquad_step(mut bp_l, wl * 0.65 + lp_pink_l * 0.65)
+                let fr = biquad_step(mut bp_r, wr * 0.65 + lp_pink_r * 0.65)
+                let bell = std.f64.pow(std.f64.max(std.f64.sin(std.f64.PI * u), 0.0), 1.5)
+                let pan = -0.65 + 1.30 * u
+                let angle = (pan + 1.0) * 0.25 * std.f64.PI
+                let env = bell * edge_envelope(i, frames, fade_in, fade_out)
+                let sl = tanh_f64(fl * 2.2) * std.f64.cos(angle) * out_gain * env
+                let sr_v = tanh_f64(fr * 2.2) * std.f64.sin(angle) * out_gain * env
+                samples.push(sanitize_f64(sl).to_f32())
+                samples.push(sanitize_f64(sr_v).to_f32())
+            }
+        }
+        .Riser => {
+            let ph1: f64 = 0.0
+            let ph2: f64 = 0.0
+            let hp_l = make_biquad(.HighPass, 300.0, 1.4, sample_rate)
+            let hp_r = make_biquad(.HighPass, 300.0, 1.4, sample_rate)
+            let r_fade_out = std.num.min(std.num.max((sr * 0.020).to_u64(), 1), frames / 2)
+            for i in 0..frames {
+                let u = i.to_f64() / std.num.max(frames - 1, 1).to_f64()
+                let f = f_base * 0.5 * std.f64.pow(8.0, u * u)
+                ph1 += std.f64.TAU * f / sr
+                ph2 += std.f64.TAU * (f * 1.007) / sr
+                let saw1 = 2.0 * (ph1 / std.f64.TAU - std.f64.floor(ph1 / std.f64.TAU + 0.5))
+                let saw2 = 2.0 * (ph2 / std.f64.TAU - std.f64.floor(ph2 / std.f64.TAU + 0.5))
+                let ton_l = std.f64.sin(ph1) * 0.5 + saw1 * 0.25
+                let ton_r = std.f64.sin(ph2) * 0.5 + saw2 * 0.25
+                if i % 32 == 0 {
+                    let hp_f = 300.0 * std.f64.pow(4800.0 / 300.0, u)
+                    biquad_update_coeffs(mut hp_l, .HighPass, hp_f, 1.3, sample_rate)
+                    biquad_update_coeffs(mut hp_r, .HighPass, hp_f * 1.05, 1.3, sample_rate)
+                }
+                let nl = biquad_step(mut hp_l, xorshift64_next(mut rng_l)) * (0.15 + 0.55 * u)
+                let nr = biquad_step(mut hp_r, xorshift64_next(mut rng_r)) * (0.15 + 0.55 * u)
+                let build = (0.12 + 0.88 * u * u) * edge_envelope(i, frames, fade_in, r_fade_out)
+                let sl = tanh_f64((ton_l * 0.72 + nl * 0.55) * build) * out_gain
+                let sr_v = tanh_f64((ton_r * 0.72 + nr * 0.55) * build) * out_gain
+                samples.push(sanitize_f64(sl).to_f32())
+                samples.push(sanitize_f64(sr_v).to_f32())
+            }
+        }
+        .Kick => {
+            let phase: f64 = 0.0
+            let k_fade_in = std.num.min(std.num.max((sr * 0.001).to_u64(), 1), frames / 2)
+            for i in 0..frames {
+                let t = i.to_f64() / sr
+                let f = 44.0 + (140.0 - 44.0) * std.f64.exp(-t / 0.065 * 4.5)
+                phase += std.f64.TAU * f / sr
+                let body = std.f64.sin(phase) * std.f64.exp(-t * (6.5 / std.f64.max(dur, 0.12)))
+                let click = if t < 0.005 {
+                    std.f64.sin(std.f64.TAU * 1800.0 * t) * std.f64.exp(-t * 900.0) * 0.45
+                } else {
+                    0.0
+                }
+                let env = edge_envelope(i, frames, k_fade_in, fade_out)
+                let v = tanh_f64((body * 0.95 + click) * 1.15) * out_gain * env
+                let sv = sanitize_f64(v).to_f32()
+                samples.push(sv)
+                samples.push(sv)
+            }
+        }
+        .Snare => {
+            let phase: f64 = 0.0
+            let bp_l = make_biquad(.BandPass, 2600.0, 0.9, sample_rate)
+            let bp_r = make_biquad(.BandPass, 2750.0, 0.9, sample_rate)
+            for i in 0..frames {
+                let t = i.to_f64() / sr
+                let f = 180.0 + 60.0 * std.f64.exp(-t * 45.0)
+                phase += std.f64.TAU * f / sr
+                let body = std.f64.sin(phase) * std.f64.exp(-t * 22.0) * 0.65
+                let snap_env = std.f64.exp(-t * (14.0 / std.f64.max(dur * 3.0, 0.5)))
+                let nl = biquad_step(mut bp_l, xorshift64_next(mut rng_l)) * snap_env * 1.25
+                let nr = biquad_step(mut bp_r, xorshift64_next(mut rng_r)) * snap_env * 1.25
+                let env = edge_envelope(i, frames, fade_in, fade_out)
+                let sl = tanh_f64(body + nl) * out_gain * env
+                let sr_v = tanh_f64(body + nr) * out_gain * env
+                samples.push(sanitize_f64(sl).to_f32())
+                samples.push(sanitize_f64(sr_v).to_f32())
+            }
+        }
+        .HiHat => {
+            let hp_l = make_biquad(.HighPass, 7000.0, 1.2, sample_rate)
+            let hp_r = make_biquad(.HighPass, 7200.0, 1.2, sample_rate)
+            let decay_rate = 32.0 / std.f64.max(dur * 5.0, 0.6)
+            for i in 0..frames {
+                let t = i.to_f64() / sr
+                let amp = std.f64.exp(-t * decay_rate)
+                let metal = (if std.f64.sin(std.f64.TAU * 3100.0 * t) >= 0.0 { 1.0 } else { -1.0 }) * 0.15
+                    + (if std.f64.sin(std.f64.TAU * 4320.0 * t) >= 0.0 { 1.0 } else { -1.0 }) * 0.15
+                    + (if std.f64.sin(std.f64.TAU * 6510.0 * t) >= 0.0 { 1.0 } else { -1.0 }) * 0.15
+                let nl = biquad_step(mut hp_l, xorshift64_next(mut rng_l) * 0.85 + metal)
+                let nr = biquad_step(mut hp_r, xorshift64_next(mut rng_r) * 0.85 + metal)
+                let env = amp * edge_envelope(i, frames, fade_in, fade_out)
+                let sl = tanh_f64(nl * 1.4) * out_gain * env
+                let sr_v = tanh_f64(nr * 1.4) * out_gain * env
+                samples.push(sanitize_f64(sl).to_f32())
+                samples.push(sanitize_f64(sr_v).to_f32())
+            }
+        }
+        .Chime => {
+            for i in 0..frames {
+                let t = i.to_f64() / sr
+                let fm_idx = 2.4 * std.f64.exp(-t * 4.5)
+                let mod_l = std.f64.sin(std.f64.TAU * (f_base * 2.756) * t) * fm_idx
+                let mod_r = std.f64.sin(std.f64.TAU * (f_base * 2.761) * t + 0.15) * fm_idx
+                let p1_l = std.f64.sin(std.f64.TAU * f_base * t + mod_l) * std.f64.exp(-t * (2.6 / std.f64.max(dur, 0.3)))
+                let p1_r = std.f64.sin(std.f64.TAU * (f_base * 1.0018) * t + mod_r) * std.f64.exp(-t * (2.5 / std.f64.max(dur, 0.3)))
+                let p2_l = std.f64.sin(std.f64.TAU * (f_base * 2.756) * t) * std.f64.exp(-t * 5.2) * 0.35
+                let p2_r = std.f64.sin(std.f64.TAU * (f_base * 2.762) * t + 0.25) * std.f64.exp(-t * 5.2) * 0.35
+                let p3_l = std.f64.sin(std.f64.TAU * (f_base * 5.404) * t) * std.f64.exp(-t * 8.5) * 0.18
+                let p3_r = std.f64.sin(std.f64.TAU * (f_base * 5.412) * t + 0.4) * std.f64.exp(-t * 8.5) * 0.18
+                let env = edge_envelope(i, frames, fade_in, fade_out)
+                let sl = tanh_f64((p1_l * 0.72 + p2_l + p3_l)) * out_gain * env
+                let sr_v = tanh_f64((p1_r * 0.72 + p2_r + p3_r)) * out_gain * env
+                samples.push(sanitize_f64(sl).to_f32())
+                samples.push(sanitize_f64(sr_v).to_f32())
+            }
+        }
+        .SubDrop => {
+            let phase: f64 = 0.0
+            let sd_fade_out = std.num.min(std.num.max((sr * 0.040).to_u64(), 1), frames / 2)
+            for i in 0..frames {
+                let u = i.to_f64() / std.num.max(frames - 1, 1).to_f64()
+                let f = 28.0 + (95.0 - 28.0) * std.f64.exp(-u * 2.8)
+                phase += std.f64.TAU * f / sr
+                let raw = std.f64.sin(phase) * 0.85 + std.f64.sin(phase * 2.0) * 0.15
+                let amp = (1.0 - 0.55 * u) * edge_envelope(i, frames, fade_in, sd_fade_out)
+                let v = tanh_f64(raw * 1.15) * out_gain * amp
+                let sv = sanitize_f64(v).to_f32()
+                samples.push(sv)
+                samples.push(sv)
+            }
+        }
+        .Chord => {
+            let c_fade_in = std.num.min(std.num.max((sr * 0.08).to_u64(), 1), frames / 3)
+            let c_fade_out = std.num.min(std.num.max((sr * 0.14).to_u64(), 1), frames / 3)
+            let f1 = f_base
+            let f2 = f_base * 1.25
+            let f3 = f_base * 1.5
+            for i in 0..frames {
+                let t = i.to_f64() / sr
+                let env = edge_envelope(i, frames, c_fade_in, c_fade_out)
+                let vl = (std.f64.sin(std.f64.TAU * f1 * 0.996 * t)
+                    + std.f64.sin(std.f64.TAU * f2 * 1.003 * t) * 0.85
+                    + std.f64.sin(std.f64.TAU * f3 * 0.997 * t) * 0.80
+                    + std.f64.sin(std.f64.TAU * f1 * 2.0 * t) * 0.20) * 0.36
+                let vr = (std.f64.sin(std.f64.TAU * f1 * 1.004 * t + 0.3)
+                    + std.f64.sin(std.f64.TAU * f2 * 0.997 * t + 0.6) * 0.85
+                    + std.f64.sin(std.f64.TAU * f3 * 1.003 * t + 0.9) * 0.80
+                    + std.f64.sin(std.f64.TAU * f1 * 2.002 * t + 0.2) * 0.20) * 0.36
+                let sl = tanh_f64(vl) * out_gain * env
+                let sr_v = tanh_f64(vr) * out_gain * env
+                samples.push(sanitize_f64(sl).to_f32())
+                samples.push(sanitize_f64(sr_v).to_f32())
+            }
+        }
+    }
+
+    AudioBuffer { sample_rate, channels: 2, samples }
+}
+
+/// Apply a stable per-channel Audio EQ Cookbook biquad filter (`LowPass`, `HighPass`, or `BandPass`).
+pub fn apply_biquad_filter(
+    audio: AudioBuffer,
+    kind: FilterKind,
+    cutoff_hz: f64,
+    q: f64 = 0.707,
+) -> AudioBuffer {
+    let ch = audio.channels.to_u64()
+    if audio.sample_rate == 0 || ch == 0 || audio.samples.is_empty() {
+        let copy: Vec<f32> = Vec.with_capacity(audio.samples.len())
+        for i in 0..audio.samples.len() { copy.push(audio.samples[i]) }
+        return AudioBuffer { sample_rate: audio.sample_rate, channels: audio.channels, samples: copy }
+    }
+    let frames = audio.samples.len() / ch
+    let out: Vec<f32> = Vec.filled(audio.samples.len(), 0.0)
+    for c in 0..ch {
+        let bq = make_biquad(kind, cutoff_hz, q, audio.sample_rate)
+        for i in 0..frames {
+            let idx = i * ch + c
+            let y = biquad_step(mut bq, audio.samples[idx].to_f64())
+            out[idx] = sanitize_f64(y).to_f32()
+        }
+    }
+    AudioBuffer { sample_rate: audio.sample_rate, channels: audio.channels, samples: out }
+}
+
+priv struct CombLine {
+    buf: Vec<f64>,
+    pos: u64,
+    feedback: f64,
+    damp: f64,
+    filter_store: f64,
+}
+
+priv fn make_comb(delay_len: u64, feedback: f64, damp: f64) -> CombLine {
+    CombLine {
+        buf: Vec.filled(std.num.max(delay_len, 1), 0.0),
+        pos: 0,
+        feedback,
+        damp,
+        filter_store: 0.0,
+    }
+}
+
+priv fn comb_step(mut c: CombLine, x: f64) -> f64 {
+    let y = c.buf[c.pos]
+    c.filter_store = y * (1.0 - c.damp) + c.filter_store * c.damp
+    c.buf[c.pos] = x + c.filter_store * c.feedback
+    c.pos += 1
+    if c.pos >= c.buf.len() {
+        c.pos = 0
+    }
+    y
+}
+
+priv struct AllpassLine {
+    buf: Vec<f64>,
+    pos: u64,
+    gain: f64,
+}
+
+priv fn make_allpass(delay_len: u64, gain: f64) -> AllpassLine {
+    AllpassLine {
+        buf: Vec.filled(std.num.max(delay_len, 1), 0.0),
+        pos: 0,
+        gain,
+    }
+}
+
+priv fn allpass_step(mut a: AllpassLine, x: f64) -> f64 {
+    let buf_out = a.buf[a.pos]
+    let y = -x + buf_out
+    a.buf[a.pos] = x + buf_out * a.gain
+    a.pos += 1
+    if a.pos >= a.buf.len() {
+        a.pos = 0
+    }
+    y
+}
+
+/// Apply a compact 4-comb + 2-allpass Schroeder stereo reverb with L/R prime delay offsets.
+pub fn apply_stereo_reverb(
+    audio: AudioBuffer,
+    mix: f32 = 0.25,
+    decay: f32 = 0.45,
+) -> AudioBuffer {
+    let ch = audio.channels.to_u64()
+    if audio.sample_rate == 0 || ch == 0 || audio.samples.is_empty() {
+        let copy: Vec<f32> = Vec.with_capacity(audio.samples.len())
+        for i in 0..audio.samples.len() { copy.push(audio.samples[i]) }
+        return AudioBuffer { sample_rate: audio.sample_rate, channels: audio.channels, samples: copy }
+    }
+    let frames = audio.samples.len() / ch
+    let wet_mix = std.f64.clamp(mix.to_f64(), 0.0, 1.0)
+    let dry_mix = 1.0 - wet_mix
+    let dec = std.f64.clamp(decay.to_f64(), 0.0, 0.92)
+    let fb = 0.35 + dec * 0.50
+    let scale = audio.sample_rate.to_f64() / 44100.0
+    let d1 = std.num.max(std.f64.round(1117.0 * scale).to_u64(), 16)
+    let d2 = std.num.max(std.f64.round(1327.0 * scale).to_u64(), 16)
+    let d3 = std.num.max(std.f64.round(1553.0 * scale).to_u64(), 16)
+    let d4 = std.num.max(std.f64.round(1777.0 * scale).to_u64(), 16)
+    let sp = std.num.max(std.f64.round(23.0 * scale).to_u64(), 3)
+    let ap1 = std.num.max(std.f64.round(223.0 * scale).to_u64(), 8)
+    let ap2 = std.num.max(std.f64.round(347.0 * scale).to_u64(), 8)
+    let ap_sp = std.num.max(std.f64.round(17.0 * scale).to_u64(), 2)
+
+    let c1_l = make_comb(d1, fb, 0.25)
+    let c2_l = make_comb(d2, fb, 0.28)
+    let c3_l = make_comb(d3, fb, 0.30)
+    let c4_l = make_comb(d4, fb, 0.32)
+    let c1_r = make_comb(d1 + sp, fb, 0.25)
+    let c2_r = make_comb(d2 + sp, fb, 0.28)
+    let c3_r = make_comb(d3 + sp, fb, 0.30)
+    let c4_r = make_comb(d4 + sp, fb, 0.32)
+    let a1_l = make_allpass(ap1, 0.5)
+    let a2_l = make_allpass(ap2, 0.5)
+    let a1_r = make_allpass(ap1 + ap_sp, 0.5)
+    let a2_r = make_allpass(ap2 + ap_sp, 0.5)
+
+    let out: Vec<f32> = Vec.with_capacity(frames * 2)
+    for i in 0..frames {
+        let in_l = audio.samples[i * ch].to_f64()
+        let in_r = if ch >= 2 { audio.samples[i * ch + 1].to_f64() } else { in_l }
+        let mono = (in_l + in_r) * 0.25
+        let wl = comb_step(mut c1_l, mono) + comb_step(mut c2_l, mono) + comb_step(mut c3_l, mono) + comb_step(mut c4_l, mono)
+        let wr = comb_step(mut c1_r, mono) + comb_step(mut c2_r, mono) + comb_step(mut c3_r, mono) + comb_step(mut c4_r, mono)
+        wl = allpass_step(mut a1_l, wl)
+        wl = allpass_step(mut a2_l, wl)
+        wr = allpass_step(mut a1_r, wr)
+        wr = allpass_step(mut a2_r, wr)
+        let ol = in_l * dry_mix + wl * wet_mix
+        let or_v = in_r * dry_mix + wr * wet_mix
+        out.push(sanitize_f64(ol).to_f32())
+        out.push(sanitize_f64(or_v).to_f32())
+    }
+    AudioBuffer { sample_rate: audio.sample_rate, channels: 2, samples: out }
+}
+
+/// Apply a smooth `tanh` soft-knee brickwall limiter guaranteeing zero clipped samples
+/// and true-peak headroom at or below `ceiling_db`.
+pub fn apply_soft_limiter(audio: AudioBuffer, ceiling_db: f64 = -1.0) -> AudioBuffer {
+    let raw_ceil = std.f64.pow(10.0, std.f64.clamp(ceiling_db, -60.0, 0.0) / 20.0)
+    // 3% headroom margin ensures 4x cubic-interpolated true-peak estimates stay <= ceiling_db.
+    let eff_ceil = std.f64.clamp(raw_ceil * 0.97, 1e-4, 0.999)
+    let inv_ceil = 1.0 / eff_ceil
+    let out: Vec<f32> = Vec.with_capacity(audio.samples.len())
+    for i in 0..audio.samples.len() {
+        let x = sanitize_f64(audio.samples[i].to_f64())
+        let y = eff_ceil * tanh_f64(x * inv_ceil)
+        out.push(y.to_f32())
+    }
+    AudioBuffer { sample_rate: audio.sample_rate, channels: audio.channels, samples: out }
+}
+
+priv fn scale_audio_gain(audio: AudioBuffer, gain: f64) -> AudioBuffer {
+    let out: Vec<f32> = Vec.with_capacity(audio.samples.len())
+    for i in 0..audio.samples.len() {
+        out.push(sanitize_f64(audio.samples[i].to_f64() * gain).to_f32())
+    }
+    AudioBuffer { sample_rate: audio.sample_rate, channels: audio.channels, samples: out }
+}
+
+/// Normalize integrated loudness toward `target_lufs` (default `-14.0 LUFS`) and pass through
+/// `apply_soft_limiter(ceiling_db)` for broadcast compliance with zero clipping.
+pub fn normalize_lufs(
+    audio: AudioBuffer,
+    target_lufs: f64 = -14.0,
+    ceiling_db: f64 = -1.0,
+) -> AudioBuffer {
+    let report = measure_loudness(audio) catch {
+        Error { .. } => return apply_soft_limiter(audio, ceiling_db)
+    }
+    if report.integrated_lufs <= -69.5 {
+        return apply_soft_limiter(audio, ceiling_db)
+    }
+    let gain_db = std.f64.clamp(target_lufs - report.integrated_lufs, -40.0, 40.0)
+    let scaled = scale_audio_gain(audio, std.f64.pow(10.0, gain_db / 20.0))
+    let limited = apply_soft_limiter(scaled, ceiling_db)
+    // Single trim pass compensates when soft limiting pulls integrated loudness slightly below target.
+    let post = measure_loudness(limited) catch {
+        Error { .. } => return limited
+    }
+    if post.integrated_lufs > -69.5 && std.f64.abs(target_lufs - post.integrated_lufs) > 0.6 {
+        let trim_db = std.f64.clamp((target_lufs - post.integrated_lufs) * 0.85, -18.0, 18.0)
+        return apply_soft_limiter(scale_audio_gain(limited, std.f64.pow(10.0, trim_db / 20.0)), ceiling_db)
+    }
+    limited
+}
+
+/// Analyze a Hann-windowed 512-sample mono FFT spectrum centered at `time_s`.
+/// Returns `num_bands` log-spaced frequency bands (`40 Hz .. 12 kHz`) plus normalized `bass`, `mid`, `high`, and RMS `energy`.
+pub fn analyze_spectrum_at(
+    audio: AudioBuffer,
+    time_s: f64,
+    num_bands: u32 = 16,
+) -> AudioSpectrum {
+    let nb = std.num.max(num_bands, 1).to_u64()
+    let ch = audio.channels.to_u64()
+    if audio.sample_rate == 0 || ch == 0 || audio.samples.is_empty() {
+        return AudioSpectrum {
+            bands: Vec.filled(nb, 0.0f32),
+            bass: 0.0,
+            mid: 0.0,
+            high: 0.0,
+            energy: 0.0,
+        }
+    }
+    let frames = audio.samples.len() / ch
+    let sr = audio.sample_rate.to_f64()
+    let fft_size: u64 = 512
+    let half_win = (fft_size / 2).to_i64()
+    let center = std.f64.round(std.f64.max(0.0, time_s) * sr).to_i64()
+
+    let re: Vec<f64> = Vec.filled(fft_size, 0.0)
+    let im: Vec<f64> = Vec.filled(fft_size, 0.0)
+    let sq_sum: f64 = 0.0
+    let inv_ch = 1.0 / ch.to_f64()
+    let win_denom = (fft_size - 1).to_f64()
+
+    for k in 0..fft_size {
+        let idx = center - half_win + k.to_i64()
+        let s: f64 = 0.0
+        if idx >= 0 && idx.to_u64() < frames {
+            let fi = idx.to_u64()
+            let acc: f64 = 0.0
+            for c in 0..ch {
+                acc += audio.samples[fi * ch + c].to_f64()
+            }
+            s = acc * inv_ch
+        }
+        sq_sum += s * s
+        let w = 0.5 * (1.0 - std.f64.cos(std.f64.TAU * k.to_f64() / win_denom))
+        re[k] = s * w
+    }
+    let rms = std.f64.sqrt(sq_sum / fft_size.to_f64())
+    let energy = std.f32.clamp((rms * 2.0).to_f32(), 0.0, 1.0)
+
+    fft_radix2(mut re, mut im)
+
+    let max_bin = fft_size / 2
+    let norm = fft_size.to_f64() * 0.25
+    let mags: Vec<f64> = Vec.with_capacity(max_bin + 1)
+    for b in 0..=max_bin {
+        mags.push(std.f64.sqrt(re[b] * re[b] + im[b] * im[b]) / norm)
+    }
+
+    let f_min: f64 = 40.0
+    let f_max = std.f64.min(12000.0, sr * 0.48)
+    let bin_hz = sr / fft_size.to_f64()
+    let ratio = f_max / f_min
+
+    let bands: Vec<f32> = Vec.with_capacity(nb)
+    for bi in 0..nb {
+        let t0 = bi.to_f64() / nb.to_f64()
+        let t1 = (bi + 1).to_f64() / nb.to_f64()
+        let f0 = f_min * std.f64.pow(ratio, t0)
+        let f1 = f_min * std.f64.pow(ratio, t1)
+        let b0 = std.num.clamp(std.f64.floor(f0 / bin_hz).to_u64(), 1, max_bin)
+        let b1 = std.num.clamp(std.f64.ceil(f1 / bin_hz).to_u64(), b0 + 1, max_bin + 1)
+        let peak: f64 = 0.0
+        for b in b0..b1 {
+            if mags[b] > peak {
+                peak = mags[b]
+            }
+        }
+        bands.push(std.f32.clamp(peak.to_f32(), 0.0, 1.0))
+    }
+
+    let bass_end = std.num.max(nb / 5, 1)
+    let mid_end = std.num.max((nb * 65) / 100, bass_end + 1)
+    if mid_end > nb {
+        mid_end = nb
+    }
+
+    let bass_sum: f64 = 0.0
+    for i in 0..bass_end {
+        bass_sum += bands[i].to_f64()
+    }
+    let mid_sum: f64 = 0.0
+    for i in bass_end..mid_end {
+        mid_sum += bands[i].to_f64()
+    }
+    let high_sum: f64 = 0.0
+    for i in mid_end..nb {
+        high_sum += bands[i].to_f64()
+    }
+
+    let bass = std.f32.clamp((bass_sum / bass_end.to_f64()).to_f32(), 0.0, 1.0)
+    let mid = if mid_end > bass_end {
+        std.f32.clamp((mid_sum / (mid_end - bass_end).to_f64()).to_f32(), 0.0, 1.0)
+    } else {
+        0.0
+    }
+    let high = if nb > mid_end {
+        std.f32.clamp((high_sum / (nb - mid_end).to_f64()).to_f32(), 0.0, 1.0)
+    } else {
+        0.0
+    }
+
+    AudioSpectrum { bands, bass, mid, high, energy }
+}
+
+/// Compute normalized positive peak amplitude buckets across `audio` for waveform rendering.
+pub fn compute_waveform_peaks(audio: AudioBuffer, num_buckets: u32 = 128) -> WaveformPeaks {
+    let nb = std.num.max(num_buckets, 1).to_u64()
+    let ch = audio.channels.to_u64()
+    if ch == 0 || audio.samples.is_empty() {
+        return WaveformPeaks { buckets: Vec.filled(nb, 0.0f32), max_peak: 0.0 }
+    }
+    let frames = audio.samples.len() / ch
+    let buckets: Vec<f32> = Vec.with_capacity(nb)
+    let max_peak: f32 = 0.0
+    for bi in 0..nb {
+        let start = (bi * frames) / nb
+        let end = std.num.max(((bi + 1) * frames) / nb, start + 1)
+        if end > frames {
+            end = frames
+        }
+        let p: f32 = 0.0
+        for fi in start..end {
+            for c in 0..ch {
+                let v = std.f32.abs(audio.samples[fi * ch + c])
+                if v > p {
+                    p = v
+                }
+            }
+        }
+        let cl = std.f32.clamp(p, 0.0, 1.0)
+        if cl > max_peak {
+            max_peak = cl
+        }
+        buckets.push(cl)
+    }
+    WaveformPeaks { buckets, max_peak }
+}

@@ -944,6 +944,27 @@ priv struct PendingTone {
     rel_at_sec: f64,
     buffer: zmedia.AudioBuffer,
     gain: f32,
+    pan: f32 = 0.0,
+    fade_in_sec: f64 = 0.0,
+    fade_out_sec: f64 = 0.0,
+}
+
+priv fn parse_duration_arg(v: Value, fps: f64, line: u32, col: u32, ctx: str) -> f64 fails { Error } {
+    match v {
+        .DurationSec(s) => s,
+        .DurationFrames(f) => f / fps,
+        .Num(s) => s,
+        _ => fail make_error(.TypeMismatch, line, col, "$ctx must be a duration or number"),
+    }
+}
+
+priv fn validate_react_band(band: str, line: u32, col: u32) -> str fails { Error } {
+    let k = ascii_lower_str(band.trim())
+    if k == "bass" || k == "mid" || k == "high" || k == "energy" || k == "beat" {
+        k
+    } else {
+        fail make_error(.EvalError, line, col, "unknown react band '$band'; expected bass, mid, high, energy, or beat")
+    }
 }
 
 priv struct PendingAnim {
@@ -4866,7 +4887,215 @@ priv fn eval_layer_call(
         return true
     }
 
+    if name == "audio" {
+        let path_str = opt_str(evaled.view_of(), 0, "path", "", line, col, name)?
+        if path_str.is_empty() {
+            fail make_error(.EvalError, line, col, "audio requires a file path (.wav or .flac)")
+        }
+        let .Some(bytes_v) = env.assets.get_view(path_str) else {
+            fail make_error(.EvalError, line, col, "audio asset '$path_str' not loaded")
+        }
+        let low = ascii_lower_str(path_str.trim())
+        let buf: zmedia.AudioBuffer = if low.ends_with(".flac") {
+            zmedia.decode_flac(bytes_v.view_of()) catch {
+                zmedia.Error { detail, .. } => fail make_error(.EvalError, line, col, "audio FLAC decode failed: $detail"),
+            }
+        } else if low.ends_with(".wav") {
+            zmedia.decode_wav(bytes_v.view_of()) catch {
+                zmedia.Error { detail, .. } => fail make_error(.EvalError, line, col, "audio WAV decode failed: $detail"),
+            }
+        } else {
+            fail make_error(.EvalError, line, col, "unsupported audio format '$path_str'; expected .wav or .flac")
+        }
+        let fps_f = comp.fps.to_f64()
+        let rel_at_sec: f64 = match find_kw(evaled.view_of(), "at") {
+            .Some(v) => parse_duration_arg(v, fps_f, line, col, "audio at")?,
+            .None => 0.0,
+        }
+        let gain = opt_num(evaled.view_of(), 99, "gain", 0.8, line, col, name)?.to_f32()
+        let pan = std.f32.clamp(opt_num(evaled.view_of(), 99, "pan", 0.0, line, col, name)?.to_f32(), -1.0, 1.0)
+        let fade_in_sec: f64 = match find_kw(evaled.view_of(), "fade_in") {
+            .Some(v) => std.f64.max(0.0, parse_duration_arg(v, fps_f, line, col, "audio fade_in")?),
+            .None => 0.0,
+        }
+        let fade_out_sec: f64 = match find_kw(evaled.view_of(), "fade_out") {
+            .Some(v) => std.f64.max(0.0, parse_duration_arg(v, fps_f, line, col, "audio fade_out")?),
+            .None => 0.0,
+        }
+        pending_tones.push(PendingTone {
+            seq_name: seq_tag,
+            rel_at_sec,
+            buffer: buf,
+            gain,
+            pan,
+            fade_in_sec,
+            fade_out_sec,
+        })
+        return true
+    }
+
+    if name == "sfx" {
+        let kind_s = opt_str(evaled.view_of(), 0, "kind", "impact", line, col, name)?
+        let .Some(kind) = zmedia.parse_sfx_kind(kind_s) else {
+            fail make_error(.EvalError, line, col, "unknown sfx kind '$kind_s'; expected impact, whoosh, riser, kick, snare, hihat, chime, sub_drop, or chord")
+        }
+        let fps_f = comp.fps.to_f64()
+        let rel_at_sec: f64 = match find_kw(evaled.view_of(), "at") {
+            .Some(v) => parse_duration_arg(v, fps_f, line, col, "sfx at")?,
+            .None => 0.0,
+        }
+        let dur_sec: f64 = match find_kw(evaled.view_of(), "dur") {
+            .Some(v) => parse_duration_arg(v, fps_f, line, col, "sfx dur")?,
+            .None => 0.6,
+        }
+        let freq = opt_num(evaled.view_of(), 99, "freq", 110.0, line, col, name)?
+        let gain = opt_num(evaled.view_of(), 99, "gain", 0.6, line, col, name)?.to_f32()
+        let pan = std.f32.clamp(opt_num(evaled.view_of(), 99, "pan", 0.0, line, col, name)?.to_f32(), -1.0, 1.0)
+        let fade_in_sec: f64 = match find_kw(evaled.view_of(), "fade_in") {
+            .Some(v) => std.f64.max(0.0, parse_duration_arg(v, fps_f, line, col, "sfx fade_in")?),
+            .None => 0.0,
+        }
+        let fade_out_sec: f64 = match find_kw(evaled.view_of(), "fade_out") {
+            .Some(v) => std.f64.max(0.0, parse_duration_arg(v, fps_f, line, col, "sfx fade_out")?),
+            .None => 0.05,
+        }
+        let buf = zmedia.synthesize_sfx(kind, dur_sec, 48000, freq, 1.0) catch {
+            zmedia.Error { detail, .. } => fail make_error(.EvalError, line, col, "sfx synthesis failed: $detail"),
+        }
+        pending_tones.push(PendingTone {
+            seq_name: seq_tag,
+            rel_at_sec,
+            buffer: buf,
+            gain,
+            pan,
+            fade_in_sec,
+            fade_out_sec,
+        })
+        return true
+    }
+
+    if name == "audio_fx" {
+        let norm_opt: Option<f64> = match find_kw(evaled.view_of(), "normalize") {
+            .Some(.Bool(false)) => .None,
+            .Some(.Bool(true)) => .Some(-14.0),
+            .Some(v) => {
+                let nv = value_to_num(v, line, col, "audio_fx normalize")?
+                if nv == 0.0 { .None } else { .Some(nv) }
+            }
+            .None => .Some(-14.0),
+        }
+        let reverb_mix = std.f32.clamp(opt_num(evaled.view_of(), 99, "reverb", 0.0, line, col, name)?.to_f32(), 0.0, 1.0)
+        let reverb_decay = std.f32.clamp(opt_num(evaled.view_of(), 99, "reverb_decay", 0.45, line, col, name)?.to_f32(), 0.0, 0.92)
+        let lp_raw = opt_num(evaled.view_of(), 99, "lowpass", 0.0, line, col, name)?
+        let hp_raw = opt_num(evaled.view_of(), 99, "highpass", 0.0, line, col, name)?
+        let lim_opt: Option<f64> = match find_kw(evaled.view_of(), "limiter") {
+            .Some(.Bool(false)) => .None,
+            .Some(v) => .Some(value_to_num(v, line, col, "audio_fx limiter")?),
+            .None => .Some(-1.0),
+        }
+        comp.audio_fx = .Some(zstudio.ir.AudioMasterFx {
+            normalize_lufs: norm_opt,
+            reverb_mix,
+            reverb_decay,
+            lowpass_hz: if lp_raw > 0.0 { .Some(lp_raw) } else { .None },
+            highpass_hz: if hp_raw > 0.0 { .Some(hp_raw) } else { .None },
+            limiter_db: lim_opt,
+        })
+        return true
+    }
+
+    if name == "audio_bars" {
+        let x = opt_num(evaled.view_of(), 99, "x", 0.0, line, col, name)?.to_f32()
+        let y = opt_num(evaled.view_of(), 99, "y", 0.0, line, col, name)?.to_f32()
+        let w = opt_num(evaled.view_of(), 99, "w", 320.0, line, col, name)?.to_f32()
+        let h = opt_num(evaled.view_of(), 99, "h", 96.0, line, col, name)?.to_f32()
+        let bands_i = std.f64.round(std.f64.clamp(opt_num(evaled.view_of(), 99, "bands", 16.0, line, col, name)?, 1.0, 128.0)).to_u32()
+        let gap = std.f32.max(0.0, opt_num(evaled.view_of(), 99, "gap", 6.0, line, col, name)?.to_f32())
+        let rx = std.f32.max(0.0, opt_num(evaled.view_of(), 99, "rx", 4.0, line, col, name)?.to_f32())
+        let mirror = opt_bool(evaled.view_of(), 99, "mirror", false, line, col, name)?
+        let gain = std.f32.max(0.0, opt_num(evaled.view_of(), 99, "gain", 1.0, line, col, name)?.to_f32())
+        let def_fill: Option<zvector.Paint> = .Some(.Solid(zvector.Color.rgb(0.22, 0.74, 0.97)))
+        let fill_opt = parse_layer_fill(evaled.view_of(), x, y, w, h, def_fill, line, col, name)?
+        let stroke_opt = parse_layer_stroke(evaled.view_of(), 1.0, line, col, name)?
+        let blend_val: zvector.BlendMode = match find_kw(evaled.view_of(), "blend") {
+            .Some(bv) => parse_blend_mode_name(value_to_str(bv, line, col, name)?, line, col)?,
+            .None => .Normal,
+        }
+        let opacity = opt_num(evaled.view_of(), 99, "opacity", 1.0, line, col, name)?.to_f32()
+        let z_idx = opt_num(evaled.view_of(), 99, "z", 5.0, line, col, name)?.to_i32()
+        let lname = opt_str(evaled.view_of(), 99, "name", "audio_bars_$layer_counter", line, col, name)?
+        let effects = parse_layer_effects(evaled.view_of(), line, col, name)?
+        let clip_path = parse_layer_clip(evaled.view_of(), line, col, name)?
+        let fill_rule = parse_layer_fill_rule(evaled.view_of(), line, col, name)?
+        comp.layers.push(zstudio.ir.Layer {
+            name: lname,
+            layout: zlayout.Style {
+                position: .Absolute,
+                inset: zlayout.Edges { top: y, left: x },
+                width: .Px(w),
+                height: .Px(h),
+                z_index: z_idx,
+            },
+            kind: .AudioBars { bands: bands_i, gap, rx, mirror, gain },
+            fill: fill_opt,
+            stroke: stroke_opt,
+            opacity,
+            blend: blend_val,
+            effects,
+            clip_path,
+            fill_rule,
+            tracks: [],
+            children: [],
+        })
+        layer_seq_tags.push(seq_tag)
+        return true
+    }
+
+    if name == "react" {
+        let target_s = opt_str(evaled.view_of(), 0, "layer", "", line, col, name)?
+        if target_s.is_empty() {
+            fail make_error(.EvalError, line, col, "react requires a target layer name")
+        }
+        let prop_s = opt_str(evaled.view_of(), 1, "prop", "", line, col, name)?
+        if prop_s.is_empty() {
+            fail make_error(.EvalError, line, col, "react requires a property name")
+        }
+        let band_raw = opt_str(evaled.view_of(), 2, "band", "energy", line, col, name)?
+        let band = validate_react_band(band_raw, line, col)?
+        let gain = opt_num(evaled.view_of(), 99, "gain", 1.0, line, col, name)?
+        let base = opt_num(evaled.view_of(), 99, "base", 0.0, line, col, name)?
+        comp.reactions.push(zstudio.ir.AudioReaction {
+            target_layer: target_s,
+            property: prop_s,
+            band,
+            gain,
+            base,
+        })
+        return true
+    }
+
     if name == "anim" {
+        if find_kw(evaled.view_of(), "react") is .Some(rv) {
+            let band = validate_react_band(value_to_str(rv, line, col, "anim react")?, line, col)?
+            let target_s = match get_arg(evaled.view_of(), 0, "layer") {
+                .Some(tv) => value_to_str(tv, line, col, "anim react target")?,
+                .None => if comp.layers.len() > 0 { comp.layers[comp.layers.len() - 1].name.clone() } else { fail make_error(.EvalError, line, col, "anim react requires a target layer") },
+            }
+            let prop_s = opt_str(evaled.view_of(), 1, "prop", "", line, col, name)?
+            if prop_s.is_empty() {
+                fail make_error(.EvalError, line, col, "anim react requires a property name")
+            }
+            let gain = opt_num(evaled.view_of(), 99, "gain", 1.0, line, col, name)?
+            let base = opt_num(evaled.view_of(), 99, "base", 0.0, line, col, name)?
+            comp.reactions.push(zstudio.ir.AudioReaction {
+                target_layer: target_s,
+                property: prop_s,
+                band,
+                gain,
+                base,
+            })
+            return true
+        }
         let pos0 = get_pos(evaled.view_of(), 0)
         let pos1 = get_pos(evaled.view_of(), 1)
         let pos2 = get_pos(evaled.view_of(), 2)
@@ -5246,6 +5475,11 @@ priv fn eval_root_stmt(prog: Program, mut env: Env, sid: StmtId) fails { Error }
                 let cue = pending_tones.pop() catch { NotFound => break }
                 rev_tones.push(cue)
             }
+            let mix_sr: f64 = if !rev_tones.is_empty() && rev_tones[rev_tones.len() - 1].buffer.sample_rate > 0 {
+                rev_tones[rev_tones.len() - 1].buffer.sample_rate.to_f64()
+            } else {
+                48000.0
+            }
             while !rev_tones.is_empty() {
                 let cue = rev_tones.pop() catch { NotFound => break }
                 let seq_start_sec: f64 = match cue.seq_name {
@@ -5262,15 +5496,37 @@ priv fn eval_root_stmt(prog: Program, mut env: Env, sid: StmtId) fails { Error }
                     .None => 0.0,
                 }
                 let start_sec = std.f64.max(0.0, seq_start_sec + cue.rel_at_sec)
-                let start_sample = std.f64.round(start_sec * 48000.0).to_u64()
+                let start_sample = std.f64.round(start_sec * mix_sr).to_u64()
+                let fade_in_samples = std.f64.round(std.f64.max(0.0, cue.fade_in_sec) * mix_sr).to_u64()
+                let fade_out_samples = std.f64.round(std.f64.max(0.0, cue.fade_out_sec) * mix_sr).to_u64()
                 comp.audio_tracks.push(zmedia.AudioTrack {
                     start_sample,
                     gain: cue.gain,
-                    pan: 0.0,
-                    fade_in_samples: 0,
-                    fade_out_samples: 0,
+                    pan: cue.pan,
+                    fade_in_samples,
+                    fade_out_samples,
                     buffer: cue.buffer,
                 })
+            }
+            // Normalize solid-name reactions to stage3d + part.<solid>.<prop> to mirror anim(...).
+            for ri in 0..comp.reactions.len() {
+                let r_target = comp.reactions[ri].target_layer.clone()
+                let r_prop = comp.reactions[ri].property.clone()
+                let is_layer = for li in 0..comp.layers.len() {
+                    if comp.layers[li].name == r_target {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !is_layer && r_target != "grade" && r_target != "vfx" && r_target != "stage3d"
+                    && (is_named_solid(env, r_target) || stage3d_has_solid(comp, r_target)) {
+                    let s_target = find_stage3d_target(comp, layer_seq_tags.view_of(), .None, r_target)
+                    if s_target is .Some(si) && si < comp.layers.len() {
+                        comp.reactions[ri].target_layer = comp.layers[si].name.clone()
+                        comp.reactions[ri].property = "part.${r_target}.${r_prop}"
+                    }
+                }
             }
             for ai in 0..pending_anims.len() {
                 let pa = pending_anims[ai]
@@ -5502,7 +5758,7 @@ pub fn collect_load_paths(source: str) -> Vec<str> {
     let seen: Set<str> = Set.new()
     for i in 0..prog.exprs.len() {
         if prog.exprs[i].kind is .Call { name, args } && args.len() >= 1 {
-            if name == "load" || name == "image" || name == "svg" || name == "trace" || name == "svg_trace" {
+            if name == "load" || name == "image" || name == "svg" || name == "trace" || name == "svg_trace" || name == "audio" {
                 let first_is_path = match args[0].name {
                     .None => true,
                     .Some(kw) => kw == "path",
