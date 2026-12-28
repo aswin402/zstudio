@@ -115,6 +115,21 @@ pub fn refresh_lint(mut state: StudioState) {
 }
 
 /// Re-render `state.viewport_rgba` for the active viewport mode and frame, timing with `std.perf.now_ns()`.
+priv fn scene_bounds_of(scene: zcad.Scene3D) -> zcad.BBox3 {
+    let bb = zcad.BBox3.empty()
+    for i in 0..scene.parts.len() {
+        bb = bb.union(scene.parts[i].1.bbox())
+    }
+    if !bb.is_valid() {
+        zcad.BBox3 {
+            min: zcad.Vec3 { x: -1.0, y: -1.0, z: -1.0 },
+            max: zcad.Vec3 { x: 1.0, y: 1.0, z: 1.0 },
+        }
+    } else {
+        bb
+    }
+}
+
 pub fn render_viewport(mut state: StudioState) {
     let t0 = std.perf.now_ns()
     let doc = state.session.doc_view()
@@ -140,7 +155,31 @@ pub fn render_viewport(mut state: StudioState) {
                 doc.solids
             }
         }
-        let res = try zcad.render_studio(eff_scene, 840, 472, preset)
+        let bb = scene_bounds_of(eff_scene)
+        let sec_z: Option<f64> = if state.render_mode == .Section {
+            let r = std.f32.clamp(state.section_ratio, 0.05, 0.95).to_f64()
+            .Some(bb.min.z + (bb.max.z - bb.min.z) * r)
+        } else {
+            .None
+        }
+        let cfg = zcad.RenderConfig {
+            mode: state.render_mode,
+            transparent_bg: false,
+            section_z: sec_z,
+        }
+        let res = if state.orbit_active && state.viewport_mode != .Quad {
+            let (eye, target, up, fov) = zcad.orbit_camera(
+                bb,
+                state.orbit_yaw,
+                state.orbit_pitch,
+                state.orbit_zoom,
+                state.orbit_pan_x,
+                state.orbit_pan_y,
+            )
+            try zcad.render_camera_with(eff_scene, 840, 472, eye, target, up, fov, cfg)
+        } else {
+            try zcad.render_studio_with(eff_scene, 840, 472, preset, cfg)
+        }
         match res {
             .Ok(mrt) => {
                 state.viewport_rgba = mrt.rgba
@@ -239,6 +278,18 @@ pub fn open_from_source(source: str, project_path: Option<str>, read_only: bool)
         source_cache: source.clone(),
         session,
         viewport_mode: mode,
+        render_mode: .Shaded,
+        orbit_active: false,
+        orbit_yaw: -43.0,
+        orbit_pitch: 28.0,
+        orbit_zoom: 1.0,
+        orbit_pan_x: 0.0,
+        orbit_pan_y: 0.0,
+        dragging_cam: false,
+        drag_pan_mode: false,
+        last_drag_x: 0.0,
+        last_drag_y: 0.0,
+        section_ratio: 0.5,
         active_tab: .Inspector,
         outliner_kind: outliner,
         sidebar_open: true,
@@ -331,6 +382,18 @@ pub fn open_project_from_disk(zs_path: str, read_only: bool) -> StudioState need
         source_cache: "",
         session: zstudio.ir.TxSession.new(empty_document()),
         viewport_mode: .Comp2D,
+        render_mode: .Shaded,
+        orbit_active: false,
+        orbit_yaw: -43.0,
+        orbit_pitch: 28.0,
+        orbit_zoom: 1.0,
+        orbit_pan_x: 0.0,
+        orbit_pan_y: 0.0,
+        dragging_cam: false,
+        drag_pan_mode: false,
+        last_drag_x: 0.0,
+        last_drag_y: 0.0,
+        section_ratio: 0.5,
         active_tab: .Inspector,
         outliner_kind: .Layers,
         sidebar_open: true,
@@ -543,6 +606,8 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
         .SetViewportMode(idx) => {
             let next_mode = viewport_mode_from_index(idx)
             state.viewport_mode = next_mode
+            state.orbit_active = false
+            state.dragging_cam = false
             state.toast_text = .None
             let doc = state.session.doc_view()
             if next_mode == .Comp2D && doc.comps.len() > 0 {
@@ -551,6 +616,97 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
                 state.outliner_kind = .Solids
             }
             render_viewport(mut state)
+        }
+        .SetRenderMode(idx) => {
+            let next_rm = render_mode_from_index(idx)
+            state.render_mode = next_rm
+            state.toast_text = .None
+            let doc = state.session.doc_view()
+            if doc.solids.parts.len() > 0 && state.viewport_mode == .Comp2D {
+                state.viewport_mode = .Iso
+                state.outliner_kind = .Solids
+            }
+            render_viewport(mut state)
+        }
+        .SetSectionRatio(val) => {
+            let r = std.f32.clamp(if std.f32.is_finite(val) { val } else { 0.5 }, 0.05, 0.95)
+            state.section_ratio = r
+            if state.render_mode == .Section {
+                render_viewport(mut state)
+                state.status_text = "Section Z -> ${format_fixed2(r.to_f64())}"
+            }
+        }
+        .CamPointerDown(x, y, is_pan) => {
+            let doc = state.session.doc_view()
+            if doc.solids.parts.is_empty() || state.viewport_mode == .Comp2D {
+                return ()
+            }
+            if state.viewport_mode == .Quad {
+                state.viewport_mode = .Iso
+                state.outliner_kind = .Solids
+            }
+            state.orbit_active = true
+            state.dragging_cam = true
+            state.drag_pan_mode = is_pan
+            state.last_drag_x = x
+            state.last_drag_y = y
+        }
+        .CamPointerMove(x, y) => {
+            if !state.dragging_cam {
+                return ()
+            }
+            let dx = (x - state.last_drag_x).to_f64()
+            let dy = (y - state.last_drag_y).to_f64()
+            state.last_drag_x = x
+            state.last_drag_y = y
+            if std.f64.abs(dx) < 0.05 && std.f64.abs(dy) < 0.05 {
+                return ()
+            }
+            if state.drag_pan_mode {
+                let z = std.f64.max(state.orbit_zoom, 0.25)
+                state.orbit_pan_x -= dx * 0.004 / z
+                state.orbit_pan_y += dy * 0.004 / z
+            } else {
+                state.orbit_yaw -= dx * 0.45
+                state.orbit_pitch = std.f64.clamp(state.orbit_pitch + dy * 0.35, -85.0, 85.0)
+            }
+            state.orbit_active = true
+            render_viewport(mut state)
+        }
+        .CamPointerUp => {
+            state.dragging_cam = false
+            state.drag_pan_mode = false
+        }
+        .CamWheel(dy) => {
+            let doc = state.session.doc_view()
+            if doc.solids.parts.is_empty() || state.viewport_mode == .Comp2D {
+                return ()
+            }
+            if !std.f32.is_finite(dy) || std.f32.abs(dy) < 0.01 {
+                return ()
+            }
+            if state.viewport_mode == .Quad {
+                state.viewport_mode = .Iso
+                state.outliner_kind = .Solids
+            }
+            let norm_dy = if std.f32.abs(dy) > 10.0 { dy.to_f64() / 120.0 } else { dy.to_f64() }
+            let clamped_dy = std.f64.clamp(norm_dy, -4.0, 4.0)
+            let scale = std.f64.exp(-clamped_dy * 0.14)
+            state.orbit_zoom = std.f64.clamp(state.orbit_zoom * scale, 0.25, 6.0)
+            state.orbit_active = true
+            render_viewport(mut state)
+        }
+        .ResetCamera => {
+            state.orbit_active = false
+            state.orbit_yaw = -43.0
+            state.orbit_pitch = 28.0
+            state.orbit_zoom = 1.0
+            state.orbit_pan_x = 0.0
+            state.orbit_pan_y = 0.0
+            state.dragging_cam = false
+            state.drag_pan_mode = false
+            render_viewport(mut state)
+            state.status_text = "Camera reset"
         }
         .SetTab(idx) => {
             state.active_tab = tab_from_index(idx)
