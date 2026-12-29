@@ -1,0 +1,671 @@
+namespace zvector
+
+// Interactive 2D vector pen and cubic-Bezier anchor editing API for direct path sculpting.
+
+/// Type of vector path command that produced an editable anchor vertex.
+@derive(Copy, Eq)
+pub enum AnchorKind {
+    Move,
+    Line,
+    Cubic,
+    Quad,
+}
+
+/// Coupling behavior when dragging one Bezier control handle of an anchor vertex.
+@derive(Copy, Eq)
+pub enum HandleLinkMode {
+    Independent,
+    Smooth,
+}
+
+/// Editable anchor vertex extracted from a `VectorPath` with optional incoming/outgoing cubic handles.
+@derive(Copy)
+pub struct PathAnchor {
+    pub cmd_idx: u32,
+    pub x: f32,
+    pub y: f32,
+    pub has_in: bool,
+    pub in_x: f32,
+    pub in_y: f32,
+    pub has_out: bool,
+    pub out_x: f32,
+    pub out_y: f32,
+    pub kind: AnchorKind,
+}
+
+priv fn is_close_pt(ax: f32, ay: f32, bx: f32, by: f32) -> bool {
+    let dx = ax - bx
+    let dy = ay - by
+    dx * dx + dy * dy <= 1e-6
+}
+
+priv fn cmd_end_point(cmd: zfont.PathCommand) -> Option<(f32, f32)> {
+    match cmd {
+        .MoveTo(x, y) => .Some((x, y)),
+        .LineTo(x, y) => .Some((x, y)),
+        .QuadTo(_, _, x, y) => .Some((x, y)),
+        .CubicTo(_, _, _, _, x, y) => .Some((x, y)),
+        .Close => .None,
+    }
+}
+
+priv fn is_drawable_cmd(cmd: zfont.PathCommand) -> bool {
+    match cmd {
+        .LineTo(_, _) => true,
+        .QuadTo(_, _, _, _) => true,
+        .CubicTo(_, _, _, _, _, _) => true,
+        _ => false,
+    }
+}
+
+// Track current pen position (cx, cy) immediately before `cmds[target_idx]`.
+priv fn point_before_cmd(cmds: [zfont.PathCommand], target_idx: u64) -> (f32, f32) {
+    let cx: f32 = 0.0
+    let cy: f32 = 0.0
+    let sx: f32 = 0.0
+    let sy: f32 = 0.0
+    let limit = if target_idx < cmds.len() { target_idx } else { cmds.len() }
+    for i in 0..limit {
+        match cmds[i] {
+            .MoveTo(x, y) => {
+                cx = x
+                cy = y
+                sx = x
+                sy = y
+            }
+            .LineTo(x, y) => {
+                cx = x
+                cy = y
+            }
+            .QuadTo(_, _, x, y) => {
+                cx = x
+                cy = y
+            }
+            .CubicTo(_, _, _, _, x, y) => {
+                cx = x
+                cy = y
+            }
+            .Close => {
+                cx = sx
+                cy = sy
+            }
+        }
+    }
+    (cx, cy)
+}
+
+// Find the last drawable command in the subpath starting at `move_idx` if it closes onto the MoveTo point.
+priv fn find_closing_cmd_idx(cmds: [zfont.PathCommand], move_idx: u64) -> Option<u64> {
+    if move_idx >= cmds.len() {
+        return .None
+    }
+    let .MoveTo(mx, my) = cmds[move_idx] else { return .None }
+    let last_draw: Option<u64> = .None
+    let last_x = mx
+    let last_y = my
+    let i = move_idx + 1
+    while i < cmds.len() {
+        match cmds[i] {
+            .MoveTo(_, _) => break,
+            .LineTo(x, y) => {
+                last_draw = .Some(i)
+                last_x = x
+                last_y = y
+            }
+            .QuadTo(_, _, x, y) => {
+                last_draw = .Some(i)
+                last_x = x
+                last_y = y
+            }
+            .CubicTo(_, _, _, _, x, y) => {
+                last_draw = .Some(i)
+                last_x = x
+                last_y = y
+            }
+            .Close => break,
+        }
+        i += 1
+    }
+    match last_draw {
+        .Some(ci) => {
+            if is_close_pt(last_x, last_y, mx, my) {
+                .Some(ci)
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+}
+
+// Degree-elevate a quadratic Bezier (p0, q, p2) to exact equivalent cubic control points (c1, c2).
+priv fn quad_to_cubic_cps(
+    p0x: f32,
+    p0y: f32,
+    qx: f32,
+    qy: f32,
+    p2x: f32,
+    p2y: f32,
+) -> (f32, f32, f32, f32) {
+    let two_thirds: f32 = 2.0 / 3.0
+    let c1x = p0x + two_thirds * (qx - p0x)
+    let c1y = p0y + two_thirds * (qy - p0y)
+    let c2x = p2x + two_thirds * (qx - p2x)
+    let c2y = p2y + two_thirds * (qy - p2y)
+    (c1x, c1y, c2x, c2y)
+}
+
+priv fn promote_cmd_to_cubic(mut cmds: Vec<zfont.PathCommand>, idx: u64) -> bool {
+    if idx >= cmds.len() {
+        return false
+    }
+    let (p0x, p0y) = point_before_cmd(cmds.view_of(), idx)
+    match cmds[idx] {
+        .CubicTo(_, _, _, _, _, _) => true,
+        .QuadTo(qx, qy, ex, ey) => {
+            let (c1x, c1y, c2x, c2y) = quad_to_cubic_cps(p0x, p0y, qx, qy, ex, ey)
+            cmds[idx] = .CubicTo(c1x, c1y, c2x, c2y, ex, ey)
+            true
+        }
+        .LineTo(ex, ey) => {
+            let one_third: f32 = 1.0 / 3.0
+            let two_thirds: f32 = 2.0 / 3.0
+            let c1x = lerp_f32(p0x, ex, one_third)
+            let c1y = lerp_f32(p0y, ey, one_third)
+            let c2x = lerp_f32(p0x, ex, two_thirds)
+            let c2y = lerp_f32(p0y, ey, two_thirds)
+            cmds[idx] = .CubicTo(c1x, c1y, c2x, c2y, ex, ey)
+            true
+        }
+        _ => false,
+    }
+}
+
+priv fn anchor_in_cmd_idx(cmds: [zfont.PathCommand], cmd_idx: u64) -> Option<u64> {
+    if cmd_idx >= cmds.len() {
+        return .None
+    }
+    match cmds[cmd_idx] {
+        .CubicTo(_, _, _, _, _, _) => .Some(cmd_idx),
+        .QuadTo(_, _, _, _) => .Some(cmd_idx),
+        .MoveTo(_, _) => {
+            match find_closing_cmd_idx(cmds, cmd_idx) {
+                .Some(ci) => {
+                    match cmds[ci] {
+                        .CubicTo(_, _, _, _, _, _) => .Some(ci),
+                        .QuadTo(_, _, _, _) => .Some(ci),
+                        _ => .None,
+                    }
+                }
+                .None => .None,
+            }
+        }
+        _ => .None,
+    }
+}
+
+priv fn anchor_out_cmd_idx(cmds: [zfont.PathCommand], cmd_idx: u64) -> Option<u64> {
+    let next = cmd_idx + 1
+    if next >= cmds.len() {
+        return .None
+    }
+    match cmds[next] {
+        .CubicTo(_, _, _, _, _, _) => .Some(next),
+        .QuadTo(_, _, _, _) => .Some(next),
+        _ => .None,
+    }
+}
+
+// Mirror a handle across anchor (ax, ay) to align opposite to (hx, hy) while preserving opposite handle length.
+priv fn mirror_handle_smooth(ax: f32, ay: f32, hx: f32, hy: f32, opp_x: f32, opp_y: f32) -> (f32, f32) {
+    let vx = hx - ax
+    let vy = hy - ay
+    let vlen = std.f32.sqrt(vx * vx + vy * vy)
+    if vlen <= 1e-6 {
+        return (opp_x, opp_y)
+    }
+    let ox = opp_x - ax
+    let oy = opp_y - ay
+    let olen = std.f32.sqrt(ox * ox + oy * oy)
+    if olen <= 1e-6 {
+        return (opp_x, opp_y)
+    }
+    let ux = -vx / vlen
+    let uy = -vy / vlen
+    (ax + ux * olen, ay + uy * olen)
+}
+
+/// Extract every editable anchor vertex (`MoveTo`, `LineTo`, `QuadTo`, `CubicTo`) from `path`.
+/// Incoming handles come from the segment's second cubic control point (or promoted quadratic handle),
+/// and for closed subpaths whose final curve returns to the `MoveTo` point within `1e-3`, that handle
+/// is linked onto the `MoveTo` anchor. Outgoing handles come from the immediately following curve.
+pub fn extract_path_anchors(path: VectorPath) -> Vec<PathAnchor> {
+    let cmds = path.commands.view_of()
+    let anchors: Vec<PathAnchor> = []
+    let cx: f32 = 0.0
+    let cy: f32 = 0.0
+    let sx: f32 = 0.0
+    let sy: f32 = 0.0
+
+    for i in 0..cmds.len() {
+        let cmd = cmds[i]
+        let prev_x = cx
+        let prev_y = cy
+        let is_anchor = true
+        let ax: f32 = 0.0
+        let ay: f32 = 0.0
+        let has_in = false
+        let in_x: f32 = 0.0
+        let in_y: f32 = 0.0
+        let kind: AnchorKind = .Move
+
+        match cmd {
+            .MoveTo(x, y) => {
+                ax = x
+                ay = y
+                cx = x
+                cy = y
+                sx = x
+                sy = y
+                kind = .Move
+                match find_closing_cmd_idx(cmds, i) {
+                    .Some(ci) => {
+                        match cmds[ci] {
+                            .CubicTo(_, _, c2x, c2y, _, _) => {
+                                has_in = true
+                                in_x = c2x
+                                in_y = c2y
+                            }
+                            .QuadTo(qx, qy, ex, ey) => {
+                                let (p0x, p0y) = point_before_cmd(cmds, ci)
+                                let (_, _, c2x, c2y) = quad_to_cubic_cps(p0x, p0y, qx, qy, ex, ey)
+                                has_in = true
+                                in_x = c2x
+                                in_y = c2y
+                            }
+                            _ => (),
+                        }
+                    }
+                    .None => (),
+                }
+            }
+            .LineTo(x, y) => {
+                ax = x
+                ay = y
+                cx = x
+                cy = y
+                kind = .Line
+            }
+            .QuadTo(qx, qy, x, y) => {
+                let (_, _, c2x, c2y) = quad_to_cubic_cps(prev_x, prev_y, qx, qy, x, y)
+                ax = x
+                ay = y
+                cx = x
+                cy = y
+                has_in = true
+                in_x = c2x
+                in_y = c2y
+                kind = .Quad
+            }
+            .CubicTo(_, _, c2x, c2y, x, y) => {
+                ax = x
+                ay = y
+                cx = x
+                cy = y
+                has_in = true
+                in_x = c2x
+                in_y = c2y
+                kind = .Cubic
+            }
+            .Close => {
+                cx = sx
+                cy = sy
+                is_anchor = false
+            }
+        }
+
+        if is_anchor {
+            let has_out = false
+            let out_x: f32 = 0.0
+            let out_y: f32 = 0.0
+            if i + 1 < cmds.len() {
+                match cmds[i + 1] {
+                    .CubicTo(c1x, c1y, _, _, _, _) => {
+                        has_out = true
+                        out_x = c1x
+                        out_y = c1y
+                    }
+                    .QuadTo(qx, qy, ex, ey) => {
+                        let (c1x, c1y, _, _) = quad_to_cubic_cps(ax, ay, qx, qy, ex, ey)
+                        has_out = true
+                        out_x = c1x
+                        out_y = c1y
+                    }
+                    _ => (),
+                }
+            }
+            anchors.push(PathAnchor {
+                cmd_idx: i.to_u32(),
+                x: ax,
+                y: ay,
+                has_in,
+                in_x,
+                in_y,
+                has_out,
+                out_x,
+                out_y,
+                kind,
+            })
+        }
+    }
+    anchors
+}
+
+priv fn translate_cmd_endpoint(mut cmds: Vec<zfont.PathCommand>, idx: u64, dx: f32, dy: f32) {
+    if idx >= cmds.len() {
+        return
+    }
+    match cmds[idx] {
+        .MoveTo(x, y) => cmds[idx] = .MoveTo(x + dx, y + dy),
+        .LineTo(x, y) => cmds[idx] = .LineTo(x + dx, y + dy),
+        .QuadTo(qx, qy, x, y) => cmds[idx] = .QuadTo(qx + dx, qy + dy, x + dx, y + dy),
+        .CubicTo(x1, y1, x2, y2, x, y) => {
+            cmds[idx] = .CubicTo(x1, y1, x2 + dx, y2 + dy, x + dx, y + dy)
+        }
+        .Close => (),
+    }
+}
+
+priv fn translate_cmd_out_handle(mut cmds: Vec<zfont.PathCommand>, idx: u64, dx: f32, dy: f32) {
+    if idx >= cmds.len() {
+        return
+    }
+    match cmds[idx] {
+        .CubicTo(x1, y1, x2, y2, x, y) => {
+            cmds[idx] = .CubicTo(x1 + dx, y1 + dy, x2, y2, x, y)
+        }
+        .QuadTo(qx, qy, x, y) => {
+            cmds[idx] = .QuadTo(qx + dx, qy + dy, x, y)
+        }
+        _ => (),
+    }
+}
+
+/// Move anchor `anchor_idx` to `(new_x, new_y)` and translate its attached incoming and outgoing
+/// Bezier handles by the same delta so tangent offsets stay preserved.
+/// For a `MoveTo` anchor whose subpath closes back onto it, the closing endpoint stays aligned.
+pub fn move_path_anchor(path: VectorPath, anchor_idx: u64, new_x: f32, new_y: f32) -> VectorPath {
+    let anchors = extract_path_anchors(path)
+    if anchor_idx >= anchors.len() {
+        return clone_path(path)
+    }
+    let anchor = anchors[anchor_idx]
+    let dx = new_x - anchor.x
+    let dy = new_y - anchor.y
+    let out = clone_path(path)
+    let cmd_idx = anchor.cmd_idx.to_u64()
+
+    match out.commands[cmd_idx] {
+        .MoveTo(_, _) => {
+            let close_idx = find_closing_cmd_idx(out.commands.view_of(), cmd_idx)
+            out.commands[cmd_idx] = .MoveTo(new_x, new_y)
+            match close_idx {
+                .Some(ci) => translate_cmd_endpoint(mut out.commands, ci, dx, dy),
+                .None => (),
+            }
+        }
+        .LineTo(_, _) => out.commands[cmd_idx] = .LineTo(new_x, new_y),
+        .QuadTo(qx, qy, _, _) => out.commands[cmd_idx] = .QuadTo(qx + dx, qy + dy, new_x, new_y),
+        .CubicTo(x1, y1, x2, y2, _, _) => {
+            out.commands[cmd_idx] = .CubicTo(x1, y1, x2 + dx, y2 + dy, new_x, new_y)
+        }
+        .Close => return out,
+    }
+
+    if cmd_idx + 1 < out.commands.len() {
+        translate_cmd_out_handle(mut out.commands, cmd_idx + 1, dx, dy)
+    }
+    out
+}
+
+/// Move the incoming Bezier handle (`cp2`) of `anchor_idx` to `(hx, hy)`.
+/// When `link` is `.Smooth` and an outgoing curve handle exists, mirrors the outgoing handle's
+/// direction across the anchor while preserving the outgoing handle's length.
+pub fn move_path_handle_in(
+    path: VectorPath,
+    anchor_idx: u64,
+    hx: f32,
+    hy: f32,
+    link: HandleLinkMode,
+) -> VectorPath {
+    let anchors = extract_path_anchors(path)
+    if anchor_idx >= anchors.len() {
+        return clone_path(path)
+    }
+    let anchor = anchors[anchor_idx]
+    let out = clone_path(path)
+    let cmd_idx = anchor.cmd_idx.to_u64()
+    let .Some(in_idx) = anchor_in_cmd_idx(out.commands.view_of(), cmd_idx) else { return out }
+    let _ok_in = promote_cmd_to_cubic(mut out.commands, in_idx)
+    match out.commands[in_idx] {
+        .CubicTo(x1, y1, _, _, x, y) => {
+            out.commands[in_idx] = .CubicTo(x1, y1, hx, hy, x, y)
+        }
+        _ => return out,
+    }
+    if link == .Smooth {
+        let out_opt = anchor_out_cmd_idx(out.commands.view_of(), cmd_idx)
+        match out_opt {
+            .Some(out_idx) => {
+                let _ok_out = promote_cmd_to_cubic(mut out.commands, out_idx)
+                match out.commands[out_idx] {
+                    .CubicTo(ox1, oy1, ox2, oy2, ox, oy) => {
+                        let (nx1, ny1) = mirror_handle_smooth(anchor.x, anchor.y, hx, hy, ox1, oy1)
+                        out.commands[out_idx] = .CubicTo(nx1, ny1, ox2, oy2, ox, oy)
+                    }
+                    _ => (),
+                }
+            }
+            .None => (),
+        }
+    }
+    out
+}
+
+/// Move the outgoing Bezier handle (`cp1` of the next command) of `anchor_idx` to `(hx, hy)`.
+/// When `link` is `.Smooth` and an incoming curve handle exists, mirrors the incoming handle's
+/// direction across the anchor while preserving the incoming handle's length.
+pub fn move_path_handle_out(
+    path: VectorPath,
+    anchor_idx: u64,
+    hx: f32,
+    hy: f32,
+    link: HandleLinkMode,
+) -> VectorPath {
+    let anchors = extract_path_anchors(path)
+    if anchor_idx >= anchors.len() {
+        return clone_path(path)
+    }
+    let anchor = anchors[anchor_idx]
+    let out = clone_path(path)
+    let cmd_idx = anchor.cmd_idx.to_u64()
+    let .Some(out_idx) = anchor_out_cmd_idx(out.commands.view_of(), cmd_idx) else { return out }
+    let _ok_out = promote_cmd_to_cubic(mut out.commands, out_idx)
+    match out.commands[out_idx] {
+        .CubicTo(_, _, x2, y2, x, y) => {
+            out.commands[out_idx] = .CubicTo(hx, hy, x2, y2, x, y)
+        }
+        _ => return out,
+    }
+    if link == .Smooth {
+        let in_opt = anchor_in_cmd_idx(out.commands.view_of(), cmd_idx)
+        match in_opt {
+            .Some(in_idx) => {
+                let _ok_in = promote_cmd_to_cubic(mut out.commands, in_idx)
+                match out.commands[in_idx] {
+                    .CubicTo(ix1, iy1, ix2, iy2, ix, iy) => {
+                        let (nx2, ny2) = mirror_handle_smooth(anchor.x, anchor.y, hx, hy, ix2, iy2)
+                        out.commands[in_idx] = .CubicTo(ix1, iy1, nx2, ny2, ix, iy)
+                    }
+                    _ => (),
+                }
+            }
+            .None => (),
+        }
+    }
+    out
+}
+
+/// Subdivide the segment entering `anchor_idx` at parameter `t` (clamped to `[0.05, 0.95]`).
+/// When `anchor_idx == 0` (or references a `MoveTo` command), subdivides the segment leaving it.
+/// Uses exact de Casteljau subdivision for `CubicTo` and `QuadTo` so the curve shape is unchanged.
+pub fn insert_path_node_at(path: VectorPath, anchor_idx: u64, t: f32) -> VectorPath {
+    let anchors = extract_path_anchors(path)
+    if anchors.len() == 0 || anchor_idx >= anchors.len() {
+        return clone_path(path)
+    }
+    let anchor = anchors[anchor_idx]
+    let target_cmd = if anchor_idx > 0 && anchor.kind != .Move {
+        anchor.cmd_idx.to_u64()
+    } else {
+        anchor.cmd_idx.to_u64() + 1
+    }
+    if target_cmd >= path.commands.len() || !is_drawable_cmd(path.commands[target_cmd]) {
+        return clone_path(path)
+    }
+
+    let tt = clamp_f32(t, 0.05, 0.95)
+    let (p0x, p0y) = point_before_cmd(path.commands.view_of(), target_cmd)
+    let out_cmds: Vec<zfont.PathCommand> = Vec.with_capacity(path.commands.len() + 1)
+
+    for i in 0..path.commands.len() {
+        if i != target_cmd {
+            out_cmds.push(path.commands[i])
+            continue
+        }
+        match path.commands[i] {
+            .LineTo(p1x, p1y) => {
+                let mx = lerp_f32(p0x, p1x, tt)
+                let my = lerp_f32(p0y, p1y, tt)
+                out_cmds.push(.LineTo(mx, my))
+                out_cmds.push(.LineTo(p1x, p1y))
+            }
+            .QuadTo(p1x, p1y, p2x, p2y) => {
+                let p01x = lerp_f32(p0x, p1x, tt)
+                let p01y = lerp_f32(p0y, p1y, tt)
+                let p12x = lerp_f32(p1x, p2x, tt)
+                let p12y = lerp_f32(p1y, p2y, tt)
+                let p012x = lerp_f32(p01x, p12x, tt)
+                let p012y = lerp_f32(p01y, p12y, tt)
+                out_cmds.push(.QuadTo(p01x, p01y, p012x, p012y))
+                out_cmds.push(.QuadTo(p12x, p12y, p2x, p2y))
+            }
+            .CubicTo(p1x, p1y, p2x, p2y, p3x, p3y) => {
+                let p01x = lerp_f32(p0x, p1x, tt)
+                let p01y = lerp_f32(p0y, p1y, tt)
+                let p12x = lerp_f32(p1x, p2x, tt)
+                let p12y = lerp_f32(p1y, p2y, tt)
+                let p23x = lerp_f32(p2x, p3x, tt)
+                let p23y = lerp_f32(p2y, p3y, tt)
+                let p012x = lerp_f32(p01x, p12x, tt)
+                let p012y = lerp_f32(p01y, p12y, tt)
+                let p123x = lerp_f32(p12x, p23x, tt)
+                let p123y = lerp_f32(p12y, p23y, tt)
+                let p0123x = lerp_f32(p012x, p123x, tt)
+                let p0123y = lerp_f32(p012y, p123y, tt)
+                out_cmds.push(.CubicTo(p01x, p01y, p012x, p012y, p0123x, p0123y))
+                out_cmds.push(.CubicTo(p123x, p123y, p23x, p23y, p3x, p3y))
+            }
+            other => out_cmds.push(other),
+        }
+    }
+    VectorPath { commands: out_cmds }
+}
+
+/// Remove `anchor_idx` from `path` while keeping valid `MoveTo` subpath topology.
+/// Returns `path` unchanged when it has 2 or fewer anchors or `anchor_idx` is out of bounds.
+pub fn delete_path_anchor(path: VectorPath, anchor_idx: u64) -> VectorPath {
+    let anchors = extract_path_anchors(path)
+    if anchors.len() <= 2 || anchor_idx >= anchors.len() {
+        return clone_path(path)
+    }
+    let del_cmd = anchors[anchor_idx].cmd_idx.to_u64()
+    let cmds = path.commands.view_of()
+    let out_cmds: Vec<zfont.PathCommand> = Vec.with_capacity(cmds.len())
+    let deleting_move = cmds[del_cmd] is .MoveTo(_, _)
+    let need_promote_move = deleting_move
+    let skip_empty_close = false
+
+    for i in 0..cmds.len() {
+        if i == del_cmd {
+            if deleting_move {
+                skip_empty_close = true
+            }
+            continue
+        }
+        let cmd = cmds[i]
+        if need_promote_move {
+            match cmd_end_point(cmd) {
+                .Some((ex, ey)) => {
+                    if !(cmd is .MoveTo(_, _)) {
+                        out_cmds.push(.MoveTo(ex, ey))
+                        need_promote_move = false
+                        skip_empty_close = true
+                        continue
+                    } else {
+                        need_promote_move = false
+                        skip_empty_close = true
+                        out_cmds.push(cmd)
+                        continue
+                    }
+                }
+                .None => {
+                    // Drop orphaned `.Close` immediately following a deleted `MoveTo`.
+                    need_promote_move = false
+                    skip_empty_close = false
+                    continue
+                }
+            }
+        }
+        match cmd {
+            .MoveTo(_, _) => {
+                skip_empty_close = true
+                out_cmds.push(cmd)
+            }
+            .Close => {
+                if !skip_empty_close {
+                    out_cmds.push(cmd)
+                }
+                skip_empty_close = false
+            }
+            _ => {
+                skip_empty_close = false
+                out_cmds.push(cmd)
+            }
+        }
+    }
+    VectorPath { commands: out_cmds }
+}
+
+/// Promote the `LineTo` or `QuadTo` segment entering `anchor_idx` (or leaving it for a `MoveTo` anchor)
+/// into an exact geometrically equivalent `CubicTo` segment.
+pub fn convert_segment_to_cubic(path: VectorPath, anchor_idx: u64) -> VectorPath {
+    let anchors = extract_path_anchors(path)
+    if anchors.len() == 0 || anchor_idx >= anchors.len() {
+        return clone_path(path)
+    }
+    let anchor = anchors[anchor_idx]
+    let target_cmd = if anchor.kind != .Move {
+        anchor.cmd_idx.to_u64()
+    } else {
+        anchor.cmd_idx.to_u64() + 1
+    }
+    let out = clone_path(path)
+    let _promoted = promote_cmd_to_cubic(mut out.commands, target_cmd)
+    out
+}
+
+/// Serialize `path` to a compact SVG `d` string that round-trips through `VectorPath.from_svg_d`.
+pub fn vector_path_to_svg_d(path: VectorPath) -> str {
+    path.to_svg_d()
+}

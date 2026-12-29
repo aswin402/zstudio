@@ -1,0 +1,317 @@
+namespace zmotion
+
+/// Local transform for a rig node (position, XYZ Euler degrees, scale).
+pub struct RigTransform {
+    pub pos: Vec3d = Vec3d { x: 0.0, y: 0.0, z: 0.0 },
+    pub rot_deg: Vec3d = Vec3d { x: 0.0, y: 0.0, z: 0.0 },
+    pub scale: Vec3d = Vec3d { x: 1.0, y: 1.0, z: 1.0 },
+}
+
+/// Named node in a hierarchical 3D rig graph. Empty `parent` marks a root node.
+pub struct RigNode {
+    pub name: str,
+    pub parent: str = "",
+    pub pivot: Vec3d = Vec3d { x: 0.0, y: 0.0, z: 0.0 },
+    pub local: RigTransform = RigTransform {},
+}
+
+/// Analytical 2-bone IK solution with world joint positions, bone frames, and Euler angles.
+pub struct IkSolution2Bone {
+    pub root: Vec3d,
+    pub elbow: Vec3d,
+    pub end_eff: Vec3d,
+    pub upper_rot_deg: Vec3d,
+    pub lower_rot_deg: Vec3d,
+    pub upper_mat: [f64; 16],
+    pub lower_mat: [f64; 16],
+    pub reached: bool,
+}
+
+priv fn deg_to_rad(d: f64) -> f64 {
+    d * (std.f64.PI / 180.0)
+}
+
+priv fn v3d_normalize(v: Vec3d, fallback: Vec3d) -> Vec3d {
+    let len = v3d_len(v)
+    if len > 1e-12 {
+        v3d_scale(v, 1.0 / len)
+    } else {
+        fallback
+    }
+}
+
+/// Returns the 4x4 row-major identity matrix.
+pub fn mat4_identity() -> [f64; 16] {
+    [
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ]
+}
+
+/// Multiplies two row-major 4x4 matrices (`out = a * b`).
+pub fn mat4_mul(a: [f64; 16], b: [f64; 16]) -> [f64; 16] {
+    let out: [f64; 16] = [0.0; 16]
+    for r in 0..4 {
+        let r_off = r * 4
+        for c in 0..4 {
+            out[r_off + c] = a[r_off] * b[c]
+                + a[r_off + 1] * b[4 + c]
+                + a[r_off + 2] * b[8 + c]
+                + a[r_off + 3] * b[12 + c]
+        }
+    }
+    out
+}
+
+/// Transforms a 3D point by a row-major 4x4 matrix using column-vector convention.
+pub fn mat4_transform_point(m: [f64; 16], p: Vec3d) -> Vec3d {
+    Vec3d {
+        x: m[0] * p.x + m[1] * p.y + m[2] * p.z + m[3],
+        y: m[4] * p.x + m[5] * p.y + m[6] * p.z + m[7],
+        z: m[8] * p.x + m[9] * p.y + m[10] * p.z + m[11],
+    }
+}
+
+/// Transforms a 3D direction vector by the upper-left 3x3 of a row-major 4x4 matrix.
+pub fn mat4_transform_dir(m: [f64; 16], d: Vec3d) -> Vec3d {
+    Vec3d {
+        x: m[0] * d.x + m[1] * d.y + m[2] * d.z,
+        y: m[4] * d.x + m[5] * d.y + m[6] * d.z,
+        z: m[8] * d.x + m[9] * d.y + m[10] * d.z,
+    }
+}
+
+/// Builds a row-major 4x4 transform matrix computing:
+/// `T(pos + pivot) * Rz(rot_deg.z) * Ry(rot_deg.y) * Rx(rot_deg.x) * S(scale) * T(-pivot)`.
+pub fn mat4_from_trs_pivot(pos: Vec3d, rot_deg: Vec3d, scale: Vec3d, pivot: Vec3d) -> [f64; 16] {
+    let (sx, cx) = std.f64.sin_cos(deg_to_rad(rot_deg.x))
+    let (sy, cy) = std.f64.sin_cos(deg_to_rad(rot_deg.y))
+    let (sz, cz) = std.f64.sin_cos(deg_to_rad(rot_deg.z))
+
+    // RS = Rz(z) * Ry(y) * Rx(x) * S(scale)
+    let m00 = (cz * cy) * scale.x
+    let m01 = (cz * sy * sx - sz * cx) * scale.y
+    let m02 = (cz * sy * cx + sz * sx) * scale.z
+
+    let m10 = (sz * cy) * scale.x
+    let m11 = (sz * sy * sx + cz * cx) * scale.y
+    let m12 = (sz * sy * cx - cz * sx) * scale.z
+
+    let m20 = (-sy) * scale.x
+    let m21 = (cy * sx) * scale.y
+    let m22 = (cy * cx) * scale.z
+
+    // t = (pos + pivot) - RS * pivot
+    let tx = pos.x + pivot.x - (m00 * pivot.x + m01 * pivot.y + m02 * pivot.z)
+    let ty = pos.y + pivot.y - (m10 * pivot.x + m11 * pivot.y + m12 * pivot.z)
+    let tz = pos.z + pivot.z - (m20 * pivot.x + m21 * pivot.y + m22 * pivot.z)
+
+    [
+        m00, m01, m02, tx,
+        m10, m11, m12, ty,
+        m20, m21, m22, tz,
+        0.0, 0.0, 0.0, 1.0,
+    ]
+}
+
+/// Builds a row-major 4x4 frame placing local axes `(x_axis, y_axis, z_axis)` at `origin`.
+pub fn mat4_from_basis(origin: Vec3d, x_axis: Vec3d, y_axis: Vec3d, z_axis: Vec3d) -> [f64; 16] {
+    [
+        x_axis.x, y_axis.x, z_axis.x, origin.x,
+        x_axis.y, y_axis.y, z_axis.y, origin.y,
+        x_axis.z, y_axis.z, z_axis.z, origin.z,
+        0.0, 0.0, 0.0, 1.0,
+    ]
+}
+
+/// Extracts Euler angles `(rx, ry, rz)` in degrees matching `R = Rz(rz) * Ry(ry) * Rx(rx)`.
+priv fn mat4_extract_zyx_euler_deg(m: [f64; 16]) -> Vec3d {
+    let sin_y = std.f64.clamp(-m[8], -1.0, 1.0)
+    let ry = std.f64.asin(sin_y)
+    let cy = std.f64.cos(ry)
+    let (rx, rz): (f64, f64) = if std.f64.abs(cy) > 1e-6 {
+        (std.f64.atan2(m[9], m[10]), std.f64.atan2(m[4], m[0]))
+    } else {
+        (0.0, std.f64.atan2(-m[1], m[5]))
+    }
+    Vec3d {
+        x: rad_to_deg(rx),
+        y: rad_to_deg(ry),
+        z: rad_to_deg(rz),
+    }
+}
+
+/// Evaluates world 4x4 matrices for a hierarchical rig using Kahn's topological sort.
+/// Fails with `.UnknownAnchor` for missing parents and `.AnchorCycle` for circular chains.
+pub fn evaluate_rig_hierarchy(nodes: [RigNode]) -> std.OrderedMap<str, [f64; 16]> fails { Error } {
+    let n = nodes.len()
+    let out: std.OrderedMap<str, [f64; 16]> = std.OrderedMap.with_capacity(n)
+    if n == 0 {
+        return out
+    }
+
+    let name_to_idx: std.OrderedMap<str, u64> = std.OrderedMap.with_capacity(n)
+    for i in 0..n {
+        if name_to_idx.contains(nodes[i].name) {
+            fail make_error(.InvalidParameter, "duplicate rig node name")
+        }
+        name_to_idx.insert(nodes[i].name.clone(), i)
+    }
+
+    let in_deg: Vec<u64> = Vec.filled(n, 0)
+    let has_parent: Vec<bool> = Vec.filled(n, false)
+    let parent_idx: Vec<u64> = Vec.filled(n, 0)
+    let adj: Vec<Vec<u64>> = Vec.with_capacity(n)
+    for _ in 0..n {
+        adj.push([])
+    }
+
+    for i in 0..n {
+        if !nodes[i].parent.is_empty() {
+            let .Some(p_idx) = name_to_idx.get_cloned(nodes[i].parent) else {
+                fail make_error(.UnknownAnchor, "unknown rig parent node")
+            }
+            if p_idx == i {
+                fail make_error(.AnchorCycle, "rig node cannot parent itself")
+            }
+            has_parent[i] = true
+            parent_idx[i] = p_idx
+            in_deg[i] += 1
+            adj[p_idx].push(i)
+        }
+    }
+
+    let queue: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n {
+        if in_deg[i] == 0 {
+            queue.push(i)
+        }
+    }
+
+    let world: Vec<[f64; 16]> = Vec.filled(n, mat4_identity())
+    let head: u64 = 0
+    let visited: u64 = 0
+
+    while head < queue.len() {
+        let u = queue[head]
+        head += 1
+        visited += 1
+
+        let local_m = mat4_from_trs_pivot(
+            nodes[u].local.pos,
+            nodes[u].local.rot_deg,
+            nodes[u].local.scale,
+            nodes[u].pivot,
+        )
+        world[u] = if has_parent[u] {
+            mat4_mul(world[parent_idx[u]], local_m)
+        } else {
+            local_m
+        }
+
+        for k in 0..adj[u].len() {
+            let v = adj[u][k]
+            in_deg[v] -= 1
+            if in_deg[v] == 0 {
+                queue.push(v)
+            }
+        }
+    }
+
+    if visited != n {
+        fail make_error(.AnchorCycle, "rig hierarchy contains a circular parent dependency")
+    }
+
+    for i in 0..n {
+        out.insert(nodes[i].name.clone(), world[i])
+    }
+    out
+}
+
+/// Solves exact analytical 2-bone inverse kinematics via the Law of Cosines.
+/// Places local `+Z` of each bone matrix along the bone segment and local `+X` in the bend plane.
+pub fn solve_ik_2bone(
+    root: Vec3d,
+    len_upper: f64,
+    len_lower: f64,
+    target: Vec3d,
+    pole: Vec3d,
+) -> IkSolution2Bone fails { Error } {
+    if !v3d_is_finite(root) || !v3d_is_finite(target) || !v3d_is_finite(pole) {
+        fail make_error(.InvalidParameter, "IK positions must be finite")
+    }
+    if !std.f64.is_finite(len_upper)
+        || !std.f64.is_finite(len_lower)
+        || len_upper <= 1e-6
+        || len_lower <= 1e-6
+    {
+        fail make_error(.InvalidParameter, "IK bone lengths must be finite and > 1e-6")
+    }
+
+    let to_target = v3d_sub(target, root)
+    let raw_d = v3d_len(to_target)
+    let min_r = std.f64.abs(len_upper - len_lower)
+    let max_r = len_upper + len_lower
+    let reached = raw_d >= min_r - 1e-4 && raw_d <= max_r + 1e-4
+
+    // Keep clamp bounds strictly ordered even for microscopic bone lengths (< 2e-4)
+    let eps_clamp = std.f64.min(1e-4, 0.25 * (max_r - min_r))
+    let lo_d = min_r + eps_clamp
+    let hi_d = max_r - eps_clamp
+    let d = std.f64.clamp(raw_d, lo_d, hi_d)
+
+    let u = if raw_d > 1e-9 {
+        v3d_scale(to_target, 1.0 / raw_d)
+    } else {
+        v3d_normalize(v3d_sub(pole, root), Vec3d { x: 1.0, y: 0.0, z: 0.0 })
+    }
+
+    let pole_rel = v3d_sub(pole, root)
+    let pole_proj = v3d_sub(pole_rel, v3d_scale(u, v3d_dot(pole_rel, u)))
+    let pole_proj_len = v3d_len(pole_proj)
+    let v = if pole_proj_len > 1e-6 {
+        v3d_scale(pole_proj, 1.0 / pole_proj_len)
+    } else {
+        let ref_axis = if std.f64.abs(u.z) < 0.9 {
+            Vec3d { x: 0.0, y: 0.0, z: 1.0 }
+        } else {
+            Vec3d { x: 0.0, y: 1.0, z: 0.0 }
+        }
+        v3d_normalize(v3d_cross(ref_axis, u), Vec3d { x: 1.0, y: 0.0, z: 0.0 })
+    }
+    let w = v3d_normalize(v3d_cross(u, v), Vec3d { x: 0.0, y: 1.0, z: 0.0 })
+
+    let cos_a = std.f64.clamp(
+        (len_upper * len_upper + d * d - len_lower * len_lower) / (2.0 * len_upper * d),
+        -1.0,
+        1.0,
+    )
+    let sin_a = std.f64.sqrt(std.f64.max(0.0, 1.0 - cos_a * cos_a))
+
+    let elbow = v3d_add(
+        root,
+        v3d_add(v3d_scale(u, len_upper * cos_a), v3d_scale(v, len_upper * sin_a)),
+    )
+    let end_eff = v3d_add(root, v3d_scale(u, d))
+
+    let upper_z = v3d_normalize(v3d_sub(elbow, root), u)
+    let upper_x = v3d_normalize(v3d_cross(w, upper_z), v)
+    let upper_mat = mat4_from_basis(root, upper_x, w, upper_z)
+
+    let lower_z = v3d_normalize(v3d_sub(end_eff, elbow), u)
+    let lower_x = v3d_normalize(v3d_cross(w, lower_z), v)
+    let lower_mat = mat4_from_basis(elbow, lower_x, w, lower_z)
+
+    IkSolution2Bone {
+        root: root,
+        elbow: elbow,
+        end_eff: end_eff,
+        upper_rot_deg: mat4_extract_zyx_euler_deg(upper_mat),
+        lower_rot_deg: mat4_extract_zyx_euler_deg(lower_mat),
+        upper_mat: upper_mat,
+        lower_mat: lower_mat,
+        reached: reached,
+    }
+}

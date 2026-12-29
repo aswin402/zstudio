@@ -1,0 +1,719 @@
+namespace zmotion
+
+/// Collision shape for a rigid body.
+@derive(Copy, Eq)
+pub enum ColliderShape {
+    Box,
+    Sphere,
+}
+
+/// Whether a rigid body responds to forces and collisions or stays fixed.
+@derive(Copy, Eq)
+pub enum BodyKind {
+    Dynamic,
+    Static,
+}
+
+/// Specification for a single rigid body in the deterministic physics world.
+/// `init_ang_vel` is specified in radians per second.
+pub struct RigidBodySpec {
+    pub name: str,
+    pub init_pos: Vec3d = Vec3d { x: 0.0, y: 0.0, z: 10.0 },
+    pub half_extents: Vec3d = Vec3d { x: 2.0, y: 2.0, z: 2.0 },
+    pub shape: ColliderShape = .Box,
+    pub mass: f64 = 1.0,
+    pub restitution: f64 = 0.55,
+    pub friction: f64 = 0.45,
+    pub linear_damping: f64 = 0.06,
+    pub angular_damping: f64 = 0.12,
+    pub init_vel: Vec3d = Vec3d { x: 0.0, y: 0.0, z: 0.0 },
+    pub init_ang_vel: Vec3d = Vec3d { x: 0.0, y: 0.0, z: 0.0 },
+    pub start_time_s: f64 = 0.0,
+    pub body_kind: BodyKind = .Dynamic,
+}
+
+/// Global configuration for deterministic rigid-body simulation.
+@derive(Copy)
+pub struct PhysicsWorldConfig {
+    pub gravity: Vec3d = Vec3d { x: 0.0, y: 0.0, z: -180.0 },
+    pub floor_z: f64 = 0.0,
+    pub substeps_per_sec: u32 = 240,
+}
+
+/// Evaluated rigid-body pose at a given simulation timestamp.
+pub struct BodyPose {
+    pub pos: Vec3d,
+    pub rot_deg: Vec3d,
+    pub mat4: [f64; 16],
+    pub vel: Vec3d,
+    pub sleeping: bool,
+}
+
+@derive(Copy)
+priv struct Quat {
+    x: f64,
+    y: f64,
+    z: f64,
+    w: f64,
+}
+
+priv struct SimBody {
+    pos: Vec3d,
+    vel: Vec3d,
+    quat: Quat,
+    ang_vel: Vec3d,
+    half_extents: Vec3d,
+    bound_radius: f64,
+    shape: ColliderShape,
+    inv_mass: f64,
+    inv_i_local: Vec3d,
+    restitution: f64,
+    friction: f64,
+    linear_damping: f64,
+    angular_damping: f64,
+    start_time_s: f64,
+    body_kind: BodyKind,
+    grounded: bool,
+    sleeping: bool,
+    sleep_timer: f64,
+}
+
+priv fn quat_identity() -> Quat {
+    Quat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
+}
+
+priv fn quat_conj(q: Quat) -> Quat {
+    Quat { x: -q.x, y: -q.y, z: -q.z, w: q.w }
+}
+
+priv fn quat_normalize(q: Quat) -> Quat {
+    let n2 = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w
+    if n2 > 1e-24 {
+        let inv = 1.0 / std.f64.sqrt(n2)
+        Quat { x: q.x * inv, y: q.y * inv, z: q.z * inv, w: q.w * inv }
+    } else {
+        quat_identity()
+    }
+}
+
+priv fn quat_mul(a: Quat, b: Quat) -> Quat {
+    Quat {
+        x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+        y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+        z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+        w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+    }
+}
+
+priv fn quat_rotate_vec(q: Quat, v: Vec3d) -> Vec3d {
+    let qv = Vec3d { x: q.x, y: q.y, z: q.z }
+    let t = v3d_scale(v3d_cross(qv, v), 2.0)
+    v3d_add(v, v3d_add(v3d_scale(t, q.w), v3d_cross(qv, t)))
+}
+
+priv fn quat_integrate(q: Quat, w: Vec3d, dt: f64) -> Quat {
+    let speed = v3d_len(w)
+    if speed <= 1e-12 {
+        return q
+    }
+    let half_angle = 0.5 * speed * dt
+    let (s, c) = std.f64.sin_cos(half_angle)
+    let scale = s / speed
+    let dq = Quat { x: w.x * scale, y: w.y * scale, z: w.z * scale, w: c }
+    quat_normalize(quat_mul(dq, q))
+}
+
+priv fn quat_to_mat4(q: Quat, pos: Vec3d) -> [f64; 16] {
+    let xx = q.x * q.x
+    let yy = q.y * q.y
+    let zz = q.z * q.z
+    let xy = q.x * q.y
+    let xz = q.x * q.z
+    let yz = q.y * q.z
+    let wx = q.w * q.x
+    let wy = q.w * q.y
+    let wz = q.w * q.z
+
+    [
+        1.0 - 2.0 * (yy + zz), 2.0 * (xy - wz), 2.0 * (xz + wy), pos.x,
+        2.0 * (xy + wz), 1.0 - 2.0 * (xx + zz), 2.0 * (yz - wx), pos.y,
+        2.0 * (xz - wy), 2.0 * (yz + wx), 1.0 - 2.0 * (xx + yy), pos.z,
+        0.0, 0.0, 0.0, 1.0,
+    ]
+}
+
+priv fn inv_inertia_world_mul(q: Quat, inv_i_local: Vec3d, v: Vec3d) -> Vec3d {
+    let local_v = quat_rotate_vec(quat_conj(q), v)
+    let scaled = Vec3d {
+        x: inv_i_local.x * local_v.x,
+        y: inv_i_local.y * local_v.y,
+        z: inv_i_local.z * local_v.z,
+    }
+    quat_rotate_vec(q, scaled)
+}
+
+priv fn sphere_radius(he: Vec3d) -> f64 {
+    std.f64.max(he.x, std.f64.max(he.y, he.z))
+}
+
+priv fn box_corner_local(he: Vec3d, idx: u64) -> Vec3d {
+    let sx = if (idx & 1) == 0 { -he.x } else { he.x }
+    let sy = if (idx & 2) == 0 { -he.y } else { he.y }
+    let sz = if (idx & 4) == 0 { -he.z } else { he.z }
+    Vec3d { x: sx, y: sy, z: sz }
+}
+
+priv fn effective_inv_mass(b: SimBody, r_vec: Vec3d, dir: Vec3d) -> f64 {
+    let rn = v3d_cross(r_vec, dir)
+    let i_rn = inv_inertia_world_mul(b.quat, b.inv_i_local, rn)
+    let angular = v3d_dot(dir, v3d_cross(i_rn, r_vec))
+    b.inv_mass + angular
+}
+
+priv fn apply_impulse_at_offset(mut b: SimBody, impulse: Vec3d, r_vec: Vec3d) {
+    if b.body_kind == .Static || b.inv_mass <= 0.0 {
+        return
+    }
+    b.vel = v3d_add(b.vel, v3d_scale(impulse, b.inv_mass))
+    let torque_imp = v3d_cross(r_vec, impulse)
+    let dw = inv_inertia_world_mul(b.quat, b.inv_i_local, torque_imp)
+    b.ang_vel = v3d_add(b.ang_vel, dw)
+}
+
+priv fn make_sim_body(spec: RigidBodySpec) -> SimBody {
+    let hx = std.f64.max(0.01, std.f64.abs(spec.half_extents.x))
+    let hy = std.f64.max(0.01, std.f64.abs(spec.half_extents.y))
+    let hz = std.f64.max(0.01, std.f64.abs(spec.half_extents.z))
+    let he = Vec3d { x: hx, y: hy, z: hz }
+
+    let (inv_mass, inv_i_local): (f64, Vec3d) = if spec.body_kind == .Static || spec.mass <= 0.0 {
+        (0.0, Vec3d { x: 0.0, y: 0.0, z: 0.0 })
+    } else {
+        let m = spec.mass
+        let im = 1.0 / m
+        let inv_i = match spec.shape {
+            .Box => {
+                let ix = (m / 3.0) * (hy * hy + hz * hz)
+                let iy = (m / 3.0) * (hx * hx + hz * hz)
+                let iz = (m / 3.0) * (hx * hx + hy * hy)
+                Vec3d {
+                    x: if ix > 1e-12 { 1.0 / ix } else { 0.0 },
+                    y: if iy > 1e-12 { 1.0 / iy } else { 0.0 },
+                    z: if iz > 1e-12 { 1.0 / iz } else { 0.0 },
+                }
+            }
+            .Sphere => {
+                let r = sphere_radius(he)
+                let i_val = 0.4 * m * r * r
+                let inv_val = if i_val > 1e-12 { 1.0 / i_val } else { 0.0 }
+                Vec3d { x: inv_val, y: inv_val, z: inv_val }
+            }
+        }
+        (im, inv_i)
+    }
+
+    let bound_radius = match spec.shape {
+        .Box => std.f64.sqrt(hx * hx + hy * hy + hz * hz),
+        .Sphere => sphere_radius(he),
+    }
+
+    SimBody {
+        pos: spec.init_pos,
+        vel: if spec.body_kind == .Static { Vec3d { x: 0.0, y: 0.0, z: 0.0 } } else { spec.init_vel },
+        quat: quat_identity(),
+        ang_vel: if spec.body_kind == .Static { Vec3d { x: 0.0, y: 0.0, z: 0.0 } } else { spec.init_ang_vel },
+        half_extents: he,
+        bound_radius: bound_radius,
+        shape: spec.shape,
+        inv_mass: inv_mass,
+        inv_i_local: inv_i_local,
+        restitution: std.f64.clamp(spec.restitution, 0.0, 1.0),
+        friction: std.f64.max(0.0, spec.friction),
+        linear_damping: std.f64.max(0.0, spec.linear_damping),
+        angular_damping: std.f64.max(0.0, spec.angular_damping),
+        start_time_s: std.f64.max(0.0, spec.start_time_s),
+        body_kind: spec.body_kind,
+        grounded: false,
+        sleeping: false,
+        sleep_timer: 0.0,
+    }
+}
+
+priv fn resolve_sphere_floor(mut b: SimBody, floor_z: f64, rest_cutoff: f64) {
+    let r = sphere_radius(b.half_extents)
+    let pen = floor_z - (b.pos.z - r)
+    if pen < -1e-4 {
+        return
+    }
+    b.grounded = true
+    if pen > 0.0 {
+        b.pos.z += pen
+    }
+
+    let n = Vec3d { x: 0.0, y: 0.0, z: 1.0 }
+    let r_vec = Vec3d { x: 0.0, y: 0.0, z: -r }
+    let v_c = v3d_add(b.vel, v3d_cross(b.ang_vel, r_vec))
+    let vn = v_c.z
+    if vn >= 0.0 {
+        return
+    }
+
+    let e = if -vn > rest_cutoff { b.restitution } else { 0.0 }
+    let k_n = effective_inv_mass(b, r_vec, n)
+    if k_n <= 1e-12 {
+        return
+    }
+    let jn = -(1.0 + e) * vn / k_n
+    apply_impulse_at_offset(mut b, v3d_scale(n, jn), r_vec)
+
+    let v_c2 = v3d_add(b.vel, v3d_cross(b.ang_vel, r_vec))
+    let vt_len = std.f64.hypot(v_c2.x, v_c2.y)
+    if vt_len > 1e-8 {
+        let t = Vec3d { x: v_c2.x / vt_len, y: v_c2.y / vt_len, z: 0.0 }
+        let k_t = effective_inv_mass(b, r_vec, t)
+        if k_t > 1e-12 {
+            let jt = std.f64.clamp(-vt_len / k_t, -b.friction * jn, b.friction * jn)
+            apply_impulse_at_offset(mut b, v3d_scale(t, jt), r_vec)
+        }
+    }
+}
+
+priv fn resolve_box_floor(mut b: SimBody, floor_z: f64, rest_cutoff: f64) {
+    let r_vecs: [Vec3d; 8] = [Vec3d { x: 0.0, y: 0.0, z: 0.0 }; 8]
+    let target_vns: [f64; 8] = [0.0; 8]
+    let active: [bool; 8] = [false; 8]
+    let jn_acc: [f64; 8] = [0.0; 8]
+    let max_pen: f64 = 0.0
+    let contact_count: u64 = 0
+
+    for c in 0..8 {
+        let r_world = quat_rotate_vec(b.quat, box_corner_local(b.half_extents, c))
+        let world_z = b.pos.z + r_world.z
+        let pen = floor_z - world_z
+        if pen >= -1e-4 {
+            active[c] = true
+            r_vecs[c] = r_world
+            contact_count += 1
+            if pen > max_pen {
+                max_pen = pen
+            }
+            let v_c = v3d_add(b.vel, v3d_cross(b.ang_vel, r_world))
+            target_vns[c] = if v_c.z < -rest_cutoff { -b.restitution * v_c.z } else { 0.0 }
+        }
+    }
+
+    if contact_count == 0 {
+        return
+    }
+    b.grounded = true
+    if max_pen > 0.0 {
+        b.pos.z += max_pen
+    }
+
+    let n = Vec3d { x: 0.0, y: 0.0, z: 1.0 }
+    // Projected Gauss-Seidel passes handle single-corner bounce and flat 4-corner settling symmetrically
+    for _iter in 0..6 {
+        for c in 0..8 {
+            if !active[c] {
+                continue
+            }
+            let r_vec = r_vecs[c]
+            let v_c = v3d_add(b.vel, v3d_cross(b.ang_vel, r_vec))
+            let k_n = effective_inv_mass(b, r_vec, n)
+            if k_n > 1e-12 {
+                let d_jn = (target_vns[c] - v_c.z) / k_n
+                let prev = jn_acc[c]
+                let next = std.f64.max(0.0, prev + d_jn)
+                let applied = next - prev
+                jn_acc[c] = next
+                if std.f64.abs(applied) > 0.0 {
+                    apply_impulse_at_offset(mut b, v3d_scale(n, applied), r_vec)
+                }
+            }
+
+            let v_c2 = v3d_add(b.vel, v3d_cross(b.ang_vel, r_vec))
+            let vt_len = std.f64.hypot(v_c2.x, v_c2.y)
+            if vt_len > 1e-8 && jn_acc[c] > 0.0 {
+                let t = Vec3d { x: v_c2.x / vt_len, y: v_c2.y / vt_len, z: 0.0 }
+                let k_t = effective_inv_mass(b, r_vec, t)
+                if k_t > 1e-12 {
+                    let max_f = b.friction * jn_acc[c]
+                    let jt = std.f64.clamp(-vt_len / k_t, -max_f, max_f)
+                    apply_impulse_at_offset(mut b, v3d_scale(t, jt), r_vec)
+                }
+            }
+        }
+    }
+}
+
+@derive(Copy)
+priv struct ContactManifold {
+    normal: Vec3d, // points from body a -> body b
+    point: Vec3d,
+    pen: f64,
+}
+
+priv fn obb_radius_along(he: Vec3d, ax: Vec3d, ay: Vec3d, az: Vec3d, axis: Vec3d) -> f64 {
+    he.x * std.f64.abs(v3d_dot(ax, axis))
+        + he.y * std.f64.abs(v3d_dot(ay, axis))
+        + he.z * std.f64.abs(v3d_dot(az, axis))
+}
+
+priv fn test_box_sphere(box_b: SimBody, sph_b: SimBody, flip_normal: bool) -> Option<ContactManifold> {
+    let r = sphere_radius(sph_b.half_extents)
+    let rel_local = quat_rotate_vec(quat_conj(box_b.quat), v3d_sub(sph_b.pos, box_b.pos))
+    let clamped = Vec3d {
+        x: std.f64.clamp(rel_local.x, -box_b.half_extents.x, box_b.half_extents.x),
+        y: std.f64.clamp(rel_local.y, -box_b.half_extents.y, box_b.half_extents.y),
+        z: std.f64.clamp(rel_local.z, -box_b.half_extents.z, box_b.half_extents.z),
+    }
+    let diff_local = v3d_sub(rel_local, clamped)
+    let dist = v3d_len(diff_local)
+    if dist >= r {
+        return .None
+    }
+
+    let (normal_local, pen) = if dist > 1e-8 {
+        (v3d_scale(diff_local, 1.0 / dist), r - dist)
+    } else {
+        let dx = box_b.half_extents.x - std.f64.abs(rel_local.x)
+        let dy = box_b.half_extents.y - std.f64.abs(rel_local.y)
+        let dz = box_b.half_extents.z - std.f64.abs(rel_local.z)
+        if dx <= dy && dx <= dz {
+            let s = if rel_local.x >= 0.0 { 1.0 } else { -1.0 }
+            (Vec3d { x: s, y: 0.0, z: 0.0 }, dx + r)
+        } else if dy <= dz {
+            let s = if rel_local.y >= 0.0 { 1.0 } else { -1.0 }
+            (Vec3d { x: 0.0, y: s, z: 0.0 }, dy + r)
+        } else {
+            let s = if rel_local.z >= 0.0 { 1.0 } else { -1.0 }
+            (Vec3d { x: 0.0, y: 0.0, z: s }, dz + r)
+        }
+    }
+
+    let n_world = quat_rotate_vec(box_b.quat, normal_local)
+    let contact_pt = v3d_add(box_b.pos, quat_rotate_vec(box_b.quat, clamped))
+    let normal = if flip_normal { v3d_scale(n_world, -1.0) } else { n_world }
+    .Some(ContactManifold { normal: normal, point: contact_pt, pen: pen })
+}
+
+priv fn test_box_box_sat(a: SimBody, b: SimBody) -> Option<ContactManifold> {
+    let ax = quat_rotate_vec(a.quat, Vec3d { x: 1.0, y: 0.0, z: 0.0 })
+    let ay = quat_rotate_vec(a.quat, Vec3d { x: 0.0, y: 1.0, z: 0.0 })
+    let az = quat_rotate_vec(a.quat, Vec3d { x: 0.0, y: 0.0, z: 1.0 })
+    let bx = quat_rotate_vec(b.quat, Vec3d { x: 1.0, y: 0.0, z: 0.0 })
+    let by = quat_rotate_vec(b.quat, Vec3d { x: 0.0, y: 1.0, z: 0.0 })
+    let bz = quat_rotate_vec(b.quat, Vec3d { x: 0.0, y: 0.0, z: 1.0 })
+
+    let a_axes: [Vec3d; 3] = [ax, ay, az]
+    let b_axes: [Vec3d; 3] = [bx, by, bz]
+    let d_vec = v3d_sub(b.pos, a.pos)
+
+    let best_pen = std.f64.MAX
+    let best_axis = Vec3d { x: 0.0, y: 0.0, z: 1.0 }
+
+    // 6 face axes
+    for i in 0..3 {
+        let axis = a_axes[i]
+        let ra = obb_radius_along(a.half_extents, ax, ay, az, axis)
+        let rb = obb_radius_along(b.half_extents, bx, by, bz, axis)
+        let proj = v3d_dot(d_vec, axis)
+        let overlap = ra + rb - std.f64.abs(proj)
+        if overlap <= 0.0 {
+            return .None
+        }
+        if overlap < best_pen {
+            best_pen = overlap
+            best_axis = if proj >= 0.0 { axis } else { v3d_scale(axis, -1.0) }
+        }
+    }
+    for j in 0..3 {
+        let axis = b_axes[j]
+        let ra = obb_radius_along(a.half_extents, ax, ay, az, axis)
+        let rb = obb_radius_along(b.half_extents, bx, by, bz, axis)
+        let proj = v3d_dot(d_vec, axis)
+        let overlap = ra + rb - std.f64.abs(proj)
+        if overlap <= 0.0 {
+            return .None
+        }
+        if overlap < best_pen {
+            best_pen = overlap
+            best_axis = if proj >= 0.0 { axis } else { v3d_scale(axis, -1.0) }
+        }
+    }
+
+    // 9 edge cross-product axes
+    for i in 0..3 {
+        for j in 0..3 {
+            let raw = v3d_cross(a_axes[i], b_axes[j])
+            let len = v3d_len(raw)
+            if len <= 1e-6 {
+                continue
+            }
+            let axis = v3d_scale(raw, 1.0 / len)
+            let ra = obb_radius_along(a.half_extents, ax, ay, az, axis)
+            let rb = obb_radius_along(b.half_extents, bx, by, bz, axis)
+            let proj = v3d_dot(d_vec, axis)
+            let overlap = ra + rb - std.f64.abs(proj)
+            if overlap <= 0.0 {
+                return .None
+            }
+            if overlap < best_pen {
+                best_pen = overlap
+                best_axis = if proj >= 0.0 { axis } else { v3d_scale(axis, -1.0) }
+            }
+        }
+    }
+
+    // Approximate contact point halfway between closest faces along separating axis
+    let ra_best = obb_radius_along(a.half_extents, ax, ay, az, best_axis)
+    let contact_pt = v3d_add(a.pos, v3d_scale(best_axis, ra_best - 0.5 * best_pen))
+    .Some(ContactManifold { normal: best_axis, point: contact_pt, pen: best_pen })
+}
+
+priv fn detect_body_contact(a: SimBody, b: SimBody) -> Option<ContactManifold> {
+    let diff = v3d_sub(b.pos, a.pos)
+    let dist2 = v3d_dot(diff, diff)
+    let r_sum = a.bound_radius + b.bound_radius
+    if dist2 >= r_sum * r_sum {
+        return .None
+    }
+
+    match (a.shape, b.shape) {
+        (.Sphere, .Sphere) => {
+            let ra = sphere_radius(a.half_extents)
+            let rb = sphere_radius(b.half_extents)
+            let dist = std.f64.sqrt(dist2)
+            let pen = ra + rb - dist
+            if pen <= 0.0 {
+                return .None
+            }
+            let n = if dist > 1e-8 {
+                v3d_scale(diff, 1.0 / dist)
+            } else {
+                Vec3d { x: 0.0, y: 0.0, z: 1.0 }
+            }
+            let pt = v3d_add(a.pos, v3d_scale(n, ra - 0.5 * pen))
+            .Some(ContactManifold { normal: n, point: pt, pen: pen })
+        }
+        (.Box, .Sphere) => test_box_sphere(a, b, false),
+        (.Sphere, .Box) => test_box_sphere(b, a, true),
+        (.Box, .Box) => test_box_box_sat(a, b),
+    }
+}
+
+priv fn resolve_body_pair(mut a: SimBody, mut b: SimBody, rest_cutoff: f64) {
+    let .Some(manifold) = detect_body_contact(a, b) else {
+        return
+    }
+    let total_inv_m = a.inv_mass + b.inv_mass
+    if total_inv_m <= 1e-12 {
+        return
+    }
+
+    let n = manifold.normal
+    let ra = v3d_sub(manifold.point, a.pos)
+    let rb = v3d_sub(manifold.point, b.pos)
+    let va = v3d_add(a.vel, v3d_cross(a.ang_vel, ra))
+    let vb = v3d_add(b.vel, v3d_cross(b.ang_vel, rb))
+    let v_rel = v3d_sub(vb, va)
+    let vn = v3d_dot(v_rel, n)
+
+    // Wake sleeping partner on significant impact
+    if vn < -1.0 {
+        if a.body_kind == .Dynamic && a.sleeping {
+            a.sleeping = false
+            a.sleep_timer = 0.0
+        }
+        if b.body_kind == .Dynamic && b.sleeping {
+            b.sleeping = false
+            b.sleep_timer = 0.0
+        }
+    }
+
+    if n.z > 0.5 && (a.grounded || a.body_kind == .Static || a.sleeping) {
+        b.grounded = true
+    } else if n.z < -0.5 && (b.grounded || b.body_kind == .Static || b.sleeping) {
+        a.grounded = true
+    }
+
+    // Positional separation weighted by inverse mass
+    let corr_pen = std.f64.max(0.0, manifold.pen - 1e-4) * 0.8
+    if corr_pen > 0.0 {
+        let corr = v3d_scale(n, corr_pen / total_inv_m)
+        if a.body_kind == .Dynamic && !a.sleeping {
+            a.pos = v3d_sub(a.pos, v3d_scale(corr, a.inv_mass))
+        }
+        if b.body_kind == .Dynamic && !b.sleeping {
+            b.pos = v3d_add(b.pos, v3d_scale(corr, b.inv_mass))
+        }
+    }
+
+    if vn >= 0.0 {
+        return
+    }
+
+    let e = if -vn > rest_cutoff {
+        std.f64.min(a.restitution, b.restitution)
+    } else {
+        0.0
+    }
+    let k_n = effective_inv_mass(a, ra, n) + effective_inv_mass(b, rb, n)
+    if k_n <= 1e-12 {
+        return
+    }
+    let jn = -(1.0 + e) * vn / k_n
+    let imp_n = v3d_scale(n, jn)
+    if a.body_kind == .Dynamic && !a.sleeping {
+        apply_impulse_at_offset(mut a, v3d_scale(imp_n, -1.0), ra)
+    }
+    if b.body_kind == .Dynamic && !b.sleeping {
+        apply_impulse_at_offset(mut b, imp_n, rb)
+    }
+
+    // Tangential Coulomb friction
+    let va2 = v3d_add(a.vel, v3d_cross(a.ang_vel, ra))
+    let vb2 = v3d_add(b.vel, v3d_cross(b.ang_vel, rb))
+    let v_rel2 = v3d_sub(vb2, va2)
+    let vt_vec = v3d_sub(v_rel2, v3d_scale(n, v3d_dot(v_rel2, n)))
+    let vt_len = v3d_len(vt_vec)
+    if vt_len > 1e-8 {
+        let t = v3d_scale(vt_vec, 1.0 / vt_len)
+        let k_t = effective_inv_mass(a, ra, t) + effective_inv_mass(b, rb, t)
+        if k_t > 1e-12 {
+            let mu = std.f64.sqrt(a.friction * b.friction)
+            let jt = std.f64.clamp(-vt_len / k_t, -mu * jn, mu * jn)
+            let imp_t = v3d_scale(t, jt)
+            if a.body_kind == .Dynamic && !a.sleeping {
+                apply_impulse_at_offset(mut a, v3d_scale(imp_t, -1.0), ra)
+            }
+            if b.body_kind == .Dynamic && !b.sleeping {
+                apply_impulse_at_offset(mut b, imp_t, rb)
+            }
+        }
+    }
+}
+
+priv fn step_physics_world(
+    mut sim: Vec<SimBody>,
+    config: PhysicsWorldConfig,
+    cur_time: f64,
+    dt: f64,
+    rest_cutoff: f64,
+) {
+    let n = sim.len()
+    for i in 0..n {
+        sim[i].grounded = false
+        if sim[i].body_kind == .Static || sim[i].sleeping || cur_time < sim[i].start_time_s {
+            continue
+        }
+        sim[i].vel = v3d_add(sim[i].vel, v3d_scale(config.gravity, dt))
+        let lin_damp = std.f64.exp(-sim[i].linear_damping * dt)
+        let ang_damp = std.f64.exp(-sim[i].angular_damping * dt)
+        sim[i].vel = v3d_scale(sim[i].vel, lin_damp)
+        sim[i].ang_vel = v3d_scale(sim[i].ang_vel, ang_damp)
+        sim[i].pos = v3d_add(sim[i].pos, v3d_scale(sim[i].vel, dt))
+        sim[i].quat = quat_integrate(sim[i].quat, sim[i].ang_vel, dt)
+    }
+
+    // Body-to-body collisions
+    for i in 0..n {
+        if cur_time < sim[i].start_time_s {
+            continue
+        }
+        for j in (i + 1)..n {
+            if cur_time < sim[j].start_time_s {
+                continue
+            }
+            let a_fixed = sim[i].body_kind == .Static || sim[i].sleeping
+            let b_fixed = sim[j].body_kind == .Static || sim[j].sleeping
+            if a_fixed && b_fixed {
+                continue
+            }
+            let body_a = sim[i]
+            let body_b = sim[j]
+            resolve_body_pair(mut body_a, mut body_b, rest_cutoff)
+            sim[i] = body_a
+            sim[j] = body_b
+        }
+    }
+
+    // Floor collisions
+    for i in 0..n {
+        if sim[i].body_kind == .Static || sim[i].sleeping || cur_time < sim[i].start_time_s {
+            continue
+        }
+        let body = sim[i]
+        match body.shape {
+            .Sphere => resolve_sphere_floor(mut body, config.floor_z, rest_cutoff),
+            .Box => resolve_box_floor(mut body, config.floor_z, rest_cutoff),
+        }
+        sim[i] = body
+    }
+
+    // Sleep accumulation for settled, supported bodies
+    for i in 0..n {
+        if sim[i].body_kind == .Static || sim[i].sleeping || cur_time < sim[i].start_time_s {
+            continue
+        }
+        if sim[i].grounded && v3d_len(sim[i].vel) < 2.0 && v3d_len(sim[i].ang_vel) < 0.25 {
+            sim[i].sleep_timer += dt
+            if sim[i].sleep_timer >= 0.35 {
+                sim[i].sleeping = true
+                sim[i].vel = Vec3d { x: 0.0, y: 0.0, z: 0.0 }
+                sim[i].ang_vel = Vec3d { x: 0.0, y: 0.0, z: 0.0 }
+            }
+        } else {
+            sim[i].sleep_timer = 0.0
+        }
+    }
+}
+
+/// Deterministically simulates rigid bodies from `t = 0` to `t_sec` using fixed timesteps
+/// and unit quaternions, returning each body's evaluated world pose.
+pub fn simulate_rigid_bodies_at(
+    bodies: [RigidBodySpec],
+    config: PhysicsWorldConfig,
+    t_sec: f64,
+) -> std.OrderedMap<str, BodyPose> {
+    let n = bodies.len()
+    let out: std.OrderedMap<str, BodyPose> = std.OrderedMap.with_capacity(n)
+    if n == 0 {
+        return out
+    }
+
+    let sim: Vec<SimBody> = Vec.with_capacity(n)
+    for i in 0..n {
+        sim.push(make_sim_body(bodies[i]))
+    }
+
+    let t_target = if std.f64.is_finite(t_sec) && t_sec > 0.0 { t_sec } else { 0.0 }
+    let substeps = std.num.clamp(config.substeps_per_sec, 60, 1000)
+    let dt = 1.0 / substeps.to_f64()
+    let g_mag = v3d_len(config.gravity)
+    let rest_cutoff = std.f64.sqrt(2.0 * g_mag * 0.25)
+
+    let full_steps = std.f64.floor(t_target * substeps.to_f64()).to_u64()
+    for step in 0..full_steps {
+        let cur_time = step.to_f64() * dt
+        step_physics_world(mut sim, config, cur_time, dt, rest_cutoff)
+    }
+
+    let rem_dt = t_target - full_steps.to_f64() * dt
+    if rem_dt > 1e-9 {
+        let cur_time = full_steps.to_f64() * dt
+        step_physics_world(mut sim, config, cur_time, rem_dt, rest_cutoff)
+    }
+
+    for i in 0..n {
+        let m = quat_to_mat4(sim[i].quat, sim[i].pos)
+        out.insert(bodies[i].name.clone(), BodyPose {
+            pos: sim[i].pos,
+            rot_deg: mat4_extract_zyx_euler_deg(m),
+            mat4: m,
+            vel: sim[i].vel,
+            sleeping: sim[i].sleeping,
+        })
+    }
+    out
+}

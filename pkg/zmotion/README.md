@@ -8,6 +8,8 @@ Pure-Blood (`caps: []`) rational timeline, anchored DAG solver, easing and sprin
 - `easing.blood` — Standard easing curves, Newton-Raphson `CubicBezier`, damped harmonic oscillator `Spring`, `Steps`, `Keyframe`, `TrackBlend`, and `evaluate_tracks`.
 - `edit.blood` — Deterministic interactive keyframe editing (`insert_or_update_keyframe`, `delete_keyframe_at`, `move_keyframe_at`, `set_keyframe_bezier_at`, `get_keyframe_bezier_handles`, `sample_track_curve`).
 - `motion_path.blood` — Centripetal Catmull-Rom 3D spline evaluator with 256-step arc-length reparameterization, curvature-driven banking roll, and Z-up spherical `look_at_yaw_pitch`.
+- `rig.blood` — Row-major 4×4 matrix utilities (`mat4_identity`, `mat4_mul`, `mat4_transform_point`, `mat4_transform_dir`, `mat4_from_trs_pivot`, `mat4_from_basis`), Kahn topological rig hierarchy evaluator (`evaluate_rig_hierarchy`), and exact analytical Law-of-Cosines 2-bone IK solver (`solve_ik_2bone`).
+- `physics.blood` — Deterministic fixed-timestep 3D rigid-body simulator (`simulate_rigid_bodies_at`) using unit quaternions, 8-corner box and sphere floor contacts with projected Gauss-Seidel restitution/Coulomb friction, pairwise sphere/box collisions, damping, and sleep settling.
 - `timeline.blood` — `Anchor`, `SequenceSpec`, `ResolvedSpan`, and Kahn topological DAG resolver with cycle, unknown anchor, negative start underflow, and zero-duration guards.
 - `stagger.blood` — `StaggerFrom` and 1D/2D/3D stagger delay calculators.
 - `noise.blood` — Deterministic SplitMix64 hash-based 1D/2D gradient noise and `wiggle`.
