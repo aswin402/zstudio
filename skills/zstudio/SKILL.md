@@ -3,7 +3,7 @@ name: zstudio
 description: Author, lint, inspect, render, and export unified 2D motion graphics, SVG/Lottie/PDF vectors, watertight 3D CAD solids, audio mixes, and hybrid 2D+3D videos from a single declarative `.zs` script using ZStudio (pure Blood, zero external binaries). Use for kinetic typography, UI/diagram promos, mechanical CAD parts (flanges, gears, enclosures), blueprints, `.png`/`.apng`/`.gif`/`.exr`/`.svg`/`.pdf`/`.lottie.json`/`.wav`/`.flac`/`.ffv1`/`.h264`/`.mkv`/`.mp4`/`.otio`/`.edl`/`.srt`/`.vtt` renders, `.glb`/`.step`/`.3mf`/`.stl`/`.obj` exports, and live previews in `zstudio-ui`.
 ---
 
-# ZStudio — Unified 2D, 3D CAD & Motion Studio (`v0.0.8`)
+# ZStudio — Unified 2D, 3D CAD & Motion Studio (`v0.0.9`)
 
 ZStudio is a headless, pure-Blood creative and CAD studio engine with zero external binaries (no ffmpeg, no Node, no GPU required). One declarative `.zs` language drives vector layout, typography, kinetic timelines, color grading, optical tracking, audio beat sync, and watertight 3D polyhedral CAD (including pure-Blood spectral/PBR path tracing) with transactional strict linting.
 
@@ -59,7 +59,7 @@ zstudio-ui scene.zs                               # Live-reloading desktop Studi
 zstudio-ui --watch scene.zs                       # Explicit watch mode
 zstudio-ui --bridge scene.zs                      # Headless/live bridge mode
 zstudio-ui --player scene.zs                      # Read-only viewer mode
-zstudio-ui scene.zs --scope --gizmo --graph-track # Color scopes, transform gizmo, motion graph track
+zstudio-ui scene.zs --scope vectorscope --gizmo pen --layer curve --graph-track 0 # Broadcast scopes, transform/pen gizmos, editable curves
 zstudio-ui scene.zs --view iso --at 0 --screenshot out/preview.png
 ```
 `zstudio-ui` watches the `.zs` file via `pkg/watch`, live-reloads external agent edits automatically, and keeps human visual tweaks non-destructively in `.zs.overrides.json`.
@@ -77,7 +77,7 @@ zstudio-ui scene.zs --view iso --at 0 --screenshot out/preview.png
 
 ---
 
-## 3. `.zs` Language Quick Reference (`v0.0.8`)
+## 3. `.zs` Language Quick Reference (`v0.0.9`)
 
 Matches `zstudio.dsl.core_spec()` (full details via `inspect(topic="2d"|"3d"|"motion"|"shaders"|"recipes"|"audio"|"color"|"gbnf")`):
 
@@ -94,7 +94,7 @@ Matches `zstudio.dsl.core_spec()` (full details via `inspect(topic="2d"|"3d"|"mo
   - Stage3D: `stage3d("part", view="iso"|"front"|"back"|"left"|"right"|"top"|"bottom"|"quad", transparent=false, mode="shaded"|"clay"|"wireframe"|"section"|"pathtrace", samples=32, bounces=4, denoise=true)` (`"pt"` alias supported).
 - **Motion, Color Grading & Tracking:**
   - Timelines: `comp "n" WxH @30fps 4s { ... }`, `seq "a" 1.5s`, `after("a", -0.25s)`, `with("a", 0s)`, `beat(4)`, `at(1s)`.
-  - Animation: `anim(layer, prop, from, to, ease=, start=, dur=, yoyo=, repeat=)`, `expr(target, prop, "wiggle(3,12)", seed=1)`, `follow_path(target, points=, closed=, bank=, look_at=)`, `track_point(video, x=, y=, target=)`, `track_quad(video, pin=, target=)`.
+  - Animation, Rigging & Physics: `anim(layer, prop, from, to, ease=, start=, dur=, yoyo=, repeat=)`, `expr(target, prop, "wiggle(3,12)", seed=1)`, `follow_path(target, points=, closed=, bank=, look_at=)`, `rig(solid, parent=, pivot=[x,y,z])`, `ik(chain, upper=, lower=, end=, root=, len_upper=, len_lower=, target=, pole=)`, `physics_world(gravity=-180, floor_z=0, substeps=240)`, `physics(solid, shape="box"|"sphere", mass=, restitution=, friction=, vel=, ang_vel=, start=, static=)`, `track_point(video, x=, y=, target=)`, `track_quad(video, pin=, target=)`.
   - Temporal & VFX: `motion_blur(shutter=180, samples=5)`, `echo(copies=, delay=, decay=, blend=)`, `vfx(...)`, `transition(...)`, `speed_ramp(...)`.
   - Color grading: `grade(preset="kodak_portra", exposure=, contrast=, highlights=, shadows=, temp=, vibrance=, curve=, hsl_*=, grain=, vignette=, halation=, lut=)` and `mask_grade(...)`.
 - **Audio & DSP:** `audio("f.wav|flac", duck_by=, duck_db=)`, `sfx(...)`, `tone(...)`, `audio_fx(normalize=-14, reverb=, lowpass=, highpass=, limiter=, comp_db=, eq_low=, eq_mid=, eq_high=)`, `audio_bars(...)`, `react(target, prop, band="bass"|"mid"|"high"|"energy"|"beat", gain=, base=)`.
@@ -103,7 +103,7 @@ Matches `zstudio.dsl.core_spec()` (full details via `inspect(topic="2d"|"3d"|"mo
 
 ## 4. Non-Destructive Overrides, `BRAND.md` & `SHOTBOOK`
 
-- `.zs.overrides.json` scopes: `comp(<c>).<prop>`, `comp(<c>).layer(<l>).<prop>`, `solid(<s>).<prop>`, `param(<k>)`, `brand.<prop>`.
+- `.zs.overrides.json` scopes: `comp(<c>).<prop>`, `comp(<c>).layer(<l>).<prop>` (including `path_d`), `comp(<c>).track(<target>.<prop>)`, `solid(<s>).<prop>`, `param(<k>)`, `brand.<prop>`.
 - `BRAND.md`: shared palette, fonts, easings, BPM, and safe margins.
 - 16 built-in `SHOTBOOK` recipes via `recipe("<id>", key=val)`:
   `title_kinetic`, `ui_deck_flyin`, `ui_25d_tilt`, `callout_pointer`, `split_compare`, `cad_turntable`, `cad_exploded_view`, `diagram_reveal`, `lower_third`, `outro_cta`, `stagger_grid_reveal`, `svg_line_draw`, `svg_shape_morph`, `beat_flash`, `metric_counter`, `chapter_card`.

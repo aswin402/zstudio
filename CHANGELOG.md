@@ -6,6 +6,28 @@ The format follows user-facing release notes organized by capability, highlighti
 
 ---
 
+## [0.0.9] — 2026-12-29
+
+**Hierarchical 3D Rigging, Analytical 2-Bone Inverse Kinematics, Deterministic 3D Rigid-Body Drop/Bounce Physics & Interactive 2D Vector Pen / Cubic-Bezier Node Editor** — still **100% pure native Blood (`0.0.24`)** with zero external runtime binaries and `caps: []` across all 9 engine & community packages.
+
+### ✨ New Features
+
+#### Hierarchical 3D Rigging, Analytical 2-Bone IK & Deterministic Rigid-Body Physics (`pkg/zmotion/src/{rig,physics}.blood`, `zstudio.ir`, `zstudio.dsl`)
+- **Hierarchical 3D Parent-Child Rigging (`rig(...)`):** Kahn topological DAG hierarchy (`evaluate_rig_hierarchy`) with joint pivots (`pivot=[x,y,z]`), automatic cycle & unknown-parent static linting (`RIG_CYCLE`, `RIG_UNKNOWN_PARENT`), and seamless composition with IK parent subtrees so animating a parent joint carries every child solid cleanly.
+- **Analytical 2-Bone Inverse Kinematics (`ik(...)`):** Exact Law-of-Cosines 2-bone IK solver (`solve_ik_2bone`) with configurable pole vectors, collinear pole fallback, smooth over-/under-extension clamping, orthonormal bone matrices, optional tip `end="claw_solid"`, rest-pose bounding-box normalization (so stacked rest-pose robot arms pass 4-state CAD overlap linting cleanly), and keyframe/expression-driven targets (`anim("arm_ik", "target_x"|"target_y"|"target_z", ...)`).
+- **Deterministic 3D Rigid-Body Drop, Bounce & Collision Physics (`physics_world(...)`, `physics(...)`):** Fixed-timestep unit-quaternion impulse simulator (`simulate_rigid_bodies_at`) with 6-iteration projected Gauss-Seidel 8-corner box floor contact manifolds, realistic corner-impact angular tumble torque, sphere rolling friction, 15-axis SAT Box-Box / Box-Sphere / Sphere-Sphere collisions, and sleep settling — 100% deterministic across scrubbing and 16-core parallel rendering.
+
+#### Interactive 2D Vector Pen & Cubic-Bezier Node Editor (`pkg/zvector/src/path_edit.blood`, `zstudio.ir`, `apps/zstudio-ui`)
+- **Pure-Blood Vector Path Editing API (`pkg/zvector/src/path_edit.blood`):** Anchor/handle extraction (`extract_path_anchors`), tangent-preserving anchor translation (`move_path_anchor` with closed-subpath seam welding), `.Smooth` / `.Independent` cubic-Bezier handle dragging (`move_path_handle_in` / `move_path_handle_out`), exact de Casteljau curve subdivision (`insert_path_node_at`), `LineTo`/`QuadTo` cubic promotion (`convert_segment_to_cubic`), safe node deletion (`delete_path_anchor`), and SVG `d` round-tripping (`vector_path_to_svg_d`).
+- **Figma/Illustrator-Style Pen Editor in `zstudio-ui` (`Shift+E` / `--gizmo pen` / `--layer`):** Added 4th fountain-pen nib button in the top Gizmo pill (`Move | Rot | Scale | Pen`), layered sky-blue path spine + amber selected vertex + draggable cyan outgoing & violet incoming Bezier handle discs, Inspector `+ Node` / `Curve` / `− Node` / `Smooth|Corner` bar with live coordinate readout, non-destructive `comp(<c>).layer(<l>).path_d` override persistence, and single-step undo/redo.
+- **Showcase 13 (`examples/robotics-physics-studio/studio_rig.zs`):** Industrial robotics & physics studio combining a 2-bone IK arm reaching dynamically across the stage, a parent-child rigged orbiting beacon, 3 deterministic rigid-body dropped cubes & glass sphere bouncing/tumbling on the beveled carbon stage, and an interactive cubic-Bezier 2D vector curve (`--gizmo pen`).
+
+### 🔧 Improvements
+
+- Expanded the pure-Blood automated test suite from 256 to **270 passing tests** (`0 failed`, 0 warnings, 0 new lint advice) while preserving `core_spec().len() <= 2,400` and `zstudio-mcp` schema `<= 4,400` chars.
+
+---
+
 ## [0.0.8] — 2026-12-29
 
 **Pure-Blood 16-Core SAH BVH Progressive Path Tracer (`Cycles`-Class Global Illumination + À-Trous Denoiser) & Complete Pure-Blood H.264 / ISO `fLaC` Video Codec Independence** — still **100% pure native Blood (`0.0.24`)** with zero external runtime binaries and `caps: []` across all 9 engine & community packages.
