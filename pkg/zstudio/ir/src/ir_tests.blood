@@ -2716,3 +2716,373 @@ test "stage3d pathtrace json round-trip and parallel render" {
         assert res_fast.rgba.width == 64 && res_fast.rgba.height == 48
     }
 }
+
+test "hierarchical rig parent rotation moves child and lint detects cycles and unknown parents" {
+    let base = zcad.translate(make_test_solid_box(4.0, 4.0, 4.0), zcad.Vec3.new(0.0, 0.0, 2.0))
+    let arm = zcad.translate(make_test_solid_box(12.0, 2.0, 2.0), zcad.Vec3.new(8.0, 0.0, 2.0))
+    let track_rot = zmotion.Track {
+        property: "part.base.rot_z",
+        blend: .Replace,
+        keyframes: [
+            zmotion.Keyframe { tick: zmotion.Tick.from_seconds(0.0), value: 0.0, easing: .Linear },
+            zmotion.Keyframe { tick: zmotion.Tick.from_seconds(1.0), value: 90.0, easing: .Linear },
+        ],
+    }
+    let doc = Document {
+        brand: empty_brand(),
+        params: std.OrderedMap.new(),
+        solids: zcad.Scene3D {
+            units: "mm",
+            parts: [("base", base), ("arm", arm)],
+            materials: [zcad.Material.default_metal()],
+            env_preset: .Studio,
+        },
+        comps: [
+            Composition {
+                name: "rig_comp",
+                width: 96,
+                height: 72,
+                fps: zmotion.FrameRate.fps_24(),
+                duration_ticks: zmotion.TICKS_PER_SEC,
+                background: zvector.Color.rgb(0.05, 0.07, 0.12),
+                rig_bindings: [
+                    RigBinding { solid_name: "base", parent: "", pivot: zmotion.Vec3d { x: 0.0, y: 0.0, z: 0.0 } },
+                    RigBinding { solid_name: "arm", parent: "base", pivot: zmotion.Vec3d { x: 2.0, y: 0.0, z: 2.0 } },
+                ],
+                sequences: [],
+                layers: [
+                    Layer {
+                        name: "stage",
+                        layout: zlayout.Style { position: .Absolute, width: .Px(96.0), height: .Px(72.0) },
+                        kind: .Stage3D {
+                            solid_names: ["base", "arm"],
+                            camera_eye: zcad.Vec3.new(28.0, -28.0, 22.0),
+                            camera_target: zcad.Vec3.new(2.0, 2.0, 2.0),
+                            fov_deg: 40.0,
+                            view: .None,
+                            transparent: false,
+                        },
+                        fill: .None,
+                        stroke: .None,
+                        tracks: [track_rot],
+                        children: [],
+                    },
+                ],
+                audio_tracks: [],
+            },
+        ],
+        overrides: OverridePatch.new(),
+        revision: 0,
+    }
+
+    // Verify exact child matrix transformation at t=1.0s (90 deg Z rotation around origin).
+    let scene_t1 = resolve_effective_stage_scene(doc, ["base", "arm"])?
+    let ik_empty: std.OrderedMap<str, [f64; 16]> = std.OrderedMap.new()
+    apply_rig_bindings(
+        mut scene_t1,
+        doc.comps[0].layers[0].tracks.view_of(),
+        zmotion.Tick.from_seconds(1.0),
+        doc.comps[0],
+        .None,
+        std.OrderedMap.new(),
+        ik_empty,
+    )
+    let arm_bb = scene_t1.parts[1].1.bbox()
+    // Original arm center x=8, y=0 -> rotated +90 deg around Z -> x~0, y~8.
+    let ac = arm_bb.center()
+    assert std.f64.abs(ac.x) < 0.25
+    assert std.f64.abs(ac.y - 8.0) < 0.25
+
+    // Journal JSON round-trip preserves rig_bindings.
+    let doc_copy = clone_document(doc)
+    let sess = TxSession.new(doc_copy)
+    let j = sess.export_journal_json()
+    let restored = TxSession.import_journal_json(j)?
+    assert restored.doc_view().comps[0].rig_bindings.len() == 2
+
+    // Rendering t=0 vs t=1 produces clear visual motion.
+    let f0 = render_frame(restored.doc_view(), "rig_comp", zmotion.Tick.from_seconds(0.0), false)?.rgba
+    let f1 = render_frame(restored.doc_view(), "rig_comp", zmotion.Tick.from_seconds(1.0), false)?.rgba
+    assert count_diff_bytes(f0.pixels.view_of(), f1.pixels.view_of()) > 100
+
+    // Clean rig has no rig lint errors.
+    let ok_findings = lint_document(restored.doc_view())
+    for fi in 0..ok_findings.len() {
+        assert ok_findings[fi].code != "RIG_CYCLE"
+        assert ok_findings[fi].code != "RIG_UNKNOWN_PARENT"
+    }
+
+    // Cycle detection.
+    let cyc_doc = clone_document(doc)
+    cyc_doc.comps[0].rig_bindings[0].parent = "arm"
+    let cyc_findings = lint_document(cyc_doc)
+    let saw_cycle = false
+    for fi in 0..cyc_findings.len() {
+        if cyc_findings[fi].code == "RIG_CYCLE" { saw_cycle = true }
+    }
+    assert saw_cycle
+
+    // Unknown parent detection.
+    let unk_doc = clone_document(doc)
+    unk_doc.comps[0].rig_bindings[1].parent = "nonexistent"
+    let unk_findings = lint_document(unk_doc)
+    let saw_unk = false
+    let saw_missing = false
+    for fi in 0..unk_findings.len() {
+        if unk_findings[fi].code == "RIG_UNKNOWN_PARENT" { saw_unk = true }
+    }
+    let bad_solid_doc = clone_document(doc)
+    bad_solid_doc.comps[0].rig_bindings.push(RigBinding { solid_name: "ghost_solid", parent: "base" })
+    let bs_findings = lint_document(bad_solid_doc)
+    for fi in 0..bs_findings.len() {
+        if bs_findings[fi].code == "UNKNOWN_SOLID_REF" { saw_missing = true }
+    }
+    assert saw_unk && saw_missing
+}
+
+test "analytical 2-bone ik animates upper lower and end solids cleanly" {
+    let upper = zcad.translate(make_test_solid_box(2.0, 2.0, 10.0), zcad.Vec3.new(-1.0, -1.0, 0.0))
+    let lower = zcad.translate(make_test_solid_box(1.8, 1.8, 10.0), zcad.Vec3.new(-0.9, -0.9, 0.0))
+    let claw = zcad.translate(make_test_solid_box(2.5, 2.5, 2.5), zcad.Vec3.new(-1.25, -1.25, 0.0))
+    let tx_track = zmotion.Track {
+        property: "ik.arm_ik.target_x",
+        blend: .Replace,
+        keyframes: [
+            zmotion.Keyframe { tick: zmotion.Tick.from_seconds(0.0), value: 6.0, easing: .Linear },
+            zmotion.Keyframe { tick: zmotion.Tick.from_seconds(1.0), value: 14.0, easing: .Linear },
+        ],
+    }
+    let tz_track = zmotion.Track {
+        property: "ik.arm_ik.target_z",
+        blend: .Replace,
+        keyframes: [
+            zmotion.Keyframe { tick: zmotion.Tick.from_seconds(0.0), value: 14.0, easing: .Linear },
+            zmotion.Keyframe { tick: zmotion.Tick.from_seconds(1.0), value: 6.0, easing: .Linear },
+        ],
+    }
+    let doc = Document {
+        brand: empty_brand(),
+        params: std.OrderedMap.new(),
+        solids: zcad.Scene3D {
+            units: "mm",
+            parts: [("upper", upper), ("lower", lower), ("claw", claw)],
+            materials: [zcad.Material.default_metal()],
+            env_preset: .Studio,
+        },
+        comps: [
+            Composition {
+                name: "ik_comp",
+                width: 96,
+                height: 72,
+                fps: zmotion.FrameRate.fps_24(),
+                duration_ticks: zmotion.TICKS_PER_SEC,
+                background: zvector.Color.rgb(0.05, 0.07, 0.12),
+                ik_bindings: [
+                    IkBinding {
+                        name: "arm_ik",
+                        upper_solid: "upper",
+                        lower_solid: "lower",
+                        end_solid: "claw",
+                        root: zmotion.Vec3d { x: 0.0, y: 0.0, z: 0.0 },
+                        len_upper: 10.0,
+                        len_lower: 10.0,
+                        target: zmotion.Vec3d { x: 6.0, y: 0.0, z: 14.0 },
+                        pole: zmotion.Vec3d { x: 0.0, y: -12.0, z: 10.0 },
+                    },
+                ],
+                sequences: [],
+                layers: [
+                    Layer {
+                        name: "stage",
+                        layout: zlayout.Style { position: .Absolute, width: .Px(96.0), height: .Px(72.0) },
+                        kind: .Stage3D {
+                            solid_names: ["upper", "lower", "claw"],
+                            camera_eye: zcad.Vec3.new(26.0, -34.0, 20.0),
+                            camera_target: zcad.Vec3.new(6.0, 0.0, 8.0),
+                            fov_deg: 42.0,
+                            view: .None,
+                            transparent: false,
+                        },
+                        fill: .None,
+                        stroke: .None,
+                        tracks: [tx_track, tz_track],
+                        children: [],
+                    },
+                ],
+                audio_tracks: [],
+            },
+        ],
+        overrides: OverridePatch.new(),
+        revision: 0,
+    }
+
+    let s0 = resolve_effective_stage_scene(doc, ["upper", "lower", "claw"])?
+    let _ = apply_ik_bindings(mut s0, doc.comps[0].layers[0].tracks.view_of(), zmotion.Tick.from_seconds(0.0), doc.comps[0], std.OrderedMap.new())
+    let s1 = resolve_effective_stage_scene(doc, ["upper", "lower", "claw"])?
+    let _ = apply_ik_bindings(mut s1, doc.comps[0].layers[0].tracks.view_of(), zmotion.Tick.from_seconds(1.0), doc.comps[0], std.OrderedMap.new())
+    let c0 = s0.parts[2].1.bbox().center()
+    let c1 = s1.parts[2].1.bbox().center()
+    assert std.f64.abs(c1.x - c0.x) > 5.0
+    assert std.f64.abs(c1.z - c0.z) > 5.0
+
+    // Journal JSON round-trip preserves ik_bindings.
+    let doc_copy = clone_document(doc)
+    let sess = TxSession.new(doc_copy)
+    let restored = TxSession.import_journal_json(sess.export_journal_json())?
+    assert restored.doc_view().comps[0].ik_bindings.len() == 1
+    assert restored.doc_view().comps[0].ik_bindings[0].end_solid == "claw"
+
+    let f0 = render_frame(restored.doc_view(), "ik_comp", zmotion.Tick.from_seconds(0.0), false)?.rgba
+    let f1 = render_frame(restored.doc_view(), "ik_comp", zmotion.Tick.from_seconds(1.0), false)?.rgba
+    assert count_diff_bytes(f0.pixels.view_of(), f1.pixels.view_of()) > 100
+
+    // Lint catches invalid bone lengths.
+    let bad_ik = clone_document(doc)
+    bad_ik.comps[0].ik_bindings[0].len_lower = 0.0
+    let findings = lint_document(bad_ik)
+    let saw_len = false
+    for fi in 0..findings.len() {
+        if findings[fi].code == "IK_INVALID_LENGTH" { saw_len = true }
+    }
+    assert saw_len
+}
+
+test "deterministic rigid body physics drop and bounce across timestamps" {
+    let ball = zcad.translate(zcad.sphere(2.5, 12, 8)?, zcad.Vec3.new(0.0, 0.0, 22.0))
+    let doc = Document {
+        brand: empty_brand(),
+        params: std.OrderedMap.new(),
+        solids: zcad.Scene3D {
+            units: "mm",
+            parts: [("ball", ball)],
+            materials: [zcad.Material.default_metal()],
+            env_preset: .Studio,
+        },
+        comps: [
+            Composition {
+                name: "phys_comp",
+                width: 96,
+                height: 72,
+                fps: zmotion.FrameRate.fps_24(),
+                duration_ticks: zmotion.Tick.from_seconds(1.5).value,
+                background: zvector.Color.rgb(0.05, 0.07, 0.12),
+                physics_config: zmotion.PhysicsWorldConfig {
+                    gravity: zmotion.Vec3d { x: 0.0, y: 0.0, z: -160.0 },
+                    floor_z: 0.0,
+                    substeps_per_sec: 240,
+                },
+                physics_bodies: [
+                    PhysicsBodyBinding {
+                        solid_name: "ball",
+                        shape: .Sphere,
+                        body_kind: .Dynamic,
+                        mass: 1.0,
+                        restitution: 0.65,
+                    },
+                ],
+                sequences: [],
+                layers: [
+                    Layer {
+                        name: "stage",
+                        layout: zlayout.Style { position: .Absolute, width: .Px(96.0), height: .Px(72.0) },
+                        kind: .Stage3D {
+                            solid_names: ["ball"],
+                            camera_eye: zcad.Vec3.new(0.0, -40.0, 14.0),
+                            camera_target: zcad.Vec3.new(0.0, 0.0, 10.0),
+                            fov_deg: 45.0,
+                            view: .None,
+                            transparent: false,
+                        },
+                        fill: .None,
+                        stroke: .None,
+                        tracks: [],
+                        children: [],
+                    },
+                ],
+                audio_tracks: [],
+            },
+        ],
+        overrides: OverridePatch.new(),
+        revision: 0,
+    }
+
+    let s0 = resolve_effective_stage_scene(doc, ["ball"])?
+    apply_physics_bindings(mut s0, doc.comps[0], zmotion.Tick.from_seconds(0.0))
+    let s1 = resolve_effective_stage_scene(doc, ["ball"])?
+    apply_physics_bindings(mut s1, doc.comps[0], zmotion.Tick.from_seconds(0.35))
+    let s2 = resolve_effective_stage_scene(doc, ["ball"])?
+    apply_physics_bindings(mut s2, doc.comps[0], zmotion.Tick.from_seconds(1.2))
+    let z0 = s0.parts[0].1.bbox().center().z
+    let z1 = s1.parts[0].1.bbox().center().z
+    let z2 = s2.parts[0].1.bbox().center().z
+    assert z1 < z0 - 4.0
+    assert z2 < z0 - 4.0
+    assert std.f64.abs(z2 - z1) > 0.5
+
+    // Journal JSON round-trip preserves physics_config and physics_bodies.
+    let sess = TxSession.new(doc)
+    let restored = TxSession.import_journal_json(sess.export_journal_json())?
+    assert restored.doc_view().comps[0].physics_bodies.len() == 1
+    assert std.f64.abs(restored.doc_view().comps[0].physics_config.gravity.z - (-160.0)) < 1e-6
+
+    let f0 = render_frame(restored.doc_view(), "phys_comp", zmotion.Tick.from_seconds(0.0), false)?.rgba
+    let f1 = render_frame(restored.doc_view(), "phys_comp", zmotion.Tick.from_seconds(0.35), false)?.rgba
+    let f2 = render_frame(restored.doc_view(), "phys_comp", zmotion.Tick.from_seconds(1.2), false)?.rgba
+    assert count_diff_bytes(f0.pixels.view_of(), f1.pixels.view_of()) > 50
+    assert count_diff_bytes(f1.pixels.view_of(), f2.pixels.view_of()) > 50
+}
+
+test "path_d override updates rendered vector path and validates svg syntax" {
+    let orig = zvector.VectorPath.from_svg_d("M 10 10 L 30 10 L 30 30 L 10 30 Z") catch {
+        zvector.Error { detail, .. } => fail make_error(.EvalFailed, detail)
+    }
+    let doc = Document {
+        brand: empty_brand(),
+        params: std.OrderedMap.new(),
+        solids: zcad.Scene3D { units: "mm", parts: [], materials: [] },
+        comps: [
+            Composition {
+                name: "pen_comp",
+                width: 96,
+                height: 64,
+                fps: zmotion.FrameRate.fps_24(),
+                duration_ticks: zmotion.TICKS_PER_SEC,
+                background: zvector.Color.rgb(0.05, 0.07, 0.12),
+                sequences: [],
+                layers: [
+                    Layer {
+                        name: "shape",
+                        layout: zlayout.Style { position: .Absolute, width: .Px(96.0), height: .Px(64.0) },
+                        kind: .Path(orig),
+                        fill: .Some(.Solid(zvector.Color.rgb(0.22, 0.78, 1.0))),
+                        stroke: .None,
+                        tracks: [],
+                        children: [],
+                    },
+                ],
+                audio_tracks: [],
+            },
+        ],
+        overrides: OverridePatch.new(),
+        revision: 0,
+    }
+    let before = render_frame(doc, "pen_comp", zmotion.Tick { value: 0 }, false)?.rgba
+    let _delta = apply_command(
+        mut doc,
+        .SetOverride {
+            path: "comp(pen_comp).layer(shape).path_d",
+            value: .Text("M 50 10 L 86 10 L 86 52 L 50 52 Z"),
+        },
+    )?
+    let after = render_frame(doc, "pen_comp", zmotion.Tick { value: 0 }, false)?.rgba
+    assert count_diff_bytes(before.pixels.view_of(), after.pixels.view_of()) > 200
+
+    let bad = try apply_command(
+        mut doc,
+        .SetOverride {
+            path: "comp(pen_comp).layer(shape).path_d",
+            value: .Text("NOT_A_VALID_PATH ???"),
+        },
+    )
+    assert bad is .Err(_)
+}

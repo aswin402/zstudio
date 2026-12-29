@@ -579,6 +579,258 @@ priv fn has_track_prefix(tracks: [zmotion.Track], prefix: str) -> bool {
     false
 }
 
+priv fn mat4_translation(tx: f64, ty: f64, tz: f64) -> [f64; 16] {
+    [
+        1.0, 0.0, 0.0, tx,
+        0.0, 1.0, 0.0, ty,
+        0.0, 0.0, 1.0, tz,
+        0.0, 0.0, 0.0, 1.0,
+    ]
+}
+
+priv fn mat4_det3(m: [f64; 16]) -> f64 {
+    m[0] * (m[5] * m[10] - m[6] * m[9])
+        - m[1] * (m[4] * m[10] - m[6] * m[8])
+        + m[2] * (m[4] * m[9] - m[5] * m[8])
+}
+
+/// Transform all vertices of `solid` by row-major 4x4 matrix `m`, flipping triangle
+/// winding if the upper-left 3x3 determinant is negative.
+priv fn transform_solid_by_mat4(mut solid: zcad.PolySolid, m: [f64; 16]) {
+    for i in 0..solid.vx.len() {
+        let p = zmotion.mat4_transform_point(m, zmotion.Vec3d { x: solid.vx[i], y: solid.vy[i], z: solid.vz[i] })
+        solid.vx[i] = p.x
+        solid.vy[i] = p.y
+        solid.vz[i] = p.z
+    }
+    if mat4_det3(m) < 0.0 {
+        for fi in 0..solid.fb.len() {
+            let tmp = solid.fb[fi]
+            solid.fb[fi] = solid.fc[fi]
+            solid.fc[fi] = tmp
+        }
+    }
+    solid.analytic = .Faceted
+    solid.extrude_spec = .None
+    solid.revolve_spec = .None
+}
+
+priv fn is_solid_xform_managed(comp: Composition, solid_name: str) -> bool {
+    for i in 0..comp.rig_bindings.len() {
+        if comp.rig_bindings[i].solid_name == solid_name {
+            return true
+        }
+    }
+    for i in 0..comp.ik_bindings.len() {
+        let ik = comp.ik_bindings[i]
+        if ik.upper_solid == solid_name || ik.lower_solid == solid_name || ik.end_solid == solid_name {
+            return true
+        }
+    }
+    for i in 0..comp.physics_bodies.len() {
+        if comp.physics_bodies[i].solid_name == solid_name {
+            return true
+        }
+    }
+    false
+}
+
+/// Apply deterministic rigid-body physics bindings at `eval_tick`.
+priv fn apply_physics_bindings(mut scene: zcad.Scene3D, comp: Composition, eval_tick: zmotion.Tick) {
+    if comp.physics_bodies.is_empty() {
+        return ()
+    }
+    let specs: Vec<zmotion.RigidBodySpec> = Vec.with_capacity(comp.physics_bodies.len())
+    let rest_centers: std.OrderedMap<str, zmotion.Vec3d> = std.OrderedMap.with_capacity(comp.physics_bodies.len())
+    for bi in 0..comp.physics_bodies.len() {
+        let pb = comp.physics_bodies[bi]
+        let found_idx: Option<u64> = .None
+        for pi in 0..scene.parts.len() {
+            if scene.parts[pi].0 == pb.solid_name {
+                found_idx = .Some(pi)
+                break
+            }
+        }
+        let .Some(idx) = found_idx else { continue }
+        let bb = scene.parts[idx].1.bbox()
+        if !bb.is_valid() {
+            continue
+        }
+        let c0 = zmotion.Vec3d {
+            x: (bb.min.x + bb.max.x) * 0.5,
+            y: (bb.min.y + bb.max.y) * 0.5,
+            z: (bb.min.z + bb.max.z) * 0.5,
+        }
+        let he = zmotion.Vec3d {
+            x: (bb.max.x - bb.min.x) * 0.5,
+            y: (bb.max.y - bb.min.y) * 0.5,
+            z: (bb.max.z - bb.min.z) * 0.5,
+        }
+        rest_centers.insert(pb.solid_name.clone(), c0)
+        specs.push(zmotion.RigidBodySpec {
+            name: pb.solid_name.clone(),
+            init_pos: c0,
+            half_extents: he,
+            shape: pb.shape,
+            mass: pb.mass,
+            restitution: pb.restitution,
+            friction: pb.friction,
+            linear_damping: pb.linear_damping,
+            angular_damping: pb.angular_damping,
+            init_vel: pb.init_vel,
+            init_ang_vel: pb.init_ang_vel,
+            start_time_s: pb.start_time_s,
+            body_kind: pb.body_kind,
+        })
+    }
+    if specs.is_empty() {
+        return ()
+    }
+    let poses = zmotion.simulate_rigid_bodies_at(specs.view_of(), comp.physics_config, eval_tick.to_seconds())
+    for pi in 0..scene.parts.len() {
+        let pname = scene.parts[pi].0
+        let .Some(pose) = poses.get_view(pname) else { continue }
+        let .Some(c0) = rest_centers.get_cloned(pname) else { continue }
+        let m_delta = zmotion.mat4_mul(pose.mat4, mat4_translation(-c0.x, -c0.y, -c0.z))
+        let solid = clone_solid(scene.parts[pi].1)
+        transform_solid_by_mat4(mut solid, m_delta)
+        scene.parts[pi] = (pname.clone(), solid)
+    }
+}
+
+/// Apply analytical 2-bone IK bindings and return world matrices for all driven IK solids.
+priv fn apply_ik_bindings(
+    mut scene: zcad.Scene3D,
+    tracks: [zmotion.Track],
+    eval_tick: zmotion.Tick,
+    comp: Composition,
+    expr_map: std.OrderedMap<str, f64>,
+) -> std.OrderedMap<str, [f64; 16]> {
+    let ik_mats: std.OrderedMap<str, [f64; 16]> = std.OrderedMap.new()
+    if comp.ik_bindings.is_empty() {
+        return ik_mats
+    }
+    for ii in 0..comp.ik_bindings.len() {
+        let ik = comp.ik_bindings[ii]
+        let pfx = "ik.${ik.name}."
+        let eff_root = zmotion.Vec3d {
+            x: expr_override_or(expr_map, "${pfx}root_x", eval_prop(tracks, "${pfx}root_x", eval_tick, ik.root.x)),
+            y: expr_override_or(expr_map, "${pfx}root_y", eval_prop(tracks, "${pfx}root_y", eval_tick, ik.root.y)),
+            z: expr_override_or(expr_map, "${pfx}root_z", eval_prop(tracks, "${pfx}root_z", eval_tick, ik.root.z)),
+        }
+        let eff_target = zmotion.Vec3d {
+            x: expr_override_or(expr_map, "${pfx}target_x", eval_prop(tracks, "${pfx}target_x", eval_tick, ik.target.x)),
+            y: expr_override_or(expr_map, "${pfx}target_y", eval_prop(tracks, "${pfx}target_y", eval_tick, ik.target.y)),
+            z: expr_override_or(expr_map, "${pfx}target_z", eval_prop(tracks, "${pfx}target_z", eval_tick, ik.target.z)),
+        }
+        let eff_pole = zmotion.Vec3d {
+            x: expr_override_or(expr_map, "${pfx}pole_x", eval_prop(tracks, "${pfx}pole_x", eval_tick, ik.pole.x)),
+            y: expr_override_or(expr_map, "${pfx}pole_y", eval_prop(tracks, "${pfx}pole_y", eval_tick, ik.pole.y)),
+            z: expr_override_or(expr_map, "${pfx}pole_z", eval_prop(tracks, "${pfx}pole_z", eval_tick, ik.pole.z)),
+        }
+        let sol = zmotion.solve_ik_2bone(eff_root, ik.len_upper, ik.len_lower, eff_target, eff_pole) catch {
+            zmotion.Error { .. } => continue
+        }
+        ik_mats.insert(ik.upper_solid.clone(), sol.upper_mat)
+        ik_mats.insert(ik.lower_solid.clone(), sol.lower_mat)
+        if !ik.end_solid.is_empty() {
+            let end_mat = zmotion.mat4_mul(sol.lower_mat, mat4_translation(0.0, 0.0, ik.len_lower))
+            ik_mats.insert(ik.end_solid.clone(), end_mat)
+        }
+    }
+    for pi in 0..scene.parts.len() {
+        let pname = scene.parts[pi].0
+        let .Some(m) = ik_mats.get_cloned(pname) else { continue }
+        let solid = clone_solid(scene.parts[pi].1)
+        transform_solid_by_mat4(mut solid, m)
+        scene.parts[pi] = (pname.clone(), solid)
+    }
+    ik_mats
+}
+
+/// Apply hierarchical 3D rig bindings using local TRS tracks, composing with any IK ancestor matrices.
+priv fn apply_rig_bindings(
+    mut scene: zcad.Scene3D,
+    tracks: [zmotion.Track],
+    eval_tick: zmotion.Tick,
+    comp: Composition,
+    react: Option<AudioFrameMetrics>,
+    expr_map: std.OrderedMap<str, f64>,
+    ik_mats: std.OrderedMap<str, [f64; 16]>,
+) {
+    if comp.rig_bindings.is_empty() {
+        return ()
+    }
+    let rig_parent_map: std.OrderedMap<str, str> = std.OrderedMap.with_capacity(comp.rig_bindings.len())
+    for i in 0..comp.rig_bindings.len() {
+        rig_parent_map.insert(comp.rig_bindings[i].solid_name.clone(), comp.rig_bindings[i].parent.clone())
+    }
+    let nodes: Vec<zmotion.RigNode> = Vec.with_capacity(comp.rig_bindings.len())
+    let root_ik_mat: std.OrderedMap<str, [f64; 16]> = std.OrderedMap.new()
+    for i in 0..comp.rig_bindings.len() {
+        let rb = comp.rig_bindings[i]
+        let pname = rb.solid_name
+        let p_sc = "part.${pname}.scale"
+        let su = expr_override_or(expr_map, p_sc, eval_prop(tracks, p_sc, eval_tick, 1.0) + react_part_delta(comp, react, pname, "scale"))
+        let sx = expr_override_or(expr_map, "part.${pname}.scale_x", eval_prop(tracks, "part.${pname}.scale_x", eval_tick, su) + react_part_delta(comp, react, pname, "scale_x"))
+        let sy = expr_override_or(expr_map, "part.${pname}.scale_y", eval_prop(tracks, "part.${pname}.scale_y", eval_tick, su) + react_part_delta(comp, react, pname, "scale_y"))
+        let sz = expr_override_or(expr_map, "part.${pname}.scale_z", eval_prop(tracks, "part.${pname}.scale_z", eval_tick, su) + react_part_delta(comp, react, pname, "scale_z"))
+        let rx = expr_override_or(expr_map, "part.${pname}.rot_x", eval_prop(tracks, "part.${pname}.rot_x", eval_tick, 0.0) + react_part_delta(comp, react, pname, "rot_x"))
+        let ry = expr_override_or(expr_map, "part.${pname}.rot_y", eval_prop(tracks, "part.${pname}.rot_y", eval_tick, 0.0) + react_part_delta(comp, react, pname, "rot_y"))
+        let rz = expr_override_or(expr_map, "part.${pname}.rot_z", eval_prop(tracks, "part.${pname}.rot_z", eval_tick, 0.0) + react_part_delta(comp, react, pname, "rot_z"))
+        let mx = expr_override_or(expr_map, "part.${pname}.move_x", eval_prop(tracks, "part.${pname}.move_x", eval_tick, 0.0) + react_part_delta(comp, react, pname, "move_x"))
+        let my = expr_override_or(expr_map, "part.${pname}.move_y", eval_prop(tracks, "part.${pname}.move_y", eval_tick, 0.0) + react_part_delta(comp, react, pname, "move_y"))
+        let mz = expr_override_or(expr_map, "part.${pname}.move_z", eval_prop(tracks, "part.${pname}.move_z", eval_tick, 0.0) + react_part_delta(comp, react, pname, "move_z"))
+
+        let eff_parent = rb.parent.clone()
+        if !rb.parent.is_empty() && !rig_parent_map.contains(rb.parent) {
+            if ik_mats.get_cloned(rb.parent) is .Some(im) {
+                root_ik_mat.insert(pname.clone(), im)
+                eff_parent = ""
+            }
+        }
+        nodes.push(zmotion.RigNode {
+            name: pname.clone(),
+            parent: eff_parent,
+            pivot: rb.pivot,
+            local: zmotion.RigTransform {
+                pos: zmotion.Vec3d { x: mx, y: my, z: mz },
+                rot_deg: zmotion.Vec3d { x: rx, y: ry, z: rz },
+                scale: zmotion.Vec3d { x: sx, y: sy, z: sz },
+            },
+        })
+    }
+    let world_mats = zmotion.evaluate_rig_hierarchy(nodes.view_of()) catch {
+        zmotion.Error { .. } => return ()
+    }
+    for pi in 0..scene.parts.len() {
+        let pname = scene.parts[pi].0
+        if ik_mats.contains(pname) {
+            continue
+        }
+        let .Some(local_world) = world_mats.get_cloned(pname) else { continue }
+        let final_m = local_world
+        // Walk up rig parents to check if this subtree is rooted on an IK solid.
+        let cur = pname.clone()
+        let steps: u64 = 0
+        while steps < comp.rig_bindings.len() {
+            if root_ik_mat.get_cloned(cur) is .Some(im) {
+                final_m = zmotion.mat4_mul(im, local_world)
+                break
+            }
+            let .Some(p_next) = rig_parent_map.get_cloned(cur) else { break }
+            if p_next.is_empty() || !rig_parent_map.contains(p_next) {
+                break
+            }
+            cur = p_next
+            steps += 1
+        }
+        let solid = clone_solid(scene.parts[pi].1)
+        transform_solid_by_mat4(mut solid, final_m)
+        scene.parts[pi] = (pname.clone(), solid)
+    }
+}
+
 /// Apply per-part 3D transform and material animation tracks (`part.<name>.*`).
 priv fn apply_per_part_tracks(
     mut scene: zcad.Scene3D,
@@ -600,49 +852,52 @@ priv fn apply_per_part_tracks(
         let orig_bb = solid.bbox()
         let pc = if orig_bb.is_valid() { orig_bb.center() } else { zcad.Vec3.zero() }
 
-        let p_sc = "part.${pname}.scale"
-        let p_sx = "part.${pname}.scale_x"
-        let p_sy = "part.${pname}.scale_y"
-        let p_sz = "part.${pname}.scale_z"
-        let p_rx = "part.${pname}.rot_x"
-        let p_ry = "part.${pname}.rot_y"
-        let p_rz = "part.${pname}.rot_z"
-        let p_mx = "part.${pname}.move_x"
-        let p_my = "part.${pname}.move_y"
-        let p_mz = "part.${pname}.move_z"
+        let skip_xform = is_solid_xform_managed(comp, pname)
+        if !skip_xform {
+            let p_sc = "part.${pname}.scale"
+            let p_sx = "part.${pname}.scale_x"
+            let p_sy = "part.${pname}.scale_y"
+            let p_sz = "part.${pname}.scale_z"
+            let p_rx = "part.${pname}.rot_x"
+            let p_ry = "part.${pname}.rot_y"
+            let p_rz = "part.${pname}.rot_z"
+            let p_mx = "part.${pname}.move_x"
+            let p_my = "part.${pname}.move_y"
+            let p_mz = "part.${pname}.move_z"
 
-        let su = expr_override_or(expr_map, p_sc, eval_prop(tracks, p_sc, eval_tick, 1.0) + react_part_delta(comp, react, pname, "scale"))
-        let sx = expr_override_or(expr_map, p_sx, eval_prop(tracks, p_sx, eval_tick, su) + react_part_delta(comp, react, pname, "scale_x"))
-        let sy = expr_override_or(expr_map, p_sy, eval_prop(tracks, p_sy, eval_tick, su) + react_part_delta(comp, react, pname, "scale_y"))
-        let sz = expr_override_or(expr_map, p_sz, eval_prop(tracks, p_sz, eval_tick, su) + react_part_delta(comp, react, pname, "scale_z"))
-        let rx = expr_override_or(expr_map, p_rx, eval_prop(tracks, p_rx, eval_tick, 0.0) + react_part_delta(comp, react, pname, "rot_x"))
-        let ry = expr_override_or(expr_map, p_ry, eval_prop(tracks, p_ry, eval_tick, 0.0) + react_part_delta(comp, react, pname, "rot_y"))
-        let rz = expr_override_or(expr_map, p_rz, eval_prop(tracks, p_rz, eval_tick, 0.0) + react_part_delta(comp, react, pname, "rot_z"))
-        let mx = expr_override_or(expr_map, p_mx, eval_prop(tracks, p_mx, eval_tick, 0.0) + react_part_delta(comp, react, pname, "move_x"))
-        let my = expr_override_or(expr_map, p_my, eval_prop(tracks, p_my, eval_tick, 0.0) + react_part_delta(comp, react, pname, "move_y"))
-        let mz = expr_override_or(expr_map, p_mz, eval_prop(tracks, p_mz, eval_tick, 0.0) + react_part_delta(comp, react, pname, "move_z"))
+            let su = expr_override_or(expr_map, p_sc, eval_prop(tracks, p_sc, eval_tick, 1.0) + react_part_delta(comp, react, pname, "scale"))
+            let sx = expr_override_or(expr_map, p_sx, eval_prop(tracks, p_sx, eval_tick, su) + react_part_delta(comp, react, pname, "scale_x"))
+            let sy = expr_override_or(expr_map, p_sy, eval_prop(tracks, p_sy, eval_tick, su) + react_part_delta(comp, react, pname, "scale_y"))
+            let sz = expr_override_or(expr_map, p_sz, eval_prop(tracks, p_sz, eval_tick, su) + react_part_delta(comp, react, pname, "scale_z"))
+            let rx = expr_override_or(expr_map, p_rx, eval_prop(tracks, p_rx, eval_tick, 0.0) + react_part_delta(comp, react, pname, "rot_x"))
+            let ry = expr_override_or(expr_map, p_ry, eval_prop(tracks, p_ry, eval_tick, 0.0) + react_part_delta(comp, react, pname, "rot_y"))
+            let rz = expr_override_or(expr_map, p_rz, eval_prop(tracks, p_rz, eval_tick, 0.0) + react_part_delta(comp, react, pname, "rot_z"))
+            let mx = expr_override_or(expr_map, p_mx, eval_prop(tracks, p_mx, eval_tick, 0.0) + react_part_delta(comp, react, pname, "move_x"))
+            let my = expr_override_or(expr_map, p_my, eval_prop(tracks, p_my, eval_tick, 0.0) + react_part_delta(comp, react, pname, "move_y"))
+            let mz = expr_override_or(expr_map, p_mz, eval_prop(tracks, p_mz, eval_tick, 0.0) + react_part_delta(comp, react, pname, "move_z"))
 
-        let need_scale = std.f64.abs(sx - 1.0) > 1e-6 || std.f64.abs(sy - 1.0) > 1e-6 || std.f64.abs(sz - 1.0) > 1e-6
-        let need_rot = std.f64.abs(rx) > 1e-6 || std.f64.abs(ry) > 1e-6 || std.f64.abs(rz) > 1e-6
-        let need_move = std.f64.abs(mx) > 1e-6 || std.f64.abs(my) > 1e-6 || std.f64.abs(mz) > 1e-6
+            let need_scale = std.f64.abs(sx - 1.0) > 1e-6 || std.f64.abs(sy - 1.0) > 1e-6 || std.f64.abs(sz - 1.0) > 1e-6
+            let need_rot = std.f64.abs(rx) > 1e-6 || std.f64.abs(ry) > 1e-6 || std.f64.abs(rz) > 1e-6
+            let need_move = std.f64.abs(mx) > 1e-6 || std.f64.abs(my) > 1e-6 || std.f64.abs(mz) > 1e-6
 
-        if need_scale || need_rot {
-            solid = zcad.translate(solid, zcad.Vec3.new(-pc.x, -pc.y, -pc.z))
-            if need_scale && std.f64.abs(sx) > 1e-6 && std.f64.abs(sy) > 1e-6 && std.f64.abs(sz) > 1e-6 {
-                solid = zcad.scale_xyz(solid, sx, sy, sz) catch { zcad.Error { .. } => solid }
+            if need_scale || need_rot {
+                solid = zcad.translate(solid, zcad.Vec3.new(-pc.x, -pc.y, -pc.z))
+                if need_scale && std.f64.abs(sx) > 1e-6 && std.f64.abs(sy) > 1e-6 && std.f64.abs(sz) > 1e-6 {
+                    solid = zcad.scale_xyz(solid, sx, sy, sz) catch { zcad.Error { .. } => solid }
+                }
+                if std.f64.abs(rx) > 1e-6 {
+                    solid = zcad.rotate_deg(solid, .X, rx)
+                }
+                if std.f64.abs(ry) > 1e-6 {
+                    solid = zcad.rotate_deg(solid, .Y, ry)
+                }
+                if std.f64.abs(rz) > 1e-6 {
+                    solid = zcad.rotate_deg(solid, .Z, rz)
+                }
+                solid = zcad.translate(solid, zcad.Vec3.new(pc.x + mx, pc.y + my, pc.z + mz))
+            } else if need_move {
+                solid = zcad.translate(solid, zcad.Vec3.new(mx, my, mz))
             }
-            if std.f64.abs(rx) > 1e-6 {
-                solid = zcad.rotate_deg(solid, .X, rx)
-            }
-            if std.f64.abs(ry) > 1e-6 {
-                solid = zcad.rotate_deg(solid, .Y, ry)
-            }
-            if std.f64.abs(rz) > 1e-6 {
-                solid = zcad.rotate_deg(solid, .Z, rz)
-            }
-            solid = zcad.translate(solid, zcad.Vec3.new(pc.x + mx, pc.y + my, pc.z + mz))
-        } else if need_move {
-            solid = zcad.translate(solid, zcad.Vec3.new(mx, my, mz))
         }
 
         let pm_metal = "part.${pname}.metallic"
@@ -946,6 +1201,9 @@ priv fn prepare_stage_render(
 
     apply_per_part_tracks(mut stage_scene, trv, eval_tick, comp, react, expr_map)
     apply_spline_rails_to_solids(mut stage_scene, comp, eval_tick)
+    apply_physics_bindings(mut stage_scene, comp, eval_tick)
+    let ik_mats = apply_ik_bindings(mut stage_scene, trv, eval_tick, comp, expr_map)
+    apply_rig_bindings(mut stage_scene, trv, eval_tick, comp, react, expr_map, ik_mats)
 
     let r_bloom = react_target_delta(comp, react, [stage_layer_name.clone(), "stage3d"], ["bloom"])
     let r_zoom = react_target_delta(comp, react, [stage_layer_name.clone(), "stage3d"], ["camera_zoom"])
@@ -1519,10 +1777,12 @@ priv fn build_expr_overrides(
 
     for ei in 0..comp.exprs.len() {
         let ex = comp.exprs[ei]
-        let key = if ex.property.starts_with("part.") {
+        let key = if ex.property.starts_with("part.") || ex.property.starts_with("ik.") {
             ex.property.clone()
         } else if ex.target_layer == "part" {
             "part.${ex.property}"
+        } else if ex.target_layer == "ik" {
+            "ik.${ex.property}"
         } else {
             "${ex.target_layer}.${ex.property}"
         }
