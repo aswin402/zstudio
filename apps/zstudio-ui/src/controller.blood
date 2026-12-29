@@ -193,6 +193,107 @@ priv fn find_override_number(doc: zstudio.ir.Document, path: str) -> Option<f32>
     .None
 }
 
+priv fn find_override_text(doc: zstudio.ir.Document, path: str) -> Option<str> {
+    if doc.overrides.entries.get_view(path) is .Some(val) {
+        if val is .Text(s) {
+            return .Some(s.clone())
+        }
+    }
+    .None
+}
+
+priv fn clone_vec_path(vp: zvector.VectorPath) -> zvector.VectorPath {
+    let n = vp.commands.len()
+    let cmds: Vec<zfont.PathCommand> = Vec.with_capacity(n)
+    for i in 0..n {
+        cmds.push(vp.commands[i])
+    }
+    zvector.VectorPath { commands: cmds }
+}
+
+/// Select the named 2D layer in `doc.comps[0]`; returns `true` when found.
+pub fn select_layer_by_name(mut state: StudioState, name: str) -> bool {
+    let doc = state.session.doc_view()
+    if doc.comps.len() == 0 {
+        return false
+    }
+    let layers = doc.comps[0].layers.view_of()
+    for i in 0..layers.len() {
+        if layers[i].name == name {
+            state.selected_layer = i
+            state.outliner_kind = .Layers
+            state.pen_selected_anchor = 0
+            state.pen_drag_target = .None
+            state.pen_drag_started = false
+            state.pen_drag_path_base = .None
+            return true
+        }
+    }
+    false
+}
+
+/// Ensure `state.selected_layer` points at a `LayerKind.Path` layer in `doc.comps[0]`.
+/// Returns `true` when a `LayerKind.Path` layer exists and is now selected.
+pub fn ensure_pen_path_layer_selected(mut state: StudioState) -> bool {
+    let doc = state.session.doc_view()
+    if doc.comps.len() == 0 {
+        return false
+    }
+    let layers = doc.comps[0].layers.view_of()
+    if layers.is_empty() {
+        return false
+    }
+    if state.selected_layer < layers.len() && (layers[state.selected_layer].kind is .Path(_)) {
+        state.outliner_kind = .Layers
+        return true
+    }
+    for i in 0..layers.len() {
+        if layers[i].kind is .Path(_) {
+            state.selected_layer = i
+            state.outliner_kind = .Layers
+            state.pen_selected_anchor = 0
+            state.pen_drag_target = .None
+            state.pen_drag_started = false
+            state.pen_drag_path_base = .None
+            return true
+        }
+    }
+    false
+}
+
+/// Resolve the active `LayerKind.Path` layer's effective `zvector.VectorPath` (preferring any active
+/// `comp(<c>).layer(<l>).path_d` override), plus its layer index, comp name, layer name, and
+/// document-space origin `(ox, oy)` matching `eval_apply_path_layer`.
+pub fn active_pen_path(state: StudioState) -> Option<(u64, str, str, zvector.VectorPath, f32, f32)> {
+    let doc = state.session.doc_view()
+    if doc.comps.len() == 0 {
+        return .None
+    }
+    let comp = doc.comps[0]
+    if comp.layers.is_empty() {
+        return .None
+    }
+    let li = if state.selected_layer < comp.layers.len() { state.selected_layer } else { 0 }
+    let layer = comp.layers[li]
+    let .Path(base_vp) = layer.kind else {
+        return .None
+    }
+    let ov_path = "comp(${comp.name}).layer(${layer.name}).path_d"
+    let eff_vp = match find_override_text(doc, ov_path) {
+        .Some(d_str) => zvector.VectorPath.from_svg_d(d_str) catch {
+            zvector.Error { .. } => clone_vec_path(base_vp)
+        },
+        .None => clone_vec_path(base_vp),
+    }
+    let tick = zmotion.Tick.from_frame(state.current_frame, comp.fps)
+    let (ov_dx, ov_dy, _ov_rot, _ov_scale) = resolve_layer_direct_ov(doc, comp.name, layer.name)
+    let tx = eval_layer_track_val(doc, comp, layer, "x", tick, 0.0) + ov_dx
+    let ty = eval_layer_track_val(doc, comp, layer, "y", tick, 0.0) + ov_dy
+    let base_x = if std.f32.is_finite(layer.layout.inset.left) { layer.layout.inset.left } else { 0.0 }
+    let base_y = if std.f32.is_finite(layer.layout.inset.top) { layer.layout.inset.top } else { 0.0 }
+    .Some((li, comp.name.clone(), layer.name.clone(), eff_vp, base_x + tx.to_f32(), base_y + ty.to_f32()))
+}
+
 /// Effective opacity of the currently selected layer (override takes precedence over base).
 pub fn active_layer_opacity(state: StudioState) -> f32 {
     let doc = state.session.doc_view()
@@ -3326,13 +3427,89 @@ priv fn eval_layer_track_val(doc: zstudio.ir.Document, comp: zstudio.ir.Composit
     fallback
 }
 
-priv fn comp_px_to_disp(px: f32, py: f32, cw: f32, ch: f32, disp: ui.Size, zoom: f32, pan_x: f32, pan_y: f32) -> (f32, f32) {
+/// Convert 2D composition pixel coordinates to viewport display pixel coordinates.
+pub fn comp_px_to_disp(px: f32, py: f32, cw: f32, ch: f32, disp: ui.Size, zoom: f32, pan_x: f32, pan_y: f32) -> (f32, f32) {
     let u = if cw > 1.0 { px / cw } else { 0.5 }
     let vv = if ch > 1.0 { py / ch } else { 0.5 }
     let z = std.f32.clamp(zoom, 1.0, 6.0)
     let vu = (u - (0.5 + clamp_2d_pan(pan_x, z))) * z + 0.5
     let vvv = (vv - (0.5 + clamp_2d_pan(pan_y, z))) * z + 0.5
     (vu * disp.w, vvv * disp.h)
+}
+
+/// Convert viewport display pixel coordinates back to 2D composition pixel coordinates.
+pub fn disp_to_comp_px(dx: f32, dy: f32, cw: f32, ch: f32, disp: ui.Size, zoom: f32, pan_x: f32, pan_y: f32) -> (f32, f32) {
+    let z = std.f32.clamp(zoom, 1.0, 6.0)
+    let vu = if disp.w > 1.0 { dx / disp.w } else { 0.5 }
+    let vvv = if disp.h > 1.0 { dy / disp.h } else { 0.5 }
+    let u = (vu - 0.5) / z + (0.5 + clamp_2d_pan(pan_x, z))
+    let vv = (vvv - 0.5) / z + (0.5 + clamp_2d_pan(pan_y, z))
+    (u * cw, vv * ch)
+}
+
+/// Hit-test the active 2D vector pen overlay handles (priority 1) and anchor vertices (priority 2).
+pub fn hit_test_pen_overlay(state: StudioState, disp: ui.Size, x: f32, y: f32) -> PenDragTarget {
+    if state.gizmo_mode != .Pen || state.viewport_mode != .Comp2D {
+        return .None
+    }
+    let .Some((_li, _cn, _ln, path, ox, oy)) = active_pen_path(state) else {
+        return .None
+    }
+    let doc = state.session.doc_view()
+    if doc.comps.len() == 0 {
+        return .None
+    }
+    let comp = doc.comps[0]
+    let cw = if comp.width > 0 { comp.width.to_f32() } else { 640.0 }
+    let ch = if comp.height > 0 { comp.height.to_f32() } else { 360.0 }
+    let anchors = zvector.extract_path_anchors(path)
+    if anchors.is_empty() {
+        return .None
+    }
+    let sel = if state.pen_selected_anchor.to_u64() < anchors.len() {
+        state.pen_selected_anchor.to_u64()
+    } else {
+        0u64
+    }
+    let sa = anchors[sel]
+    let r2: f32 = 100.0 // 10px radius
+
+    // 1) Selected anchor's outgoing / incoming Bezier handles
+    let best_h: PenDragTarget = .None
+    let best_hd2: f32 = r2 + 1.0
+    if sa.has_out {
+        let (hx, hy) = comp_px_to_disp(ox + sa.out_x, oy + sa.out_y, cw, ch, disp, state.canvas2d_zoom, state.canvas2d_pan_x, state.canvas2d_pan_y)
+        let d2 = (x - hx) * (x - hx) + (y - hy) * (y - hy)
+        if d2 <= r2 && d2 < best_hd2 {
+            best_hd2 = d2
+            best_h = .HandleOut(sel.to_u32())
+        }
+    }
+    if sa.has_in {
+        let (hx, hy) = comp_px_to_disp(ox + sa.in_x, oy + sa.in_y, cw, ch, disp, state.canvas2d_zoom, state.canvas2d_pan_x, state.canvas2d_pan_y)
+        let d2 = (x - hx) * (x - hx) + (y - hy) * (y - hy)
+        if d2 <= r2 && d2 < best_hd2 {
+            best_hd2 = d2
+            best_h = .HandleIn(sel.to_u32())
+        }
+    }
+    if best_h != .None {
+        return best_h
+    }
+
+    // 2) All anchor vertices
+    let best_a: PenDragTarget = .None
+    let best_ad2: f32 = r2 + 1.0
+    for i in 0..anchors.len() {
+        let a = anchors[i]
+        let (ax, ay) = comp_px_to_disp(ox + a.x, oy + a.y, cw, ch, disp, state.canvas2d_zoom, state.canvas2d_pan_x, state.canvas2d_pan_y)
+        let d2 = (x - ax) * (x - ax) + (y - ay) * (y - ay)
+        if d2 <= r2 && d2 < best_ad2 {
+            best_ad2 = d2
+            best_a = .Anchor(i.to_u32())
+        }
+    }
+    best_a
 }
 
 priv fn project_world_pt(
@@ -3574,6 +3751,7 @@ pub fn hit_test_transform_gizmo(mode: GizmoMode, gm: GizmoGeom, x: f32, y: f32) 
                 .None
             }
         }
+        .Pen => .None
     }
 }
 
@@ -4573,10 +4751,25 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
             state.gizmo_snap_x = .None
             state.gizmo_snap_y = .None
             state.gizmo_delta_badge = .None
-            state.status_text = if state.gizmo_mode == .Off {
-                "Gizmo off"
+            state.pen_drag_target = .None
+            state.pen_drag_started = false
+            state.pen_drag_path_base = .None
+            if state.gizmo_mode == .Pen {
+                if ensure_pen_path_layer_selected(mut state) {
+                    if state.viewport_mode != .Comp2D {
+                        state.viewport_mode = .Comp2D
+                        schedule_hd_render(mut state)
+                    }
+                    state.status_text = "Gizmo -> Pen"
+                } else {
+                    state.status_text = "Pen (no Path layer)"
+                }
             } else {
-                "Gizmo -> ${gizmo_mode_label(state.gizmo_mode)}"
+                state.status_text = if state.gizmo_mode == .Off {
+                    "Gizmo off"
+                } else {
+                    "Gizmo -> ${gizmo_mode_label(state.gizmo_mode)}"
+                }
             }
         }
         .GizmoPointerDown(x, y, axis, disp_w, disp_h) => {
@@ -4719,6 +4912,7 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
                             state.status_text = badge
                         }
                     }
+                    .Pen => {}
                 }
             } else if doc.solids.parts.len() > 0 {
                 let si = if state.selected_solid < doc.solids.parts.len() { state.selected_solid } else { 0 }
@@ -4785,6 +4979,7 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
                             state.status_text = badge
                         }
                     }
+                    .Pen => {}
                 }
             }
         }
@@ -4798,6 +4993,194 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
             if was_dragging {
                 schedule_hd_render(mut state)
             }
+        }
+        .PenPointerDown(x, y, disp_w, disp_h) => {
+            if state.read_only || state.gizmo_mode != .Pen {
+                return ()
+            }
+            let disp = ui.Size { w: disp_w, h: disp_h }
+            state.vp_disp_w = disp_w
+            state.vp_disp_h = disp_h
+            let target = hit_test_pen_overlay(state, disp, x, y)
+            if target == .None {
+                return ()
+            }
+            match target {
+                .Anchor(ai) => { state.pen_selected_anchor = ai }
+                .HandleIn(ai) => { state.pen_selected_anchor = ai }
+                .HandleOut(ai) => { state.pen_selected_anchor = ai }
+                .None => {}
+            }
+            state.pen_drag_target = target
+            state.pen_drag_started = false
+            if active_pen_path(state) is .Some((_li, _cn, _ln, eff_vp, _ox, _oy)) {
+                state.pen_drag_path_base = .Some(zvector.vector_path_to_svg_d(eff_vp))
+            } else {
+                state.pen_drag_path_base = .None
+            }
+        }
+        .PenPointerMove(x, y) => {
+            if state.read_only || state.pen_drag_target == .None {
+                return ()
+            }
+            let .Some((_li, cname, lname, cur_vp, ox, oy)) = active_pen_path(state) else {
+                return ()
+            }
+            let doc = state.session.doc_view()
+            if doc.comps.len() == 0 {
+                return ()
+            }
+            let comp = doc.comps[0]
+            let cw = if comp.width > 0 { comp.width.to_f32() } else { 640.0 }
+            let ch = if comp.height > 0 { comp.height.to_f32() } else { 360.0 }
+            let dw = if state.vp_disp_w > 1.0 { state.vp_disp_w } else { cw }
+            let dh = if state.vp_disp_h > 1.0 { state.vp_disp_h } else { ch }
+            let (comp_x, comp_y) = disp_to_comp_px(x, y, cw, ch, ui.Size { w: dw, h: dh }, state.canvas2d_zoom, state.canvas2d_pan_x, state.canvas2d_pan_y)
+            let doc_x = comp_x - ox
+            let doc_y = comp_y - oy
+            let base_vp = match state.pen_drag_path_base {
+                .Some(d_str) => zvector.VectorPath.from_svg_d(d_str) catch {
+                    zvector.Error { .. } => cur_vp
+                },
+                .None => cur_vp,
+            }
+            let updated = match state.pen_drag_target {
+                .Anchor(idx) => zvector.move_path_anchor(base_vp, idx.to_u64(), doc_x, doc_y),
+                .HandleIn(idx) => zvector.move_path_handle_in(base_vp, idx.to_u64(), doc_x, doc_y, state.pen_link_mode),
+                .HandleOut(idx) => zvector.move_path_handle_out(base_vp, idx.to_u64(), doc_x, doc_y, state.pen_link_mode),
+                .None => return (),
+            }
+            let next_d = zvector.vector_path_to_svg_d(updated)
+            let cmd = zstudio.ir.Command.SetOverride {
+                path: "comp(${cname}).layer(${lname}).path_d",
+                value: .Text(next_d),
+            }
+            let replace = state.pen_drag_started
+            if apply_override_cmds_batch(mut state, [cmd], replace) {
+                state.pen_drag_started = true
+                let tag = match state.pen_drag_target {
+                    .Anchor(i) => "node $i"
+                    .HandleIn(i) => "in $i"
+                    .HandleOut(i) => "out $i"
+                    .None => "pen"
+                }
+                let badge = "$tag  ${format_fixed1(doc_x.to_f64())}, ${format_fixed1(doc_y.to_f64())}"
+                state.gizmo_delta_badge = .Some(badge.clone())
+                state.status_text = badge
+            }
+        }
+        .PenPointerUp => {
+            let was_dragging = state.pen_drag_started
+            state.pen_drag_target = .None
+            state.pen_drag_started = false
+            state.pen_drag_path_base = .None
+            state.gizmo_delta_badge = .None
+            if was_dragging {
+                schedule_hd_render(mut state)
+            }
+        }
+        .PenInsertNode => {
+            if state.read_only {
+                return ()
+            }
+            let .Some((_li, cname, lname, cur_vp, _ox, _oy)) = active_pen_path(state) else {
+                return ()
+            }
+            let anchors = zvector.extract_path_anchors(cur_vp)
+            if anchors.is_empty() {
+                return ()
+            }
+            let sel = if state.pen_selected_anchor.to_u64() < anchors.len() {
+                state.pen_selected_anchor.to_u64()
+            } else {
+                0u64
+            }
+            let updated = zvector.insert_path_node_at(cur_vp, sel, 0.5)
+            let next_d = zvector.vector_path_to_svg_d(updated)
+            let cmd = zstudio.ir.Command.SetOverride {
+                path: "comp(${cname}).layer(${lname}).path_d",
+                value: .Text(next_d),
+            }
+            if apply_override_cmds_batch(mut state, [cmd], false) {
+                state.status_text = "Inserted node"
+                schedule_hd_render(mut state)
+            }
+        }
+        .PenConvertCubic => {
+            if state.read_only {
+                return ()
+            }
+            let .Some((_li, cname, lname, cur_vp, _ox, _oy)) = active_pen_path(state) else {
+                return ()
+            }
+            let anchors = zvector.extract_path_anchors(cur_vp)
+            if anchors.is_empty() {
+                return ()
+            }
+            let sel = if state.pen_selected_anchor.to_u64() < anchors.len() {
+                state.pen_selected_anchor.to_u64()
+            } else {
+                0u64
+            }
+            let updated = zvector.convert_segment_to_cubic(cur_vp, sel)
+            let next_d = zvector.vector_path_to_svg_d(updated)
+            let cmd = zstudio.ir.Command.SetOverride {
+                path: "comp(${cname}).layer(${lname}).path_d",
+                value: .Text(next_d),
+            }
+            if apply_override_cmds_batch(mut state, [cmd], false) {
+                state.status_text = "Converted to cubic"
+                schedule_hd_render(mut state)
+            }
+        }
+        .PenDeleteNode => {
+            if state.read_only {
+                return ()
+            }
+            let .Some((_li, cname, lname, cur_vp, _ox, _oy)) = active_pen_path(state) else {
+                return ()
+            }
+            let anchors = zvector.extract_path_anchors(cur_vp)
+            if anchors.len() <= 2 {
+                state.status_text = "Min 2 nodes"
+                return ()
+            }
+            let sel = if state.pen_selected_anchor.to_u64() < anchors.len() {
+                state.pen_selected_anchor.to_u64()
+            } else {
+                0u64
+            }
+            let updated = zvector.delete_path_anchor(cur_vp, sel)
+            let next_anchors = zvector.extract_path_anchors(updated)
+            let next_d = zvector.vector_path_to_svg_d(updated)
+            let cmd = zstudio.ir.Command.SetOverride {
+                path: "comp(${cname}).layer(${lname}).path_d",
+                value: .Text(next_d),
+            }
+            if apply_override_cmds_batch(mut state, [cmd], false) {
+                if next_anchors.is_empty() {
+                    state.pen_selected_anchor = 0
+                } else if state.pen_selected_anchor.to_u64() >= next_anchors.len() {
+                    state.pen_selected_anchor = (next_anchors.len() - 1).to_u32()
+                }
+                state.status_text = "Deleted node"
+                schedule_hd_render(mut state)
+            }
+        }
+        .PenToggleLinkMode => {
+            state.pen_link_mode = if state.pen_link_mode == .Smooth {
+                .Independent
+            } else {
+                .Smooth
+            }
+            state.status_text = if state.pen_link_mode == .Smooth {
+                "Handles: Smooth"
+            } else {
+                "Handles: Corner"
+            }
+        }
+        .PenSelectAnchor(idx) => {
+            state.pen_selected_anchor = idx
         }
         .ToggleMute => {
             state.audio_muted = !state.audio_muted
@@ -4898,6 +5281,10 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
         .SelectLayer(idx) => {
             state.selected_layer = idx
             state.outliner_kind = .Layers
+            state.pen_selected_anchor = 0
+            state.pen_drag_target = .None
+            state.pen_drag_started = false
+            state.pen_drag_path_base = .None
         }
         .SelectSolid(idx) => {
             state.selected_solid = idx
