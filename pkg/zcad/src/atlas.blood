@@ -1,0 +1,487 @@
+namespace zcad
+
+/// Per-face-corner MikkTSpace tangents `[tx, ty, tz, sign]` (`sign` is `+1.0` or `-1.0`).
+pub struct CornerTangents {
+    pub ta: Vec<[f32; 4]>,
+    pub tb: Vec<[f32; 4]>,
+    pub tc: Vec<[f32; 4]>,
+}
+
+/// Internal projected 2D chart metadata before bin packing.
+priv struct UvChart {
+    faces: Vec<u64>,
+    u_axis: Vec3,
+    v_axis: Vec3,
+    min_u: f64,
+    min_v: f64,
+    raw_w: f64,
+    raw_h: f64,
+    place_x: f64,
+    place_y: f64,
+}
+
+/// Internal horizontal skyline segment `(x, y, w)` for bin packing.
+@derive(Copy)
+priv struct SkySeg {
+    x: f64,
+    y: f64,
+    w: f64,
+}
+
+/// Build undirected face adjacency list from `s`.
+priv fn build_face_adjacency(s: PolySolid) -> Vec<Vec<u64>> {
+    let nf = s.fa.len()
+    let edge_faces = build_edge_faces(s)
+    let adj: Vec<Vec<u64>> = Vec.filled(nf, [])
+    let keys = edge_faces.keys_view()
+    for ki in 0..keys.len() {
+        let .Some(fs) = edge_faces.get_view(keys[ki]) else { continue }
+        let m = fs.len()
+        if m < 2 {
+            continue
+        }
+        for i in 0..m {
+            let fi = fs[i]
+            let list = adj[fi].clone()
+            for j in 0..m {
+                if i == j {
+                    continue
+                }
+                let nf_j = fs[j]
+                if !list.contains(nf_j) {
+                    list.push(nf_j)
+                }
+            }
+            adj[fi] = list
+        }
+    }
+    adj
+}
+
+/// Construct an orthonormal tangent frame `(U, V)` aligned to world up for chart normal `n`.
+priv fn chart_tangent_basis(n: Vec3) -> (Vec3, Vec3) {
+    let up = if std.f64.abs(n.z) < 0.9 {
+        Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+    } else {
+        Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    }
+    let u = v3_norm(v3_cross(up, n))
+    if v3_len_sq(u) <= 1e-12 {
+        let fb = v3_ortho(n)
+        (fb, v3_norm(v3_cross(n, fb)))
+    } else {
+        (u, v3_norm(v3_cross(n, u)))
+    }
+}
+
+/// Attempt to skyline-pack `order` charts scaled by `scale` with reservation gutter `pad`
+/// inside `[pad, 1.0]^2` (guaranteeing `[pad, 1.0 - pad]^2` UV placement and `>= pad` spacing).
+priv fn try_pack_charts(
+    mut charts: Vec<UvChart>,
+    order: [u64],
+    scale: f64,
+    pad: f64,
+) -> bool {
+    let usable = 1.0 - pad
+    if usable <= pad + 1e-9 {
+        return false
+    }
+    let sky: Vec<SkySeg> = [SkySeg { x: pad, y: pad, w: usable - pad }]
+    for oi in 0..order.len() {
+        let ci = order[oi]
+        let rw = charts[ci].raw_w * scale + pad
+        let rh = charts[ci].raw_h * scale + pad
+        if rw > usable - pad + 1e-12 || rh > usable - pad + 1e-12 {
+            return false
+        }
+        let best_y = std.f64.INFINITY
+        let best_x = std.f64.INFINITY
+        let found = false
+        for si in 0..sky.len() {
+            let cx = sky[si].x
+            if cx + rw > usable + 1e-12 {
+                continue
+            }
+            let max_y = pad
+            let end_x = cx + rw
+            for sj in si..sky.len() {
+                if sky[sj].x >= end_x - 1e-12 {
+                    break
+                }
+                if sky[sj].y > max_y {
+                    max_y = sky[sj].y
+                }
+            }
+            if max_y + rh > usable + 1e-12 {
+                continue
+            }
+            if max_y < best_y - 1e-12 || (std.f64.abs(max_y - best_y) <= 1e-12 && cx < best_x) {
+                best_y = max_y
+                best_x = cx
+                found = true
+            }
+        }
+        if !found {
+            return false
+        }
+        charts[ci].place_x = best_x
+        charts[ci].place_y = best_y
+        let px0 = best_x
+        let px1 = best_x + rw
+        let new_y = best_y + rh
+
+        // Rebuild skyline with the newly raised span `[px0, px1]` and merge equal-height neighbors.
+        let next_sky: Vec<SkySeg> = []
+        let inserted = false
+        for si in 0..sky.len() {
+            let s0 = sky[si].x
+            let s1 = s0 + sky[si].w
+            if s1 <= px0 + 1e-12 {
+                next_sky.push(sky[si])
+            } else if s0 >= px1 - 1e-12 {
+                if !inserted {
+                    next_sky.push(SkySeg { x: px0, y: new_y, w: rw })
+                    inserted = true
+                }
+                next_sky.push(sky[si])
+            } else {
+                if s0 < px0 - 1e-12 {
+                    next_sky.push(SkySeg { x: s0, y: sky[si].y, w: px0 - s0 })
+                }
+                if !inserted {
+                    next_sky.push(SkySeg { x: px0, y: new_y, w: rw })
+                    inserted = true
+                }
+                if s1 > px1 + 1e-12 {
+                    next_sky.push(SkySeg { x: px1, y: sky[si].y, w: s1 - px1 })
+                }
+            }
+        }
+        if !inserted {
+            next_sky.push(SkySeg { x: px0, y: new_y, w: rw })
+        }
+
+        sky.clear()
+        for si in 0..next_sky.len() {
+            let seg = next_sky[si]
+            if seg.w <= 1e-12 {
+                continue
+            }
+            if sky.len() > 0 && std.f64.abs(sky[sky.len() - 1].y - seg.y) <= 1e-12 {
+                let last_i = sky.len() - 1
+                sky[last_i].w += seg.w
+            } else {
+                sky.push(seg)
+            }
+        }
+    }
+    true
+}
+
+/// Non-overlapping smart UV atlas unwrapper preserving 100% watertight vertex topology.
+/// Writes per-face-corner UVs into `fuv_a`, `fuv_b`, `fuv_c` without splitting vertices.
+pub fn unwrap_atlas(
+    s: PolySolid,
+    angle_limit_deg: f64 = 52.0,
+    margin_px: u32 = 4,
+    tex_size: u32 = 512,
+) -> PolySolid fails { Error } {
+    if tex_size < 8 {
+        fail make_error(.InvalidParameter, "unwrap_atlas tex_size must be >= 8")
+    }
+    if margin_px * 2 >= tex_size {
+        fail make_error(.InvalidParameter, "unwrap_atlas margin_px too large for tex_size")
+    }
+    let out = s.clone()
+    let nf = out.fa.len()
+    if nf == 0 {
+        return out
+    }
+
+    let normals: Vec<Vec3> = Vec.with_capacity(nf)
+    let areas: Vec<f64> = Vec.with_capacity(nf)
+    for fi in 0..nf {
+        let cr = solid_face_cross(out, fi)
+        let len = v3_len(cr)
+        areas.push(0.5 * len)
+        if len > 1e-18 {
+            normals.push(v3_scale(cr, 1.0 / len))
+        } else {
+            normals.push(Vec3 { x: 0.0, y: 0.0, z: 1.0 })
+        }
+    }
+
+    let adj = build_face_adjacency(out)
+    let clamped_deg = std.f64.clamp(angle_limit_deg, 1.0, 89.0)
+    let cos_lim = std.f64.cos(deg_to_rad(clamped_deg))
+
+    // Region-growing BFS segmentation into UV charts.
+    let visited: Vec<bool> = Vec.filled(nf, false)
+    let charts: Vec<UvChart> = []
+    let queue: Vec<u64> = []
+    for seed in 0..nf {
+        if visited[seed] {
+            continue
+        }
+        visited[seed] = true
+        let seed_n = normals[seed]
+        queue.clear()
+        queue.push(seed)
+        let faces: Vec<u64> = []
+        let avg_n = Vec3.zero()
+        let head: u64 = 0
+        while head < queue.len() {
+            let cur = queue[head]
+            head += 1
+            faces.push(cur)
+            let w_area = std.f64.max(areas[cur], 1e-12)
+            avg_n = v3_add(avg_n, v3_scale(normals[cur], w_area))
+            let cur_n = normals[cur]
+            let nbs = adj[cur].view_of()
+            for j in 0..nbs.len() {
+                let nb = nbs[j]
+                if visited[nb] {
+                    continue
+                }
+                let nn = normals[nb]
+                if v3_dot(nn, seed_n) >= cos_lim && v3_dot(nn, cur_n) >= cos_lim {
+                    visited[nb] = true
+                    queue.push(nb)
+                }
+            }
+        }
+        let mean_n = v3_norm(avg_n)
+        if v3_len_sq(mean_n) <= 1e-12 {
+            mean_n = seed_n
+        }
+        let (u_axis, v_axis) = chart_tangent_basis(mean_n)
+        let min_u = std.f64.INFINITY
+        let min_v = std.f64.INFINITY
+        let max_u = std.f64.NEG_INFINITY
+        let max_v = std.f64.NEG_INFINITY
+        for i in 0..faces.len() {
+            let fi = faces[i]
+            let vs: [u32; 3] = [out.fa[fi], out.fb[fi], out.fc[fi]]
+            for k in 0..3u64 {
+                let p = solid_v(out, vs[k])
+                let pu = v3_dot(p, u_axis)
+                let pv = v3_dot(p, v_axis)
+                if pu < min_u { min_u = pu }
+                if pu > max_u { max_u = pu }
+                if pv < min_v { min_v = pv }
+                if pv > max_v { max_v = pv }
+            }
+        }
+        let raw_w = std.f64.max(max_u - min_u, 1e-5)
+        let raw_h = std.f64.max(max_v - min_v, 1e-5)
+        charts.push(UvChart {
+            faces,
+            u_axis,
+            v_axis,
+            min_u,
+            min_v,
+            raw_w,
+            raw_h,
+            place_x: 0.0,
+            place_y: 0.0,
+        })
+    }
+
+    // Sort charts by descending height (tie-break descending width).
+    let order: Vec<u64> = Vec.with_capacity(charts.len())
+    for i in 0..charts.len() {
+        order.push(i)
+    }
+    order.sort_by { a, b =>
+        let ha = charts[a].raw_h
+        let hb = charts[b].raw_h
+        if hb > ha + 1e-12 {
+            .Greater
+        } else if ha > hb + 1e-12 {
+            .Less
+        } else if charts[b].raw_w > charts[a].raw_w + 1e-12 {
+            .Greater
+        } else if charts[a].raw_w > charts[b].raw_w + 1e-12 {
+            .Less
+        } else {
+            .Equal
+        }
+    }
+
+    // Binary search maximum uniform world-to-UV scale that packs all charts with gutter padding.
+    let pad = margin_px.to_f64() / tex_size.to_f64()
+    let max_dim: f64 = 1e-5
+    let total_area: f64 = 0.0
+    for i in 0..charts.len() {
+        max_dim = std.f64.max(max_dim, std.f64.max(charts[i].raw_w, charts[i].raw_h))
+        total_area += charts[i].raw_w * charts[i].raw_h
+    }
+    let usable_span = std.f64.max(1.0 - 2.0 * pad, 1e-6)
+    let hi_dim = usable_span / max_dim
+    let hi_area = std.f64.sqrt((usable_span * usable_span) / std.f64.max(total_area, 1e-12))
+    let hi = std.f64.min(hi_dim, hi_area)
+    let lo: f64 = 0.0
+
+    if !try_pack_charts(mut charts, order.view_of(), 0.0, pad) {
+        fail make_error(.InvalidParameter, "too many UV charts for given tex_size and margin_px")
+    }
+    for _iter in 0..24u32 {
+        let mid = 0.5 * (lo + hi)
+        if try_pack_charts(mut charts, order.view_of(), mid, pad) {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    let _ = try_pack_charts(mut charts, order.view_of(), lo, pad)
+
+    let fuv_a: Vec<(f32, f32)> = Vec.filled(nf, (0.0, 0.0))
+    let fuv_b: Vec<(f32, f32)> = Vec.filled(nf, (0.0, 0.0))
+    let fuv_c: Vec<(f32, f32)> = Vec.filled(nf, (0.0, 0.0))
+    for ci in 0..charts.len() {
+        let ch = charts[ci]
+        for j in 0..ch.faces.len() {
+            let fi = ch.faces[j]
+            let pa = solid_v(out, out.fa[fi])
+            let pb = solid_v(out, out.fb[fi])
+            let pc = solid_v(out, out.fc[fi])
+            let ua = (ch.place_x + (v3_dot(pa, ch.u_axis) - ch.min_u) * lo).to_f32()
+            let va = (ch.place_y + (v3_dot(pa, ch.v_axis) - ch.min_v) * lo).to_f32()
+            let ub = (ch.place_x + (v3_dot(pb, ch.u_axis) - ch.min_u) * lo).to_f32()
+            let vb = (ch.place_y + (v3_dot(pb, ch.v_axis) - ch.min_v) * lo).to_f32()
+            let uc = (ch.place_x + (v3_dot(pc, ch.u_axis) - ch.min_u) * lo).to_f32()
+            let vc = (ch.place_y + (v3_dot(pc, ch.v_axis) - ch.min_v) * lo).to_f32()
+            fuv_a[fi] = (ua, va)
+            fuv_b[fi] = (ub, vb)
+            fuv_c[fi] = (uc, vc)
+        }
+    }
+    out.fuv_a = fuv_a
+    out.fuv_b = fuv_b
+    out.fuv_c = fuv_c
+    out
+}
+
+/// Compute per-face-corner MikkTSpace tangents `[tx, ty, tz, sign]` reading `fuv_a/b/c`
+/// when populated, else `uvs`, else falling back to an orthonormal frame around the normal.
+pub fn compute_mikktspace_tangents(s: PolySolid) -> CornerTangents {
+    let nf = s.fa.len()
+    let nv = s.vx.len()
+    let ta: Vec<[f32; 4]> = Vec.filled(nf, [1.0, 0.0, 0.0, 1.0])
+    let tb: Vec<[f32; 4]> = Vec.filled(nf, [1.0, 0.0, 0.0, 1.0])
+    let tc: Vec<[f32; 4]> = Vec.filled(nf, [1.0, 0.0, 0.0, 1.0])
+    if nf == 0 {
+        return CornerTangents { ta, tb, tc }
+    }
+
+    let has_fuv = s.fuv_a.len() == nf && s.fuv_b.len() == nf && s.fuv_c.len() == nf
+    let has_uv = s.uvs.len() == nv && nv > 0
+
+    let fnorm: Vec<Vec3> = Vec.with_capacity(nf)
+    let raw_t: Vec<Vec3> = Vec.with_capacity(nf)
+    let raw_b: Vec<Vec3> = Vec.with_capacity(nf)
+    let v_faces: Vec<Vec<u64>> = Vec.filled(nv, [])
+
+    for fi in 0..nf {
+        let ia = s.fa[fi]
+        let ib = s.fb[fi]
+        let ic = s.fc[fi]
+        v_faces[ia.to_u64()].push(fi)
+        v_faces[ib.to_u64()].push(fi)
+        v_faces[ic.to_u64()].push(fi)
+
+        let p0 = solid_v(s, ia)
+        let p1 = solid_v(s, ib)
+        let p2 = solid_v(s, ic)
+        let n = v3_norm(v3_cross(v3_sub(p1, p0), v3_sub(p2, p0)))
+        if v3_len_sq(n) <= 1e-12 {
+            n = Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+        }
+        fnorm.push(n)
+
+        let (uv0, uv1, uv2) = if has_fuv {
+            (s.fuv_a[fi], s.fuv_b[fi], s.fuv_c[fi])
+        } else if has_uv {
+            (s.uvs[ia.to_u64()], s.uvs[ib.to_u64()], s.uvs[ic.to_u64()])
+        } else {
+            ((0.0f32, 0.0f32), (0.0f32, 0.0f32), (0.0f32, 0.0f32))
+        }
+        let e1 = v3_sub(p1, p0)
+        let e2 = v3_sub(p2, p0)
+        let du1 = (uv1.0 - uv0.0).to_f64()
+        let dv1 = (uv1.1 - uv0.1).to_f64()
+        let du2 = (uv2.0 - uv0.0).to_f64()
+        let dv2 = (uv2.1 - uv0.1).to_f64()
+        let det = du1 * dv2 - du2 * dv1
+        if std.f64.abs(det) > 1e-12 {
+            let inv = 1.0 / det
+            let t_dir = v3_scale(v3_sub(v3_scale(e1, dv2), v3_scale(e2, dv1)), inv)
+            let b_dir = v3_scale(v3_sub(v3_scale(e2, du1), v3_scale(e1, du2)), inv)
+            raw_t.push(t_dir)
+            raw_b.push(b_dir)
+        } else {
+            let fb = v3_ortho(n)
+            raw_t.push(fb)
+            raw_b.push(v3_norm(v3_cross(n, fb)))
+        }
+    }
+
+    let use_smooth = s.smooth_angle_deg > 0.0
+    let cos_smooth = if use_smooth {
+        std.f64.cos(deg_to_rad(std.f64.clamp(s.smooth_angle_deg, 1.0, 180.0)))
+    } else {
+        2.0
+    }
+
+    for fi in 0..nf {
+        let vs: [u32; 3] = [s.fa[fi], s.fb[fi], s.fc[fi]]
+        let nf_i = fnorm[fi]
+        let tf_i = raw_t[fi]
+        let bf_i = raw_b[fi]
+        let out_c: [[f32; 4]; 3] = [[1.0, 0.0, 0.0, 1.0]; 3]
+        for k in 0..3u64 {
+            let n_acc = nf_i
+            let t_acc = tf_i
+            let b_acc = bf_i
+            if use_smooth {
+                let nbs = v_faces[vs[k].to_u64()].view_of()
+                let n_sum = Vec3.zero()
+                let t_sum = Vec3.zero()
+                let b_sum = Vec3.zero()
+                for j in 0..nbs.len() {
+                    let other = nbs[j]
+                    if v3_dot(fnorm[other], nf_i) >= cos_smooth {
+                        n_sum = v3_add(n_sum, fnorm[other])
+                        if other == fi || v3_dot(raw_t[other], tf_i) > 0.0 {
+                            t_sum = v3_add(t_sum, raw_t[other])
+                            b_sum = v3_add(b_sum, raw_b[other])
+                        }
+                    }
+                }
+                if v3_len_sq(n_sum) > 1e-12 {
+                    n_acc = v3_norm(n_sum)
+                }
+                if v3_len_sq(t_sum) > 1e-12 {
+                    t_acc = t_sum
+                    b_acc = b_sum
+                }
+            }
+            // Gram-Schmidt orthogonalize T against N.
+            let proj = v3_dot(n_acc, t_acc)
+            let t_ortho = v3_norm(v3_sub(t_acc, v3_scale(n_acc, proj)))
+            if v3_len_sq(t_ortho) <= 1e-12 {
+                t_ortho = v3_ortho(n_acc)
+            }
+            let sign: f32 = if v3_dot(v3_cross(n_acc, t_ortho), b_acc) < 0.0 {
+                -1.0
+            } else {
+                1.0
+            }
+            out_c[k] = [t_ortho.x.to_f32(), t_ortho.y.to_f32(), t_ortho.z.to_f32(), sign]
+        }
+        ta[fi] = out_c[0]
+        tb[fi] = out_c[1]
+        tc[fi] = out_c[2]
+    }
+    CornerTangents { ta, tb, tc }
+}

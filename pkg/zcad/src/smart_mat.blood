@@ -1,0 +1,604 @@
+namespace zcad
+
+// TextureCraft Procedural Smart Materials & Seam-Free 3D Surface Brush Projection
+// (100% pure native Blood, caps: [], zero FFI).
+
+/// Declarative recipe driving procedural edge wear, cavity dirt, top dust, and thin-edge glow
+/// from baked mesh maps and a base `PbrTextureSet`.
+pub struct SmartMatSpec {
+    pub base_preset: str = "brushed_titanium",
+    pub base_color: Option<[u8; 3]> = .None,
+    pub wear_amount: f32 = 0.55,
+    pub wear_color: [u8; 3] = [225, 230, 238],
+    pub wear_roughness: f32 = 0.16,
+    pub wear_metallic: f32 = 0.96,
+    pub dirt_amount: f32 = 0.45,
+    pub dirt_color: [u8; 3] = [44, 36, 28],
+    pub dirt_roughness: f32 = 0.88,
+    pub dust_amount: f32 = 0.0,
+    pub dust_color: [u8; 3] = [196, 192, 182],
+    pub thin_glow_amount: f32 = 0.0,
+    pub thin_glow_color: [u8; 3] = [56, 189, 248],
+    pub grunge_scale: u32 = 6,
+    pub scale: u32 = 4,
+    pub seed: u64 = 1,
+}
+
+/// 3D world-space brush dab projected directly onto a mesh's UV G-buffer seamlessly across seams.
+pub struct BrushStroke3D {
+    pub world_pos: Vec3,
+    pub view_dir: Vec3,
+    pub radius: f32 = 2.0,
+    pub hardness: f32 = 0.6,
+    pub opacity: f32 = 0.85,
+    pub color: [u8; 4] = [245, 158, 11, 255],
+    pub paint_albedo: bool = true,
+    pub roughness: f32 = 0.35,
+    pub paint_roughness: bool = false,
+    pub metallic: f32 = 0.0,
+    pub paint_metallic: bool = false,
+    pub height_delta: f32 = 0.0,
+    pub paint_height: bool = false,
+}
+
+/// Combine two tangent-space normals cleanly via Reoriented Normal Mapping (RNM) approximation.
+priv fn blend_tangent_normals(base_n: Vec3, det_n: Vec3) -> Vec3 {
+    let bx = base_n.x.to_f32()
+    let by = base_n.y.to_f32()
+    let bz = base_n.z.to_f32() + 1.0
+    let dx = -det_n.x.to_f32()
+    let dy = -det_n.y.to_f32()
+    let dz = det_n.z.to_f32()
+    let dot_t = bx * dx + by * dy + bz * dz
+    let rx = bx * dot_t - dx * bz
+    let ry = by * dot_t - dy * bz
+    let rz = bz * dot_t - dz * bz
+    let (nx, ny, nz) = pt_f32_norm3(rx, ry, rz)
+    Vec3 { x: nx.to_f64(), y: ny.to_f64(), z: nz.to_f64() }
+}
+
+/// Synthesize a UV-mapped smart material combining `base_tex` with baked AO, curvature,
+/// thickness, and world-normal masks plus seamless periodic grunge.
+pub fn synthesize_smart_material(
+    baked: BakedMeshMaps,
+    base_tex: PbrTextureSet,
+    spec: SmartMatSpec,
+) -> PbrTextureSet {
+    let w = baked.width
+    let h = baked.height
+    let wu = w.to_u64()
+    let n = wu * h.to_u64()
+    if n == 0 {
+        return clone_pbr_texture_set(base_tex)
+    }
+
+    let g_scale = if spec.grunge_scale < 1 { 1u32 } else { spec.grunge_scale }
+    let perlin = tex_perlin(w, h, g_scale, 4, 0.56, spec.seed + 131)
+    let scratches = tex_scratches(w, h, g_scale * 10, 0.24, 0.006, spec.seed + 409)
+    let grunge_p = tex_blend(perlin, scratches, 0.35, 3)
+
+    let alb: Vec<u8> = Vec.filled(n * 4, 0)
+    let nrm: Vec<u8> = Vec.filled(n * 4, 255)
+    let rgh: Vec<u8> = Vec.filled(n, 128)
+    let met: Vec<u8> = Vec.filled(n, 0)
+    let ao_out: Vec<u8> = Vec.filled(n, 255)
+    let hgt: Vec<u8> = Vec.filled(n, 128)
+    let has_em_out = spec.thin_glow_amount > 0.001 || base_tex.emissive.len() >= n * 4
+    let em_out: Vec<u8> = if has_em_out { Vec.filled(n * 4, 0) } else { [] }
+
+    let same_sz = base_tex.width == w && base_tex.height == h
+    let has_base_em = base_tex.emissive.len() >= base_tex.width.to_u64() * base_tex.height.to_u64() * 4
+    let inv = 1.0 / 255.0
+    let inv_w = if w > 0 { 1.0 / w.to_f32() } else { 0.0 }
+    let inv_h = if h > 0 { 1.0 / h.to_f32() } else { 0.0 }
+
+    let wear_lin = (
+        srgb_to_linear_f32(spec.wear_color[0].to_f32() * inv),
+        srgb_to_linear_f32(spec.wear_color[1].to_f32() * inv),
+        srgb_to_linear_f32(spec.wear_color[2].to_f32() * inv),
+    )
+    let dirt_lin = (
+        srgb_to_linear_f32(spec.dirt_color[0].to_f32() * inv),
+        srgb_to_linear_f32(spec.dirt_color[1].to_f32() * inv),
+        srgb_to_linear_f32(spec.dirt_color[2].to_f32() * inv),
+    )
+    let dust_lin = (
+        srgb_to_linear_f32(spec.dust_color[0].to_f32() * inv),
+        srgb_to_linear_f32(spec.dust_color[1].to_f32() * inv),
+        srgb_to_linear_f32(spec.dust_color[2].to_f32() * inv),
+    )
+    let glow_lin = (
+        srgb_to_linear_f32(spec.thin_glow_color[0].to_f32() * inv),
+        srgb_to_linear_f32(spec.thin_glow_color[1].to_f32() * inv),
+        srgb_to_linear_f32(spec.thin_glow_color[2].to_f32() * inv),
+    )
+    let tint_lin = match spec.base_color {
+        .Some(c) => (
+            true,
+            srgb_to_linear_f32(c[0].to_f32() * inv),
+            srgb_to_linear_f32(c[1].to_f32() * inv),
+            srgb_to_linear_f32(c[2].to_f32() * inv),
+        ),
+        .None => (false, 1.0f32, 1.0f32, 1.0f32),
+    }
+    let has_cov = baked.coverage.len() >= n
+    let has_ao_b = baked.ao.len() >= n
+    let has_cu_b = baked.curvature.len() >= n
+    let has_th_b = baked.thickness.len() >= n
+    let has_wn_b = baked.world_normal.len() >= n * 4
+    let has_tn_b = baked.tangent_normal.len() >= n * 4
+
+    for i in 0..n {
+        let p4 = i * 4
+        let u = (i % wu).to_f32() * inv_w
+        let v = (i / wu).to_f32() * inv_h
+
+        // Sample base PBR texture channels.
+        let br: f32 = 0.7
+        let bg: f32 = 0.7
+        let bb: f32 = 0.7
+        let b_rgh: f32 = 0.5
+        let b_met: f32 = 0.0
+        let b_ao: f32 = 1.0
+        let b_hgt: f32 = 0.5
+        let b_nrm = Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+        if same_sz && base_tex.albedo.len() >= n * 4 {
+            br = srgb_to_linear_f32(base_tex.albedo[p4].to_f32() * inv)
+            bg = srgb_to_linear_f32(base_tex.albedo[p4 + 1].to_f32() * inv)
+            bb = srgb_to_linear_f32(base_tex.albedo[p4 + 2].to_f32() * inv)
+            if base_tex.roughness.len() >= n { b_rgh = base_tex.roughness[i].to_f32() * inv }
+            if base_tex.metallic.len() >= n { b_met = base_tex.metallic[i].to_f32() * inv }
+            if base_tex.ao.len() >= n { b_ao = base_tex.ao[i].to_f32() * inv }
+            if base_tex.height_map.len() >= n { b_hgt = base_tex.height_map[i].to_f32() * inv }
+            if base_tex.normal.len() >= n * 4 {
+                b_nrm = v3_norm(Vec3 {
+                    x: (base_tex.normal[p4].to_f32() * (2.0 / 255.0) - 1.0).to_f64(),
+                    y: (base_tex.normal[p4 + 1].to_f32() * (2.0 / 255.0) - 1.0).to_f64(),
+                    z: (base_tex.normal[p4 + 2].to_f32() * (2.0 / 255.0) - 1.0).to_f64(),
+                })
+            }
+        } else {
+            let sa = sample_pbr_albedo(base_tex, u, v)
+            br = sa[0]; bg = sa[1]; bb = sa[2]
+            b_rgh = sample_pbr_scalar(base_tex.roughness.view_of(), base_tex.width, base_tex.height, u, v)
+            b_met = sample_pbr_scalar(base_tex.metallic.view_of(), base_tex.width, base_tex.height, u, v)
+            b_ao = sample_pbr_scalar(base_tex.ao.view_of(), base_tex.width, base_tex.height, u, v)
+            b_hgt = sample_pbr_scalar(base_tex.height_map.view_of(), base_tex.width, base_tex.height, u, v)
+            b_nrm = sample_pbr_normal(base_tex, u, v)
+        }
+
+        if tint_lin.0 {
+            let lum = 0.2126 * br + 0.7152 * bg + 0.0722 * bb
+            let shade = 0.55 + 0.90 * std.f32.clamp(lum, 0.0, 1.0)
+            br = std.f32.clamp(tint_lin.1 * shade, 0.0, 1.0)
+            bg = std.f32.clamp(tint_lin.2 * shade, 0.0, 1.0)
+            bb = std.f32.clamp(tint_lin.3 * shade, 0.0, 1.0)
+        }
+
+        let ao_norm = if has_ao_b { baked.ao[i].to_f32() * inv } else { 1.0 }
+        let curv_norm = if has_cu_b { baked.curvature[i].to_f32() * inv } else { 0.5 }
+        let thick_norm = if has_th_b { baked.thickness[i].to_f32() * inv } else { 1.0 }
+        let wn_z = if has_wn_b { baked.world_normal[p4 + 2].to_f32() * (2.0 / 255.0) - 1.0 } else { 0.0 }
+        let grunge = grunge_p.data[i]
+
+        let is_cov = !has_cov || baked.coverage[i] > 0
+        let em_r: f32 = 0.0
+        let em_g: f32 = 0.0
+        let em_b: f32 = 0.0
+        if has_base_em && same_sz {
+            em_r = base_tex.emissive[p4].to_f32() * inv
+            em_g = base_tex.emissive[p4 + 1].to_f32() * inv
+            em_b = base_tex.emissive[p4 + 2].to_f32() * inv
+        }
+
+        if is_cov {
+            // 1. Edge Wear mask on convex beveled edges.
+            let wear_m = smoothstep_f32(0.52, 0.78, curv_norm + (grunge - 0.5) * 0.25) * std.f32.clamp(spec.wear_amount, 0.0, 1.0)
+            if wear_m > 0.001 {
+                br = br * (1.0 - wear_m) + wear_lin.0 * wear_m
+                bg = bg * (1.0 - wear_m) + wear_lin.1 * wear_m
+                bb = bb * (1.0 - wear_m) + wear_lin.2 * wear_m
+                b_rgh = b_rgh * (1.0 - wear_m) + spec.wear_roughness * wear_m
+                b_met = b_met * (1.0 - wear_m) + spec.wear_metallic * wear_m
+            }
+
+            // 2. Cavity Dirt mask in occluded crevices & concave recesses.
+            let dirt_m = smoothstep_f32(0.15, 0.75, (1.0 - ao_norm) * (0.65 + 0.7 * grunge)) * std.f32.clamp(spec.dirt_amount, 0.0, 1.0)
+            if dirt_m > 0.001 {
+                br = br * (1.0 - dirt_m) + dirt_lin.0 * dirt_m
+                bg = bg * (1.0 - dirt_m) + dirt_lin.1 * dirt_m
+                bb = bb * (1.0 - dirt_m) + dirt_lin.2 * dirt_m
+                b_rgh = b_rgh * (1.0 - dirt_m) + spec.dirt_roughness * dirt_m
+                b_met = b_met * (1.0 - dirt_m)
+            }
+
+            // 3. Top Dust settling onto upward-facing normals.
+            if spec.dust_amount > 0.001 {
+                let dust_m = smoothstep_f32(0.55, 0.92, wn_z + (grunge - 0.5) * 0.2) * std.f32.clamp(spec.dust_amount, 0.0, 1.0)
+                if dust_m > 0.001 {
+                    br = br * (1.0 - dust_m) + dust_lin.0 * dust_m
+                    bg = bg * (1.0 - dust_m) + dust_lin.1 * dust_m
+                    bb = bb * (1.0 - dust_m) + dust_lin.2 * dust_m
+                    b_rgh = b_rgh * (1.0 - dust_m) + 0.90 * dust_m
+                    b_met = b_met * (1.0 - dust_m)
+                }
+            }
+
+            // 4. Thin-Edge Glow on thin geometric ribs & fins.
+            if spec.thin_glow_amount > 0.001 {
+                let glow_m = smoothstep_f32(0.35, 0.90, 1.0 - thick_norm) * std.f32.clamp(spec.thin_glow_amount, 0.0, 1.0)
+                if glow_m > 0.001 {
+                    em_r = std.f32.clamp(em_r + glow_lin.0 * glow_m, 0.0, 1.0)
+                    em_g = std.f32.clamp(em_g + glow_lin.1 * glow_m, 0.0, 1.0)
+                    em_b = std.f32.clamp(em_b + glow_lin.2 * glow_m, 0.0, 1.0)
+                }
+            }
+        }
+
+        // Combine high-to-low baked tangent normal with base micro-normal.
+        let out_n = b_nrm
+        if has_tn_b {
+            let tnx = baked.tangent_normal[p4].to_f32() * (2.0 / 255.0) - 1.0
+            let tny = baked.tangent_normal[p4 + 1].to_f32() * (2.0 / 255.0) - 1.0
+            let tnz = baked.tangent_normal[p4 + 2].to_f32() * (2.0 / 255.0) - 1.0
+            if std.f32.abs(tnx) > 0.01 || std.f32.abs(tny) > 0.01 {
+                out_n = blend_tangent_normals(
+                    Vec3 { x: tnx.to_f64(), y: tny.to_f64(), z: tnz.to_f64() },
+                    b_nrm,
+                )
+            }
+        }
+
+        alb[p4] = pbr_f32_to_u8(linear_to_srgb_f32(br))
+        alb[p4 + 1] = pbr_f32_to_u8(linear_to_srgb_f32(bg))
+        alb[p4 + 2] = pbr_f32_to_u8(linear_to_srgb_f32(bb))
+        alb[p4 + 3] = 255
+        nrm[p4] = pbr_f32_to_u8(out_n.x.to_f32() * 0.5 + 0.5)
+        nrm[p4 + 1] = pbr_f32_to_u8(out_n.y.to_f32() * 0.5 + 0.5)
+        nrm[p4 + 2] = pbr_f32_to_u8(out_n.z.to_f32() * 0.5 + 0.5)
+        nrm[p4 + 3] = 255
+        rgh[i] = pbr_f32_to_u8(b_rgh)
+        met[i] = pbr_f32_to_u8(b_met)
+        ao_out[i] = pbr_f32_to_u8(b_ao * ao_norm)
+        hgt[i] = pbr_f32_to_u8(b_hgt)
+        if has_em_out {
+            em_out[p4] = pbr_f32_to_u8(linear_to_srgb_f32(em_r))
+            em_out[p4 + 1] = pbr_f32_to_u8(linear_to_srgb_f32(em_g))
+            em_out[p4 + 2] = pbr_f32_to_u8(linear_to_srgb_f32(em_b))
+            em_out[p4 + 3] = 255
+        }
+    }
+
+    let dil_px: u32 = 8
+    let cov_v = baked.coverage.view_of()
+    if has_cov {
+        alb = dilate_uv_rgba(alb.view_of(), cov_v, w, h, dil_px)
+        nrm = dilate_uv_rgba(nrm.view_of(), cov_v, w, h, dil_px)
+        rgh = dilate_uv_r8(rgh.view_of(), cov_v, w, h, dil_px)
+        met = dilate_uv_r8(met.view_of(), cov_v, w, h, dil_px)
+        ao_out = dilate_uv_r8(ao_out.view_of(), cov_v, w, h, dil_px)
+        hgt = dilate_uv_r8(hgt.view_of(), cov_v, w, h, dil_px)
+        if has_em_out {
+            em_out = dilate_uv_rgba(em_out.view_of(), cov_v, w, h, dil_px)
+        }
+    }
+
+    PbrTextureSet {
+        width: w,
+        height: h,
+        albedo: alb,
+        normal: nrm,
+        roughness: rgh,
+        metallic: met,
+        ao: ao_out,
+        height_map: hgt,
+        emissive: em_out,
+    }
+}
+
+/// Return the names of all 7 built-in TextureCraft smart material presets.
+pub fn smart_mat_preset_names() -> Vec<str> {
+    [
+        "worn_titanium",
+        "aged_brass",
+        "painted_armor",
+        "dusty_ceramic",
+        "rusted_iron",
+        "mossy_relic",
+        "carbon_weathered",
+    ]
+}
+
+/// Synthesize one of the 7 built-in TextureCraft smart material presets onto `baked`.
+pub fn smart_mat_preset(
+    name: str,
+    baked: BakedMeshMaps,
+    scale: u32 = 4,
+    seed: u64 = 1,
+) -> PbrTextureSet fails { Error } {
+    let sz = if baked.width >= 4 { baked.width } else { 64 }
+    let sc = if scale < 1 { 1u32 } else { scale }
+    let spec = match name {
+        "worn_titanium" => SmartMatSpec {
+            base_preset: "brushed_titanium",
+            base_color: .Some([132, 140, 152]),
+            wear_amount: 0.72,
+            wear_color: [232, 236, 244],
+            wear_roughness: 0.14,
+            wear_metallic: 0.98,
+            dirt_amount: 0.55,
+            dirt_color: [34, 30, 26],
+            dirt_roughness: 0.88,
+            grunge_scale: sc + 2,
+            scale: sc,
+            seed,
+        },
+        "aged_brass" => SmartMatSpec {
+            base_preset: "hammered_copper",
+            base_color: .Some([176, 134, 58]),
+            wear_amount: 0.68,
+            wear_color: [238, 206, 128],
+            wear_roughness: 0.18,
+            wear_metallic: 0.96,
+            dirt_amount: 0.62,
+            dirt_color: [38, 56, 44],
+            dirt_roughness: 0.90,
+            grunge_scale: sc + 2,
+            scale: sc,
+            seed,
+        },
+        "painted_armor" => SmartMatSpec {
+            base_preset: "scratched_paint",
+            base_color: .Some([54, 88, 122]),
+            wear_amount: 0.78,
+            wear_color: [216, 222, 230],
+            wear_roughness: 0.22,
+            wear_metallic: 0.94,
+            dirt_amount: 0.50,
+            dirt_color: [40, 34, 28],
+            dirt_roughness: 0.86,
+            dust_amount: 0.22,
+            dust_color: [176, 168, 154],
+            grunge_scale: sc + 3,
+            scale: sc,
+            seed,
+        },
+        "dusty_ceramic" => SmartMatSpec {
+            base_preset: "hex_armor",
+            base_color: .Some([212, 208, 198]),
+            wear_amount: 0.25,
+            wear_color: [238, 236, 230],
+            wear_roughness: 0.30,
+            wear_metallic: 0.05,
+            dirt_amount: 0.42,
+            dirt_color: [96, 86, 74],
+            dirt_roughness: 0.92,
+            dust_amount: 0.58,
+            dust_color: [198, 192, 180],
+            grunge_scale: sc + 2,
+            scale: sc,
+            seed,
+        },
+        "rusted_iron" => SmartMatSpec {
+            base_preset: "hammered_copper",
+            base_color: .Some([112, 58, 36]),
+            wear_amount: 0.58,
+            wear_color: [188, 192, 198],
+            wear_roughness: 0.24,
+            wear_metallic: 0.92,
+            dirt_amount: 0.72,
+            dirt_color: [56, 30, 18],
+            dirt_roughness: 0.94,
+            grunge_scale: sc + 3,
+            scale: sc,
+            seed,
+        },
+        "mossy_relic" => SmartMatSpec {
+            base_preset: "mossy_stone",
+            wear_amount: 0.35,
+            wear_color: [174, 170, 158],
+            wear_roughness: 0.55,
+            wear_metallic: 0.0,
+            dirt_amount: 0.65,
+            dirt_color: [44, 72, 30],
+            dirt_roughness: 0.92,
+            dust_amount: 0.38,
+            dust_color: [92, 128, 52],
+            grunge_scale: sc + 2,
+            scale: sc,
+            seed,
+        },
+        "carbon_weathered" => SmartMatSpec {
+            base_preset: "forged_carbon",
+            wear_amount: 0.62,
+            wear_color: [152, 158, 168],
+            wear_roughness: 0.26,
+            wear_metallic: 0.65,
+            dirt_amount: 0.45,
+            dirt_color: [28, 28, 30],
+            dirt_roughness: 0.85,
+            dust_amount: 0.20,
+            dust_color: [148, 146, 140],
+            grunge_scale: sc + 3,
+            scale: sc,
+            seed,
+        },
+        _ => fail make_error(.InvalidParameter, "unknown smart material preset: ${name}"),
+    }
+    let base_tex = synth_pbr_material(spec.base_preset, sz, sc, seed)?
+    synthesize_smart_material(baked, base_tex, spec)
+}
+
+/// Project a 3D world-space brush dab onto `tex` using `baked`'s world-space G-buffer.
+/// Paints seamlessly across UV island seams while culling backfacing texels relative to `view_dir`.
+/// Returns the number of texels modified.
+pub fn paint_stroke_3d(
+    mut tex: PbrTextureSet,
+    baked: BakedMeshMaps,
+    stroke: BrushStroke3D,
+) -> u64 {
+    let w = baked.width
+    let h = baked.height
+    let wu = w.to_u64()
+    let n = wu * h.to_u64()
+    if n == 0 || tex.width != w || tex.height != h || stroke.radius <= 1e-6 {
+        return 0
+    }
+    if baked.coverage.len() < n || baked.gbuf_pos.len() < n * 3 || baked.gbuf_norm.len() < n * 3 {
+        return 0
+    }
+
+    let vd = v3_norm(v3_neg(stroke.view_dir))
+    let vdx = vd.x.to_f32()
+    let vdy = vd.y.to_f32()
+    let vdz = vd.z.to_f32()
+    let cx = stroke.world_pos.x.to_f32()
+    let cy = stroke.world_pos.y.to_f32()
+    let cz = stroke.world_pos.z.to_f32()
+    let rad = stroke.radius
+    let rad_sq = rad * rad
+    let hard = std.f32.clamp(stroke.hardness, 0.0, 0.99)
+    let op = std.f32.clamp(stroke.opacity, 0.0, 1.0)
+    let inv = 1.0 / 255.0
+    let col_a = stroke.color[3].to_f32() * inv
+    let c_lin = (
+        srgb_to_linear_f32(stroke.color[0].to_f32() * inv),
+        srgb_to_linear_f32(stroke.color[1].to_f32() * inv),
+        srgb_to_linear_f32(stroke.color[2].to_f32() * inv),
+    )
+
+    let has_alb = stroke.paint_albedo && tex.albedo.len() >= n * 4
+    let has_rgh = stroke.paint_roughness && tex.roughness.len() >= n
+    let has_met = stroke.paint_metallic && tex.metallic.len() >= n
+    let has_hgt = stroke.paint_height && tex.height_map.len() >= n
+    let height_touched: Vec<bool> = if has_hgt { Vec.filled(n, false) } else { [] }
+
+    let painted: u64 = 0
+    for i in 0..n {
+        if baked.coverage[i] == 0 {
+            continue
+        }
+        let p3 = i * 3
+        let nx = baked.gbuf_norm[p3]
+        let ny = baked.gbuf_norm[p3 + 1]
+        let nz = baked.gbuf_norm[p3 + 2]
+        if nx * vdx + ny * vdy + nz * vdz <= 0.05 {
+            continue
+        }
+        let dx = baked.gbuf_pos[p3] - cx
+        let dy = baked.gbuf_pos[p3 + 1] - cy
+        let dz = baked.gbuf_pos[p3 + 2] - cz
+        let d2 = dx * dx + dy * dy + dz * dz
+        if d2 >= rad_sq {
+            continue
+        }
+        let t = std.f32.sqrt(d2) / rad
+        let falloff = 1.0 - smoothstep_f32(hard, 1.0, t)
+        let alpha_ch = op * falloff
+        if alpha_ch <= 1e-4 {
+            continue
+        }
+
+        if has_alb {
+            let a = alpha_ch * col_a
+            let p4 = i * 4
+            let lr = srgb_to_linear_f32(tex.albedo[p4].to_f32() * inv)
+            let lg = srgb_to_linear_f32(tex.albedo[p4 + 1].to_f32() * inv)
+            let lb = srgb_to_linear_f32(tex.albedo[p4 + 2].to_f32() * inv)
+            tex.albedo[p4] = pbr_f32_to_u8(linear_to_srgb_f32(lr * (1.0 - a) + c_lin.0 * a))
+            tex.albedo[p4 + 1] = pbr_f32_to_u8(linear_to_srgb_f32(lg * (1.0 - a) + c_lin.1 * a))
+            tex.albedo[p4 + 2] = pbr_f32_to_u8(linear_to_srgb_f32(lb * (1.0 - a) + c_lin.2 * a))
+            tex.albedo[p4 + 3] = 255
+        }
+        if has_rgh {
+            let cur_r = tex.roughness[i].to_f32() * inv
+            tex.roughness[i] = pbr_f32_to_u8(cur_r * (1.0 - alpha_ch) + std.f32.clamp(stroke.roughness, 0.0, 1.0) * alpha_ch)
+        }
+        if has_met {
+            let cur_m = tex.metallic[i].to_f32() * inv
+            tex.metallic[i] = pbr_f32_to_u8(cur_m * (1.0 - alpha_ch) + std.f32.clamp(stroke.metallic, 0.0, 1.0) * alpha_ch)
+        }
+        if has_hgt {
+            let cur_h = tex.height_map[i].to_f32() * inv
+            tex.height_map[i] = pbr_f32_to_u8(std.f32.clamp(cur_h + stroke.height_delta * alpha_ch, 0.0, 1.0))
+            height_touched[i] = true
+        }
+        painted += 1
+    }
+
+    if painted == 0 {
+        return 0
+    }
+
+    // Re-derive local tangent normals when height was sculpted.
+    if has_hgt && tex.normal.len() >= n * 4 {
+        let hi = h.to_i64()
+        let wi = w.to_i64()
+        for y in 0..hi {
+            let row = y.to_u64() * wu
+            for x in 0..wi {
+                let idx = row + x.to_u64()
+                if baked.coverage[idx] == 0 {
+                    continue
+                }
+                let near_touch = height_touched[idx]
+                if !near_touch {
+                    for dy in -1i64..=1i64 {
+                        let ny = y + dy
+                        if ny < 0 || ny >= hi { continue }
+                        for dx in -1i64..=1i64 {
+                            let nx_i = x + dx
+                            if nx_i < 0 || nx_i >= wi { continue }
+                            if height_touched[ny.to_u64() * wu + nx_i.to_u64()] {
+                                near_touch = true
+                                break
+                            }
+                        }
+                        if near_touch { break }
+                    }
+                }
+                if !near_touch {
+                    continue
+                }
+                let xm = if x > 0 { (x - 1).to_u64() } else { x.to_u64() }
+                let xp = if x + 1 < wi { (x + 1).to_u64() } else { x.to_u64() }
+                let ym = if y > 0 { (y - 1).to_u64() } else { y.to_u64() }
+                let yp = if y + 1 < hi { (y + 1).to_u64() } else { y.to_u64() }
+                let hc = tex.height_map[idx].to_f32() * inv
+                let hl = if baked.coverage[row + xm] > 0 { tex.height_map[row + xm].to_f32() * inv } else { hc }
+                let hr = if baked.coverage[row + xp] > 0 { tex.height_map[row + xp].to_f32() * inv } else { hc }
+                let hu_v = if baked.coverage[ym * wu + x.to_u64()] > 0 { tex.height_map[ym * wu + x.to_u64()].to_f32() * inv } else { hc }
+                let hd_v = if baked.coverage[yp * wu + x.to_u64()] > 0 { tex.height_map[yp * wu + x.to_u64()].to_f32() * inv } else { hc }
+                let gx = (hr - hl) * 2.5
+                let gy = (hu_v - hd_v) * 2.5
+                let (nx_o, ny_o, nz_o) = pt_f32_norm3(-gx, -gy, 1.0)
+                let p4 = idx * 4
+                tex.normal[p4] = pbr_f32_to_u8(nx_o * 0.5 + 0.5)
+                tex.normal[p4 + 1] = pbr_f32_to_u8(ny_o * 0.5 + 0.5)
+                tex.normal[p4 + 2] = pbr_f32_to_u8(nz_o * 0.5 + 0.5)
+                tex.normal[p4 + 3] = 255
+            }
+        }
+    }
+
+    // Dilate modified channels across UV seams.
+    let cov_v = baked.coverage.view_of()
+    let dil_px: u32 = 4
+    if has_alb {
+        tex.albedo = dilate_uv_rgba(tex.albedo.view_of(), cov_v, w, h, dil_px)
+    }
+    if has_rgh {
+        tex.roughness = dilate_uv_r8(tex.roughness.view_of(), cov_v, w, h, dil_px)
+    }
+    if has_met {
+        tex.metallic = dilate_uv_r8(tex.metallic.view_of(), cov_v, w, h, dil_px)
+    }
+    if has_hgt {
+        tex.height_map = dilate_uv_r8(tex.height_map.view_of(), cov_v, w, h, dil_px)
+        if tex.normal.len() >= n * 4 {
+            tex.normal = dilate_uv_rgba(tex.normal.view_of(), cov_v, w, h, dil_px)
+        }
+    }
+
+    painted
+}

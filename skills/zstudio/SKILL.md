@@ -3,7 +3,7 @@ name: zstudio
 description: Author, lint, inspect, render, and export unified 2D motion graphics, PhotoCraft retouching/warps/layered PSD, FilmCraft NLE optical-flow/multicam/FCPXML, watertight 3D CAD & procedural worlds, volumetric path tracing, polyphonic music/MIDI synthesis, and hybrid 2D+3D videos from a single declarative `.zs` script using ZStudio (pure Blood, zero external binaries). Use for kinetic typography, UI/diagram promos, mechanical CAD parts, procedural worlds, blueprints, `.png`/`.apng`/`.gif`/`.exr`/`.svg`/`.pdf`/`.psd`/`.lottie.json`/`.wav`/`.flac`/`.ffv1`/`.h264`/`.mkv`/`.mp4`/`.otio`/`.edl`/`.fcpxml`/`.srt`/`.vtt` renders, `.glb`/`.step`/`.3mf`/`.stl`/`.obj` exports, and live previews in `zstudio-ui`.
 ---
 
-# ZStudio — Unified 2D, PhotoCraft, FilmCraft NLE, 3D CAD, Music & Motion Studio (`v0.2.0`)
+# ZStudio — Unified 2D, PhotoCraft, FilmCraft, MaterialCraft, TextureCraft, 3D CAD, Music & Motion Studio (`v0.3.0`)
 
 ZStudio is a headless, pure-Blood creative and CAD studio engine with zero external binaries (no ffmpeg, no Node, no GPU required). One declarative `.zs` language drives vector layout, typography, kinetic timelines, color grading, optical tracking, polyphonic music/MIDI synthesis, broadcast audio mixing, watertight 3D polyhedral CAD, procedural terrain/scatter/shatter, and pure-Blood volumetric BVH path tracing with transactional strict linting.
 
@@ -27,11 +27,11 @@ Exposed tools (**5 tools**, compact schema strictly under 4,400 chars):
 
 | Tool | Purpose | Key Arguments |
 |---|---|---|
-| `eval` | Evaluate `.zs` `code` or `file` transactionally (`strict: true` auto-rolls back on error/non-manifold/lint error). Pass `out: [...]` to render/export in **1 turn**. | `code?`, `file?`, `strict?=true`, `overrides?`, `out?`, `comp?`, `at?`, `view?`, `mode?`, `samples?`, `bounces?`, `transparent?`, `width?`, `height?`, `scene?=true`, `journal?` |
+| `eval` | Evaluate `.zs` `code` or `file` transactionally (`strict: true` auto-rolls back on error/non-manifold/lint error). Pass `out: [...]` to render/export in **1 turn**. | `code?`, `file?`, `strict?=true`, `overrides?`, `out?`, `comp?`, `at?`, `view?`, `mode?`, `channel?`, `samples?`, `bounces?`, `transparent?`, `width?`, `height?`, `scene?=true`, `journal?` |
 | `inspect` | Read scene state without mutating: summary, `part` (`WT`, `NM`, `genus`, `vol`, `bbox`), pairwise `clearance`, planar `section`, MRT `pick`, `recipes`, spec `topic`, `audit`, or image `diff`. | `part?`, `clearance?: [a,b]`, `section?: {part,z}`, `pick?: {x,y,view?,width?,height?}`, `recipes?`, `topic?: "core\|2d\|3d\|motion\|shaders\|recipes\|audio\|gbnf\|audit\|diff"`, `at?`, `a?`, `b?` |
 | `tx` | Instant copy-on-write state control with atomic journal sync. | `action: "checkpoint"\|"rollback"\|"undo"\|"redo"\|"reset"`, `tag?`, `journal?` |
 | `lint` | Static pre-render lint across solids, contact overlap, layout/text overflow, timeline/rig cycles, negative-z occlusion, audio clipping/loudness, and `STALE_OVERRIDE_PATH` drift. | `overrides?` (`.zs.overrides.json` path) |
-| `export` | Export one `path` or batch `paths[]` across all **25** pure-Blood formats. | `path?`, `paths?`, `comp?`, `at?`, `frames?: "a..b"`, `view?`, `mode?`, `samples?`, `bounces?`, `transparent?`, `width?`, `height?`, `scene?=true`, `part?` |
+| `export` | Export one `path` or batch `paths[]` across all **25** pure-Blood formats. | `path?`, `paths?`, `comp?`, `at?`, `frames?: "a..b"`, `view?`, `mode?`, `channel?`, `samples?`, `bounces?`, `transparent?`, `width?`, `height?`, `scene?=true`, `part?` |
 
 Supported pure-Blood formats (25 extensions):
 - **2D / Raster / Print / Layered:** `.png`, `.jpg`, `.apng`, `.gif`, `.exr`, `.svg`, `.pdf`, `.psd` (layered Photoshop v1 RLE), `.lottie.json`
@@ -46,7 +46,7 @@ zstudio recipes --json
 zstudio lint --strict --json scene.zs
 zstudio audit scene.zs --at 0.95 --strict --json
 zstudio diff a.png b.png --heatmap hm.png --threshold 0.98 --json
-zstudio eval --strict --out preview.png --out part.glb --view iso --mode pathtrace --samples 48 --bounces 4 scene.zs
+zstudio eval --strict --out preview.png --out part.glb --export-textures out/maps --texture-preset gltf --view iso --channel final scene.zs
 zstudio render scene.zs --comp main --frames 0..30 --codec h264 --audio-codec flac --gop 24 --qp 24 --out clip.mp4
 zstudio render scene.zs --part flange --view iso --mode pathtrace --samples 8 --no-denoise --out flange.png
 zstudio inspect scene.zs --part flange --clearance flange,pin --section flange,0
@@ -56,6 +56,8 @@ zstudio tx checkpoint baseline
 ### Option C — Native Desktop Studio & Player (`zstudio-ui`)
 ```bash
 zstudio-ui scene.zs                               # Live-reloading desktop Studio
+zstudio-ui scene.zs --gizmo paint                 # Interactive 3D Surface Paint Brush & Smart Material Sliders (`Shift+P`)
+zstudio-ui scene.zs --view iso --channel curvature # Diagnostic Baked Channel Inspector (`Shift+C`)
 zstudio-ui scene.zs --color --curve r --dopesheet # Interactive R/G/B Curves, Levels & NLE Markers/Trim
 zstudio-ui scene.zs --gizmo warp --layer ribbon   # Interactive MLS Puppet Warp Pin Handles (`Shift+W`)
 zstudio-ui scene.zs --mixer --at 0.95             # Broadcast Audio Mixer & Live BS.1770-4 LUFS/dBTP Meter (`A`)
@@ -79,7 +81,7 @@ zstudio-ui scene.zs --view iso --at 0 --screenshot out/preview.png
 
 ---
 
-## 3. `.zs` Language Quick Reference (`v0.2.0`)
+## 3. `.zs` Language Quick Reference (`v0.3.0`)
 
 Matches `zstudio.dsl.core_spec()` (`<= 2,400` chars; full details via `inspect(topic="2d"|"3d"|"motion"|"shaders"|"recipes"|"audio"|"color"|"gbnf")`):
 
@@ -93,8 +95,8 @@ Matches `zstudio.dsl.core_spec()` (`<= 2,400` chars; full details via `inspect(t
 - **3D Parametric CAD, Procedural Worlds & Volumetric Path Tracing:**
   - Prims & Worlds: `box`, `cyl`, `cone`, `sphere`, `icosphere`, `torus`, `pipe`, `gear`, `thread`, `extrude2d`, `revolve`, `loft`, `sweep`, `arc_tube`, `tube`, `sheet`, `text3d`, `terrain(w, d, h, res=30, scale=0.07, octaves=4, kind="fbm"|"ridged"|"canyon", seed=1)`, `load("f.stl|obj|glb")`.
   - Scene & Volumetrics: `env(...)`, `light(type="dir"|"point"|"spot"|"rect", ...)`, `fog(color=, density=, volumetric=true, anisotropy=0.72, steps=20)` (use dark `color` in volumetric scenes so Shaded mode stays high-contrast while Pathtrace normalizes hue tint).
-  - Pipes: `bevel`, `shell`, `solidify`, `extrude`, `inset`, `repair`, `add/cut/intersect`, `smooth_add/cut/intersect`, `remesh`, `bisect`, `scatter(prop, count=, min_dist=, scale_min=, scale_max=, align="normal"|"up", seed=)`, `shatter(pieces=6, seed=1, gap=0.2)`, `move`, `rot`, `scale`, `pivot`, `on`, `align`, `mirror`, `array`, `radial`, `inst`, `group`, `subsurf`, `decimate`, `deform`, `smooth`/`flat`, `unwrap`, `vcolor`, `mat`, `shader` (ZSL nodes), `color`.
-  - Stage3D: `stage3d("part"|[...], view="iso"|"front"|"back"|"left"|"right"|"top"|"bottom"|"quad", transparent=false, mode="shaded"|"clay"|"wireframe"|"section"|"pathtrace", samples=32, bounces=4, denoise=true)`.
+  - Pipes: `bevel`, `shell`, `solidify`, `extrude`, `inset`, `repair`, `add/cut/intersect`, `smooth_add/cut/intersect`, `remesh`, `bisect`, `scatter(prop, count=, min_dist=, scale_min=, scale_max=, align="normal"|"up", seed=)`, `shatter(pieces=6, seed=1, gap=0.2)`, `move`, `rot`, `scale`, `pivot`, `on`, `align`, `mirror`, `array`, `radial`, `inst`, `group`, `subsurf`, `decimate`, `deform`, `smooth`/`flat`, `unwrap("atlas"|"box", angle=52, margin=4, size=512)`, `pbr_mat(preset, size=256, scale=4, blend_preset=, blend_contrast=)`, `bake(size=256, ao_samples=16, thickness_samples=12, curvature=1.0, dilation=8, high=)`, `smart_mat(preset, size=256, wear=, dirt=, dust=, thin_glow=, ao_samples=12)`, `paint3d(pos=, dir=, radius=, color=, opacity=, roughness=, metallic=, height=)`, `vcolor`, `mat`, `shader` (ZSL nodes), `color`.
+  - Stage3D: `stage3d("part"|[...], view="iso"|"front"|"back"|"left"|"right"|"top"|"bottom"|"quad", transparent=false, mode="shaded"|"clay"|"wireframe"|"section"|"pathtrace", channel="final"|"albedo"|"normal"|"ao"|"curvature"|"thickness"|"roughness"|"metallic", samples=32, bounces=4, denoise=true)`.
 - **Motion, Color Grading & Tracking:**
   - Timelines: `comp "n" WxH @30fps 4s { ... }`, `seq "a" 1.5s`, `after("a", -0.25s)`, `with("a", 0s)`, `beat(4)`, `at(1s)`.
   - Animation, Rigging & Physics: `anim(layer, prop, from, to, ease=, start=, dur=, yoyo=, repeat=)`, `expr(target, prop, "wiggle(3,12)", seed=1)`, `follow_path(target, points=, closed=, bank=, look_at=)`, `rig(solid, parent=, pivot=[x,y,z])`, `ik(chain, upper=, lower=, end=, root=, len_upper=, len_lower=, target=, pole=)`, `physics_world(gravity=-180, floor_z=0, substeps=240)`, `physics(solid, shape="box"|"sphere", mass=, restitution=, friction=, vel=, ang_vel=, start=, static=)`, `track_point(video, x=, y=, target=)`, `track_quad(video, pin=, target=)`.
@@ -109,7 +111,7 @@ Matches `zstudio.dsl.core_spec()` (`<= 2,400` chars; full details via `inspect(t
 
 ## 4. Non-Destructive Overrides, `BRAND.md` & `SHOTBOOK`
 
-- `.zs.overrides.json` scopes: `comp(<c>).<prop>`, `comp(<c>).grade.curve_r|curve_g|curve_b|levels_*`, `comp(<c>).layer(<l>).<prop>` (including `path_d`, `puppet_pins`), `comp(<c>).track(<target>.<prop>)`, `comp(<c>).audio(<name_or_index>).gain|pan|mute|solo`, `comp(<c>).seq(<s>).start|dur`, `comp(<c>).markers`, `solid(<s>).<prop>`, `param(<k>)`, `brand.<prop>`.
+- `.zs.overrides.json` scopes: `comp(<c>).<prop>`, `comp(<c>).grade.curve_r|curve_g|curve_b|levels_*`, `comp(<c>).layer(<l>).<prop>` (including `path_d`, `puppet_pins`), `comp(<c>).track(<target>.<prop>)`, `comp(<c>).audio(<name_or_index>).gain|pan|mute|solo`, `comp(<c>).seq(<s>).start|dur`, `comp(<c>).markers`, `solid(<s>).<prop>` (including `wear`, `dirt`, `dust`, `thin_glow`, `paint_strokes`), `param(<k>)`, `brand.<prop>`.
 - `BRAND.md`: shared palette, fonts, easings, BPM, and safe margins.
 - 16 built-in `SHOTBOOK` recipes via `recipe("<id>", key=val)`:
   `title_kinetic`, `ui_deck_flyin`, `ui_25d_tilt`, `callout_pointer`, `split_compare`, `cad_turntable`, `cad_exploded_view`, `diagram_reveal`, `lower_third`, `outro_cta`, `stagger_grid_reveal`, `svg_line_draw`, `svg_shape_morph`, `beat_flash`, `metric_counter`, `chapter_card`.

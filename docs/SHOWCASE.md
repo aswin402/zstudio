@@ -1,4 +1,4 @@
-# ZStudio Showcase Book (`v0.2.0`)
+# ZStudio Showcase Book (`v0.3.0`)
 
 Every scene in [`examples/`](../examples) is authored in a single declarative `.zs` script and rendered, synthesized, and exported using **100% pure native Blood (`0.0.24`)** — zero FFmpeg, zero Chromium, zero Blender, zero Node/Python runtime dependencies.
 
@@ -6,7 +6,27 @@ Every scene in [`examples/`](../examples) is authored in a single declarative `.
 
 ---
 
-## Flagship Showcases (`v0.0.1` – `v0.2.0`)
+## Flagship Showcases (`v0.0.1` – `v0.3.0`)
+
+### 16. Material + Texture Forge — *v0.3.0 Flagship* (`examples/material-texture-studio/forge.zs`)
+
+| Weathered PBR Forge + Live Baked Channel Strip (`showcase-material-forge.png`) | Interactive 3D Surface Paint & Smart Material UI (`--gizmo paint`) |
+|---|---|
+| ![Material and Texture Forge Render](images/showcase-material-forge.png) | ![ZStudio Interactive 3D Paint Brush & Smart Material UI](images/studio-3d-paint-ui.png) |
+
+| Baked Signed Curvature Diagnostic Channel (`--channel curvature`) |
+|---|
+| ![ZStudio Curvature Channel Inspector UI](images/studio-channel-inspect-ui.png) |
+
+- **Highlights:** MaterialCraft seamless periodic procedural PBR graphs & physical height blending (`mossy_stone`, `hammered_copper`, `hex_armor`, `forged_carbon`), watertight dihedral-angle UV Atlas (`| unwrap("atlas")`) + MikkTSpace tangents, 16-core SAH-BVH Mesh Map Baking (`| bake(...)`: AO, Curvature, Thickness, World/Tangent Normal + UV dilation), TextureCraft Smart Materials (`worn_titanium`, `aged_brass`) with live `Wear`/`Dirt`/`Dust`/`Glow` sliders, seam-free 3D surface brush painting (`| paint3d(...)` & `Shift+P` / `--gizmo paint`), live 8-mode Diagnostic Channel Inspection (`Shift+C` / `--channel`), and real glTF 2.0 PNG-embedded textured `.glb` + packed ORM/ARM/Unity texture-set export (`--export-textures`).
+- **Try it:**
+  ```sh
+  ./target/zstudio-ui examples/material-texture-studio/forge.zs --gizmo paint
+  ./target/zstudio-ui examples/material-texture-studio/forge.zs --view iso --channel curvature
+  ./target/zstudio eval --strict --at 0.5 --out out/forge.png --out out/forge.glb --export-textures out/forge_maps --texture-preset gltf examples/material-texture-studio/forge.zs
+  ```
+
+---
 
 ### 15. PhotoCraft + FilmCraft Pro Finishing & NLE Studio — *v0.2.0 Flagship* (`examples/photocraft-filmcraft-studio/studio_pro.zs`)
 

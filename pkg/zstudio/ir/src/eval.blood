@@ -26,6 +26,7 @@ pub struct FrameRenderOptions {
     pub pt_samples: u32 = 32,
     pub pt_bounces: u32 = 4,
     pub pt_denoise: bool = true,
+    pub channel_inspect: zcad.ChannelInspectMode = .Final,
 }
 
 /// Output bundle returned by `render_frame` / `render_frame_with`.
@@ -1177,6 +1178,7 @@ priv fn prepare_stage_render(
     pt_samples: u32,
     pt_bounces: u32,
     pt_denoise: bool,
+    channel_inspect: zcad.ChannelInspectMode,
     trv: [zmotion.Track],
     eval_tick: zmotion.Tick,
     pw: f32,
@@ -1296,6 +1298,11 @@ priv fn prepare_stage_render(
     let raw_pt_bounces = if options.pt_bounces != 4 { options.pt_bounces } else { pt_bounces }
     let eff_pt_bounces = std.num.max(raw_pt_bounces, 1)
     let eff_pt_denoise = if !options.pt_denoise { false } else { pt_denoise }
+    let eff_channel_inspect = if !(options.channel_inspect is .Final) {
+        options.channel_inspect
+    } else {
+        channel_inspect
+    }
     let rcfg = zcad.RenderConfig {
         mode: eff_mode,
         transparent_bg: transparent,
@@ -1305,6 +1312,7 @@ priv fn prepare_stage_render(
         pt_samples: eff_pt_samples,
         pt_bounces: eff_pt_bounces,
         pt_denoise: eff_pt_denoise,
+        channel_inspect: eff_channel_inspect,
     }
 
     // Check if a spline camera rail targets this Stage3D layer.
@@ -2524,13 +2532,13 @@ priv fn emit_layer_into_canvas(
             apply_canvas_node_style(mut canvas, tid, layer_xf, eff_opacity, layer.blend)?
             attach_layer_effects_and_clip(mut canvas, tid, layer, preview_scale)?
         }
-        .Stage3D { solid_names, camera_eye, camera_target, fov_deg, view, transparent, mode, pt_samples, pt_bounces, pt_denoise } => {
+        .Stage3D { solid_names, camera_eye, camera_target, fov_deg, view, transparent, mode, pt_samples, pt_bounces, pt_denoise, channel_inspect } => {
             if pw <= 0.0 || ph <= 0.0 {
                 return
             }
             let ps = prepare_stage_render(
                 doc, comp, react_metrics, expr_map, layer.name, solid_names.view_of(), camera_eye, camera_target, fov_deg,
-                view, transparent, mode, pt_samples, pt_bounces, pt_denoise, tracks, eval_tick,
+                view, transparent, mode, pt_samples, pt_bounces, pt_denoise, channel_inspect, tracks, eval_tick,
                 pw, ph, preview_scale, options,
             )?
             let mrt = match ps.studio_view {
@@ -3427,11 +3435,11 @@ priv fn emit_layer_into_canvas_scalar(
             apply_canvas_node_style(mut canvas, tid, layer_xf, eff_opacity, layer.blend)?
             attach_layer_effects_and_clip(mut canvas, tid, layer, preview_scale)?
         }
-        .Stage3D { solid_names, camera_eye, camera_target, fov_deg, view, transparent, mode, pt_samples, pt_bounces, pt_denoise } => {
+        .Stage3D { solid_names, camera_eye, camera_target, fov_deg, view, transparent, mode, pt_samples, pt_bounces, pt_denoise, channel_inspect } => {
             if pw <= 0.0 || ph <= 0.0 { return }
             let ps = prepare_stage_render(
                 doc, comp, react_metrics, expr_map, layer.name, solid_names.view_of(), camera_eye, camera_target, fov_deg,
-                view, transparent, mode, pt_samples, pt_bounces, pt_denoise, tracks, eval_tick, pw, ph, preview_scale, options,
+                view, transparent, mode, pt_samples, pt_bounces, pt_denoise, channel_inspect, tracks, eval_tick, pw, ph, preview_scale, options,
             )?
             let mrt = match ps.studio_view {
                 .Some(vp) => zcad.render_studio_with(ps.scene, ps.rw, ps.rh, vp, ps.rcfg) catch {
@@ -4807,4 +4815,73 @@ pub fn collect_caption_track(doc: Document, comp_name: str) -> Option<zmedia.Cap
         cues[i].index = (i + 1).to_u32()
     }
     .Some(zmedia.CaptionTrack { cues })
+}
+
+priv fn encode_r8_gray_png(w: u32, h: u32, buf: [u8]) -> Vec<u8> fails { Error } {
+    let n = w.to_u64() * h.to_u64()
+    if w == 0 || h == 0 || buf.len() < n {
+        fail make_error(.EvalFailed, "invalid R8 baked map dimensions")
+    }
+    let rgba: Vec<u8> = Vec.with_capacity(n * 4)
+    for i in 0..n {
+        let v = buf[i]
+        rgba.push(v)
+        rgba.push(v)
+        rgba.push(v)
+        rgba.push(255)
+    }
+    let img = zmedia.ImageRgba { width: w, height: h, pixels: rgba }
+    zmedia.encode_png(img) catch {
+        zmedia.Error { detail, .. } => fail make_error(.EvalFailed, detail)
+    }
+}
+
+/// Export packed engine-ready PBR textures (`albedo`, `normal`, `orm`/`ARM`/`MetallicSmoothness`,
+/// `height`, optional `emissive`) plus any baked mesh maps (`baked_ao.png`, `baked_curvature.png`,
+/// `baked_thickness.png`) for `solid_name`, with active smart-material & paint overrides applied.
+pub fn export_solid_texture_set(
+    doc: Document,
+    solid_name: str,
+    preset: zcad.PbrExportPreset,
+) -> Vec<(str, Vec<u8>)> fails { Error } {
+    let eff_scene = resolve_effective_stage_scene(doc, [solid_name.clone()])?
+    if eff_scene.parts.is_empty() {
+        fail make_error(.UnknownSolid, "solid '$solid_name' is hidden or missing")
+    }
+    let solid = eff_scene.parts[0].1
+    if solid.fmat.is_empty() {
+        fail make_error(.EvalFailed, "solid '$solid_name' has no material assigned")
+    }
+    let mat_idx = solid.fmat[0].to_u64()
+    if mat_idx >= eff_scene.materials.len() {
+        fail make_error(.EvalFailed, "solid '$solid_name' material index out of range")
+    }
+    let mat = eff_scene.materials[mat_idx]
+    let out: Vec<(str, Vec<u8>)> = []
+    if mat.pbr_maps is .Some(tex) {
+        let packed = zcad.pack_pbr_channels(tex, preset) catch {
+            zcad.Error { detail, .. } => fail make_error(.EvalFailed, detail)
+        }
+        for i in 0..packed.len() {
+            out.push((packed[i].0.clone(), clone_u8_vec(packed[i].1.view_of())))
+        }
+    }
+    if mat.baked_maps is .Some(bm) {
+        let bw = bm.width
+        let bh = bm.height
+        let bn = bw.to_u64() * bh.to_u64()
+        if bm.ao.len() >= bn {
+            out.push(("baked_ao.png", encode_r8_gray_png(bw, bh, bm.ao.view_of())?))
+        }
+        if bm.curvature.len() >= bn {
+            out.push(("baked_curvature.png", encode_r8_gray_png(bw, bh, bm.curvature.view_of())?))
+        }
+        if bm.thickness.len() >= bn {
+            out.push(("baked_thickness.png", encode_r8_gray_png(bw, bh, bm.thickness.view_of())?))
+        }
+    }
+    if out.is_empty() {
+        fail make_error(.EvalFailed, "solid '$solid_name' has neither pbr_maps nor baked_maps")
+    }
+    out
 }

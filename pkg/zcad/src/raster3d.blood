@@ -1726,7 +1726,13 @@ priv fn render_into_rect(
     let default_mat = Material.default_metal()
     let is_wire = config.mode == .Wireframe
     let is_section = config.mode == .Section
+    let inspect = config.channel_inspect
+    let is_inspect = inspect != .Final
     let rim_band = rad * 0.018
+    let (pbr_list, baked_list, mat_map_idx) = collect_material_maps(scene.materials.view_of())
+    let pbr_v = pbr_list.view_of()
+    let baked_v = baked_list.view_of()
+    let map_idx_v = mat_map_idx.view_of()
 
     // Warm neutral studio clay (#d4ccc2) linearized for Blender-like MatCap inspection.
     let clay_r = srgb_to_linear_f32(0.831)
@@ -1757,6 +1763,14 @@ priv fn render_into_rect(
             1.0
         }
         let has_vcolors = s.vcolors.len() == nv
+        let has_fuv = s.fuv_a.len() == nf && s.fuv_b.len() == nf && s.fuv_c.len() == nf
+        let has_uv = has_fuv || (s.uvs.len() == nv && nv > 0)
+        let corner_tans: CornerTangents = if has_uv && !pbr_list.is_empty() {
+            compute_mikktspace_tangents(s)
+        } else {
+            CornerTangents { ta: [], tb: [], tc: [] }
+        }
+        let has_tans = corner_tans.ta.len() == nf
         let face_raw: Vec<Vec3> = Vec.with_capacity(nf)
         let face_n: Vec<Vec3> = Vec.with_capacity(nf)
         let fast_vn: Vec<Vec3> = if use_smooth && is_fast {
@@ -1795,7 +1809,9 @@ priv fn render_into_rect(
             } else {
                 default_mat
             }
-            if !is_wire && !is_clay && mat.transmission > 0.01 {
+            let safe_mat_idx = if mat_idx < map_idx_v.len() { mat_idx } else { 0 }
+            let map_pair = map_idx_v[safe_mat_idx]
+            if !is_wire && !is_clay && !is_inspect && mat.transmission > 0.01 {
                 has_transmissive = true
                 continue
             }
@@ -1890,6 +1906,16 @@ priv fn render_into_rect(
             let vc0: [f32; 4] = if has_vcolors { s.vcolors[ia.to_u64()] } else { [1.0, 1.0, 1.0, 1.0] }
             let vc1: [f32; 4] = if has_vcolors { s.vcolors[ib.to_u64()] } else { [1.0, 1.0, 1.0, 1.0] }
             let vc2: [f32; 4] = if has_vcolors { s.vcolors[ic.to_u64()] } else { [1.0, 1.0, 1.0, 1.0] }
+            let (uv0, uv1, uv2): ((f32, f32), (f32, f32), (f32, f32)) = if has_fuv {
+                (s.fuv_a[fi], s.fuv_b[fi], s.fuv_c[fi])
+            } else if has_uv {
+                (s.uvs[ia.to_u64()], s.uvs[ib.to_u64()], s.uvs[ic.to_u64()])
+            } else {
+                ((0.0f32, 0.0f32), (0.0f32, 0.0f32), (0.0f32, 0.0f32))
+            }
+            let tan0: [f32; 4] = if has_tans { corner_tans.ta[fi] } else { [1.0, 0.0, 0.0, 1.0] }
+            let tan1: [f32; 4] = if has_tans { corner_tans.tb[fi] } else { [1.0, 0.0, 0.0, 1.0] }
+            let tan2: [f32; 4] = if has_tans { corner_tans.tc[fi] } else { [1.0, 0.0, 0.0, 1.0] }
 
             let base_rgb = (
                 srgb_to_linear_f32(mat.color[0]),
@@ -2002,7 +2028,23 @@ priv fn render_into_rect(
                         lin_g = sec_rim_g
                         lin_b = sec_rim_b
                     } else {
-                        let (tex_albedo, tex_rough, tex_n, aniso_rot_delta) = if has_tex {
+                        let frag_u: f32 = 0.0
+                        let frag_v: f32 = 0.0
+                        let frag_tan: [f32; 4] = [1.0, 0.0, 0.0, 1.0]
+                        if has_uv {
+                            frag_u = ((b0 * uv0.0.to_f64() * inv_w0 + b1 * uv1.0.to_f64() * inv_w1 + b2 * uv2.0.to_f64() * inv_w2) * inv_wi).to_f32()
+                            frag_v = ((b0 * uv0.1.to_f64() * inv_w0 + b1 * uv1.1.to_f64() * inv_w1 + b2 * uv2.1.to_f64() * inv_w2) * inv_wi).to_f32()
+                            if has_tans {
+                                let bf0 = b0.to_f32(); let bf1 = b1.to_f32(); let bf2 = b2.to_f32()
+                                frag_tan = [
+                                    bf0 * tan0[0] + bf1 * tan1[0] + bf2 * tan2[0],
+                                    bf0 * tan0[1] + bf1 * tan1[1] + bf2 * tan2[1],
+                                    bf0 * tan0[2] + bf1 * tan1[2] + bf2 * tan2[2],
+                                    if (bf0 * tan0[3] + bf1 * tan1[3] + bf2 * tan2[3]) < 0.0 { -1.0 } else { 1.0 },
+                                ]
+                            }
+                        }
+                        let (tex_albedo, tex_rough, tex_n, aniso_rot_delta) = if has_tex && map_pair.0 < 0 {
                             eval_procedural_surface(mat.texture, wp, shade_n, mat.texture_scale, mat.texture_strength)
                         } else {
                             (1.0f32, 0.0f32, shade_n, 0.0f32)
@@ -2015,6 +2057,32 @@ priv fn render_into_rect(
                         let zsl_em_b: f32 = 0.0
                         let zsl_has_col = false
                         let zsl_col_lin = (0.0f32, 0.0f32, 0.0f32)
+                        let pbr_ao: f32 = 1.0
+                        let pbr_curv: f32 = 0.5
+                        let pbr_thick: f32 = 0.5
+                        let pbr_em_r: f32 = 0.0
+                        let pbr_em_g: f32 = 0.0
+                        let pbr_em_b: f32 = 0.0
+                        let used_pbr_uv = false
+                        if has_uv && (map_pair.0 >= 0 || map_pair.1 >= 0) {
+                            let smp = sample_mat_pbr_uv(pbr_v, baked_v, map_pair, frag_u, frag_v, shade_n, frag_tan, base_rgb, eff_rough, eff_metal)
+                            if smp.8 {
+                                zsl_has_col = true
+                                zsl_col_lin = smp.0
+                                tex_n = smp.1
+                                shade_n = smp.1
+                                eff_rough = smp.2
+                                eff_metal = smp.3
+                                eff_metal_opt = .Some(smp.3)
+                                pbr_em_r = smp.7.0
+                                pbr_em_g = smp.7.1
+                                pbr_em_b = smp.7.2
+                                used_pbr_uv = true
+                            }
+                            pbr_ao = smp.4
+                            pbr_curv = smp.5
+                            pbr_thick = smp.6
+                        }
                         if mat.shader is .Some(sg) {
                             let zev = eval_zsl_graph_with(sg, wp, tex_n, vdir, scene.time_sec, is_fast)
                             tex_n = zev.perturbed_n
@@ -2040,6 +2108,13 @@ priv fn render_into_rect(
                                 zsl_em_b = zev.emissive[2]
                             }
                         }
+                        let base_src = if zsl_has_col { zsl_col_lin } else { base_rgb }
+                        if is_inspect {
+                            let ic = eval_inspect_channel_rgb(inspect, base_src, shade_n, pbr_ao, pbr_curv, pbr_thick, eff_rough, eff_metal)
+                            lin_r = ic.0
+                            lin_g = ic.1
+                            lin_b = ic.2
+                        } else {
                         let sh_vis: f32 = if is_fast {
                             1.0
                         } else if v3_dot(shade_n, key_dir) > 0.0 {
@@ -2047,7 +2122,6 @@ priv fn render_into_rect(
                         } else {
                             0.0
                         }
-                        let base_src = if zsl_has_col { zsl_col_lin } else { base_rgb }
                         let mod_base = if has_vcolors {
                             let bf0 = b0.to_f32()
                             let bf1 = b1.to_f32()
@@ -2068,11 +2142,11 @@ priv fn render_into_rect(
                         } else {
                             mod_base
                         }
-                        let em_r = mat.emissive[0] * mat.emissive_strength + zsl_em_r
-                        let em_g = mat.emissive[1] * mat.emissive_strength + zsl_em_g
-                        let em_b = mat.emissive[2] * mat.emissive_strength + zsl_em_b
+                        let em_r = mat.emissive[0] * mat.emissive_strength + zsl_em_r + pbr_em_r
+                        let em_g = mat.emissive[1] * mat.emissive_strength + zsl_em_g + pbr_em_g
+                        let em_b = mat.emissive[2] * mat.emissive_strength + zsl_em_b + pbr_em_b
                         if use_custom_lights {
-                            let n_eval = if has_tex || mat.shader.is_some() { tex_n } else { shade_n }
+                            let n_eval = if has_tex || mat.shader.is_some() || used_pbr_uv { tex_n } else { shade_n }
                             let acc_r: f32 = 0.0
                             let acc_g: f32 = 0.0
                             let acc_b: f32 = 0.0
@@ -2088,25 +2162,26 @@ priv fn render_into_rect(
                             } else {
                                 eval_env_ibl(active_env, n_eval, vdir, eff_base, eff_metal, eff_rough)
                             }
-                            lin_r = acc_r + ibl_rgb.0 + em_r
-                            lin_g = acc_g + ibl_rgb.1 + em_g
-                            lin_b = acc_b + ibl_rgb.2 + em_b
+                            lin_r = acc_r + ibl_rgb.0 * pbr_ao + em_r
+                            lin_g = acc_g + ibl_rgb.1 * pbr_ao + em_g
+                            lin_b = acc_b + ibl_rgb.2 * pbr_ao + em_b
                         } else if has_phys_ext {
                             let k_rgb = eval_pbr_physical(tex_n, vdir, key_dir, (2.25 * sh_vis, 2.12 * sh_vis, 1.96 * sh_vis), eff_base, mat, eff_rough, aniso_rot_delta, eff_metal_opt)
                             let f_rgb = eval_pbr_physical(tex_n, vdir, fill_dir, (0.58, 0.70, 0.90), eff_base, mat, eff_rough, aniso_rot_delta, eff_metal_opt)
                             let r_rgb = eval_pbr_physical(tex_n, vdir, rim_dir, (0.85, 0.90, 1.05), eff_base, mat, eff_rough, aniso_rot_delta, eff_metal_opt)
                             let ibl_rgb = eval_env_ibl_physical(active_env, tex_n, vdir, eff_base, mat, eff_rough, eff_metal_opt)
-                            lin_r = k_rgb.0 + f_rgb.0 + r_rgb.0 + ibl_rgb.0 + em_r
-                            lin_g = k_rgb.1 + f_rgb.1 + r_rgb.1 + ibl_rgb.1 + em_g
-                            lin_b = k_rgb.2 + f_rgb.2 + r_rgb.2 + ibl_rgb.2 + em_b
+                            lin_r = k_rgb.0 + f_rgb.0 + r_rgb.0 + ibl_rgb.0 * pbr_ao + em_r
+                            lin_g = k_rgb.1 + f_rgb.1 + r_rgb.1 + ibl_rgb.1 * pbr_ao + em_g
+                            lin_b = k_rgb.2 + f_rgb.2 + r_rgb.2 + ibl_rgb.2 * pbr_ao + em_b
                         } else {
                             let k_rgb = eval_pbr_ggx(shade_n, vdir, key_dir, (2.25 * sh_vis, 2.12 * sh_vis, 1.96 * sh_vis), eff_base, eff_metal, eff_rough)
                             let f_rgb = eval_pbr_ggx(shade_n, vdir, fill_dir, (0.58, 0.70, 0.90), eff_base, eff_metal, eff_rough)
                             let r_rgb = eval_pbr_ggx(shade_n, vdir, rim_dir, (0.85, 0.90, 1.05), eff_base, eff_metal, eff_rough)
                             let ibl_rgb = eval_env_ibl(active_env, shade_n, vdir, eff_base, eff_metal, eff_rough)
-                            lin_r = k_rgb.0 + f_rgb.0 + r_rgb.0 + ibl_rgb.0 + em_r
-                            lin_g = k_rgb.1 + f_rgb.1 + r_rgb.1 + ibl_rgb.1 + em_g
-                            lin_b = k_rgb.2 + f_rgb.2 + r_rgb.2 + ibl_rgb.2 + em_b
+                            lin_r = k_rgb.0 + f_rgb.0 + r_rgb.0 + ibl_rgb.0 * pbr_ao + em_r
+                            lin_g = k_rgb.1 + f_rgb.1 + r_rgb.1 + ibl_rgb.1 * pbr_ao + em_g
+                            lin_b = k_rgb.2 + f_rgb.2 + r_rgb.2 + ibl_rgb.2 * pbr_ao + em_b
+                        }
                         }
                     }
 
@@ -2157,7 +2232,7 @@ priv fn render_into_rect(
     // Skip opaque floor & reflection when orbiting underneath (`eye.z <= floor_z + 1e-3`) or in Clay mode.
     let cam_dist = std.f64.max(v3_dist(eye, target), 1e-9)
     let dir_z = (eye.z - target.z) / cam_dist
-    if !config.transparent_bg && !is_clay && eye.z > bb.min.z + 1e-3 && dir_z >= 0.08 && dir_z <= 0.96 {
+    if !config.transparent_bg && !is_clay && !is_inspect && eye.z > bb.min.z + 1e-3 && dir_z >= 0.08 && dir_z <= 0.96 {
         let floor_z = bb.min.z
         let max_pool_r = rad * 2.6
         let max_pool_r_inv = 1.0 / max_pool_r
@@ -2437,7 +2512,7 @@ priv fn render_into_rect(
 
     // Screen-space ambient occlusion (SSAO) + edge-aware bilateral blur on opaque geometry
     // BEFORE Pass 2 so recessed details (e.g. watch gears under sapphire crystal) retain full crevice AO.
-    let use_ssao = !is_fast && !is_wire && !is_clay && rw >= 48 && rh >= 48
+    let use_ssao = !is_fast && !is_wire && !is_clay && !is_inspect && rw >= 48 && rh >= 48
     let ao_buf: Vec<f32> = if use_ssao {
         compute_ssao_rect(
             depth.view_of(), normals.view_of(), object_id.view_of(),
@@ -2923,7 +2998,7 @@ priv fn render_into_rect(
         }
     }
 
-    if !is_fast && config.dof_strength > 0.001 && rw >= 64 && !is_wire {
+    if !is_fast && !is_inspect && config.dof_strength > 0.001 && rw >= 64 && !is_wire {
         let focus_d = if config.dof_focus_dist > 0.001 {
             config.dof_focus_dist
         } else {
@@ -2932,7 +3007,7 @@ priv fn render_into_rect(
         apply_macro_dof(mut nat_hdr, depth.view_of(), full_w, rx, ry, rw, rh, near, far, focus_d, config.dof_strength)
     }
 
-    if scene.fog.enabled && !is_wire {
+    if scene.fog.enabled && !is_wire && !is_inspect {
         let fog = scene.fog
         let fog_r = srgb_to_linear_f32(fog.color[0])
         let fog_g = srgb_to_linear_f32(fog.color[1])
@@ -2980,7 +3055,7 @@ priv fn render_into_rect(
         }
     }
 
-    if !is_fast && config.bloom_strength > 0.001 && !is_wire && !is_clay && rw >= 48 {
+    if !is_fast && !is_inspect && config.bloom_strength > 0.001 && !is_wire && !is_clay && rw >= 48 {
         apply_hdr_bloom(mut nat_hdr, nat_alpha.view_of(), rw, rh, config.bloom_threshold, config.bloom_strength, config.transparent_bg)
     }
 
@@ -2998,8 +3073,12 @@ priv fn render_into_rect(
                 rgba[dst + 3] = 0
             } else {
                 let ci = lidx * 3
-                let dither = (bayer4x4(lx, ly) - 0.5) * (0.8 / 255.0)
-                let (ur, ug, ub) = hdr_rgb_to_u8_dither(nat_hdr[ci], nat_hdr[ci + 1], nat_hdr[ci + 2], exposure, dither, config.tonemap)
+                let (ur, ug, ub) = if is_inspect {
+                    inspect_rgb_to_u8(nat_hdr[ci], nat_hdr[ci + 1], nat_hdr[ci + 2])
+                } else {
+                    let dither = (bayer4x4(lx, ly) - 0.5) * (0.8 / 255.0)
+                    hdr_rgb_to_u8_dither(nat_hdr[ci], nat_hdr[ci + 1], nat_hdr[ci + 2], exposure, dither, config.tonemap)
+                }
                 rgba[dst] = ur
                 rgba[dst + 1] = ug
                 rgba[dst + 2] = ub
@@ -3180,6 +3259,12 @@ priv struct ProjectedTri {
     vc0: [f32; 4],
     vc1: [f32; 4],
     vc2: [f32; 4],
+    uv0: (f32, f32),
+    uv1: (f32, f32),
+    uv2: (f32, f32),
+    tan0: [f32; 4],
+    tan1: [f32; 4],
+    tan2: [f32; 4],
     min_x: u32,
     max_x: u32,
     min_y: u32,
@@ -3192,6 +3277,8 @@ priv struct ProjectedTri {
     obj_tag: u32,
     flip_n: bool,
     has_vcolors: bool,
+    has_uv: bool,
+    has_tans: bool,
 }
 
 priv struct MatSnap {
@@ -3592,6 +3679,14 @@ priv fn project_scene_tris(
             1.0
         }
         let has_vcolors = s.vcolors.len() == nv
+        let has_fuv = s.fuv_a.len() == nf && s.fuv_b.len() == nf && s.fuv_c.len() == nf
+        let has_uv = has_fuv || (s.uvs.len() == nv && nv > 0)
+        let corner_tans: CornerTangents = if has_uv {
+            compute_mikktspace_tangents(s)
+        } else {
+            CornerTangents { ta: [], tb: [], tc: [] }
+        }
+        let has_tans = corner_tans.ta.len() == nf
         let fast_vn: Vec<Vec3> = if use_smooth && is_fast {
             compute_fast_smooth_normals(s, nv, nf)
         } else {
@@ -3728,6 +3823,12 @@ priv fn project_scene_tris(
                 vc0: if has_vcolors { s.vcolors[ia.to_u64()] } else { [1.0, 1.0, 1.0, 1.0] },
                 vc1: if has_vcolors { s.vcolors[ib.to_u64()] } else { [1.0, 1.0, 1.0, 1.0] },
                 vc2: if has_vcolors { s.vcolors[ic.to_u64()] } else { [1.0, 1.0, 1.0, 1.0] },
+                uv0: if has_fuv { s.fuv_a[fi] } else if has_uv { s.uvs[ia.to_u64()] } else { (0.0, 0.0) },
+                uv1: if has_fuv { s.fuv_b[fi] } else if has_uv { s.uvs[ib.to_u64()] } else { (0.0, 0.0) },
+                uv2: if has_fuv { s.fuv_c[fi] } else if has_uv { s.uvs[ic.to_u64()] } else { (0.0, 0.0) },
+                tan0: if has_tans { corner_tans.ta[fi] } else { [1.0, 0.0, 0.0, 1.0] },
+                tan1: if has_tans { corner_tans.tb[fi] } else { [1.0, 0.0, 0.0, 1.0] },
+                tan2: if has_tans { corner_tans.tc[fi] } else { [1.0, 0.0, 0.0, 1.0] },
                 min_x, max_x, min_y, max_y,
                 inv_area: 1.0 / area,
                 scale_d0: abs_area / len0,
@@ -3737,6 +3838,8 @@ priv fn project_scene_tris(
                 obj_tag,
                 flip_n,
                 has_vcolors,
+                has_uv,
+                has_tans,
             }
             if is_glass {
                 glass.push(pt)
@@ -3772,6 +3875,7 @@ priv fn tonemap_rgba_parallel(
     exposure: f32,
     transparent_bg: bool,
     tonemap: ToneMap,
+    is_inspect: bool = false,
 ) needs { std.tasks.Tasks } {
     let rw_u64 = width.to_u64()
     std.tasks.par_for_chunks_mut(mut rgba, tm_chunk_len, { ci, mut chunk =>
@@ -3788,8 +3892,12 @@ priv fn tonemap_rgba_parallel(
                     chunk[dst] = 0; chunk[dst + 1] = 0; chunk[dst + 2] = 0; chunk[dst + 3] = 0
                 } else {
                     let hci = lidx * 3
-                    let dither = (bayer4x4(lx, ly) - 0.5) * (0.8 / 255.0)
-                    let (ur, ug, ub) = hdr_rgb_to_u8_dither(hdr_v[hci], hdr_v[hci + 1], hdr_v[hci + 2], exposure, dither, tonemap)
+                    let (ur, ug, ub) = if is_inspect {
+                        inspect_rgb_to_u8(hdr_v[hci], hdr_v[hci + 1], hdr_v[hci + 2])
+                    } else {
+                        let dither = (bayer4x4(lx, ly) - 0.5) * (0.8 / 255.0)
+                        hdr_rgb_to_u8_dither(hdr_v[hci], hdr_v[hci + 1], hdr_v[hci + 2], exposure, dither, tonemap)
+                    }
                     chunk[dst] = ur; chunk[dst + 1] = ug; chunk[dst + 2] = ub
                     chunk[dst + 3] = if transparent_bg {
                         std.f32.clamp(alpha_v[lidx] * 255.0 + 0.5, 0.0, 255.0).to_u8()
@@ -3975,6 +4083,8 @@ pub fn render_camera_parallel(
     let is_clay = config.mode == .Clay
     let is_wire = config.mode == .Wireframe
     let is_section = config.mode == .Section
+    let inspect = config.channel_inspect
+    let is_inspect = inspect != .Final
     let ss_scale: u32 = if is_fast { 1 } else { 2 }
     let ss_w = width * ss_scale
     let ss_h = height * ss_scale
@@ -4103,7 +4213,7 @@ pub fn render_camera_parallel(
     // Floor prep (skipped in fast_preview / clay / transparent).
     let cam_dist = std.f64.max(v3_dist(eye, target), 1e-9)
     let dir_z = (eye.z - target.z) / cam_dist
-    let draw_floor = !config.transparent_bg && !is_clay && eye.z > bb.min.z + 1e-3 && dir_z >= 0.08 && dir_z <= 0.96
+    let draw_floor = !config.transparent_bg && !is_clay && !is_inspect && eye.z > bb.min.z + 1e-3 && dir_z >= 0.08 && dir_z <= 0.96
     let floor_z = bb.min.z
     let use_full_floor = draw_floor && !is_fast
     let occ_map: Vec<f32> = []
@@ -4143,18 +4253,22 @@ pub fn render_camera_parallel(
     let (mat_snaps, zsl_nodes) = build_mat_snaps(scene.materials.view_of())
     let mat_snaps_view = mat_snaps.view_of()
     let zsl_nodes_view = zsl_nodes.view_of()
+    let (pbr_list, baked_list, mat_map_idx) = collect_material_maps(scene.materials.view_of())
+    let pbr_v = pbr_list.view_of()
+    let baked_v = baked_list.view_of()
+    let map_idx_v = mat_map_idx.view_of()
     let (opaque_tris, glass_tris) = project_scene_tris(
         scene, mat_snaps_view, vp, eye, near, ss_w, ss_h,
-        cut_z_opt, is_wire, is_clay, is_section, is_fast,
+        cut_z_opt, is_wire, is_clay || is_inspect, is_section, is_fast,
     )
     let opaque_view = opaque_tris.view_of()
     let glass_view = glass_tris.view_of()
-    let has_transmissive = !is_wire && !is_clay && !glass_tris.is_empty()
+    let has_transmissive = !is_wire && !is_clay && !is_inspect && !glass_tris.is_empty()
 
-    let use_ssao = !is_fast && !is_wire && !is_clay && width >= 48 && height >= 48
-    let use_dof = !is_fast && config.dof_strength > 0.001 && width >= 64 && !is_wire
-    let use_bloom = !is_fast && config.bloom_strength > 0.001 && !is_wire && !is_clay && width >= 48
-    let fast_direct_out = is_fast && !has_transmissive && !scene.fog.enabled
+    let use_ssao = !is_fast && !is_wire && !is_clay && !is_inspect && width >= 48 && height >= 48
+    let use_dof = !is_fast && !is_inspect && config.dof_strength > 0.001 && width >= 64 && !is_wire
+    let use_bloom = !is_fast && !is_inspect && config.bloom_strength > 0.001 && !is_wire && !is_clay && width >= 48
+    let fast_direct_out = is_fast && !has_transmissive && !scene.fog.enabled && !is_inspect
 
     // Partition into horizontal bands for balanced atomic work-stealing.
     let target_bands = std.num.max(workers * 3, 4)
@@ -4320,6 +4434,8 @@ pub fn render_camera_parallel(
             let py_start = if tri.min_y > ss_y0 { tri.min_y } else { ss_y0 }
             let py_end = if tri.max_y < ss_y1 - 1 { tri.max_y } else { ss_y1 - 1 }
             let ms = mat_snaps_view[tri.mat_idx.to_u64()]
+            let safe_mid = if tri.mat_idx.to_u64() < map_idx_v.len() { tri.mat_idx.to_u64() } else { 0 }
+            let map_pair = map_idx_v[safe_mid]
             let mat_val = mat_snap_to_material(ms)
             let base_rgb = (
                 srgb_to_linear_f32(ms.color[0]),
@@ -4428,7 +4544,23 @@ pub fn render_camera_parallel(
                         lin_g = sec_rim_g
                         lin_b = sec_rim_b
                     } else {
-                        let (tex_albedo, tex_rough, tex_n, aniso_rot_delta) = if has_tex {
+                        let frag_u: f32 = 0.0
+                        let frag_v: f32 = 0.0
+                        let frag_tan: [f32; 4] = [1.0, 0.0, 0.0, 1.0]
+                        if tri.has_uv {
+                            frag_u = ((b0 * tri.uv0.0.to_f64() * inv_w0 + b1 * tri.uv1.0.to_f64() * inv_w1 + b2 * tri.uv2.0.to_f64() * inv_w2) * inv_wi).to_f32()
+                            frag_v = ((b0 * tri.uv0.1.to_f64() * inv_w0 + b1 * tri.uv1.1.to_f64() * inv_w1 + b2 * tri.uv2.1.to_f64() * inv_w2) * inv_wi).to_f32()
+                            if tri.has_tans {
+                                let bf0 = b0.to_f32(); let bf1 = b1.to_f32(); let bf2 = b2.to_f32()
+                                frag_tan = [
+                                    bf0 * tri.tan0[0] + bf1 * tri.tan1[0] + bf2 * tri.tan2[0],
+                                    bf0 * tri.tan0[1] + bf1 * tri.tan1[1] + bf2 * tri.tan2[1],
+                                    bf0 * tri.tan0[2] + bf1 * tri.tan1[2] + bf2 * tri.tan2[2],
+                                    if (bf0 * tri.tan0[3] + bf1 * tri.tan1[3] + bf2 * tri.tan2[3]) < 0.0 { -1.0 } else { 1.0 },
+                                ]
+                            }
+                        }
+                        let (tex_albedo, tex_rough, tex_n, aniso_rot_delta) = if has_tex && map_pair.0 < 0 {
                             eval_procedural_surface(ms.texture, wp, shade_n, ms.texture_scale, ms.texture_strength)
                         } else {
                             (1.0f32, 0.0f32, shade_n, 0.0f32)
@@ -4441,6 +4573,32 @@ pub fn render_camera_parallel(
                         let zsl_em_b: f32 = 0.0
                         let zsl_has_col = false
                         let zsl_col_lin = (0.0f32, 0.0f32, 0.0f32)
+                        let pbr_ao: f32 = 1.0
+                        let pbr_curv: f32 = 0.5
+                        let pbr_thick: f32 = 0.5
+                        let pbr_em_r: f32 = 0.0
+                        let pbr_em_g: f32 = 0.0
+                        let pbr_em_b: f32 = 0.0
+                        let used_pbr_uv = false
+                        if tri.has_uv && (map_pair.0 >= 0 || map_pair.1 >= 0) {
+                            let smp = sample_mat_pbr_uv(pbr_v, baked_v, map_pair, frag_u, frag_v, shade_n, frag_tan, base_rgb, eff_rough, eff_metal)
+                            if smp.8 {
+                                zsl_has_col = true
+                                zsl_col_lin = smp.0
+                                tex_n = smp.1
+                                shade_n = smp.1
+                                eff_rough = smp.2
+                                eff_metal = smp.3
+                                eff_metal_opt = .Some(smp.3)
+                                pbr_em_r = smp.7.0
+                                pbr_em_g = smp.7.1
+                                pbr_em_b = smp.7.2
+                                used_pbr_uv = true
+                            }
+                            pbr_ao = smp.4
+                            pbr_curv = smp.5
+                            pbr_thick = smp.6
+                        }
                         if ms.has_shader {
                             let zo = ms.zsl_off.to_u64()
                             let zl = ms.zsl_len.to_u64()
@@ -4476,6 +4634,13 @@ pub fn render_camera_parallel(
                                 zsl_em_b = zev.emissive[2]
                             }
                         }
+                        let base_src = if zsl_has_col { zsl_col_lin } else { base_rgb }
+                        if is_inspect {
+                            let ic = eval_inspect_channel_rgb(inspect, base_src, shade_n, pbr_ao, pbr_curv, pbr_thick, eff_rough, eff_metal)
+                            lin_r = ic.0
+                            lin_g = ic.1
+                            lin_b = ic.2
+                        } else {
                         let sh_vis: f32 = if is_fast {
                             1.0
                         } else if v3_dot(shade_n, key_dir) > 0.0 {
@@ -4483,7 +4648,6 @@ pub fn render_camera_parallel(
                         } else {
                             0.0
                         }
-                        let base_src = if zsl_has_col { zsl_col_lin } else { base_rgb }
                         let mod_base = if tri.has_vcolors {
                             let bf0 = b0.to_f32()
                             let bf1 = b1.to_f32()
@@ -4504,11 +4668,11 @@ pub fn render_camera_parallel(
                         } else {
                             mod_base
                         }
-                        let em_r = ms.emissive[0] * ms.emissive_strength + zsl_em_r
-                        let em_g = ms.emissive[1] * ms.emissive_strength + zsl_em_g
-                        let em_b = ms.emissive[2] * ms.emissive_strength + zsl_em_b
+                        let em_r = ms.emissive[0] * ms.emissive_strength + zsl_em_r + pbr_em_r
+                        let em_g = ms.emissive[1] * ms.emissive_strength + zsl_em_g + pbr_em_g
+                        let em_b = ms.emissive[2] * ms.emissive_strength + zsl_em_b + pbr_em_b
                         if use_custom_lights {
-                            let n_eval = if has_tex || ms.has_shader { tex_n } else { shade_n }
+                            let n_eval = if has_tex || ms.has_shader || used_pbr_uv { tex_n } else { shade_n }
                             let acc_r: f32 = 0.0
                             let acc_g: f32 = 0.0
                             let acc_b: f32 = 0.0
@@ -4524,25 +4688,26 @@ pub fn render_camera_parallel(
                             } else {
                                 flat_eval_env_ibl(env_mips_v, env_offs_v, env_dims_v, env_irr_v, env_irr_w, env_irr_h, env_intensity, env_rot_rad, n_eval, vdir, eff_base, eff_metal, eff_rough)
                             }
-                            lin_r = acc_r + ibl_rgb.0 + em_r
-                            lin_g = acc_g + ibl_rgb.1 + em_g
-                            lin_b = acc_b + ibl_rgb.2 + em_b
+                            lin_r = acc_r + ibl_rgb.0 * pbr_ao + em_r
+                            lin_g = acc_g + ibl_rgb.1 * pbr_ao + em_g
+                            lin_b = acc_b + ibl_rgb.2 * pbr_ao + em_b
                         } else if has_phys_ext {
                             let k_rgb = eval_pbr_physical(tex_n, vdir, key_dir, (2.25 * sh_vis, 2.12 * sh_vis, 1.96 * sh_vis), eff_base, mat_val, eff_rough, aniso_rot_delta, eff_metal_opt)
                             let f_rgb = eval_pbr_physical(tex_n, vdir, fill_dir, (0.58, 0.70, 0.90), eff_base, mat_val, eff_rough, aniso_rot_delta, eff_metal_opt)
                             let r_rgb = eval_pbr_physical(tex_n, vdir, rim_dir, (0.85, 0.90, 1.05), eff_base, mat_val, eff_rough, aniso_rot_delta, eff_metal_opt)
                             let ibl_rgb = flat_eval_env_ibl_physical(env_mips_v, env_offs_v, env_dims_v, env_irr_v, env_irr_w, env_irr_h, env_intensity, env_rot_rad, tex_n, vdir, eff_base, mat_val, eff_rough, eff_metal_opt)
-                            lin_r = k_rgb.0 + f_rgb.0 + r_rgb.0 + ibl_rgb.0 + em_r
-                            lin_g = k_rgb.1 + f_rgb.1 + r_rgb.1 + ibl_rgb.1 + em_g
-                            lin_b = k_rgb.2 + f_rgb.2 + r_rgb.2 + ibl_rgb.2 + em_b
+                            lin_r = k_rgb.0 + f_rgb.0 + r_rgb.0 + ibl_rgb.0 * pbr_ao + em_r
+                            lin_g = k_rgb.1 + f_rgb.1 + r_rgb.1 + ibl_rgb.1 * pbr_ao + em_g
+                            lin_b = k_rgb.2 + f_rgb.2 + r_rgb.2 + ibl_rgb.2 * pbr_ao + em_b
                         } else {
                             let k_rgb = eval_pbr_ggx(shade_n, vdir, key_dir, (2.25 * sh_vis, 2.12 * sh_vis, 1.96 * sh_vis), eff_base, eff_metal, eff_rough)
                             let f_rgb = eval_pbr_ggx(shade_n, vdir, fill_dir, (0.58, 0.70, 0.90), eff_base, eff_metal, eff_rough)
                             let r_rgb = eval_pbr_ggx(shade_n, vdir, rim_dir, (0.85, 0.90, 1.05), eff_base, eff_metal, eff_rough)
                             let ibl_rgb = flat_eval_env_ibl(env_mips_v, env_offs_v, env_dims_v, env_irr_v, env_irr_w, env_irr_h, env_intensity, env_rot_rad, shade_n, vdir, eff_base, eff_metal, eff_rough)
-                            lin_r = k_rgb.0 + f_rgb.0 + r_rgb.0 + ibl_rgb.0 + em_r
-                            lin_g = k_rgb.1 + f_rgb.1 + r_rgb.1 + ibl_rgb.1 + em_g
-                            lin_b = k_rgb.2 + f_rgb.2 + r_rgb.2 + ibl_rgb.2 + em_b
+                            lin_r = k_rgb.0 + f_rgb.0 + r_rgb.0 + ibl_rgb.0 * pbr_ao + em_r
+                            lin_g = k_rgb.1 + f_rgb.1 + r_rgb.1 + ibl_rgb.1 * pbr_ao + em_g
+                            lin_b = k_rgb.2 + f_rgb.2 + r_rgb.2 + ibl_rgb.2 * pbr_ao + em_b
+                        }
                         }
                     }
 
@@ -5253,7 +5418,7 @@ pub fn render_camera_parallel(
         apply_macro_dof(mut nat_hdr, depth.view_of(), width, 0, 0, width, height, near, far, focus_d, config.dof_strength)
     }
 
-    if scene.fog.enabled && !is_wire {
+    if scene.fog.enabled && !is_wire && !is_inspect {
         let fog = scene.fog
         let fog_r = srgb_to_linear_f32(fog.color[0])
         let fog_g = srgb_to_linear_f32(fog.color[1])
@@ -5306,6 +5471,7 @@ pub fn render_camera_parallel(
         exposure,
         transparent_bg,
         tonemap,
+        is_inspect,
     )
 
     FrameMrt {

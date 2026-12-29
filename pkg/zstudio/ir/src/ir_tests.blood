@@ -3489,3 +3489,193 @@ test "stage2 ir: 27 blend modes, psd/fcpxml/otio markers export, layer styles, p
     let abuf = render_audio(restored.doc, "stage2")?
     assert abuf.channels == 2 && abuf.samples.len() > 0
 }
+
+test "stage2 pbr_maps baked_maps fuv preservation, smart_mat/paint overrides, channel inspect, texture export" {
+    let raw_box = make_test_solid_box(10.0, 10.0, 10.0)
+    let box_uv = zcad.unwrap_atlas(raw_box, 52.0, 2, 32) catch {
+        zcad.Error { detail, .. } => fail make_error(.EvalFailed, detail),
+    }
+    assert box_uv.fuv_a.len() == box_uv.fa.len() && box_uv.fa.len() > 0
+    let baked = zcad.bake_mesh_maps(
+        box_uv,
+        .None,
+        zcad.BakeConfig { size: 32, ao_samples: 4, thickness_samples: 4, seed: 1 },
+    ) catch {
+        zcad.Error { detail, .. } => fail make_error(.EvalFailed, detail),
+    }
+    let base_tex = zcad.synth_pbr_material("brushed_titanium", 32, 2, 1) catch {
+        zcad.Error { detail, .. } => fail make_error(.EvalFailed, detail),
+    }
+    let spec = zcad.SmartMatSpec {
+        base_preset: "brushed_titanium",
+        wear_amount: 0.2,
+        dirt_amount: 0.1,
+        scale: 2,
+        seed: 1,
+    }
+    let synth = zcad.synthesize_smart_material(baked, base_tex, spec)
+    let mat = zcad.Material {
+        name: "smart_hero",
+        color: [1.0, 1.0, 1.0, 1.0],
+        metallic: 1.0,
+        roughness: 1.0,
+        pbr_maps: .Some(synth),
+        baked_maps: .Some(baked),
+    }
+    let doc = Document {
+        brand: empty_brand(),
+        params: std.OrderedMap.new(),
+        solids: zcad.Scene3D { units: "mm", parts: [], materials: [] },
+        comps: [
+            Composition {
+                name: "pbr_c",
+                width: 48,
+                height: 36,
+                fps: zmotion.FrameRate.fps_24(),
+                duration_ticks: zmotion.TICKS_PER_SEC,
+                background: zvector.Color.rgb(0.05, 0.07, 0.1),
+                sequences: [],
+                layers: [
+                    Layer {
+                        name: "st",
+                        layout: zlayout.Style { position: .Absolute, width: .Px(48.0), height: .Px(36.0) },
+                        kind: .Stage3D {
+                            solid_names: ["hero"],
+                            camera_eye: zcad.Vec3.new(20.0, -20.0, 15.0),
+                            camera_target: zcad.Vec3.new(5.0, 5.0, 5.0),
+                            fov_deg: 38.0,
+                            view: .Some(.Iso),
+                            transparent: false,
+                            channel_inspect: .Ao,
+                        },
+                        fill: .None,
+                        stroke: .None,
+                        tracks: [],
+                        children: [],
+                    },
+                ],
+                audio_tracks: [],
+            },
+        ],
+        overrides: OverridePatch.new(),
+        revision: 0,
+        smart_mats: [],
+    }
+    let box_uv_fa_len = box_uv.fa.len()
+    let _ = apply_command(mut doc, .UpsertMaterial(mat))?
+    let _ = apply_command(mut doc, .UpsertSolid { name: "hero", solid: box_uv })?
+    let _ = apply_command(
+        mut doc,
+        .UpsertSmartMatRecipe(SmartMatRecipe {
+            solid_name: "hero",
+            mat_name: "smart_hero",
+            base_preset: "brushed_titanium",
+            size: 32,
+            scale: 2,
+            seed: 1,
+            spec,
+        }),
+    )?
+
+    // Clone preserves fuv_a/b/c, pbr_maps, baked_maps, and smart_mats.
+    let cloned = clone_document(doc)
+    assert cloned.solids.parts[0].1.fuv_a.len() == box_uv_fa_len
+    assert cloned.solids.materials[0].pbr_maps.is_some()
+    assert cloned.solids.materials[0].baked_maps.is_some()
+    assert cloned.smart_mats.len() == 1
+
+    // Paint stroke JSON round-trip with height delta flag.
+    let stroke = zcad.BrushStroke3D {
+        world_pos: zcad.Vec3 { x: 5.0, y: 5.0, z: 10.0 },
+        view_dir: zcad.Vec3 { x: 0.0, y: 0.0, z: -1.0 },
+        radius: 4.0,
+        hardness: 0.5,
+        opacity: 1.0,
+        color: [255, 40, 20, 255],
+        paint_albedo: true,
+        roughness: 0.2,
+        paint_roughness: true,
+        metallic: 0.8,
+        paint_metallic: false,
+        height_delta: 0.15,
+        paint_height: true,
+    }
+    let p_json = encode_paint_strokes_json([stroke])
+    let p_dec = parse_paint_strokes_json(p_json)
+    assert p_dec.len() == 1
+    assert p_dec[0].paint_albedo && p_dec[0].paint_roughness && !p_dec[0].paint_metallic && p_dec[0].paint_height
+    assert p_dec[0].color[0] == 255 && p_dec[0].color[1] == 40
+    assert std.f32.abs(p_dec[0].height_delta - 0.15) < 1e-4
+
+    // Smart-mat wear/dirt + paint_strokes overrides update effective pbr_maps non-destructively.
+    let base_scene = resolve_effective_scene(doc)?
+    let base_alb = match base_scene.materials[0].pbr_maps {
+        .Some(t) => t.albedo.clone(),
+        .None => [],
+    }
+    let _ = apply_command(mut doc, .SetOverride { path: "solid(hero).wear", value: .Number(0.95) })?
+    let _ = apply_command(mut doc, .SetOverride { path: "solid(hero).dirt", value: .Number(0.85) })?
+    let _ = apply_command(mut doc, .SetOverride { path: "solid(hero).paint_strokes", value: .Text(p_json) })?
+    let eff_scene = resolve_effective_scene(doc)?
+    let eff_mi = eff_scene.parts[0].1.fmat[0].to_u64()
+    let eff_alb = match eff_scene.materials[eff_mi].pbr_maps {
+        .Some(t) => t.albedo.clone(),
+        .None => [],
+    }
+    assert eff_alb.len() == base_alb.len() && eff_alb.len() > 0
+    assert count_diff_bytes(base_alb.view_of(), eff_alb.view_of()) > 10
+
+    // Export solid texture set includes packed PBR PNGs + baked mesh maps.
+    let tex_files = export_solid_texture_set(doc, "hero", .GltfOrm)?
+    let names: Vec<str> = []
+    for i in 0..tex_files.len() {
+        names.push(tex_files[i].0.clone())
+        let b = tex_files[i].1.view_of()
+        assert b.len() > 8 && b[0] == 137 && b[1] == 80 && b[2] == 78 && b[3] == 71
+    }
+    assert names.contains("albedo.png")
+    assert names.contains("normal.png")
+    assert names.contains("orm.png")
+    assert names.contains("baked_ao.png")
+    assert names.contains("baked_curvature.png")
+    assert names.contains("baked_thickness.png")
+
+    // Journal JSON round-trip preserves channel_inspect and smart_mats.
+    let doc_final = clone_document(doc)
+    let img_ao = render_frame_with(doc, "pbr_c", zmotion.Tick { value: 0 }, FrameRenderOptions { channel_inspect: .Ao })?.rgba
+    let sess = TxSession.new(doc)
+    let restored = TxSession.import_journal_json(sess.export_journal_json())?
+    assert restored.doc_view().smart_mats.len() == 1
+    assert restored.doc_view().solids.parts[0].1.fuv_a.len() == box_uv_fa_len
+    match restored.doc_view().comps[0].layers[0].kind {
+        .Stage3D { channel_inspect, .. } => assert channel_inspect == .Ao,
+        _ => assert false,
+    }
+
+    // Channel inspect .Ao renders differently from .Final.
+    let next_kind: Option<LayerKind> = match doc_final.comps[0].layers[0].kind {
+        .Stage3D { solid_names, camera_eye, camera_target, fov_deg, view, transparent, mode, pt_samples, pt_bounces, pt_denoise, .. } => {
+            .Some(.Stage3D {
+                solid_names: clone_str_vec(solid_names.view_of()),
+                camera_eye,
+                camera_target,
+                fov_deg,
+                view,
+                transparent,
+                mode,
+                pt_samples,
+                pt_bounces,
+                pt_denoise,
+                channel_inspect: .Final,
+            })
+        }
+        _ => .None,
+    }
+    let .Some(nk) = next_kind else {
+        assert false
+        return ()
+    }
+    doc_final.comps[0].layers[0].kind = nk
+    let img_final = render_frame_with(doc_final, "pbr_c", zmotion.Tick { value: 0 }, FrameRenderOptions {})?.rgba
+    assert count_diff_bytes(img_ao.pixels.view_of(), img_final.pixels.view_of()) > 50
+}

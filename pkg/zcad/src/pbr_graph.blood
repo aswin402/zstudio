@@ -1,0 +1,1546 @@
+namespace zcad
+
+/// Target engine channel-packing preset for PBR texture export.
+@derive(Copy, Eq)
+pub enum PbrExportPreset {
+    GltfOrm,
+    UnrealArm,
+    UnityMetallic,
+}
+
+/// Tileable procedural or baked PBR texture map set (non-Copy to avoid large implicit copies).
+pub struct PbrTextureSet {
+    pub width: u32,
+    pub height: u32,
+    pub albedo: Vec<u8>,
+    pub normal: Vec<u8>,
+    pub roughness: Vec<u8>,
+    pub metallic: Vec<u8>,
+    pub ao: Vec<u8>,
+    pub height_map: Vec<u8>,
+    pub emissive: Vec<u8>,
+}
+
+/// Seamless periodic single-channel `f32` grayscale plane on `[0, 1)^2`.
+pub struct TexPlane {
+    pub w: u32,
+    pub h: u32,
+    pub data: Vec<f32>,
+}
+
+/// Convert a clamped `[0, 1]` float to an 8-bit `u8`.
+priv fn pbr_f32_to_u8(v: f32) -> u8 {
+    let c = std.f32.clamp(v, 0.0, 1.0)
+    (c * 255.0 + 0.5).to_u32().to_u8()
+}
+
+/// Wrap `x` into `[0, 1)`.
+priv fn tex_wrap01(x: f32) -> f32 {
+    let f = x - std.f32.floor(x)
+    if f >= 1.0 { 0.0 } else if f < 0.0 { f + 1.0 } else { f }
+}
+
+/// Euclidean non-negative modulo for periodic integer lattice coordinates.
+priv fn wrap_mod_i64(a: i64, m: i64) -> i64 {
+    if m <= 0 {
+        return 0
+    }
+    let r = a % m
+    if r < 0 { r + m } else { r }
+}
+
+/// Euclidean non-negative modulo for `i64` into `u64` pixel index.
+priv fn wrap_idx(a: i64, m: u32) -> u64 {
+    wrap_mod_i64(a, m.to_i64()).to_u64()
+}
+
+/// Shortest periodic signed delta on `[0, 1)` returning a value in `[-0.5, 0.5]`.
+priv fn wrap_delta01(a: f32, b: f32) -> f32 {
+    let d = tex_wrap01(a) - tex_wrap01(b)
+    if d > 0.5 {
+        d - 1.0
+    } else if d < -0.5 {
+        d + 1.0
+    } else {
+        d
+    }
+}
+
+/// Fast wrapping SplitMix64 hash returning a full 64-bit pseudo-random word.
+@overflow(wrap)
+priv fn pbr_hash_u64(x: u64) -> u64 {
+    let z = x + 0x9E3779B97F4A7C15
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EB
+    z ^ (z >> 31)
+}
+
+/// Deterministic wrapping 2D lattice hash returning `u64`.
+@overflow(wrap)
+priv fn pbr_hash2(ix: i64, iy: i64, seed: u64) -> u64 {
+    let hx = ix.to_u64() * 0x9E3779B97F4A7C15
+    let hy = iy.to_u64() * 0xBF58476D1CE4E5B9
+    pbr_hash_u64(hx ^ hy ^ seed)
+}
+
+/// Deterministic uniform `[0, 1)` float from a 2D integer lattice coordinate and seed.
+priv fn pbr_rand2(ix: i64, iy: i64, seed: u64) -> f32 {
+    let h = pbr_hash2(ix, iy, seed)
+    ((h >> 40) & 0xFFFFFF).to_f32() * (1.0 / 16777216.0)
+}
+
+/// Deterministic uniform `[0, 1)` float from a single integer index and seed.
+priv fn pbr_rand1(i: u64, seed: u64) -> f32 {
+    let h = pbr_hash_u64(i ^ pbr_hash_u64(seed + 0x517CC1B727220A95))
+    ((h >> 40) & 0xFFFFFF).to_f32() * (1.0 / 16777216.0)
+}
+
+/// Quintic fade curve `6t^5 - 15t^4 + 10t^3` for C2-continuous Perlin noise.
+priv fn perlin_fade(t: f32) -> f32 {
+    t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+}
+
+/// Evaluate 2D gradient dot product using 8 unit-ish gradient directions.
+priv fn perlin_grad2(h: u64, dx: f32, dy: f32) -> f32 {
+    let g = h & 7
+    match g {
+        0 => dx + dy,
+        1 => -dx + dy,
+        2 => dx - dy,
+        3 => -dx - dy,
+        4 => dx * 1.4142135,
+        5 => -dx * 1.4142135,
+        6 => dy * 1.4142135,
+        _ => -dy * 1.4142135,
+    }
+}
+
+/// Construct a solid uniform `PbrTextureSet` of dimensions `w x h`.
+pub fn PbrTextureSet.new_solid(
+    w: u32,
+    h: u32,
+    albedo: [u8; 4],
+    roughness: u8,
+    metallic: u8,
+) -> PbrTextureSet {
+    let n = w.to_u64() * h.to_u64()
+    let alb: Vec<u8> = Vec.with_capacity(n * 4)
+    let nrm: Vec<u8> = Vec.with_capacity(n * 4)
+    for _i in 0..n {
+        alb.push(albedo[0])
+        alb.push(albedo[1])
+        alb.push(albedo[2])
+        alb.push(albedo[3])
+        nrm.push(128)
+        nrm.push(128)
+        nrm.push(255)
+        nrm.push(255)
+    }
+    PbrTextureSet {
+        width: w,
+        height: h,
+        albedo: alb,
+        normal: nrm,
+        roughness: Vec.filled(n, roughness),
+        metallic: Vec.filled(n, metallic),
+        ao: Vec.filled(n, 255),
+        height_map: Vec.filled(n, 128),
+        emissive: [],
+    }
+}
+
+/// Deep-clone a `PbrTextureSet`.
+pub fn clone_pbr_texture_set(t: PbrTextureSet) -> PbrTextureSet {
+    PbrTextureSet {
+        width: t.width,
+        height: t.height,
+        albedo: t.albedo.clone(),
+        normal: t.normal.clone(),
+        roughness: t.roughness.clone(),
+        metallic: t.metallic.clone(),
+        ao: t.ao.clone(),
+        height_map: t.height_map.clone(),
+        emissive: t.emissive.clone(),
+    }
+}
+
+/// Bilinear wrap-tiled sampling of a single-channel `u8` buffer in `[0, 1]`.
+pub fn sample_pbr_scalar(buf: [u8], w: u32, h: u32, u: f32, v: f32) -> f32 {
+    if w == 0 || h == 0 || buf.len() < w.to_u64() * h.to_u64() {
+        return 0.0
+    }
+    let wf = w.to_f32()
+    let hf = h.to_f32()
+    let fx = tex_wrap01(u) * wf
+    let fy = tex_wrap01(v) * hf
+    let x0 = std.f32.floor(fx).to_i64()
+    let y0 = std.f32.floor(fy).to_i64()
+    let tx = fx - std.f32.floor(fx)
+    let ty = fy - std.f32.floor(fy)
+    let ix0 = wrap_idx(x0, w)
+    let iy0 = wrap_idx(y0, h)
+    let ix1 = wrap_idx(x0 + 1, w)
+    let iy1 = wrap_idx(y0 + 1, h)
+    let wu = w.to_u64()
+    let c00 = buf[iy0 * wu + ix0].to_f32() * (1.0 / 255.0)
+    let c10 = buf[iy0 * wu + ix1].to_f32() * (1.0 / 255.0)
+    let c01 = buf[iy1 * wu + ix0].to_f32() * (1.0 / 255.0)
+    let c11 = buf[iy1 * wu + ix1].to_f32() * (1.0 / 255.0)
+    let top = c00 + (c10 - c00) * tx
+    let bot = c01 + (c11 - c01) * tx
+    top + (bot - top) * ty
+}
+
+/// Bilinear wrap-tiled sample of `t.albedo` converted from sRGB to linear RGB.
+pub fn sample_pbr_albedo(t: PbrTextureSet, u: f32, v: f32) -> [f32; 3] {
+    let w = t.width
+    let h = t.height
+    let wu = w.to_u64()
+    if w == 0 || h == 0 || t.albedo.len() < wu * h.to_u64() * 4 {
+        return [1.0, 1.0, 1.0]
+    }
+    let fx = tex_wrap01(u) * w.to_f32()
+    let fy = tex_wrap01(v) * h.to_f32()
+    let x0 = std.f32.floor(fx).to_i64()
+    let y0 = std.f32.floor(fy).to_i64()
+    let tx = fx - std.f32.floor(fx)
+    let ty = fy - std.f32.floor(fy)
+    let ix0 = wrap_idx(x0, w)
+    let iy0 = wrap_idx(y0, h)
+    let ix1 = wrap_idx(x0 + 1, w)
+    let iy1 = wrap_idx(y0 + 1, h)
+    let p00 = (iy0 * wu + ix0) * 4
+    let p10 = (iy0 * wu + ix1) * 4
+    let p01 = (iy1 * wu + ix0) * 4
+    let p11 = (iy1 * wu + ix1) * 4
+    let inv = 1.0 / 255.0
+    let out: [f32; 3] = [0.0; 3]
+    for ch in 0..3u64 {
+        let c00 = srgb_to_linear_f32(t.albedo[p00 + ch].to_f32() * inv)
+        let c10 = srgb_to_linear_f32(t.albedo[p10 + ch].to_f32() * inv)
+        let c01 = srgb_to_linear_f32(t.albedo[p01 + ch].to_f32() * inv)
+        let c11 = srgb_to_linear_f32(t.albedo[p11 + ch].to_f32() * inv)
+        let top = c00 + (c10 - c00) * tx
+        let bot = c01 + (c11 - c01) * tx
+        out[ch] = top + (bot - top) * ty
+    }
+    out
+}
+
+/// Bilinear wrap-tiled tangent-space normal sample (OpenGL +Y) normalized to a unit `Vec3`.
+pub fn sample_pbr_normal(t: PbrTextureSet, u: f32, v: f32) -> Vec3 {
+    let w = t.width
+    let h = t.height
+    let wu = w.to_u64()
+    if w == 0 || h == 0 || t.normal.len() < wu * h.to_u64() * 4 {
+        return Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+    }
+    let fx = tex_wrap01(u) * w.to_f32()
+    let fy = tex_wrap01(v) * h.to_f32()
+    let x0 = std.f32.floor(fx).to_i64()
+    let y0 = std.f32.floor(fy).to_i64()
+    let tx = fx - std.f32.floor(fx)
+    let ty = fy - std.f32.floor(fy)
+    let ix0 = wrap_idx(x0, w)
+    let iy0 = wrap_idx(y0, h)
+    let ix1 = wrap_idx(x0 + 1, w)
+    let iy1 = wrap_idx(y0 + 1, h)
+    let p00 = (iy0 * wu + ix0) * 4
+    let p10 = (iy0 * wu + ix1) * 4
+    let p01 = (iy1 * wu + ix0) * 4
+    let p11 = (iy1 * wu + ix1) * 4
+    let inv = 2.0 / 255.0
+    let comp: [f64; 3] = [0.0; 3]
+    for ch in 0..3u64 {
+        let c00 = t.normal[p00 + ch].to_f32() * inv - 1.0
+        let c10 = t.normal[p10 + ch].to_f32() * inv - 1.0
+        let c01 = t.normal[p01 + ch].to_f32() * inv - 1.0
+        let c11 = t.normal[p11 + ch].to_f32() * inv - 1.0
+        let top = c00 + (c10 - c00) * tx
+        let bot = c01 + (c11 - c01) * tx
+        comp[ch] = (top + (bot - top) * ty).to_f64()
+    }
+    let n = v3_norm(Vec3 { x: comp[0], y: comp[1], z: comp[2] })
+    if v3_len_sq(n) <= 1e-12 {
+        Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+    } else {
+        n
+    }
+}
+
+priv fn pbr_encode_rgba_png(w: u32, h: u32, move pixels: Vec<u8>) -> Vec<u8> fails { Error } {
+    let img = zmedia.ImageRgba { width: w, height: h, pixels }
+    zmedia.encode_png(img) catch {
+        zmedia.Error { kind: _, detail } => fail make_error(.InvalidParameter, detail)
+    }
+}
+
+priv fn pbr_gray_to_rgba(buf: [u8], n: u64, fallback: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(n * 4)
+    let ok = buf.len() >= n
+    for i in 0..n {
+        let v = if ok { buf[i] } else { fallback }
+        out.push(v)
+        out.push(v)
+        out.push(v)
+        out.push(255)
+    }
+    out
+}
+
+priv fn pbr_has_nonzero_emissive(buf: [u8], n: u64) -> bool {
+    if buf.len() < n * 4 {
+        return false
+    }
+    for i in 0..n {
+        let p = i * 4
+        if buf[p] > 0 || buf[p + 1] > 0 || buf[p + 2] > 0 {
+            return true
+        }
+    }
+    false
+}
+
+/// Pack a `PbrTextureSet` into PNG files following a game-engine channel-packing preset.
+pub fn pack_pbr_channels(t: PbrTextureSet, preset: PbrExportPreset) -> Vec<(str, Vec<u8>)> fails { Error } {
+    let w = t.width
+    let h = t.height
+    let n = w.to_u64() * h.to_u64()
+    if w == 0 || h == 0 || t.albedo.len() < n * 4 || t.normal.len() < n * 4 {
+        fail make_error(.InvalidParameter, "PbrTextureSet dimensions or RGBA buffers invalid")
+    }
+    let files: Vec<(str, Vec<u8>)> = []
+    match preset {
+        .GltfOrm => {
+            let alb_png = pbr_encode_rgba_png(w, h, move t.albedo.clone())?
+            let nrm_png = pbr_encode_rgba_png(w, h, move t.normal.clone())?
+            let orm: Vec<u8> = Vec.with_capacity(n * 4)
+            let has_ao = t.ao.len() >= n
+            let has_r = t.roughness.len() >= n
+            let has_m = t.metallic.len() >= n
+            for i in 0..n {
+                orm.push(if has_ao { t.ao[i] } else { 255 })
+                orm.push(if has_r { t.roughness[i] } else { 128 })
+                orm.push(if has_m { t.metallic[i] } else { 0 })
+                orm.push(255)
+            }
+            let orm_png = pbr_encode_rgba_png(w, h, move orm)?
+            let h_png = pbr_encode_rgba_png(w, h, move pbr_gray_to_rgba(t.height_map.view_of(), n, 128))?
+            files.push(("albedo.png", alb_png))
+            files.push(("normal.png", nrm_png))
+            files.push(("orm.png", orm_png))
+            files.push(("height.png", h_png))
+            if pbr_has_nonzero_emissive(t.emissive.view_of(), n) {
+                let em_png = pbr_encode_rgba_png(w, h, move t.emissive.clone())?
+                files.push(("emissive.png", em_png))
+            }
+        }
+        .UnrealArm => {
+            let base_png = pbr_encode_rgba_png(w, h, move t.albedo.clone())?
+            // DirectX normal convention: flip green (-Y).
+            let dx_nrm: Vec<u8> = Vec.with_capacity(n * 4)
+            for i in 0..n {
+                let p = i * 4
+                dx_nrm.push(t.normal[p])
+                dx_nrm.push(255 - t.normal[p + 1])
+                dx_nrm.push(t.normal[p + 2])
+                dx_nrm.push(255)
+            }
+            let nrm_png = pbr_encode_rgba_png(w, h, move dx_nrm)?
+            let arm: Vec<u8> = Vec.with_capacity(n * 4)
+            let has_ao = t.ao.len() >= n
+            let has_r = t.roughness.len() >= n
+            let has_m = t.metallic.len() >= n
+            for i in 0..n {
+                arm.push(if has_ao { t.ao[i] } else { 255 })
+                arm.push(if has_r { t.roughness[i] } else { 128 })
+                arm.push(if has_m { t.metallic[i] } else { 0 })
+                arm.push(255)
+            }
+            let arm_png = pbr_encode_rgba_png(w, h, move arm)?
+            let h_png = pbr_encode_rgba_png(w, h, move pbr_gray_to_rgba(t.height_map.view_of(), n, 128))?
+            files.push(("BaseColor.png", base_png))
+            files.push(("Normal.png", nrm_png))
+            files.push(("ARM.png", arm_png))
+            files.push(("Height.png", h_png))
+        }
+        .UnityMetallic => {
+            let alb_png = pbr_encode_rgba_png(w, h, move t.albedo.clone())?
+            let nrm_png = pbr_encode_rgba_png(w, h, move t.normal.clone())?
+            let ms: Vec<u8> = Vec.with_capacity(n * 4)
+            let has_r = t.roughness.len() >= n
+            let has_m = t.metallic.len() >= n
+            for i in 0..n {
+                let m = if has_m { t.metallic[i] } else { 0 }
+                let r = if has_r { t.roughness[i] } else { 128 }
+                ms.push(m)
+                ms.push(m)
+                ms.push(m)
+                ms.push(255 - r)
+            }
+            let ms_png = pbr_encode_rgba_png(w, h, move ms)?
+            let occ_png = pbr_encode_rgba_png(w, h, move pbr_gray_to_rgba(t.ao.view_of(), n, 255))?
+            files.push(("Albedo.png", alb_png))
+            files.push(("Normal.png", nrm_png))
+            files.push(("MetallicSmoothness.png", ms_png))
+            files.push(("Occlusion.png", occ_png))
+        }
+    }
+    files
+}
+
+/// Seamless wrap-around bilinear sample of a `TexPlane` at normalized `(u, v) in [0, 1)^2`.
+pub fn tex_sample(p: TexPlane, u: f32, v: f32) -> f32 {
+    if p.w == 0 || p.h == 0 || p.data.len() < p.w.to_u64() * p.h.to_u64() {
+        return 0.0
+    }
+    let fx = tex_wrap01(u) * p.w.to_f32()
+    let fy = tex_wrap01(v) * p.h.to_f32()
+    let x0 = std.f32.floor(fx).to_i64()
+    let y0 = std.f32.floor(fy).to_i64()
+    let tx = fx - std.f32.floor(fx)
+    let ty = fy - std.f32.floor(fy)
+    let ix0 = wrap_idx(x0, p.w)
+    let iy0 = wrap_idx(y0, p.h)
+    let ix1 = wrap_idx(x0 + 1, p.w)
+    let iy1 = wrap_idx(y0 + 1, p.h)
+    let wu = p.w.to_u64()
+    let c00 = p.data[iy0 * wu + ix0]
+    let c10 = p.data[iy0 * wu + ix1]
+    let c01 = p.data[iy1 * wu + ix0]
+    let c11 = p.data[iy1 * wu + ix1]
+    let top = c00 + (c10 - c00) * tx
+    let bot = c01 + (c11 - c01) * tx
+    top + (bot - top) * ty
+}
+
+/// Convert a `TexPlane` into a packed linear `R8` buffer (`0..255`).
+priv fn tex_to_r8(p: TexPlane) -> Vec<u8> {
+    let n = p.w.to_u64() * p.h.to_u64()
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n {
+        out.push(pbr_f32_to_u8(p.data[i]))
+    }
+    out
+}
+
+/// Convert a packed linear `R8` buffer back into a `TexPlane` (`0..1`).
+priv fn r8_to_tex(buf: [u8], w: u32, h: u32) -> TexPlane {
+    let n = w.to_u64() * h.to_u64()
+    let out: Vec<f32> = Vec.with_capacity(n)
+    let inv = 1.0 / 255.0
+    for i in 0..n {
+        out.push(buf[i].to_f32() * inv)
+    }
+    TexPlane { w, h, data: out }
+}
+
+/// Seamless periodic multi-octave Perlin noise on `[0, 1]^2` (`period = freq * 2^oct`).
+pub fn tex_perlin(
+    w: u32,
+    h: u32,
+    freq: u32,
+    octaves: u32,
+    persistence: f32,
+    seed: u64,
+) -> TexPlane {
+    let n = w.to_u64() * h.to_u64()
+    let data: Vec<f32> = Vec.with_capacity(n)
+    let base_freq = if freq < 1 { 1u32 } else { freq }
+    let oct_n = if octaves < 1 { 1u32 } else { octaves }
+    let pers = std.f32.clamp(persistence, 0.05, 0.95)
+    let inv_w = if w > 0 { 1.0 / w.to_f32() } else { 0.0 }
+    let inv_h = if h > 0 { 1.0 / h.to_f32() } else { 0.0 }
+
+    for y in 0..h {
+        let v = y.to_f32() * inv_h
+        for x in 0..w {
+            let u = x.to_f32() * inv_w
+            let sum: f32 = 0.0
+            let amp: f32 = 1.0
+            let amp_sum: f32 = 0.0
+            let period_u = base_freq
+            for oct in 0..oct_n {
+                let p = period_u.to_i64()
+                let pf = period_u.to_f32()
+                let px = u * pf
+                let py = v * pf
+                let ix0 = std.f32.floor(px).to_i64()
+                let iy0 = std.f32.floor(py).to_i64()
+                let fx = px - std.f32.floor(px)
+                let fy = py - std.f32.floor(py)
+                let wx0 = wrap_mod_i64(ix0, p)
+                let wy0 = wrap_mod_i64(iy0, p)
+                let wx1 = wrap_mod_i64(ix0 + 1, p)
+                let wy1 = wrap_mod_i64(iy0 + 1, p)
+                let oseed = pbr_hash_u64(seed + oct.to_u64() * 0x9E37)
+
+                let n00 = perlin_grad2(pbr_hash2(wx0, wy0, oseed), fx, fy)
+                let n10 = perlin_grad2(pbr_hash2(wx1, wy0, oseed), fx - 1.0, fy)
+                let n01 = perlin_grad2(pbr_hash2(wx0, wy1, oseed), fx, fy - 1.0)
+                let n11 = perlin_grad2(pbr_hash2(wx1, wy1, oseed), fx - 1.0, fy - 1.0)
+
+                let sx = perlin_fade(fx)
+                let sy = perlin_fade(fy)
+                let top = n00 + (n10 - n00) * sx
+                let bot = n01 + (n11 - n01) * sx
+                let val = top + (bot - top) * sy
+                sum += val * amp
+                amp_sum += amp
+                amp *= pers
+                period_u = if period_u < 16384 { period_u * 2 } else { period_u }
+            }
+            let norm = if amp_sum > 1e-6 { sum / amp_sum } else { 0.0 }
+            data.push(std.f32.clamp(norm * 0.5 + 0.5, 0.0, 1.0))
+        }
+    }
+    TexPlane { w, h, data }
+}
+
+/// Seamless periodic Worley cellular noise (`mode: 0=F1, 1=F2-F1 edge cracks, 2=cell ID`).
+pub fn tex_worley(
+    w: u32,
+    h: u32,
+    cells: u32,
+    jitter: f32,
+    mode: u32,
+    seed: u64,
+) -> TexPlane {
+    let n = w.to_u64() * h.to_u64()
+    let data: Vec<f32> = Vec.with_capacity(n)
+    let c_cnt = if cells < 1 { 1u32 } else { cells }
+    let ci = c_cnt.to_i64()
+    let cf = c_cnt.to_f32()
+    let jit = std.f32.clamp(jitter, 0.0, 1.0)
+    let inv_w = if w > 0 { 1.0 / w.to_f32() } else { 0.0 }
+    let inv_h = if h > 0 { 1.0 / h.to_f32() } else { 0.0 }
+
+    let dy_lo: i64 = if c_cnt <= 2 { 0 } else { -1 }
+    let dy_hi: i64 = if c_cnt <= 1 { 0 } else { 1 }
+    let dx_lo: i64 = if c_cnt <= 2 { 0 } else { -1 }
+    let dx_hi: i64 = if c_cnt <= 1 { 0 } else { 1 }
+
+    for y in 0..h {
+        let py = y.to_f32() * inv_h * cf
+        let iy = std.f32.floor(py).to_i64()
+        for x in 0..w {
+            let px = x.to_f32() * inv_w * cf
+            let ix = std.f32.floor(px).to_i64()
+            let d1: f32 = 1e9
+            let d2: f32 = 1e9
+            let best_id: f32 = 0.0
+            for dy in dy_lo..=dy_hi {
+                let ny = iy + dy
+                let wy = wrap_mod_i64(ny, ci)
+                for dx in dx_lo..=dx_hi {
+                    let nx = ix + dx
+                    let wx = wrap_mod_i64(nx, ci)
+                    let ox = 0.5 + (pbr_rand2(wx, wy, seed) - 0.5) * jit
+                    let oy = 0.5 + (pbr_rand2(wx, wy, seed + 0xA511E9B3) - 0.5) * jit
+                    let fx = nx.to_f32() + ox - px
+                    let fy = ny.to_f32() + oy - py
+                    let dist = std.f32.sqrt(fx * fx + fy * fy)
+                    if dist < d1 {
+                        d2 = d1
+                        d1 = dist
+                        best_id = pbr_rand2(wx, wy, seed + 0x63D83595)
+                    } else if dist < d2 {
+                        d2 = dist
+                    }
+                }
+            }
+            let val = match mode {
+                0 => std.f32.clamp(d1, 0.0, 1.0),
+                1 => std.f32.clamp(d2 - d1, 0.0, 1.0),
+                _ => best_id,
+            }
+            data.push(val)
+        }
+    }
+    TexPlane { w, h, data }
+}
+
+/// Seamless periodic staggered beveled brick height generator.
+pub fn tex_brick(
+    w: u32,
+    h: u32,
+    cols: u32,
+    rows: u32,
+    mortar: f32,
+    bevel: f32,
+    stagger: f32,
+    seed: u64,
+) -> TexPlane {
+    let n = w.to_u64() * h.to_u64()
+    let data: Vec<f32> = Vec.with_capacity(n)
+    let c_cnt = if cols < 1 { 1u32 } else { cols }
+    let r_cnt = if rows < 1 { 1u32 } else { rows }
+    let m_half = std.f32.clamp(mortar, 0.0, 0.45) * 0.5
+    let bev = std.f32.max(bevel, 0.001)
+    let inv_w = if w > 0 { 1.0 / w.to_f32() } else { 0.0 }
+    let inv_h = if h > 0 { 1.0 / h.to_f32() } else { 0.0 }
+
+    for y in 0..h {
+        let vy = y.to_f32() * inv_h * r_cnt.to_f32()
+        let ry = std.f32.floor(vy).to_i64()
+        let fy = vy - std.f32.floor(vy)
+        let row_shift = if (ry & 1) != 0 { stagger } else { 0.0 }
+        let wry = wrap_mod_i64(ry, r_cnt.to_i64())
+        for x in 0..w {
+            let ux = tex_wrap01(x.to_f32() * inv_w + row_shift / c_cnt.to_f32()) * c_cnt.to_f32()
+            let rx = std.f32.floor(ux).to_i64()
+            let fx = ux - std.f32.floor(ux)
+            let wrx = wrap_mod_i64(rx, c_cnt.to_i64())
+
+            let dx = std.f32.min(fx, 1.0 - fx)
+            let dy = std.f32.min(fy, 1.0 - fy)
+            let edge = std.f32.min(dx, dy)
+            let mask = smoothstep_f32(m_half, m_half + bev, edge)
+            let h_var = 0.65 + 0.35 * pbr_rand2(wrx, wry, seed)
+            data.push(std.f32.clamp(mask * h_var, 0.0, 1.0))
+        }
+    }
+    TexPlane { w, h, data }
+}
+
+/// Seamless periodic hexagonal tile height map on `[0, 1]^2`.
+pub fn tex_hex_tile(
+    w: u32,
+    h: u32,
+    scale: u32,
+    mortar: f32,
+    bevel: f32,
+) -> TexPlane {
+    let n = w.to_u64() * h.to_u64()
+    let data: Vec<f32> = Vec.with_capacity(n)
+    let nx = if scale < 1 { 1u32 } else { scale }
+    // Ensure even row count so staggered odd rows wrap seamlessly at v = 0 / 1.
+    let raw_ny = (nx.to_f32() * 1.1547005).to_u32()
+    let ny = if raw_ny < 2 { 2u32 } else if (raw_ny & 1) != 0 { raw_ny + 1 } else { raw_ny }
+    let aspect_x = ny.to_f32() / nx.to_f32()
+    let inv_w = if w > 0 { 1.0 / w.to_f32() } else { 0.0 }
+    let inv_h = if h > 0 { 1.0 / h.to_f32() } else { 0.0 }
+    let m_w = std.f32.clamp(mortar, 0.0, 0.45)
+    let bev = std.f32.max(bevel, 0.005)
+    let ny_f = ny.to_f32()
+    let nx_f = nx.to_f32()
+
+    let ny_i = ny.to_i64()
+    let nx_i = nx.to_i64()
+    let hy_lo: i64 = if ny <= 5 { 0 } else { -2 }
+    let hy_hi: i64 = if ny <= 5 { ny_i - 1 } else { 2 }
+    let hx_lo: i64 = if nx <= 5 { 0 } else { -2 }
+    let hx_hi: i64 = if nx <= 5 { nx_i - 1 } else { 2 }
+
+    for y in 0..h {
+        let v = y.to_f32() * inv_h
+        let py = v * ny_f
+        let iy = std.f32.floor(py).to_i64()
+        for x in 0..w {
+            let u = x.to_f32() * inv_w
+            let px = u * nx_f
+            let ix = std.f32.floor(px).to_i64()
+            let d1: f32 = 1e9
+            let d2: f32 = 1e9
+            let cell_h: f32 = 0.85
+            for dy in hy_lo..=hy_hi {
+                let cy_i = if ny <= 5 { dy } else { wrap_mod_i64(iy + dy, ny_i) }
+                let shift: f32 = if (cy_i & 1) != 0 { 0.5 } else { 0.0 }
+                let cy = (cy_i.to_f32() + 0.5) / ny_f
+                for dx in hx_lo..=hx_hi {
+                    let cx_i = if nx <= 5 { dx } else { wrap_mod_i64(ix + dx, nx_i) }
+                    let cx = tex_wrap01((cx_i.to_f32() + 0.5 + shift) / nx_f)
+                    let ddx = wrap_delta01(u, cx) * ny_f
+                    let ddy = wrap_delta01(v, cy) * ny_f
+                    let dist = std.f32.sqrt(ddx * ddx + ddy * ddy)
+                    if dist < d1 {
+                        d2 = d1
+                        d1 = dist
+                        cell_h = 0.82 + 0.18 * pbr_rand2(cx_i, cy_i, 0x48455854)
+                    } else if dist < d2 {
+                        d2 = dist
+                    }
+                }
+            }
+            let edge = (d2 - d1) * (2.0 / std.f32.max(aspect_x, 0.5))
+            let mask = smoothstep_f32(m_w, m_w + bev, edge)
+            data.push(std.f32.clamp(mask * cell_h, 0.0, 1.0))
+        }
+    }
+    TexPlane { w, h, data }
+}
+
+/// Seamless periodic woven fabric / carbon / twill over-under height map.
+pub fn tex_weave(
+    w: u32,
+    h: u32,
+    threads_x: u32,
+    threads_y: u32,
+    tightness: f32,
+) -> TexPlane {
+    let n = w.to_u64() * h.to_u64()
+    let data: Vec<f32> = Vec.with_capacity(n)
+    // Round odd thread counts up to even so alternating over-under wraps seamlessly.
+    let raw_tx = if threads_x < 2 { 2u32 } else { threads_x }
+    let raw_ty = if threads_y < 2 { 2u32 } else { threads_y }
+    let tx_cnt = if (raw_tx & 1) != 0 { raw_tx + 1 } else { raw_tx }
+    let ty_cnt = if (raw_ty & 1) != 0 { raw_ty + 1 } else { raw_ty }
+    let tight = std.f32.clamp(tightness, 0.1, 1.0)
+    let inv_w = if w > 0 { 1.0 / w.to_f32() } else { 0.0 }
+    let inv_h = if h > 0 { 1.0 / h.to_f32() } else { 0.0 }
+
+    for y in 0..h {
+        let vy = y.to_f32() * inv_h * ty_cnt.to_f32()
+        let iy = std.f32.floor(vy).to_i64()
+        let fy = vy - std.f32.floor(vy)
+        for x in 0..w {
+            let ux = x.to_f32() * inv_w * tx_cnt.to_f32()
+            let ix = std.f32.floor(ux).to_i64()
+            let fx = ux - std.f32.floor(ux)
+            let is_warp = ((ix + iy) & 1) == 0
+            let along = if is_warp { fy } else { fx }
+            let across = if is_warp { fx } else { fy }
+            let profile = std.f32.pow(std.f32.max(std.f32.sin(across * std.f32.PI), 0.0), 0.65 / tight)
+            let arch = 0.48 + 0.52 * std.f32.sin(along * std.f32.PI)
+            data.push(std.f32.clamp(profile * arch, 0.0, 1.0))
+        }
+    }
+    TexPlane { w, h, data }
+}
+
+/// Seamless periodic wrapped micro-scratches plane.
+pub fn tex_scratches(
+    w: u32,
+    h: u32,
+    count: u32,
+    length: f32,
+    width: f32,
+    seed: u64,
+) -> TexPlane {
+    let n = w.to_u64() * h.to_u64()
+    let data: Vec<f32> = Vec.filled(n, 0.0)
+    if w == 0 || h == 0 || count == 0 {
+        return TexPlane { w, h, data }
+    }
+    let wf = w.to_f32()
+    let hf = h.to_f32()
+    let wu = w.to_u64()
+    let half_w = std.f32.max(width, 0.0005)
+    let len = std.f32.clamp(length, 0.005, 0.9)
+    let min_dim = std.f32.min(wf, hf)
+
+    for i in 0..count {
+        let iu = i.to_u64()
+        let cx = pbr_rand1(iu * 4 + 0, seed)
+        let cy = pbr_rand1(iu * 4 + 1, seed)
+        let ang = pbr_rand1(iu * 4 + 2, seed) * std.f32.TAU
+        let depth = 0.35 + 0.65 * pbr_rand1(iu * 4 + 3, seed)
+        let dx = std.f32.cos(ang) * len * 0.5
+        let dy = std.f32.sin(ang) * len * 0.5
+        let x0 = cx - dx
+        let y0 = cy - dy
+        let x1 = cx + dx
+        let y1 = cy + dy
+        let seg_x = x1 - x0
+        let seg_y = y1 - y0
+        let seg_len_sq = std.f32.max(seg_x * seg_x + seg_y * seg_y, 1e-10)
+        let pad_px = (half_w * min_dim + 1.5).to_i64()
+        let steps = ((len * min_dim * 1.4) + 2.0).to_i64()
+        let step_cnt = if steps < 2 { 2i64 } else { steps }
+        for s in 0..=step_cnt {
+            let t = s.to_f32() / step_cnt.to_f32()
+            let sx = tex_wrap01(x0 + seg_x * t)
+            let sy = tex_wrap01(y0 + seg_y * t)
+            let px_c = std.f32.floor(sx * wf).to_i64()
+            let py_c = std.f32.floor(sy * hf).to_i64()
+            for oy in (-pad_px)..=pad_px {
+                let wy = wrap_idx(py_c + oy, h)
+                let vy = (py_c + oy).to_f32() / hf
+                for ox in (-pad_px)..=pad_px {
+                    let wx = wrap_idx(px_c + ox, w)
+                    let ux = (px_c + ox).to_f32() / wf
+                    let rx = wrap_delta01(ux, cx)
+                    let ry = wrap_delta01(vy, cy)
+                    let proj = std.f32.clamp((rx * seg_x + ry * seg_y) / seg_len_sq, -0.5, 0.5)
+                    let qx = seg_x * proj
+                    let qy = seg_y * proj
+                    let ddx = rx - qx
+                    let ddy = ry - qy
+                    let dist = std.f32.sqrt(ddx * ddx + ddy * ddy)
+                    if dist < half_w {
+                        let fade_end = 1.0 - smoothstep_f32(0.32, 0.5, std.f32.abs(proj))
+                        let prof = (1.0 - dist / half_w) * fade_end * depth
+                        let idx = wy * wu + wx
+                        if prof > data[idx] {
+                            data[idx] = prof
+                        }
+                    }
+                }
+            }
+        }
+    }
+    TexPlane { w, h, data }
+}
+
+/// Seamless periodic wrapped splatter/pebble discs with random height/brightness.
+pub fn tex_tile_splatter(
+    w: u32,
+    h: u32,
+    count: u32,
+    size_min: f32,
+    size_max: f32,
+    seed: u64,
+) -> TexPlane {
+    let n = w.to_u64() * h.to_u64()
+    let data: Vec<f32> = Vec.filled(n, 0.0)
+    if w == 0 || h == 0 || count == 0 {
+        return TexPlane { w, h, data }
+    }
+    let wf = w.to_f32()
+    let hf = h.to_f32()
+    let wu = w.to_u64()
+    let r_lo = std.f32.max(size_min, 0.002)
+    let r_hi = std.f32.max(size_max, r_lo)
+
+    for i in 0..count {
+        let iu = i.to_u64()
+        let cx = pbr_rand1(iu * 4 + 0, seed)
+        let cy = pbr_rand1(iu * 4 + 1, seed)
+        let rad = r_lo + (r_hi - r_lo) * pbr_rand1(iu * 4 + 2, seed)
+        let val = 0.25 + 0.75 * pbr_rand1(iu * 4 + 3, seed)
+        let px_c = std.f32.floor(cx * wf).to_i64()
+        let py_c = std.f32.floor(cy * hf).to_i64()
+        let rx_px = std.f32.floor(rad * wf).to_i64() + 1
+        let ry_px = std.f32.floor(rad * hf).to_i64() + 1
+        for oy in (-ry_px)..=ry_px {
+            let wy = wrap_idx(py_c + oy, h)
+            let vy = wy.to_f32() / hf
+            let ddy = wrap_delta01(vy, cy)
+            for ox in (-rx_px)..=rx_px {
+                let wx = wrap_idx(px_c + ox, w)
+                let ux = wx.to_f32() / wf
+                let ddx = wrap_delta01(ux, cx)
+                let d = std.f32.sqrt(ddx * ddx + ddy * ddy)
+                if d < rad {
+                    let t = d / rad
+                    let disc = (1.0 - smoothstep_f32(0.45, 1.0, t)) * val
+                    let idx = wy * wu + wx
+                    if disc > data[idx] {
+                        data[idx] = disc
+                    }
+                }
+            }
+        }
+    }
+    TexPlane { w, h, data }
+}
+
+/// Seamless directional warp displacing UV lookup along `angle_deg` proportional to `dir_map`.
+pub fn tex_directional_warp(
+    src: TexPlane,
+    dir_map: TexPlane,
+    angle_deg: f32,
+    intensity: f32,
+) -> TexPlane {
+    let w = src.w
+    let h = src.h
+    let data: Vec<f32> = Vec.with_capacity(w.to_u64() * h.to_u64())
+    let rad = angle_deg * (std.f32.PI / 180.0)
+    let dx = std.f32.cos(rad) * intensity
+    let dy = std.f32.sin(rad) * intensity
+    let inv_w = if w > 0 { 1.0 / w.to_f32() } else { 0.0 }
+    let inv_h = if h > 0 { 1.0 / h.to_f32() } else { 0.0 }
+    for y in 0..h {
+        let v = y.to_f32() * inv_h
+        for x in 0..w {
+            let u = x.to_f32() * inv_w
+            let m = tex_sample(dir_map, u, v) - 0.5
+            data.push(tex_sample(src, u + dx * m, v + dy * m))
+        }
+    }
+    TexPlane { w, h, data }
+}
+
+/// Seamless 2D vector warp displacing `(u, v)` by `(warp_x - 0.5, warp_y - 0.5) * intensity`.
+pub fn tex_warp(
+    src: TexPlane,
+    warp_x: TexPlane,
+    warp_y: TexPlane,
+    intensity: f32,
+) -> TexPlane {
+    let w = src.w
+    let h = src.h
+    let data: Vec<f32> = Vec.with_capacity(w.to_u64() * h.to_u64())
+    let inv_w = if w > 0 { 1.0 / w.to_f32() } else { 0.0 }
+    let inv_h = if h > 0 { 1.0 / h.to_f32() } else { 0.0 }
+    for y in 0..h {
+        let v = y.to_f32() * inv_h
+        for x in 0..w {
+            let u = x.to_f32() * inv_w
+            let ox = (tex_sample(warp_x, u, v) - 0.5) * intensity
+            let oy = (tex_sample(warp_y, u, v) - 0.5) * intensity
+            data.push(tex_sample(src, u + ox, v + oy))
+        }
+    }
+    TexPlane { w, h, data }
+}
+
+/// Seamless slope blur along the gradient of `slope_map` (`mode: 0=avg, 1=min erode, 2=max dilate`).
+pub fn tex_slope_blur(
+    src: TexPlane,
+    slope_map: TexPlane,
+    intensity: f32,
+    samples: u32,
+    mode: u32,
+) -> TexPlane {
+    let w = src.w
+    let h = src.h
+    let data: Vec<f32> = Vec.with_capacity(w.to_u64() * h.to_u64())
+    let cnt = if samples < 1 { 1u32 } else { samples }
+    let inv_w = if w > 0 { 1.0 / w.to_f32() } else { 0.0 }
+    let inv_h = if h > 0 { 1.0 / h.to_f32() } else { 0.0 }
+    let step = intensity / cnt.to_f32()
+
+    for y in 0..h {
+        let v = y.to_f32() * inv_h
+        for x in 0..w {
+            let u = x.to_f32() * inv_w
+            let cu = u
+            let cv = v
+            let acc = tex_sample(src, cu, cv)
+            let best = acc
+            for _s in 0..cnt {
+                let gx = tex_sample(slope_map, cu + inv_w, cv) - tex_sample(slope_map, cu - inv_w, cv)
+                let gy = tex_sample(slope_map, cu, cv + inv_h) - tex_sample(slope_map, cu, cv - inv_h)
+                let glen = std.f32.sqrt(gx * gx + gy * gy)
+                if glen > 1e-6 {
+                    cu = tex_wrap01(cu + (gx / glen) * step)
+                    cv = tex_wrap01(cv + (gy / glen) * step)
+                }
+                let val = tex_sample(src, cu, cv)
+                acc += val
+                if mode == 1 {
+                    if val < best { best = val }
+                } else if mode == 2 {
+                    if val > best { best = val }
+                }
+            }
+            let out_v = match mode {
+                1 => best,
+                2 => best,
+                _ => acc / (cnt.to_f32() + 1.0),
+            }
+            data.push(std.f32.clamp(out_v, 0.0, 1.0))
+        }
+    }
+    TexPlane { w, h, data }
+}
+
+/// Periodic 4-connected BFS flood fill assigning every connected island above `threshold`
+/// a deterministic uniform random value in `[0.08, 1.0]`.
+pub fn tex_flood_fill_random(binary_mask: TexPlane, threshold: f32, seed: u64) -> TexPlane {
+    let w = binary_mask.w
+    let h = binary_mask.h
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let n = wu * hu
+    let out: Vec<f32> = Vec.filled(n, 0.0)
+    if n == 0 || binary_mask.data.len() < n {
+        return TexPlane { w, h, data: out }
+    }
+    let visited: Vec<bool> = Vec.filled(n, false)
+    let queue: Vec<u64> = []
+
+    for start in 0..n {
+        if visited[start] || binary_mask.data[start] < threshold {
+            continue
+        }
+        queue.clear()
+        queue.push(start)
+        visited[start] = true
+        let head: u64 = 0
+        let min_idx = start
+        while head < queue.len() {
+            let cur = queue[head]
+            head += 1
+            if cur < min_idx {
+                min_idx = cur
+            }
+            let cx = cur % wu
+            let cy = cur / wu
+            let nbs: [u64; 4] = [
+                cy * wu + ((cx + 1) % wu),
+                cy * wu + ((cx + wu - 1) % wu),
+                ((cy + 1) % hu) * wu + cx,
+                ((cy + hu - 1) % hu) * wu + cx,
+            ]
+            for k in 0..4u64 {
+                let nb = nbs[k]
+                if !visited[nb] && binary_mask.data[nb] >= threshold {
+                    visited[nb] = true
+                    queue.push(nb)
+                }
+            }
+        }
+        let color = 0.08 + 0.92 * pbr_rand1(min_idx, seed)
+        for j in 0..queue.len() {
+            out[queue[j]] = color
+        }
+    }
+    TexPlane { w, h, data: out }
+}
+
+/// Apply Photoshop-style input/gamma/output Levels remapping to a `TexPlane`.
+pub fn tex_levels(
+    src: TexPlane,
+    in_lo: f32,
+    gamma: f32,
+    in_hi: f32,
+    out_lo: f32,
+    out_hi: f32,
+) -> TexPlane {
+    let n = src.data.len()
+    let out: Vec<f32> = Vec.with_capacity(n)
+    let span = std.f32.max(in_hi - in_lo, 1e-6)
+    let inv_gamma = 1.0 / std.f32.max(gamma, 0.05)
+    for i in 0..n {
+        let t = std.f32.clamp((src.data[i] - in_lo) / span, 0.0, 1.0)
+        let g = std.f32.pow(t, inv_gamma)
+        out.push(std.f32.clamp(out_lo + (out_hi - out_lo) * g, 0.0, 1.0))
+    }
+    TexPlane { w: src.w, h: src.h, data: out }
+}
+
+/// Invert a `TexPlane` (`1.0 - x`).
+pub fn tex_invert(src: TexPlane) -> TexPlane {
+    let n = src.data.len()
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        out.push(std.f32.clamp(1.0 - src.data[i], 0.0, 1.0))
+    }
+    TexPlane { w: src.w, h: src.h, data: out }
+}
+
+/// Blend two `TexPlane` buffers (`mode: 0=mix, 1=multiply, 2=add, 3=max, 4=min, 5=overlay`).
+pub fn tex_blend(a: TexPlane, b: TexPlane, opacity: f32, mode: u32) -> TexPlane {
+    let w = a.w
+    let h = a.h
+    let n = w.to_u64() * h.to_u64()
+    let out: Vec<f32> = Vec.with_capacity(n)
+    let op = std.f32.clamp(opacity, 0.0, 1.0)
+    let same_sz = a.w == b.w && a.h == b.h && b.data.len() >= n
+    let inv_w = if w > 0 { 1.0 / w.to_f32() } else { 0.0 }
+    let inv_h = if h > 0 { 1.0 / h.to_f32() } else { 0.0 }
+    for i in 0..n {
+        let va = a.data[i]
+        let vb = if same_sz {
+            b.data[i]
+        } else {
+            let x = (i % w.to_u64()).to_f32() * inv_w
+            let y = (i / w.to_u64()).to_f32() * inv_h
+            tex_sample(b, x, y)
+        }
+        let r = match mode {
+            1 => va * vb,
+            2 => std.f32.clamp(va + vb, 0.0, 1.0),
+            3 => std.f32.max(va, vb),
+            4 => std.f32.min(va, vb),
+            5 => if va < 0.5 {
+                2.0 * va * vb
+            } else {
+                1.0 - 2.0 * (1.0 - va) * (1.0 - vb)
+            },
+            _ => vb,
+        }
+        out.push(std.f32.clamp(va + (r - va) * op, 0.0, 1.0))
+    }
+    TexPlane { w, h, data: out }
+}
+
+/// Map a scalar `TexPlane` through sorted color stops `[(pos, [r, g, b])]` into RGBA8 sRGB.
+pub fn tex_gradient_map(src: TexPlane, stops: [(f32, [u8; 3])]) -> Vec<u8> {
+    let n = src.w.to_u64() * src.h.to_u64()
+    let out: Vec<u8> = Vec.with_capacity(n * 4)
+    if stops.len() == 0 {
+        for i in 0..n {
+            let g = pbr_f32_to_u8(src.data[i])
+            out.push(g)
+            out.push(g)
+            out.push(g)
+            out.push(255)
+        }
+        return out
+    }
+    let last = stops.len() - 1
+    for i in 0..n {
+        let t = std.f32.clamp(src.data[i], 0.0, 1.0)
+        if t <= stops[0].0 || last == 0 {
+            let c = stops[0].1
+            out.push(c[0])
+            out.push(c[1])
+            out.push(c[2])
+            out.push(255)
+        } else if t >= stops[last].0 {
+            let c = stops[last].1
+            out.push(c[0])
+            out.push(c[1])
+            out.push(c[2])
+            out.push(255)
+        } else {
+            let found = for s in 0..last {
+                let p0 = stops[s].0
+                let p1 = stops[s + 1].0
+                if t >= p0 && t <= p1 {
+                    let f = if p1 > p0 + 1e-6 { (t - p0) / (p1 - p0) } else { 0.0 }
+                    let c0 = stops[s].1
+                    let c1 = stops[s + 1].1
+                    out.push((c0[0].to_f32() + (c1[0].to_f32() - c0[0].to_f32()) * f + 0.5).to_u32().to_u8())
+                    out.push((c0[1].to_f32() + (c1[1].to_f32() - c0[1].to_f32()) * f + 0.5).to_u32().to_u8())
+                    out.push((c0[2].to_f32() + (c1[2].to_f32() - c0[2].to_f32()) * f + 0.5).to_u32().to_u8())
+                    out.push(255)
+                    break true
+                }
+            } else {
+                false
+            }
+            if !found {
+                let c = stops[last].1
+                out.push(c[0])
+                out.push(c[1])
+                out.push(c[2])
+                out.push(255)
+            }
+        }
+    }
+    out
+}
+
+/// Convert a periodic height plane into an OpenGL (+Y up) tangent-space RGBA8 normal map
+/// using a 3x3 Scharr gradient filter.
+pub fn height_to_normal(height: TexPlane, strength: f32) -> Vec<u8> {
+    let w = height.w
+    let h = height.h
+    let wu = w.to_u64()
+    let out: Vec<u8> = Vec.with_capacity(wu * h.to_u64() * 4)
+    if w == 0 || h == 0 {
+        return out
+    }
+    for y in 0..h {
+        let yi = y.to_i64()
+        let ym = wrap_idx(yi - 1, h) * wu
+        let y0 = y.to_u64() * wu
+        let yp = wrap_idx(yi + 1, h) * wu
+        for x in 0..w {
+            let xi = x.to_i64()
+            let xm = wrap_idx(xi - 1, w)
+            let x0 = x.to_u64()
+            let xp = wrap_idx(xi + 1, w)
+
+            let tl = height.data[ym + xm]
+            let tc = height.data[ym + x0]
+            let tr = height.data[ym + xp]
+            let ml = height.data[y0 + xm]
+            let mr = height.data[y0 + xp]
+            let bl = height.data[yp + xm]
+            let bc = height.data[yp + x0]
+            let br = height.data[yp + xp]
+
+            let gx = ((3.0 * tr + 10.0 * mr + 3.0 * br) - (3.0 * tl + 10.0 * ml + 3.0 * bl)) * (1.0 / 32.0)
+            // OpenGL +Y points up while row index decreases upward.
+            let gy = ((3.0 * tl + 10.0 * tc + 3.0 * tr) - (3.0 * bl + 10.0 * bc + 3.0 * br)) * (1.0 / 32.0)
+            let nx = -gx * strength
+            let ny = -gy * strength
+            let nz: f32 = 1.0
+            let inv_l = 1.0 / std.f32.sqrt(nx * nx + ny * ny + nz * nz)
+            out.push(pbr_f32_to_u8(nx * inv_l * 0.5 + 0.5))
+            out.push(pbr_f32_to_u8(ny * inv_l * 0.5 + 0.5))
+            out.push(pbr_f32_to_u8(nz * inv_l * 0.5 + 0.5))
+            out.push(255)
+        }
+    }
+    out
+}
+
+/// 8-direction periodic horizon-based ambient occlusion map (R8, `255` = unoccluded).
+pub fn height_to_ao(height: TexPlane, radius: u32, strength: f32) -> Vec<u8> {
+    let w = height.w
+    let h = height.h
+    let wu = w.to_u64()
+    let out: Vec<u8> = Vec.with_capacity(wu * h.to_u64())
+    if w == 0 || h == 0 {
+        return out
+    }
+    let rad = if radius < 1 { 1i64 } else { radius.to_i64() }
+    let dir_x: [i64; 8] = [1, 1, 0, -1, -1, -1, 0, 1]
+    let dir_y: [i64; 8] = [0, 1, 1, 1, 0, -1, -1, -1]
+    let dir_step: [f32; 8] = [1.0, 1.4142135, 1.0, 1.4142135, 1.0, 1.4142135, 1.0, 1.4142135]
+    let h_scale = strength * 12.0
+
+    for y in 0..h {
+        let yi = y.to_i64()
+        let row_off = y.to_u64() * wu
+        for x in 0..w {
+            let xi = x.to_i64()
+            let h0 = height.data[row_off + x.to_u64()]
+            let occ: f32 = 0.0
+            for d in 0..8u64 {
+                let max_sin: f32 = 0.0
+                let dx = dir_x[d]
+                let dy = dir_y[d]
+                let step_len = dir_step[d]
+                for r in 1i64..=rad {
+                    let sx = wrap_idx(xi + dx * r, w)
+                    let sy = wrap_idx(yi + dy * r, h)
+                    let dh = (height.data[sy * wu + sx] - h0) * h_scale
+                    if dh > 0.0 {
+                        let dist = step_len * r.to_f32()
+                        let s = dh / std.f32.sqrt(dh * dh + dist * dist)
+                        if s > max_sin {
+                            max_sin = s
+                        }
+                    }
+                }
+                occ += max_sin
+            }
+            let ao = std.f32.clamp(1.0 - occ * (1.0 / 8.0), 0.0, 1.0)
+            out.push(pbr_f32_to_u8(ao))
+        }
+    }
+    out
+}
+
+/// Periodic discrete Laplacian curvature map (`128 = flat`, `>128 = convex`, `<128 = concave`).
+pub fn height_to_curvature(height: TexPlane, strength: f32) -> Vec<u8> {
+    let w = height.w
+    let h = height.h
+    let wu = w.to_u64()
+    let out: Vec<u8> = Vec.with_capacity(wu * h.to_u64())
+    if w == 0 || h == 0 {
+        return out
+    }
+    for y in 0..h {
+        let yi = y.to_i64()
+        let ym = wrap_idx(yi - 1, h) * wu
+        let y0 = y.to_u64() * wu
+        let yp = wrap_idx(yi + 1, h) * wu
+        for x in 0..w {
+            let xi = x.to_i64()
+            let xm = wrap_idx(xi - 1, w)
+            let x0 = x.to_u64()
+            let xp = wrap_idx(xi + 1, w)
+            let center = height.data[y0 + x0]
+            let avg = (height.data[y0 + xm] + height.data[y0 + xp] + height.data[ym + x0] + height.data[yp + x0]) * 0.25
+            // Convex ridge sits above neighbors (center - avg > 0 -> >128).
+            let curv = 0.5 + (center - avg) * strength * 4.0
+            out.push(pbr_f32_to_u8(curv))
+        }
+    }
+    out
+}
+
+/// MaterialCraft physical height-blending of two `PbrTextureSet` materials.
+/// Higher local height wins sharply controlled by `contrast`, shifted by `height_offset`.
+pub fn height_blend_pbr(
+    a: PbrTextureSet,
+    b: PbrTextureSet,
+    contrast: f32,
+    height_offset: f32,
+) -> PbrTextureSet {
+    let w = a.width
+    let h = a.height
+    let n = w.to_u64() * h.to_u64()
+    let alb: Vec<u8> = Vec.with_capacity(n * 4)
+    let nrm: Vec<u8> = Vec.with_capacity(n * 4)
+    let rgh: Vec<u8> = Vec.with_capacity(n)
+    let met: Vec<u8> = Vec.with_capacity(n)
+    let ao: Vec<u8> = Vec.with_capacity(n)
+    let hgt: Vec<u8> = Vec.with_capacity(n)
+    let has_em_a = a.emissive.len() >= n * 4
+    let has_em_b = b.emissive.len() >= n * 4
+    let em: Vec<u8> = if has_em_a || has_em_b { Vec.with_capacity(n * 4) } else { [] }
+    let inv = 1.0 / 255.0
+    let c_band = std.f32.max(contrast, 0.002)
+    let same_b = a.width == b.width && a.height == b.height
+    let inv_w = if w > 0 { 1.0 / w.to_f32() } else { 0.0 }
+    let inv_h = if h > 0 { 1.0 / h.to_f32() } else { 0.0 }
+
+    for i in 0..n {
+        let p = i * 4
+        let ha = (if a.height_map.len() >= n { a.height_map[i].to_f32() * inv } else { 0.5 }) + height_offset
+        let u = (i % w.to_u64()).to_f32() * inv_w
+        let v = (i / w.to_u64()).to_f32() * inv_h
+        let hb = if same_b && b.height_map.len() >= n {
+            b.height_map[i].to_f32() * inv
+        } else {
+            sample_pbr_scalar(b.height_map.view_of(), b.width, b.height, u, v)
+        }
+        let ma = std.f32.max(ha, hb) - c_band
+        let wa = std.f32.max(ha - ma, 0.0)
+        let wb = std.f32.max(hb - ma, 0.0)
+        let t = if wa + wb > 1e-6 { wb / (wa + wb) } else { 0.5 }
+        let it = 1.0 - t
+
+        // Albedo blended in linear light space then re-encoded to sRGB.
+        let b_alb = if same_b {
+            [
+                srgb_to_linear_f32(b.albedo[p].to_f32() * inv),
+                srgb_to_linear_f32(b.albedo[p + 1].to_f32() * inv),
+                srgb_to_linear_f32(b.albedo[p + 2].to_f32() * inv),
+            ]
+        } else {
+            sample_pbr_albedo(b, u, v)
+        }
+        for ch in 0..3u64 {
+            let la = srgb_to_linear_f32(a.albedo[p + ch].to_f32() * inv)
+            alb.push(pbr_f32_to_u8(linear_to_srgb_f32(la * it + b_alb[ch] * t)))
+        }
+        alb.push(255)
+
+        // Tangent-space normal lerp + normalize.
+        let na_x = a.normal[p].to_f32() * (2.0 / 255.0) - 1.0
+        let na_y = a.normal[p + 1].to_f32() * (2.0 / 255.0) - 1.0
+        let na_z = a.normal[p + 2].to_f32() * (2.0 / 255.0) - 1.0
+        let nb = if same_b {
+            Vec3 {
+                x: (b.normal[p].to_f32() * (2.0 / 255.0) - 1.0).to_f64(),
+                y: (b.normal[p + 1].to_f32() * (2.0 / 255.0) - 1.0).to_f64(),
+                z: (b.normal[p + 2].to_f32() * (2.0 / 255.0) - 1.0).to_f64(),
+            }
+        } else {
+            sample_pbr_normal(b, u, v)
+        }
+        let mx = na_x * it + nb.x.to_f32() * t
+        let my = na_y * it + nb.y.to_f32() * t
+        let mz = na_z * it + nb.z.to_f32() * t
+        let ml = std.f32.max(std.f32.sqrt(mx * mx + my * my + mz * mz), 1e-6)
+        nrm.push(pbr_f32_to_u8(mx / ml * 0.5 + 0.5))
+        nrm.push(pbr_f32_to_u8(my / ml * 0.5 + 0.5))
+        nrm.push(pbr_f32_to_u8(mz / ml * 0.5 + 0.5))
+        nrm.push(255)
+
+        let ra = a.roughness[i].to_f32() * inv
+        let rb = if same_b { b.roughness[i].to_f32() * inv } else { sample_pbr_scalar(b.roughness.view_of(), b.width, b.height, u, v) }
+        rgh.push(pbr_f32_to_u8(ra * it + rb * t))
+
+        let ma_v = a.metallic[i].to_f32() * inv
+        let mb_v = if same_b { b.metallic[i].to_f32() * inv } else { sample_pbr_scalar(b.metallic.view_of(), b.width, b.height, u, v) }
+        met.push(pbr_f32_to_u8(ma_v * it + mb_v * t))
+
+        let aoa = a.ao[i].to_f32() * inv
+        let aob = if same_b { b.ao[i].to_f32() * inv } else { sample_pbr_scalar(b.ao.view_of(), b.width, b.height, u, v) }
+        ao.push(pbr_f32_to_u8(aoa * it + aob * t))
+
+        hgt.push(pbr_f32_to_u8(std.f32.max(ha, hb)))
+
+        if has_em_a || has_em_b {
+            for ch in 0..3u64 {
+                let ea = if has_em_a { a.emissive[p + ch].to_f32() * inv } else { 0.0 }
+                let eb = if has_em_b && same_b { b.emissive[p + ch].to_f32() * inv } else { 0.0 }
+                em.push(pbr_f32_to_u8(ea * it + eb * t))
+            }
+            em.push(255)
+        }
+    }
+    PbrTextureSet {
+        width: w,
+        height: h,
+        albedo: alb,
+        normal: nrm,
+        roughness: rgh,
+        metallic: met,
+        ao,
+        height_map: hgt,
+        emissive: em,
+    }
+}
+
+/// Return the names of all built-in MaterialCraft procedural PBR presets.
+pub fn pbr_preset_names() -> Vec<str> {
+    [
+        "brushed_titanium",
+        "forged_carbon",
+        "weathered_brick",
+        "hex_armor",
+        "mossy_stone",
+        "woven_kevlar",
+        "hammered_copper",
+        "scratched_paint",
+    ]
+}
+
+priv fn synth_from_height_maps(
+    h_plane: TexPlane,
+    alb_stops: [(f32, [u8; 3])],
+    rgh_plane: TexPlane,
+    met_plane: TexPlane,
+    normal_strength: f32,
+    ao_radius: u32,
+    ao_strength: f32,
+) -> PbrTextureSet {
+    let albedo = tex_gradient_map(h_plane, alb_stops)
+    let normal = height_to_normal(h_plane, normal_strength)
+    let ao = height_to_ao(h_plane, ao_radius, ao_strength)
+    PbrTextureSet {
+        width: h_plane.w,
+        height: h_plane.h,
+        albedo,
+        normal,
+        roughness: tex_to_r8(rgh_plane),
+        metallic: tex_to_r8(met_plane),
+        ao,
+        height_map: tex_to_r8(h_plane),
+        emissive: [],
+    }
+}
+
+/// Synthesize a seamless tileable MaterialCraft procedural PBR texture set by preset name.
+pub fn synth_pbr_material(
+    preset: str,
+    size: u32,
+    scale: u32,
+    seed: u64,
+) -> PbrTextureSet fails { Error } {
+    if size < 4 {
+        fail make_error(.InvalidParameter, "synth_pbr_material size must be >= 4")
+    }
+    let sc = if scale < 1 { 1u32 } else { scale }
+    let w = size
+    let h = size
+    let ao_rad = std.f32.clamp(size.to_f32() * 0.04, 2.0, 8.0).to_u32()
+
+    match preset {
+        "brushed_titanium" => {
+            // Anisotropic brushed metal streaks built from stretched directional warp + fine scratches.
+            let base = tex_perlin(w, h, sc * 2, 3, 0.5, seed)
+            let streak = tex_directional_warp(base, tex_perlin(w, h, sc * 4, 2, 0.5, seed + 17), 0.0, 0.22)
+            let scratches = tex_scratches(w, h, sc * 18, 0.28, 0.004, seed + 91)
+            let h_map = tex_blend(streak, scratches, 0.35, 1)
+            let rgh = tex_levels(h_map, 0.0, 1.0, 1.0, 0.18, 0.42)
+            let met = TexPlane { w, h, data: Vec.filled(w.to_u64() * h.to_u64(), 0.96) }
+            let stops: [(f32, [u8; 3]); 3] = [
+                (0.0, [146, 152, 160]),
+                (0.5, [186, 191, 198]),
+                (1.0, [218, 222, 228]),
+            ]
+            synth_from_height_maps(h_map, stops, rgh, met, 2.2, ao_rad, 0.6)
+        }
+        "forged_carbon" => {
+            // Random chopped carbon-fiber flakes using wrapped splatter + Worley islands.
+            let flake_a = tex_tile_splatter(w, h, sc * 28, 0.05, 0.14, seed)
+            let flake_b = tex_worley(w, h, sc * 6, 0.9, 2, seed + 33)
+            let h_map = tex_blend(flake_a, flake_b, 0.45, 5)
+            let h_sharp = tex_levels(h_map, 0.15, 0.9, 0.85, 0.1, 0.95)
+            let rgh = tex_levels(tex_invert(h_sharp), 0.0, 1.0, 1.0, 0.12, 0.46)
+            let met = tex_levels(h_sharp, 0.0, 1.0, 1.0, 0.08, 0.32)
+            let stops: [(f32, [u8; 3]); 4] = [
+                (0.0, [14, 15, 18]),
+                (0.4, [28, 30, 36]),
+                (0.75, [54, 58, 66]),
+                (1.0, [88, 92, 102]),
+            ]
+            synth_from_height_maps(h_sharp, stops, rgh, met, 2.8, ao_rad, 0.85)
+        }
+        "weathered_brick" => {
+            // Staggered bricks chipped by MaterialCraft slope blur + per-brick flood-fill variation.
+            let raw = tex_brick(w, h, sc * 2, sc * 4, 0.07, 0.06, 0.5, seed)
+            let noise = tex_perlin(w, h, sc * 3, 4, 0.55, seed + 41)
+            let chipped = tex_slope_blur(raw, noise, 0.018, 4, 1)
+            let mask = tex_levels(chipped, 0.25, 1.0, 0.35, 0.0, 1.0)
+            let island = tex_flood_fill_random(mask, 0.5, seed + 77)
+            let h_map = tex_blend(chipped, island, 0.22, 1)
+            let h_tex = tex_blend(h_map, noise, 0.18, 5)
+            let rgh = tex_levels(tex_invert(h_tex), 0.0, 1.0, 1.0, 0.62, 0.94)
+            let met = TexPlane { w, h, data: Vec.filled(w.to_u64() * h.to_u64(), 0.0) }
+            let stops: [(f32, [u8; 3]); 4] = [
+                (0.0, [120, 114, 106]),
+                (0.22, [138, 64, 48]),
+                (0.65, [168, 78, 56]),
+                (1.0, [188, 106, 78]),
+            ]
+            synth_from_height_maps(h_tex, stops, rgh, met, 4.5, ao_rad, 1.0)
+        }
+        "hex_armor" => {
+            let hex = tex_hex_tile(w, h, sc * 2, 0.06, 0.10)
+            let grain = tex_perlin(w, h, sc * 6, 3, 0.5, seed + 12)
+            let h_map = tex_blend(hex, grain, 0.10, 5)
+            let rgh = tex_levels(tex_invert(hex), 0.0, 1.0, 1.0, 0.22, 0.72)
+            let met = tex_levels(hex, 0.1, 1.0, 0.5, 0.15, 0.92)
+            let stops: [(f32, [u8; 3]); 3] = [
+                (0.0, [32, 36, 44]),
+                (0.25, [62, 70, 82]),
+                (1.0, [118, 126, 138]),
+            ]
+            synth_from_height_maps(h_map, stops, rgh, met, 4.8, ao_rad, 1.0)
+        }
+        "mossy_stone" => {
+            // Two full PBR materials physically height-blended (weathered stone + mossy crevices).
+            let wor = tex_worley(w, h, sc * 3, 0.85, 1, seed)
+            let n_stone = tex_perlin(w, h, sc * 4, 4, 0.55, seed + 5)
+            let stone_raw = tex_blend(wor, n_stone, 0.35, 5)
+            let stone_h = tex_slope_blur(stone_raw, n_stone, 0.015, 3, 1)
+            let stone_r = tex_levels(tex_invert(stone_h), 0.0, 1.0, 1.0, 0.58, 0.92)
+            let zero_m = TexPlane { w, h, data: Vec.filled(w.to_u64() * h.to_u64(), 0.0) }
+            let stone_stops: [(f32, [u8; 3]); 3] = [
+                (0.0, [74, 72, 68]),
+                (0.5, [118, 114, 108]),
+                (1.0, [162, 158, 150]),
+            ]
+            let stone = synth_from_height_maps(stone_h, stone_stops, stone_r, zero_m, 4.2, ao_rad, 0.95)
+
+            let moss_h = tex_perlin(w, h, sc * 6, 4, 0.6, seed + 199)
+            let moss_r = tex_levels(moss_h, 0.0, 1.0, 1.0, 0.78, 0.98)
+            let moss_zero_m = TexPlane { w, h, data: Vec.filled(w.to_u64() * h.to_u64(), 0.0) }
+            let moss_stops: [(f32, [u8; 3]); 3] = [
+                (0.0, [34, 58, 24]),
+                (0.5, [62, 98, 38]),
+                (1.0, [96, 132, 52]),
+            ]
+            let moss = synth_from_height_maps(moss_h, moss_stops, moss_r, moss_zero_m, 2.6, ao_rad, 0.7)
+            height_blend_pbr(stone, moss, 0.14, 0.04)
+        }
+        "woven_kevlar" => {
+            let weave = tex_weave(w, h, sc * 6, sc * 6, 0.75)
+            let micro = tex_perlin(w, h, sc * 8, 2, 0.45, seed + 29)
+            let h_map = tex_blend(weave, micro, 0.08, 5)
+            let rgh = tex_levels(tex_invert(weave), 0.0, 1.0, 1.0, 0.42, 0.82)
+            let met = TexPlane { w, h, data: Vec.filled(w.to_u64() * h.to_u64(), 0.05) }
+            let stops: [(f32, [u8; 3]); 3] = [
+                (0.0, [78, 62, 20]),
+                (0.5, [158, 126, 36]),
+                (1.0, [208, 174, 62]),
+            ]
+            synth_from_height_maps(h_map, stops, rgh, met, 3.6, ao_rad, 0.85)
+        }
+        "hammered_copper" => {
+            let dimples = tex_worley(w, h, sc * 4, 0.85, 0, seed)
+            let warp = tex_perlin(w, h, sc * 2, 3, 0.5, seed + 53)
+            let warped = tex_warp(dimples, warp, tex_perlin(w, h, sc * 2, 3, 0.5, seed + 61), 0.03)
+            let h_map = tex_invert(warped)
+            let rgh = tex_levels(warped, 0.0, 1.0, 1.0, 0.16, 0.44)
+            let met = TexPlane { w, h, data: Vec.filled(w.to_u64() * h.to_u64(), 0.98) }
+            let stops: [(f32, [u8; 3]); 3] = [
+                (0.0, [142, 74, 48]),
+                (0.5, [198, 118, 82]),
+                (1.0, [232, 162, 124]),
+            ]
+            synth_from_height_maps(h_map, stops, rgh, met, 3.2, ao_rad, 0.7)
+        }
+        "scratched_paint" => {
+            // Painted coat chipped down to bare brushed metal via slope blur + micro-scratches.
+            let paint_mask_n = tex_perlin(w, h, sc * 3, 4, 0.58, seed + 7)
+            let scratches = tex_scratches(w, h, sc * 14, 0.25, 0.008, seed + 88)
+            let worn = tex_blend(paint_mask_n, scratches, 0.7, 3)
+            let chip = tex_levels(worn, 0.56, 1.0, 0.68, 0.0, 1.0)
+            let h_map = tex_invert(chip)
+            let rgh = tex_levels(chip, 0.0, 1.0, 1.0, 0.42, 0.22)
+            let met = tex_levels(chip, 0.0, 1.0, 1.0, 0.0, 0.92)
+            let stops: [(f32, [u8; 3]); 3] = [
+                (0.0, [186, 190, 196]),
+                (0.45, [52, 92, 134]),
+                (1.0, [34, 68, 108]),
+            ]
+            synth_from_height_maps(h_map, stops, rgh, met, 3.0, ao_rad, 0.65)
+        }
+        _ => fail make_error(.InvalidParameter, "unknown PBR preset: ${preset}"),
+    }
+}

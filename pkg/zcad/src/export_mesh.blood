@@ -159,7 +159,13 @@ pub fn export_glb(scene: Scene3D) -> Vec<u8> fails { Error } {
         } else {
             1.0
         }
-        let has_uv = s.uvs.len() == s.vx.len() && s.vx.len() > 0
+        let has_fuv = s.fuv_a.len() == s.fa.len() && s.fuv_b.len() == s.fa.len() && s.fuv_c.len() == s.fa.len() && s.fa.len() > 0
+        let has_uv = has_fuv || (s.uvs.len() == s.vx.len() && s.vx.len() > 0)
+        let corner_tans: CornerTangents = if has_uv {
+            compute_mikktspace_tangents(s)
+        } else {
+            CornerTangents { ta: [], tb: [], tc: [] }
+        }
         let has_vc = s.vcolors.len() == s.vx.len() && s.vx.len() > 0
         let face_raw: Vec<Vec3> = []
         let face_n: Vec<Vec3> = []
@@ -236,18 +242,45 @@ pub fn export_glb(scene: Scene3D) -> Vec<u8> fails { Error } {
 
             let uv_off: u64 = 0
             let uv_len: u64 = 0
+            let tan_off: u64 = 0
+            let tan_len: u64 = 0
             if has_uv {
                 uv_off = bin.len()
                 for idx in 0..g_nf {
                     let fi = faces[idx]
-                    let vs: [u32; 3] = [s.fa[fi], s.fb[fi], s.fc[fi]]
-                    for k in 0..3u64 {
-                        let uv = s.uvs[vs[k].to_u64()]
-                        push_f32_le(mut bin, uv.0)
-                        push_f32_le(mut bin, uv.1)
+                    if has_fuv {
+                        let uva = s.fuv_a[fi]
+                        let uvb = s.fuv_b[fi]
+                        let uvc = s.fuv_c[fi]
+                        push_f32_le(mut bin, uva.0)
+                        push_f32_le(mut bin, uva.1)
+                        push_f32_le(mut bin, uvb.0)
+                        push_f32_le(mut bin, uvb.1)
+                        push_f32_le(mut bin, uvc.0)
+                        push_f32_le(mut bin, uvc.1)
+                    } else {
+                        let vs: [u32; 3] = [s.fa[fi], s.fb[fi], s.fc[fi]]
+                        for k in 0..3u64 {
+                            let uv = s.uvs[vs[k].to_u64()]
+                            push_f32_le(mut bin, uv.0)
+                            push_f32_le(mut bin, uv.1)
+                        }
                     }
                 }
                 uv_len = bin.len() - uv_off
+
+                tan_off = bin.len()
+                for idx in 0..g_nf {
+                    let fi = faces[idx]
+                    let ts: [[f32; 4]; 3] = [corner_tans.ta[fi], corner_tans.tb[fi], corner_tans.tc[fi]]
+                    for k in 0..3u64 {
+                        push_f32_le(mut bin, ts[k][0])
+                        push_f32_le(mut bin, ts[k][1])
+                        push_f32_le(mut bin, ts[k][2])
+                        push_f32_le(mut bin, ts[k][3])
+                    }
+                }
+                tan_len = bin.len() - tan_off
             }
 
             let vc_off: u64 = 0
@@ -299,6 +332,14 @@ pub fn export_glb(scene: Scene3D) -> Vec<u8> fails { Error } {
                 let acc_uv = acc_count
                 acc_count += 1
                 extra_attrs.push(",\"TEXCOORD_0\":${acc_uv}")
+
+                bv_json.push_str(",{\"buffer\":0,\"byteOffset\":${tan_off},\"byteLength\":${tan_len},\"target\":34962}")
+                let bv_tan = bv_count
+                bv_count += 1
+                acc_json.push_str(",{\"bufferView\":${bv_tan},\"componentType\":5126,\"count\":${g_nv},\"type\":\"VEC4\"}")
+                let acc_tan = acc_count
+                acc_count += 1
+                extra_attrs.push(",\"TANGENT\":${acc_tan}")
             }
             if has_vc {
                 bv_json.push_str(",{\"buffer\":0,\"byteOffset\":${vc_off},\"byteLength\":${vc_len},\"target\":34962}")
@@ -347,6 +388,103 @@ pub fn export_glb(scene: Scene3D) -> Vec<u8> fails { Error } {
 
     if mesh_count == 0 {
         fail make_error(.InvalidMesh, "no geometry to export in GLB")
+    }
+
+    // Embed PNG-encoded PBR texture sets into the BIN chunk (4-byte aligned).
+    let img_json = std.bytes.Bytes.new()
+    let tex_json = std.bytes.Bytes.new()
+    let img_count: u64 = 0
+    let tex_count: u64 = 0
+    // Per material: (base_color_tex, normal_tex, orm_tex, emissive_tex); -1 if absent.
+    let mat_tex_idx: Vec<(i32, i32, i32, i32)> = Vec.with_capacity(scene.materials.len())
+    for i in 0..scene.materials.len() {
+        let m = scene.materials[i]
+        let bc_ti: i32 = -1
+        let nrm_ti: i32 = -1
+        let orm_ti: i32 = -1
+        let em_ti: i32 = -1
+        if m.pbr_maps is .Some(t) {
+            let tw = t.width
+            let th = t.height
+            let tn = tw.to_u64() * th.to_u64()
+            if tw > 0 && th > 0 && t.albedo.len() >= tn * 4 && t.normal.len() >= tn * 4 {
+                // 1. Base Color PNG
+                let alb_png = pbr_encode_rgba_png(tw, th, move t.albedo.clone())?
+                while bin.len() % 4 != 0 { bin.push_byte(0) }
+                let alb_off = bin.len()
+                bin.push_bytes(alb_png.view_of())
+                if bv_count > 0 { bv_json.push_byte(0x2C) }
+                bv_json.push_str("{\"buffer\":0,\"byteOffset\":${alb_off},\"byteLength\":${alb_png.len()}}")
+                let bv_alb = bv_count
+                bv_count += 1
+                if img_count > 0 { img_json.push_byte(0x2C) }
+                img_json.push_str("{\"bufferView\":${bv_alb},\"mimeType\":\"image/png\"}")
+                let im_alb = img_count
+                img_count += 1
+                if tex_count > 0 { tex_json.push_byte(0x2C) }
+                tex_json.push_str("{\"sampler\":0,\"source\":${im_alb}}")
+                bc_ti = tex_count.to_i32()
+                tex_count += 1
+
+                // 2. Tangent Normal PNG
+                let nrm_png = pbr_encode_rgba_png(tw, th, move t.normal.clone())?
+                while bin.len() % 4 != 0 { bin.push_byte(0) }
+                let nrm_off = bin.len()
+                bin.push_bytes(nrm_png.view_of())
+                bv_json.push_str(",{\"buffer\":0,\"byteOffset\":${nrm_off},\"byteLength\":${nrm_png.len()}}")
+                let bv_nrm_t = bv_count
+                bv_count += 1
+                img_json.push_str(",{\"bufferView\":${bv_nrm_t},\"mimeType\":\"image/png\"}")
+                let im_nrm = img_count
+                img_count += 1
+                tex_json.push_str(",{\"sampler\":0,\"source\":${im_nrm}}")
+                nrm_ti = tex_count.to_i32()
+                tex_count += 1
+
+                // 3. Packed ORM PNG (R=AO, G=Roughness, B=Metallic, A=255)
+                let orm: Vec<u8> = Vec.with_capacity(tn * 4)
+                let has_ao = t.ao.len() >= tn
+                let has_r = t.roughness.len() >= tn
+                let has_m = t.metallic.len() >= tn
+                for pi_t in 0..tn {
+                    orm.push(if has_ao { t.ao[pi_t] } else { 255 })
+                    orm.push(if has_r { t.roughness[pi_t] } else { 128 })
+                    orm.push(if has_m { t.metallic[pi_t] } else { 0 })
+                    orm.push(255)
+                }
+                let orm_png = pbr_encode_rgba_png(tw, th, move orm)?
+                while bin.len() % 4 != 0 { bin.push_byte(0) }
+                let orm_off = bin.len()
+                bin.push_bytes(orm_png.view_of())
+                bv_json.push_str(",{\"buffer\":0,\"byteOffset\":${orm_off},\"byteLength\":${orm_png.len()}}")
+                let bv_orm = bv_count
+                bv_count += 1
+                img_json.push_str(",{\"bufferView\":${bv_orm},\"mimeType\":\"image/png\"}")
+                let im_orm = img_count
+                img_count += 1
+                tex_json.push_str(",{\"sampler\":0,\"source\":${im_orm}}")
+                orm_ti = tex_count.to_i32()
+                tex_count += 1
+
+                // 4. Optional Emissive PNG (only when non-zero)
+                if pbr_has_nonzero_emissive(t.emissive.view_of(), tn) {
+                    let em_png = pbr_encode_rgba_png(tw, th, move t.emissive.clone())?
+                    while bin.len() % 4 != 0 { bin.push_byte(0) }
+                    let em_off = bin.len()
+                    bin.push_bytes(em_png.view_of())
+                    bv_json.push_str(",{\"buffer\":0,\"byteOffset\":${em_off},\"byteLength\":${em_png.len()}}")
+                    let bv_em = bv_count
+                    bv_count += 1
+                    img_json.push_str(",{\"bufferView\":${bv_em},\"mimeType\":\"image/png\"}")
+                    let im_em = img_count
+                    img_count += 1
+                    tex_json.push_str(",{\"sampler\":0,\"source\":${im_em}}")
+                    em_ti = tex_count.to_i32()
+                    tex_count += 1
+                }
+            }
+        }
+        mat_tex_idx.push((bc_ti, nrm_ti, orm_ti, em_ti))
     }
 
     while bin.len() % 4 != 0 {
@@ -403,16 +541,35 @@ pub fn export_glb(scene: Scene3D) -> Vec<u8> fails { Error } {
         json.push_str(",\"materials\":[")
         for i in 0..scene.materials.len() {
             let m = scene.materials[i]
+            let mt = mat_tex_idx[i]
+            let has_tex_pbr = mt.0 >= 0
             if i > 0 { json.push_byte(0x2C) }
-            let lin_r = srgb_to_linear_f32(m.color[0])
-            let lin_g = srgb_to_linear_f32(m.color[1])
-            let lin_b = srgb_to_linear_f32(m.color[2])
-            let alpha = std.f32.clamp(m.color[3], 0.0, 1.0)
+            let lin_r = if has_tex_pbr { 1.0f32 } else { srgb_to_linear_f32(m.color[0]) }
+            let lin_g = if has_tex_pbr { 1.0f32 } else { srgb_to_linear_f32(m.color[1]) }
+            let lin_b = if has_tex_pbr { 1.0f32 } else { srgb_to_linear_f32(m.color[2]) }
+            let alpha = if has_tex_pbr { 1.0f32 } else { std.f32.clamp(m.color[3], 0.0, 1.0) }
+            let met_f = if has_tex_pbr { 1.0f32 } else { m.metallic }
+            let rgh_f = if has_tex_pbr { 1.0f32 } else { m.roughness }
             json.push_str("{\"name\":")
             push_json_escaped(mut json, m.name)
-            json.push_str(",\"pbrMetallicRoughness\":{\"baseColorFactor\":[${lin_r},${lin_g},${lin_b},${alpha}],\"metallicFactor\":${m.metallic},\"roughnessFactor\":${m.roughness}}")
+            json.push_str(",\"pbrMetallicRoughness\":{\"baseColorFactor\":[${lin_r},${lin_g},${lin_b},${alpha}],\"metallicFactor\":${met_f},\"roughnessFactor\":${rgh_f}")
+            if mt.0 >= 0 {
+                json.push_str(",\"baseColorTexture\":{\"index\":${mt.0}}")
+            }
+            if mt.2 >= 0 {
+                json.push_str(",\"metallicRoughnessTexture\":{\"index\":${mt.2}}")
+            }
+            json.push_str("}")
+            if mt.1 >= 0 {
+                json.push_str(",\"normalTexture\":{\"index\":${mt.1}}")
+            }
+            if mt.2 >= 0 {
+                json.push_str(",\"occlusionTexture\":{\"index\":${mt.2}}")
+            }
             let has_em = m.emissive[0] > 0.0 || m.emissive[1] > 0.0 || m.emissive[2] > 0.0
-            if has_em {
+            if mt.3 >= 0 {
+                json.push_str(",\"emissiveFactor\":[1,1,1],\"emissiveTexture\":{\"index\":${mt.3}}")
+            } else if has_em {
                 let er = std.f32.clamp(m.emissive[0], 0.0, 1.0)
                 let eg = std.f32.clamp(m.emissive[1], 0.0, 1.0)
                 let eb = std.f32.clamp(m.emissive[2], 0.0, 1.0)
@@ -471,6 +628,14 @@ pub fn export_glb(scene: Scene3D) -> Vec<u8> fails { Error } {
             }
             json.push_str("}")
         }
+        json.push_str("]")
+    }
+    if tex_count > 0 {
+        json.push_str(",\"samplers\":[{\"magFilter\":9729,\"minFilter\":9987,\"wrapS\":10497,\"wrapT\":10497}]")
+        json.push_str(",\"images\":[")
+        json.push_bytes(img_json.view_of())
+        json.push_str("],\"textures\":[")
+        json.push_bytes(tex_json.view_of())
         json.push_str("]")
     }
     json.push_str(",\"bufferViews\":[")

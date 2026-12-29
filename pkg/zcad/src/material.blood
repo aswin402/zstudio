@@ -28,6 +28,254 @@ pub struct Material {
     pub texture_scale: f32 = 1.0,
     pub texture_strength: f32 = 0.35,
     pub shader: Option<ShaderGraph> = .None,
+    pub pbr_maps: Option<PbrTextureSet> = .None,
+    pub baked_maps: Option<BakedMeshMaps> = .None,
+}
+
+/// Deep-clone a `Material`, including optional `pbr_maps` and `baked_maps`.
+pub fn clone_material(m: Material) -> Material {
+    let pbr_c: Option<PbrTextureSet> = match m.pbr_maps {
+        .Some(t) => .Some(clone_pbr_texture_set(t)),
+        .None => .None,
+    }
+    let baked_c: Option<BakedMeshMaps> = match m.baked_maps {
+        .Some(b) => .Some(clone_baked_mesh_maps(b)),
+        .None => .None,
+    }
+    let shader_c: Option<ShaderGraph> = match m.shader {
+        .Some(sg) => .Some(clone_shader_graph(sg)),
+        .None => .None,
+    }
+    Material {
+        name: m.name.clone(),
+        color: m.color,
+        metallic: m.metallic,
+        roughness: m.roughness,
+        emissive: m.emissive,
+        emissive_strength: m.emissive_strength,
+        transmission: m.transmission,
+        ior: m.ior,
+        double_sided: m.double_sided,
+        clearcoat: m.clearcoat,
+        clearcoat_roughness: m.clearcoat_roughness,
+        anisotropy: m.anisotropy,
+        anisotropy_rot: m.anisotropy_rot,
+        iridescence: m.iridescence,
+        iridescence_ior: m.iridescence_ior,
+        iridescence_thickness: m.iridescence_thickness,
+        sheen: m.sheen,
+        sheen_color: m.sheen_color,
+        sheen_roughness: m.sheen_roughness,
+        thickness: m.thickness,
+        attenuation_color: m.attenuation_color,
+        dispersion: m.dispersion,
+        texture: m.texture,
+        texture_scale: m.texture_scale,
+        texture_strength: m.texture_strength,
+        shader: shader_c,
+        pbr_maps: pbr_c,
+        baked_maps: baked_c,
+    }
+}
+
+/// Transform a sampled tangent-space normal into world space using an orthonormalized `(T, B, N)` basis.
+priv fn pbr_tangent_to_world(tn: Vec3, n: Vec3, tan4: [f32; 4]) -> Vec3 {
+    let raw_t = Vec3 { x: tan4[0].to_f64(), y: tan4[1].to_f64(), z: tan4[2].to_f64() }
+    let proj = v3_dot(n, raw_t)
+    let t = v3_norm(v3_sub(raw_t, v3_scale(n, proj)))
+    if v3_len_sq(t) <= 1e-12 {
+        return n
+    }
+    let sign = if tan4[3] < 0.0 { -1.0 } else { 1.0 }
+    let b = v3_scale(v3_cross(n, t), sign)
+    let wn = v3_add(v3_scale(t, tn.x), v3_add(v3_scale(b, tn.y), v3_scale(n, tn.z)))
+    if v3_len_sq(wn) > 1e-12 { v3_norm(wn) } else { n }
+}
+
+/// Sample linear RGB emissive from `t.emissive` if populated, else `(0, 0, 0)`.
+priv fn sample_pbr_emissive(t: PbrTextureSet, u: f32, v: f32) -> (f32, f32, f32) {
+    let w = t.width
+    let h = t.height
+    let wu = w.to_u64()
+    if w == 0 || h == 0 || t.emissive.len() < wu * h.to_u64() * 4 {
+        return (0.0, 0.0, 0.0)
+    }
+    let fx = tex_wrap01(u) * w.to_f32()
+    let fy = tex_wrap01(v) * h.to_f32()
+    let x0 = std.f32.floor(fx).to_i64()
+    let y0 = std.f32.floor(fy).to_i64()
+    let tx = fx - std.f32.floor(fx)
+    let ty = fy - std.f32.floor(fy)
+    let ix0 = wrap_idx(x0, w)
+    let iy0 = wrap_idx(y0, h)
+    let ix1 = wrap_idx(x0 + 1, w)
+    let iy1 = wrap_idx(y0 + 1, h)
+    let p00 = (iy0 * wu + ix0) * 4
+    let p10 = (iy0 * wu + ix1) * 4
+    let p01 = (iy1 * wu + ix0) * 4
+    let p11 = (iy1 * wu + ix1) * 4
+    let inv = 1.0 / 255.0
+    let out: [f32; 3] = [0.0; 3]
+    for ch in 0..3u64 {
+        let c00 = srgb_to_linear_f32(t.emissive[p00 + ch].to_f32() * inv)
+        let c10 = srgb_to_linear_f32(t.emissive[p10 + ch].to_f32() * inv)
+        let c01 = srgb_to_linear_f32(t.emissive[p01 + ch].to_f32() * inv)
+        let c11 = srgb_to_linear_f32(t.emissive[p11 + ch].to_f32() * inv)
+        let top = c00 + (c10 - c00) * tx
+        let bot = c01 + (c11 - c01) * tx
+        out[ch] = top + (bot - top) * ty
+    }
+    (out[0], out[1], out[2])
+}
+
+/// Evaluate exact un-tonemapped RGB `[0, 1]` for a diagnostic `ChannelInspectMode`.
+priv fn eval_inspect_channel_rgb(
+    mode: ChannelInspectMode,
+    albedo_lin: (f32, f32, f32),
+    n: Vec3,
+    ao: f32,
+    curv: f32,
+    thick: f32,
+    rough: f32,
+    metal: f32,
+) -> (f32, f32, f32) {
+    match mode {
+        .Final => albedo_lin,
+        .Albedo => (
+            linear_to_srgb_f32(albedo_lin.0),
+            linear_to_srgb_f32(albedo_lin.1),
+            linear_to_srgb_f32(albedo_lin.2),
+        ),
+        .Normal => (
+            std.f32.clamp(n.x.to_f32() * 0.5 + 0.5, 0.0, 1.0),
+            std.f32.clamp(n.y.to_f32() * 0.5 + 0.5, 0.0, 1.0),
+            std.f32.clamp(n.z.to_f32() * 0.5 + 0.5, 0.0, 1.0),
+        ),
+        .Ao => {
+            let v = std.f32.clamp(ao, 0.0, 1.0)
+            (v, v, v)
+        }
+        .Curvature => {
+            let v = std.f32.clamp(curv, 0.0, 1.0)
+            (v, v, v)
+        }
+        .Thickness => {
+            let v = std.f32.clamp(thick, 0.0, 1.0)
+            (v, v, v)
+        }
+        .Roughness => {
+            let v = std.f32.clamp(rough, 0.0, 1.0)
+            (v, v, v)
+        }
+        .Metallic => {
+            let v = std.f32.clamp(metal, 0.0, 1.0)
+            (v, v, v)
+        }
+    }
+}
+
+/// Convert direct `[0, 1]` diagnostic channel RGB into 8-bit sRGB bytes (no tone mapping or gamma distortion).
+priv fn inspect_rgb_to_u8(r: f32, g: f32, b: f32) -> (u8, u8, u8) {
+    (
+        std.f32.clamp(r * 255.0 + 0.5, 0.0, 255.0).to_u8(),
+        std.f32.clamp(g * 255.0 + 0.5, 0.0, 255.0).to_u8(),
+        std.f32.clamp(b * 255.0 + 0.5, 0.0, 255.0).to_u8(),
+    )
+}
+
+/// Flatten per-material optional `pbr_maps` and `baked_maps` into compact indexable vectors.
+/// Returns `(pbr_list, baked_list, mat_map_idx)` where each entry is `(pbr_idx, baked_idx)` (`-1` if absent).
+priv fn collect_material_maps(
+    materials: [Material],
+) -> (Vec<PbrTextureSet>, Vec<BakedMeshMaps>, Vec<(i32, i32)>) {
+    let pbr_list: Vec<PbrTextureSet> = []
+    let baked_list: Vec<BakedMeshMaps> = []
+    let idxs: Vec<(i32, i32)> = Vec.with_capacity(if materials.is_empty() { 1 } else { materials.len() })
+    if materials.is_empty() {
+        idxs.push((-1, -1))
+        return (pbr_list, baked_list, idxs)
+    }
+    for i in 0..materials.len() {
+        let m = materials[i]
+        let pi: i32 = -1
+        let bi: i32 = -1
+        if m.pbr_maps is .Some(t) {
+            pi = pbr_list.len().to_i32()
+            pbr_list.push(clone_pbr_texture_set(t))
+        }
+        if m.baked_maps is .Some(b) {
+            bi = baked_list.len().to_i32()
+            baked_list.push(clone_baked_mesh_maps(b))
+        }
+        idxs.push((pi, bi))
+    }
+    (pbr_list, baked_list, idxs)
+}
+
+/// Sample UV-mapped PBR channels and baked curvature/thickness maps for a shaded fragment.
+/// Returns `(albedo_lin, world_n, rough, metal, ao, curv, thick, emissive_lin, has_pbr)`.
+priv fn sample_mat_pbr_uv(
+    pbr_list: [PbrTextureSet],
+    baked_list: [BakedMeshMaps],
+    map_pair: (i32, i32),
+    u: f32,
+    v: f32,
+    base_n: Vec3,
+    tan4: [f32; 4],
+    fb_albedo: (f32, f32, f32),
+    fb_rough: f32,
+    fb_metal: f32,
+) -> ((f32, f32, f32), Vec3, f32, f32, f32, f32, f32, (f32, f32, f32), bool) {
+    let alb = fb_albedo
+    let wn = base_n
+    let rgh = fb_rough
+    let met = fb_metal
+    let ao: f32 = 1.0
+    let curv: f32 = 0.5
+    let thick: f32 = 0.5
+    let em = (0.0f32, 0.0f32, 0.0f32)
+    let used_pbr = false
+    if map_pair.0 >= 0 && map_pair.0.to_u64() < pbr_list.len() {
+        let tex = pbr_list[map_pair.0.to_u64()]
+        if tex.width > 0 && tex.height > 0 {
+            let sa = sample_pbr_albedo(tex, u, v)
+            alb = (sa[0], sa[1], sa[2])
+            let tn = sample_pbr_normal(tex, u, v)
+            wn = pbr_tangent_to_world(tn, base_n, tan4)
+            let tw = tex.width
+            let th = tex.height
+            let tn_len = tw.to_u64() * th.to_u64()
+            if tex.roughness.len() >= tn_len {
+                rgh = std.f32.clamp(sample_pbr_scalar(tex.roughness.view_of(), tw, th, u, v), 0.04, 1.0)
+            }
+            if tex.metallic.len() >= tn_len {
+                met = std.f32.clamp(sample_pbr_scalar(tex.metallic.view_of(), tw, th, u, v), 0.0, 1.0)
+            }
+            if tex.ao.len() >= tn_len {
+                ao = std.f32.clamp(sample_pbr_scalar(tex.ao.view_of(), tw, th, u, v), 0.0, 1.0)
+            }
+            em = sample_pbr_emissive(tex, u, v)
+            used_pbr = true
+        }
+    }
+    if map_pair.1 >= 0 && map_pair.1.to_u64() < baked_list.len() {
+        let bm = baked_list[map_pair.1.to_u64()]
+        let bw = bm.width
+        let bh = bm.height
+        let bn = bw.to_u64() * bh.to_u64()
+        if bw > 0 && bh > 0 {
+            if !used_pbr && bm.ao.len() >= bn {
+                ao = std.f32.clamp(sample_pbr_scalar(bm.ao.view_of(), bw, bh, u, v), 0.0, 1.0)
+            }
+            if bm.curvature.len() >= bn {
+                curv = std.f32.clamp(sample_pbr_scalar(bm.curvature.view_of(), bw, bh, u, v), 0.0, 1.0)
+            }
+            if bm.thickness.len() >= bn {
+                thick = std.f32.clamp(sample_pbr_scalar(bm.thickness.view_of(), bw, bh, u, v), 0.0, 1.0)
+            }
+        }
+    }
+    (alb, wn, rgh, met, ao, curv, thick, em, used_pbr)
 }
 
 /// Default neutral studio metal material.

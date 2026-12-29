@@ -1,0 +1,1229 @@
+namespace zcad
+
+// TextureCraft UV G-Buffer, 16-Core SAH-BVH Mesh Map Baker & UV Island Dilation
+// (100% pure native Blood, caps: [], zero FFI).
+
+/// Configuration controlling UV mesh map baking resolution, ray counts, and UV dilation padding.
+@derive(Copy)
+pub struct BakeConfig {
+    pub size: u32 = 256,
+    pub ao_samples: u32 = 16,
+    pub ao_radius: f32 = 0.0,
+    pub thickness_samples: u32 = 12,
+    pub curvature_strength: f32 = 1.0,
+    pub dilation_px: u32 = 8,
+    pub seed: u64 = 1,
+}
+
+/// Baked UV-space geometric mesh maps plus world-space G-buffer position/normal planes
+/// reused directly by smart material masking and seam-free 3D brush projection.
+pub struct BakedMeshMaps {
+    pub width: u32,
+    pub height: u32,
+    pub ao: Vec<u8>,
+    pub curvature: Vec<u8>,
+    pub thickness: Vec<u8>,
+    pub world_normal: Vec<u8>,
+    pub position: Vec<u8>,
+    pub tangent_normal: Vec<u8>,
+    pub coverage: Vec<u8>,
+    pub gbuf_pos: Vec<f32>,
+    pub gbuf_norm: Vec<f32>,
+}
+
+/// Deep-clone a `BakedMeshMaps` bundle.
+pub fn clone_baked_mesh_maps(m: BakedMeshMaps) -> BakedMeshMaps {
+    BakedMeshMaps {
+        width: m.width,
+        height: m.height,
+        ao: m.ao.clone(),
+        curvature: m.curvature.clone(),
+        thickness: m.thickness.clone(),
+        world_normal: m.world_normal.clone(),
+        position: m.position.clone(),
+        tangent_normal: m.tangent_normal.clone(),
+        coverage: m.coverage.clone(),
+        gbuf_pos: m.gbuf_pos.clone(),
+        gbuf_norm: m.gbuf_norm.clone(),
+    }
+}
+
+/// Iterative 8-neighbor UV island dilation padding for an R8 channel (`w * h` bytes).
+/// Pulls valid texels outward into uncovered gutter pixels (`coverage == 0`) to eliminate seam bleeding.
+pub fn dilate_uv_r8(
+    buf: [u8],
+    coverage: [u8],
+    w: u32,
+    h: u32,
+    radius_px: u32,
+) -> Vec<u8> {
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let n = wu * hu
+    let cur: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n {
+        cur.push(if i < buf.len() { buf[i] } else { 0 })
+    }
+    if n == 0 || radius_px == 0 || coverage.len() < n {
+        return cur
+    }
+    let mask: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n {
+        mask.push(if coverage[i] > 0 { 1 } else { 0 })
+    }
+    let next_val: Vec<u8> = cur.clone()
+    let next_mask: Vec<u8> = mask.clone()
+    let wi = w.to_i64()
+    let hi = h.to_i64()
+
+    for _pass in 0..radius_px {
+        let changed = false
+        for y in 0..hi {
+            let row = y.to_u64() * wu
+            for x in 0..wi {
+                let idx = row + x.to_u64()
+                if mask[idx] != 0 {
+                    next_val[idx] = cur[idx]
+                    next_mask[idx] = 1
+                    continue
+                }
+                let sum: u32 = 0
+                let cnt: u32 = 0
+                for dy in -1i64..=1i64 {
+                    let ny = y + dy
+                    if ny < 0 || ny >= hi {
+                        continue
+                    }
+                    let nrow = ny.to_u64() * wu
+                    for dx in -1i64..=1i64 {
+                        if dx == 0 && dy == 0 {
+                            continue
+                        }
+                        let nx = x + dx
+                        if nx < 0 || nx >= wi {
+                            continue
+                        }
+                        let nidx = nrow + nx.to_u64()
+                        if mask[nidx] != 0 {
+                            sum += cur[nidx].to_u32()
+                            cnt += 1
+                        }
+                    }
+                }
+                if cnt > 0 {
+                    next_val[idx] = ((sum + cnt / 2) / cnt).to_u8()
+                    next_mask[idx] = 1
+                    changed = true
+                } else {
+                    next_val[idx] = cur[idx]
+                    next_mask[idx] = 0
+                }
+            }
+        }
+        let tmp_v = std.mem.take(mut cur)
+        cur = std.mem.take(mut next_val)
+        next_val = tmp_v
+        let tmp_m = std.mem.take(mut mask)
+        mask = std.mem.take(mut next_mask)
+        next_mask = tmp_m
+        if !changed {
+            break
+        }
+    }
+    cur
+}
+
+/// Iterative 8-neighbor UV island dilation padding for an RGBA8 channel (`w * h * 4` bytes).
+/// Pulls valid texels outward into uncovered gutter pixels (`coverage == 0`) to eliminate seam bleeding.
+pub fn dilate_uv_rgba(
+    buf: [u8],
+    coverage: [u8],
+    w: u32,
+    h: u32,
+    radius_px: u32,
+) -> Vec<u8> {
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let n = wu * hu
+    let cur: Vec<u8> = Vec.with_capacity(n * 4)
+    for i in 0..(n * 4) {
+        cur.push(if i < buf.len() { buf[i] } else { 0 })
+    }
+    if n == 0 || radius_px == 0 || coverage.len() < n {
+        return cur
+    }
+    let mask: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n {
+        mask.push(if coverage[i] > 0 { 1 } else { 0 })
+    }
+    let next_val: Vec<u8> = cur.clone()
+    let next_mask: Vec<u8> = mask.clone()
+    let wi = w.to_i64()
+    let hi = h.to_i64()
+
+    for _pass in 0..radius_px {
+        let changed = false
+        for y in 0..hi {
+            let row = y.to_u64() * wu
+            for x in 0..wi {
+                let idx = row + x.to_u64()
+                let p4 = idx * 4
+                if mask[idx] != 0 {
+                    next_val[p4] = cur[p4]
+                    next_val[p4 + 1] = cur[p4 + 1]
+                    next_val[p4 + 2] = cur[p4 + 2]
+                    next_val[p4 + 3] = cur[p4 + 3]
+                    next_mask[idx] = 1
+                    continue
+                }
+                let sr: u32 = 0
+                let sg: u32 = 0
+                let sb: u32 = 0
+                let sa: u32 = 0
+                let cnt: u32 = 0
+                for dy in -1i64..=1i64 {
+                    let ny = y + dy
+                    if ny < 0 || ny >= hi {
+                        continue
+                    }
+                    let nrow = ny.to_u64() * wu
+                    for dx in -1i64..=1i64 {
+                        if dx == 0 && dy == 0 {
+                            continue
+                        }
+                        let nx = x + dx
+                        if nx < 0 || nx >= wi {
+                            continue
+                        }
+                        let nidx = nrow + nx.to_u64()
+                        if mask[nidx] != 0 {
+                            let np = nidx * 4
+                            sr += cur[np].to_u32()
+                            sg += cur[np + 1].to_u32()
+                            sb += cur[np + 2].to_u32()
+                            sa += cur[np + 3].to_u32()
+                            cnt += 1
+                        }
+                    }
+                }
+                if cnt > 0 {
+                    let half = cnt / 2
+                    next_val[p4] = ((sr + half) / cnt).to_u8()
+                    next_val[p4 + 1] = ((sg + half) / cnt).to_u8()
+                    next_val[p4 + 2] = ((sb + half) / cnt).to_u8()
+                    next_val[p4 + 3] = ((sa + half) / cnt).to_u8()
+                    next_mask[idx] = 1
+                    changed = true
+                } else {
+                    next_val[p4] = cur[p4]
+                    next_val[p4 + 1] = cur[p4 + 1]
+                    next_val[p4 + 2] = cur[p4 + 2]
+                    next_val[p4 + 3] = cur[p4 + 3]
+                    next_mask[idx] = 0
+                }
+            }
+        }
+        let tmp_v = std.mem.take(mut cur)
+        cur = std.mem.take(mut next_val)
+        next_val = tmp_v
+        let tmp_m = std.mem.take(mut mask)
+        mask = std.mem.take(mut next_mask)
+        next_mask = tmp_m
+        if !changed {
+            break
+        }
+    }
+    cur
+}
+
+// --- Internal SAH BVH Builder & Ray Intersection for Baking ---
+
+priv struct BakeBvh {
+    nodes: Vec<PtBvhNode>,
+    tri_geo: Vec<f32>,
+    tri_norm: Vec<f32>,
+    bbox: BBox3,
+}
+
+priv fn build_bake_bvh(s: PolySolid) -> BakeBvh {
+    let bb = s.bbox()
+    let nv = s.vx.len()
+    let nf = s.fa.len()
+    let has_smooth = s.smooth_angle_deg > 1.0 && nv > 0
+    let vnorms: Vec<Vec3> = if has_smooth {
+        compute_fast_smooth_normals(s, nv, nf)
+    } else {
+        []
+    }
+
+    let raw_geo: Vec<f32> = Vec.with_capacity(nf * 9)
+    let raw_norm: Vec<f32> = Vec.with_capacity(nf * 9)
+    let tri_min: Vec<f32> = Vec.with_capacity(nf * 3)
+    let tri_max: Vec<f32> = Vec.with_capacity(nf * 3)
+    let tri_cen: Vec<f32> = Vec.with_capacity(nf * 3)
+    let n_tris: u64 = 0
+
+    for fi in 0..nf {
+        let ia = s.fa[fi]
+        let ib = s.fb[fi]
+        let ic = s.fc[fi]
+        let p0 = solid_v(s, ia)
+        let p1 = solid_v(s, ib)
+        let p2 = solid_v(s, ic)
+        let e1 = v3_sub(p1, p0)
+        let e2 = v3_sub(p2, p0)
+        let fn_raw = v3_cross(e1, e2)
+        if v3_len_sq(fn_raw) <= 1e-18 {
+            continue
+        }
+        let fn_unit = v3_norm(fn_raw)
+        let n0 = if has_smooth { vnorms[ia.to_u64()] } else { fn_unit }
+        let n1 = if has_smooth { vnorms[ib.to_u64()] } else { fn_unit }
+        let n2 = if has_smooth { vnorms[ic.to_u64()] } else { fn_unit }
+
+        let x0 = p0.x.to_f32()
+        let y0 = p0.y.to_f32()
+        let z0 = p0.z.to_f32()
+        let x1 = p1.x.to_f32()
+        let y1 = p1.y.to_f32()
+        let z1 = p1.z.to_f32()
+        let x2 = p2.x.to_f32()
+        let y2 = p2.y.to_f32()
+        let z2 = p2.z.to_f32()
+
+        raw_geo.push(x0); raw_geo.push(y0); raw_geo.push(z0)
+        raw_geo.push(e1.x.to_f32()); raw_geo.push(e1.y.to_f32()); raw_geo.push(e1.z.to_f32())
+        raw_geo.push(e2.x.to_f32()); raw_geo.push(e2.y.to_f32()); raw_geo.push(e2.z.to_f32())
+
+        raw_norm.push(n0.x.to_f32()); raw_norm.push(n0.y.to_f32()); raw_norm.push(n0.z.to_f32())
+        raw_norm.push(n1.x.to_f32()); raw_norm.push(n1.y.to_f32()); raw_norm.push(n1.z.to_f32())
+        raw_norm.push(n2.x.to_f32()); raw_norm.push(n2.y.to_f32()); raw_norm.push(n2.z.to_f32())
+
+        tri_min.push(std.f32.min(x0, std.f32.min(x1, x2)))
+        tri_min.push(std.f32.min(y0, std.f32.min(y1, y2)))
+        tri_min.push(std.f32.min(z0, std.f32.min(z1, z2)))
+        tri_max.push(std.f32.max(x0, std.f32.max(x1, x2)))
+        tri_max.push(std.f32.max(y0, std.f32.max(y1, y2)))
+        tri_max.push(std.f32.max(z0, std.f32.max(z1, z2)))
+        tri_cen.push((x0 + x1 + x2) * (1.0 / 3.0))
+        tri_cen.push((y0 + y1 + y2) * (1.0 / 3.0))
+        tri_cen.push((z0 + z1 + z2) * (1.0 / 3.0))
+        n_tris += 1
+    }
+
+    let nodes: Vec<PtBvhNode> = Vec.with_capacity(if n_tris > 0 { n_tris * 2 } else { 1 })
+    let order: Vec<u32> = Vec.with_capacity(n_tris)
+    for i in 0..n_tris {
+        order.push(i.to_u32())
+    }
+
+    if n_tris > 0 {
+        nodes.push(PtBvhNode {
+            min_x: 0.0, min_y: 0.0, min_z: 0.0,
+            max_x: 0.0, max_y: 0.0, max_z: 0.0,
+            left_or_first: 0, count: 0,
+        })
+        let stack: Vec<PtBuildTask> = [PtBuildTask { node_idx: 0, start: 0, end: n_tris.to_u32() }]
+        while !stack.is_empty() {
+            let task = stack.pop() catch { NotFound => break }
+            let start_u = task.start.to_u64()
+            let end_u = task.end.to_u64()
+            let cnt = task.end - task.start
+
+            let bmin_x: f32 = 1e30; let bmin_y: f32 = 1e30; let bmin_z: f32 = 1e30
+            let bmax_x: f32 = -1e30; let bmax_y: f32 = -1e30; let bmax_z: f32 = -1e30
+            let cmin_x: f32 = 1e30; let cmin_y: f32 = 1e30; let cmin_z: f32 = 1e30
+            let cmax_x: f32 = -1e30; let cmax_y: f32 = -1e30; let cmax_z: f32 = -1e30
+            for idx in start_u..end_u {
+                let ti = order[idx].to_u64() * 3
+                bmin_x = std.f32.min(bmin_x, tri_min[ti])
+                bmin_y = std.f32.min(bmin_y, tri_min[ti + 1])
+                bmin_z = std.f32.min(bmin_z, tri_min[ti + 2])
+                bmax_x = std.f32.max(bmax_x, tri_max[ti])
+                bmax_y = std.f32.max(bmax_y, tri_max[ti + 1])
+                bmax_z = std.f32.max(bmax_z, tri_max[ti + 2])
+                cmin_x = std.f32.min(cmin_x, tri_cen[ti])
+                cmin_y = std.f32.min(cmin_y, tri_cen[ti + 1])
+                cmin_z = std.f32.min(cmin_z, tri_cen[ti + 2])
+                cmax_x = std.f32.max(cmax_x, tri_cen[ti])
+                cmax_y = std.f32.max(cmax_y, tri_cen[ti + 1])
+                cmax_z = std.f32.max(cmax_z, tri_cen[ti + 2])
+            }
+            if cnt <= 4 {
+                nodes[task.node_idx.to_u64()] = PtBvhNode {
+                    min_x: bmin_x, min_y: bmin_y, min_z: bmin_z,
+                    max_x: bmax_x, max_y: bmax_y, max_z: bmax_z,
+                    left_or_first: task.start, count: cnt,
+                }
+                continue
+            }
+            let best_cost: f32 = 1e30
+            let best_axis: u32 = 0
+            let best_split: f32 = 0.0
+            let found_split = false
+            let cmins: [f32; 3] = [cmin_x, cmin_y, cmin_z]
+            let cmaxs: [f32; 3] = [cmax_x, cmax_y, cmax_z]
+
+            for ax in 0..3u32 {
+                let c_lo = cmins[ax.to_u64()]
+                let c_hi = cmaxs[ax.to_u64()]
+                let extent = c_hi - c_lo
+                if extent < 1e-6 {
+                    continue
+                }
+                let bins: [SahBin; 8] = [sah_bin_empty(); 8]
+                let scale = 8.0 / extent
+                for idx in start_u..end_u {
+                    let ti = order[idx].to_u64()
+                    let c = pt_tri_cen_axis(tri_cen.view_of(), ti, ax)
+                    let bi = std.num.min(std.f32.max(0.0, (c - c_lo) * scale).to_u64(), 7)
+                    let b = bins[bi]
+                    let t3 = ti * 3
+                    b.min_x = std.f32.min(b.min_x, tri_min[t3])
+                    b.min_y = std.f32.min(b.min_y, tri_min[t3 + 1])
+                    b.min_z = std.f32.min(b.min_z, tri_min[t3 + 2])
+                    b.max_x = std.f32.max(b.max_x, tri_max[t3])
+                    b.max_y = std.f32.max(b.max_y, tri_max[t3 + 1])
+                    b.max_z = std.f32.max(b.max_z, tri_max[t3 + 2])
+                    b.count += 1
+                    bins[bi] = b
+                }
+                let left_area: [f32; 7] = [0.0; 7]
+                let left_cnt: [u32; 7] = [0; 7]
+                let lb = sah_bin_empty()
+                for s_i in 0..7u64 {
+                    let b = bins[s_i]
+                    if b.count > 0 {
+                        lb.min_x = std.f32.min(lb.min_x, b.min_x)
+                        lb.min_y = std.f32.min(lb.min_y, b.min_y)
+                        lb.min_z = std.f32.min(lb.min_z, b.min_z)
+                        lb.max_x = std.f32.max(lb.max_x, b.max_x)
+                        lb.max_y = std.f32.max(lb.max_y, b.max_y)
+                        lb.max_z = std.f32.max(lb.max_z, b.max_z)
+                        lb.count += b.count
+                    }
+                    left_cnt[s_i] = lb.count
+                    left_area[s_i] = if lb.count > 0 {
+                        box_area_f32(lb.min_x, lb.min_y, lb.min_z, lb.max_x, lb.max_y, lb.max_z)
+                    } else {
+                        0.0
+                    }
+                }
+                let rb = sah_bin_empty()
+                for ri in 0..7u64 {
+                    let s_i = 6 - ri
+                    let b = bins[s_i + 1]
+                    if b.count > 0 {
+                        rb.min_x = std.f32.min(rb.min_x, b.min_x)
+                        rb.min_y = std.f32.min(rb.min_y, b.min_y)
+                        rb.min_z = std.f32.min(rb.min_z, b.min_z)
+                        rb.max_x = std.f32.max(rb.max_x, b.max_x)
+                        rb.max_y = std.f32.max(rb.max_y, b.max_y)
+                        rb.max_z = std.f32.max(rb.max_z, b.max_z)
+                        rb.count += b.count
+                    }
+                    let lc = left_cnt[s_i]
+                    if lc > 0 && rb.count > 0 {
+                        let r_area = box_area_f32(rb.min_x, rb.min_y, rb.min_z, rb.max_x, rb.max_y, rb.max_z)
+                        let cost = lc.to_f32() * left_area[s_i] + rb.count.to_f32() * r_area
+                        if cost < best_cost {
+                            best_cost = cost
+                            best_axis = ax
+                            best_split = c_lo + (s_i + 1).to_f32() * (extent * 0.125)
+                            found_split = true
+                        }
+                    }
+                }
+            }
+            let mid_u = start_u
+            if found_split {
+                let i = start_u
+                let j = end_u
+                while i < j {
+                    let ti = order[i].to_u64()
+                    if pt_tri_cen_axis(tri_cen.view_of(), ti, best_axis) < best_split {
+                        i += 1
+                    } else {
+                        j -= 1
+                        let tmp = order[i]
+                        order[i] = order[j]
+                        order[j] = tmp
+                    }
+                }
+                mid_u = i
+            }
+            if mid_u == start_u || mid_u == end_u {
+                mid_u = start_u + (end_u - start_u) / 2
+            }
+            let left_idx = nodes.len().to_u32()
+            nodes.push(PtBvhNode {
+                min_x: 0.0, min_y: 0.0, min_z: 0.0,
+                max_x: 0.0, max_y: 0.0, max_z: 0.0,
+                left_or_first: 0, count: 0,
+            })
+            nodes.push(PtBvhNode {
+                min_x: 0.0, min_y: 0.0, min_z: 0.0,
+                max_x: 0.0, max_y: 0.0, max_z: 0.0,
+                left_or_first: 0, count: 0,
+            })
+            nodes[task.node_idx.to_u64()] = PtBvhNode {
+                min_x: bmin_x, min_y: bmin_y, min_z: bmin_z,
+                max_x: bmax_x, max_y: bmax_y, max_z: bmax_z,
+                left_or_first: left_idx, count: 0,
+            }
+            let mid_u32 = mid_u.to_u32()
+            stack.push(PtBuildTask { node_idx: left_idx + 1, start: mid_u32, end: task.end })
+            stack.push(PtBuildTask { node_idx: left_idx, start: task.start, end: mid_u32 })
+        }
+    }
+
+    let tri_geo: Vec<f32> = Vec.with_capacity(n_tris * 9)
+    let tri_norm: Vec<f32> = Vec.with_capacity(n_tris * 9)
+    for idx in 0..n_tris {
+        let s9 = order[idx].to_u64() * 9
+        for k in 0..9u64 {
+            tri_geo.push(raw_geo[s9 + k])
+            tri_norm.push(raw_norm[s9 + k])
+        }
+    }
+    BakeBvh { nodes, tri_geo, tri_norm, bbox: bb }
+}
+
+/// Fast any-hit occlusion check for AO baking (ignores backface bias via `t_min`).
+priv fn bake_ray_any_hit(
+    nodes: [PtBvhNode],
+    tri_geo: [f32],
+    ox: f32, oy: f32, oz: f32,
+    dx: f32, dy: f32, dz: f32,
+    t_min: f32, t_max: f32,
+) -> bool {
+    if nodes.is_empty() {
+        return false
+    }
+    let inv_dx = pt_safe_inv(dx)
+    let inv_dy = pt_safe_inv(dy)
+    let inv_dz = pt_safe_inv(dz)
+    if pt_slab_dist(nodes[0], ox, oy, oz, inv_dx, inv_dy, inv_dz, t_min, t_max) >= 1e29 {
+        return false
+    }
+    let stack: [u32; 64] = [0; 64]
+    let sp: u64 = 1
+    while sp > 0 {
+        sp -= 1
+        let node = nodes[stack[sp].to_u64()]
+        if node.count > 0 {
+            let first = node.left_or_first.to_u64()
+            let end = first + node.count.to_u64()
+            for ti in first..end {
+                let g = ti * 9
+                let v0x = tri_geo[g]; let v0y = tri_geo[g + 1]; let v0z = tri_geo[g + 2]
+                let e1x = tri_geo[g + 3]; let e1y = tri_geo[g + 4]; let e1z = tri_geo[g + 5]
+                let e2x = tri_geo[g + 6]; let e2y = tri_geo[g + 7]; let e2z = tri_geo[g + 8]
+                let px = dy * e2z - dz * e2y
+                let py = dz * e2x - dx * e2z
+                let pz = dx * e2y - dy * e2x
+                let det = e1x * px + e1y * py + e1z * pz
+                if std.f32.abs(det) < 1e-10 { continue }
+                let inv_det = 1.0 / det
+                let tx = ox - v0x; let ty = oy - v0y; let tz = oz - v0z
+                let u = (tx * px + ty * py + tz * pz) * inv_det
+                if u < 0.0 || u > 1.0 { continue }
+                let qx = ty * e1z - tz * e1y
+                let qy = tz * e1x - tx * e1z
+                let qz = tx * e1y - ty * e1x
+                let v = (dx * qx + dy * qy + dz * qz) * inv_det
+                if v < 0.0 || u + v > 1.0 { continue }
+                let t = (e2x * qx + e2y * qy + e2z * qz) * inv_det
+                if t > t_min && t < t_max {
+                    return true
+                }
+            }
+        } else {
+            let li = node.left_or_first
+            let ri = li + 1
+            if pt_slab_dist(nodes[ri.to_u64()], ox, oy, oz, inv_dx, inv_dy, inv_dz, t_min, t_max) < 1e29 {
+                if sp < 64 { stack[sp] = ri; sp += 1 }
+            }
+            if pt_slab_dist(nodes[li.to_u64()], ox, oy, oz, inv_dx, inv_dy, inv_dz, t_min, t_max) < 1e29 {
+                if sp < 64 { stack[sp] = li; sp += 1 }
+            }
+        }
+    }
+    false
+}
+
+/// Closest-hit BVH intersection returning `(t, nx, ny, nz, hit)`.
+priv fn bake_ray_closest_hit(
+    nodes: [PtBvhNode],
+    tri_geo: [f32],
+    tri_norm: [f32],
+    ox: f32, oy: f32, oz: f32,
+    dx: f32, dy: f32, dz: f32,
+    t_min: f32, t_max: f32,
+) -> (f32, f32, f32, f32, bool) {
+    let best_t = t_max
+    let best_u: f32 = 0.0
+    let best_v: f32 = 0.0
+    let best_ti: u64 = 0
+    let found = false
+    if nodes.is_empty() {
+        return (best_t, 0.0, 0.0, 1.0, false)
+    }
+    let inv_dx = pt_safe_inv(dx)
+    let inv_dy = pt_safe_inv(dy)
+    let inv_dz = pt_safe_inv(dz)
+    if pt_slab_dist(nodes[0], ox, oy, oz, inv_dx, inv_dy, inv_dz, t_min, best_t) >= 1e29 {
+        return (best_t, 0.0, 0.0, 1.0, false)
+    }
+    let stack: [u32; 64] = [0; 64]
+    let sp: u64 = 1
+    while sp > 0 {
+        sp -= 1
+        let node = nodes[stack[sp].to_u64()]
+        if node.count > 0 {
+            let first = node.left_or_first.to_u64()
+            let end = first + node.count.to_u64()
+            for ti in first..end {
+                let g = ti * 9
+                let v0x = tri_geo[g]; let v0y = tri_geo[g + 1]; let v0z = tri_geo[g + 2]
+                let e1x = tri_geo[g + 3]; let e1y = tri_geo[g + 4]; let e1z = tri_geo[g + 5]
+                let e2x = tri_geo[g + 6]; let e2y = tri_geo[g + 7]; let e2z = tri_geo[g + 8]
+                let px = dy * e2z - dz * e2y
+                let py = dz * e2x - dx * e2z
+                let pz = dx * e2y - dy * e2x
+                let det = e1x * px + e1y * py + e1z * pz
+                if std.f32.abs(det) < 1e-10 { continue }
+                let inv_det = 1.0 / det
+                let tx = ox - v0x; let ty = oy - v0y; let tz = oz - v0z
+                let u = (tx * px + ty * py + tz * pz) * inv_det
+                if u < 0.0 || u > 1.0 { continue }
+                let qx = ty * e1z - tz * e1y
+                let qy = tz * e1x - tx * e1z
+                let qz = tx * e1y - ty * e1x
+                let v = (dx * qx + dy * qy + dz * qz) * inv_det
+                if v < 0.0 || u + v > 1.0 { continue }
+                let t = (e2x * qx + e2y * qy + e2z * qz) * inv_det
+                if t > t_min && t < best_t {
+                    best_t = t
+                    best_u = u
+                    best_v = v
+                    best_ti = ti
+                    found = true
+                }
+            }
+        } else {
+            let li = node.left_or_first
+            let ri = li + 1
+            let ld = pt_slab_dist(nodes[li.to_u64()], ox, oy, oz, inv_dx, inv_dy, inv_dz, t_min, best_t)
+            let rd = pt_slab_dist(nodes[ri.to_u64()], ox, oy, oz, inv_dx, inv_dy, inv_dz, t_min, best_t)
+            let hl = ld < 1e29
+            let hr = rd < 1e29
+            if hl && hr {
+                if ld < rd {
+                    if sp < 64 { stack[sp] = ri; sp += 1 }
+                    if sp < 64 { stack[sp] = li; sp += 1 }
+                } else {
+                    if sp < 64 { stack[sp] = li; sp += 1 }
+                    if sp < 64 { stack[sp] = ri; sp += 1 }
+                }
+            } else if hl {
+                if sp < 64 { stack[sp] = li; sp += 1 }
+            } else if hr {
+                if sp < 64 { stack[sp] = ri; sp += 1 }
+            }
+        }
+    }
+    if !found {
+        return (best_t, 0.0, 0.0, 1.0, false)
+    }
+    let n9 = best_ti * 9
+    let b0 = 1.0 - best_u - best_v
+    let (nx, ny, nz) = pt_f32_norm3(
+        tri_norm[n9] * b0 + tri_norm[n9 + 3] * best_u + tri_norm[n9 + 6] * best_v,
+        tri_norm[n9 + 1] * b0 + tri_norm[n9 + 4] * best_u + tri_norm[n9 + 7] * best_v,
+        tri_norm[n9 + 2] * b0 + tri_norm[n9 + 5] * best_u + tri_norm[n9 + 8] * best_v,
+    )
+    (best_t, nx, ny, nz, true)
+}
+
+// --- Exact Signed Dihedral Curvature ---
+
+/// Compute signed dihedral angle `k` (`> 0` convex, `< 0` concave, `0` flat) per undirected edge.
+priv fn compute_edge_dihedrals(s: PolySolid, fnorm: [Vec3], fcen: [Vec3]) -> Map<u64, f32> {
+    let edge_faces = build_edge_faces(s)
+    let out: Map<u64, f32> = Map.new()
+    let keys = edge_faces.keys_view()
+    for ki in 0..keys.len() {
+        let ek = keys[ki]
+        let .Some(fs) = edge_faces.get_view(ek) else { continue }
+        if fs.len() < 2 {
+            out.insert(ek, 0.0)
+            continue
+        }
+        let f0 = fs[0]
+        let f1 = fs[1]
+        let n0 = fnorm[f0]
+        let n1 = fnorm[f1]
+        let sin_t = v3_len(v3_cross(n0, n1))
+        let cos_t = v3_dot(n0, n1)
+        let theta = std.f64.atan2(sin_t, cos_t)
+        if theta <= 1e-4 {
+            out.insert(ek, 0.0)
+            continue
+        }
+        let pa = solid_v(s, edge_key_a(ek))
+        let pb = solid_v(s, edge_key_b(ek))
+        let mid = v3_scale(v3_add(pa, pb), 0.5)
+        let test_val = v3_dot(v3_sub(fcen[f1], mid), n0) + v3_dot(v3_sub(fcen[f0], mid), n1)
+        let sign: f64 = if test_val < -1e-9 {
+            1.0
+        } else if test_val > 1e-9 {
+            -1.0
+        } else {
+            0.0
+        }
+        out.insert(ek, (sign * theta).to_f32())
+    }
+    out
+}
+
+/// Internal UV G-buffer data before ray-traced baking pass.
+priv struct BakeGbuf {
+    w: u32,
+    h: u32,
+    pos: Vec<f32>,
+    norm: Vec<f32>,
+    tan: Vec<f32>,
+    curv: Vec<u8>,
+    coverage: Vec<u8>,
+    bbox: BBox3,
+}
+
+priv fn rasterize_uv_gbuffer(low: PolySolid, size: u32, curv_strength: f32) -> BakeGbuf {
+    let wu = size.to_u64()
+    let hu = size.to_u64()
+    let n = wu * hu
+    let pos: Vec<f32> = Vec.filled(n * 3, 0.0)
+    let norm: Vec<f32> = Vec.filled(n * 3, 0.0)
+    let tan: Vec<f32> = Vec.filled(n * 4, 0.0)
+    let curv: Vec<u8> = Vec.filled(n, 128)
+    let coverage: Vec<u8> = Vec.filled(n, 0)
+    let bb = low.bbox()
+    let diag = std.f64.max(bb.diagonal(), 1e-4)
+    let nv = low.vx.len()
+    let nf = low.fa.len()
+    if nf == 0 {
+        return BakeGbuf { w: size, h: size, pos, norm, tan, curv, coverage, bbox: bb }
+    }
+
+    let use_smooth = low.smooth_angle_deg > 1.0 && nv > 0
+    let vnorms: Vec<Vec3> = if use_smooth {
+        compute_fast_smooth_normals(low, nv, nf)
+    } else {
+        []
+    }
+    let fnorm: Vec<Vec3> = Vec.with_capacity(nf)
+    let fcen: Vec<Vec3> = Vec.with_capacity(nf)
+    for fi in 0..nf {
+        let p0 = solid_v(low, low.fa[fi])
+        let p1 = solid_v(low, low.fb[fi])
+        let p2 = solid_v(low, low.fc[fi])
+        let cr = v3_cross(v3_sub(p1, p0), v3_sub(p2, p0))
+        let ln = v3_len(cr)
+        fnorm.push(if ln > 1e-18 { v3_scale(cr, 1.0 / ln) } else { Vec3 { x: 0.0, y: 0.0, z: 1.0 } })
+        fcen.push(v3_scale(v3_add(v3_add(p0, p1), p2), 1.0 / 3.0))
+    }
+
+    let edge_dihed = compute_edge_dihedrals(low, fnorm.view_of(), fcen.view_of())
+    let tangents = compute_mikktspace_tangents(low)
+    let has_fuv = low.fuv_a.len() == nf && low.fuv_b.len() == nf && low.fuv_c.len() == nf
+    let has_uv = low.uvs.len() == nv && nv > 0
+
+    let band = std.f64.max(diag * 0.022, 1e-4)
+    let inv_2b2 = 1.0 / (2.0 * band * band)
+    let fw = size.to_f64()
+    let fh = size.to_f64()
+
+    for fi in 0..nf {
+        let ia = low.fa[fi]
+        let ib = low.fb[fi]
+        let ic = low.fc[fi]
+        let p0 = solid_v(low, ia)
+        let p1 = solid_v(low, ib)
+        let p2 = solid_v(low, ic)
+        let fn_i = fnorm[fi]
+        let n0 = if use_smooth { vnorms[ia.to_u64()] } else { fn_i }
+        let n1 = if use_smooth { vnorms[ib.to_u64()] } else { fn_i }
+        let n2 = if use_smooth { vnorms[ic.to_u64()] } else { fn_i }
+        let t0 = tangents.ta[fi]
+        let t1 = tangents.tb[fi]
+        let t2 = tangents.tc[fi]
+
+        let (uv0, uv1, uv2) = if has_fuv {
+            (low.fuv_a[fi], low.fuv_b[fi], low.fuv_c[fi])
+        } else if has_uv {
+            (low.uvs[ia.to_u64()], low.uvs[ib.to_u64()], low.uvs[ic.to_u64()])
+        } else {
+            continue
+        }
+        let sx0 = uv0.0.to_f64() * fw
+        let sy0 = uv0.1.to_f64() * fh
+        let sx1 = uv1.0.to_f64() * fw
+        let sy1 = uv1.1.to_f64() * fh
+        let sx2 = uv2.0.to_f64() * fw
+        let sy2 = uv2.1.to_f64() * fh
+        let area2d = edge_fn(sx0, sy0, sx1, sy1, sx2, sy2)
+        if std.f64.abs(area2d) <= 1e-8 {
+            continue
+        }
+        let inv_area = 1.0 / area2d
+
+        // Edge dihedral angles & world-space perpendicular height scales for crisp curvature bands.
+        let tri_area3 = 0.5 * v3_len(v3_cross(v3_sub(p1, p0), v3_sub(p2, p0)))
+        let e0_len = std.f64.max(v3_dist(p1, p2), 1e-8)
+        let e1_len = std.f64.max(v3_dist(p2, p0), 1e-8)
+        let e2_len = std.f64.max(v3_dist(p0, p1), 1e-8)
+        let h0 = (2.0 * tri_area3) / e0_len
+        let h1 = (2.0 * tri_area3) / e1_len
+        let h2 = (2.0 * tri_area3) / e2_len
+        let k0 = edge_dihed.lookup(edge_key_undir(ib, ic)) ?? 0.0
+        let k1 = edge_dihed.lookup(edge_key_undir(ic, ia)) ?? 0.0
+        let k2 = edge_dihed.lookup(edge_key_undir(ia, ib)) ?? 0.0
+
+        let min_x = std.f64.max(0.0, std.f64.floor(std.f64.min(sx0, std.f64.min(sx1, sx2)))).to_u32()
+        let max_x = std.f64.min(fw - 1.0, std.f64.ceil(std.f64.max(sx0, std.f64.max(sx1, sx2)))).to_u32()
+        let min_y = std.f64.max(0.0, std.f64.floor(std.f64.min(sy0, std.f64.min(sy1, sy2)))).to_u32()
+        let max_y = std.f64.min(fh - 1.0, std.f64.ceil(std.f64.max(sy0, std.f64.max(sy1, sy2)))).to_u32()
+
+        for py in min_y..=max_y {
+            let fy = py.to_f64() + 0.5
+            let row = py.to_u64() * wu
+            for px in min_x..=max_x {
+                let fx = px.to_f64() + 0.5
+                let b0 = edge_fn(sx1, sy1, sx2, sy2, fx, fy) * inv_area
+                let b1 = edge_fn(sx2, sy2, sx0, sy0, fx, fy) * inv_area
+                let b2 = edge_fn(sx0, sy0, sx1, sy1, fx, fy) * inv_area
+                if b0 < -1e-4 || b1 < -1e-4 || b2 < -1e-4 {
+                    continue
+                }
+                let idx = row + px.to_u64()
+                let bc0 = std.f64.max(0.0, b0)
+                let bc1 = std.f64.max(0.0, b1)
+                let bc2 = std.f64.max(0.0, b2)
+                let bsum = std.f64.max(bc0 + bc1 + bc2, 1e-12)
+                let w0 = bc0 / bsum
+                let w1 = bc1 / bsum
+                let w2 = bc2 / bsum
+
+                let p3 = idx * 3
+                pos[p3] = (p0.x * w0 + p1.x * w1 + p2.x * w2).to_f32()
+                pos[p3 + 1] = (p0.y * w0 + p1.y * w1 + p2.y * w2).to_f32()
+                pos[p3 + 2] = (p0.z * w0 + p1.z * w1 + p2.z * w2).to_f32()
+
+                let (nx, ny, nz) = pt_f32_norm3(
+                    (n0.x * w0 + n1.x * w1 + n2.x * w2).to_f32(),
+                    (n0.y * w0 + n1.y * w1 + n2.y * w2).to_f32(),
+                    (n0.z * w0 + n1.z * w1 + n2.z * w2).to_f32(),
+                )
+                norm[p3] = nx
+                norm[p3 + 1] = ny
+                norm[p3 + 2] = nz
+
+                let p4 = idx * 4
+                let f0 = w0.to_f32()
+                let f1 = w1.to_f32()
+                let f2 = w2.to_f32()
+                let (tx, ty, tz) = pt_f32_norm3(
+                    t0[0] * f0 + t1[0] * f1 + t2[0] * f2,
+                    t0[1] * f0 + t1[1] * f1 + t2[1] * f2,
+                    t0[2] * f0 + t1[2] * f1 + t2[2] * f2,
+                )
+                let ts_sign: f32 = if (t0[3] * f0 + t1[3] * f1 + t2[3] * f2) < 0.0 { -1.0 } else { 1.0 }
+                tan[p4] = tx
+                tan[p4 + 1] = ty
+                tan[p4 + 2] = tz
+                tan[p4 + 3] = ts_sign
+
+                // World-space edge-band signed dihedral curvature (flat interior = 128, convex bevel > 160, concave groove < 96).
+                let k_acc: f32 = 0.0
+                if std.f32.abs(k0) > 1e-3 {
+                    let d0 = w0 * h0
+                    k_acc += k0 * std.f64.exp(-(d0 * d0) * inv_2b2).to_f32()
+                }
+                if std.f32.abs(k1) > 1e-3 {
+                    let d1 = w1 * h1
+                    k_acc += k1 * std.f64.exp(-(d1 * d1) * inv_2b2).to_f32()
+                }
+                if std.f32.abs(k2) > 1e-3 {
+                    let d2 = w2 * h2
+                    k_acc += k2 * std.f64.exp(-(d2 * d2) * inv_2b2).to_f32()
+                }
+                let k_norm = std.f32.clamp(k_acc * curv_strength * 1.15, -1.0, 1.0)
+                curv[idx] = std.f32.clamp(128.0 + k_norm * 127.0 + 0.5, 0.0, 255.0).to_u8()
+                coverage[idx] = 255
+            }
+        }
+    }
+    BakeGbuf { w: size, h: size, pos, norm, tan, curv, coverage, bbox: bb }
+}
+
+@overflow(wrap)
+priv fn bake_seed_u32(seed: u64) -> u32 {
+    (seed ^ (seed >> 32)).to_u32()
+}
+
+/// Trace AO, thickness, world normal, normalized position, and optional high-to-low tangent normal
+/// for a single G-buffer texel `(px, py)` at linear index `idx`.
+priv fn bake_trace_texel(
+    idx: u64,
+    px: u32,
+    py: u32,
+    g_pos: [f32],
+    g_norm: [f32],
+    g_tan: [f32],
+    g_cov: [u8],
+    nodes: [PtBvhNode],
+    tri_geo: [f32],
+    tri_norm: [f32],
+    has_high: bool,
+    ao_samples: u32,
+    ao_radius: f32,
+    thick_samples: u32,
+    diag: f32,
+    eps: f32,
+    bb_min_x: f32,
+    bb_min_y: f32,
+    bb_min_z: f32,
+    inv_sx: f32,
+    inv_sy: f32,
+    inv_sz: f32,
+    seed_u32: u32,
+) -> (u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8) {
+    if g_cov[idx] == 0 {
+        return (255, 128, 128, 128, 255, 0, 0, 0, 128, 128, 255)
+    }
+    let p3 = idx * 3
+    let wx = g_pos[p3]
+    let wy = g_pos[p3 + 1]
+    let wz = g_pos[p3 + 2]
+    let nx = g_norm[p3]
+    let ny = g_norm[p3 + 1]
+    let nz = g_norm[p3 + 2]
+
+    // 1. Ambient Occlusion (cosine-weighted hemisphere around +N).
+    let ao_u8: u8 = 255
+    if ao_samples > 0 {
+        let rng = pt_rng_seed(px, py, seed_u32)
+        let ox = wx + nx * eps
+        let oy = wy + ny * eps
+        let oz = wz + nz * eps
+        let hits: u32 = 0
+        for s_i in 0..ao_samples {
+            let u1 = pt_halton(s_i + 1, 2) + pt_rand(mut rng)
+            u1 -= std.f32.floor(u1)
+            let u2 = pt_halton(s_i + 1, 3) + pt_rand(mut rng)
+            u2 -= std.f32.floor(u2)
+            let (rx, ry, rz) = pt_sample_cosine_hemi(nx, ny, nz, u1, u2)
+            if bake_ray_any_hit(nodes, tri_geo, ox, oy, oz, rx, ry, rz, eps * 0.5, ao_radius) {
+                hits += 1
+            }
+        }
+        let ao_f = std.f32.clamp(1.0 - hits.to_f32() / ao_samples.to_f32(), 0.0, 1.0)
+        ao_u8 = pbr_f32_to_u8(ao_f)
+    }
+
+    // 2. Thickness (cosine-weighted hemisphere along -N inward into the solid).
+    let thick_u8: u8 = 255
+    if thick_samples > 0 {
+        let rng_t = pt_rng_seed(px, py, seed_u32 + 7919)
+        let iox = wx - nx * eps
+        let ioy = wy - ny * eps
+        let ioz = wz - nz * eps
+        let inx = -nx
+        let iny = -ny
+        let inz = -nz
+        let dist_sum: f32 = 0.0
+        let hit_cnt: u32 = 0
+        let max_d = diag * 1.5
+        let norm_d = std.f32.max(diag * 0.45, 1e-4)
+        for s_i in 0..thick_samples {
+            let u1 = pt_halton(s_i + 1, 2) + pt_rand(mut rng_t)
+            u1 -= std.f32.floor(u1)
+            let u2 = pt_halton(s_i + 1, 3) + pt_rand(mut rng_t)
+            u2 -= std.f32.floor(u2)
+            let (rx, ry, rz) = pt_sample_cosine_hemi(inx, iny, inz, u1, u2)
+            let h = bake_ray_closest_hit(nodes, tri_geo, tri_norm, iox, ioy, ioz, rx, ry, rz, eps * 0.5, max_d)
+            if h.4 {
+                dist_sum += std.f32.clamp(h.0 / norm_d, 0.0, 1.0)
+                hit_cnt += 1
+            } else {
+                dist_sum += 1.0
+                hit_cnt += 1
+            }
+        }
+        let thick_f = if hit_cnt > 0 { dist_sum / hit_cnt.to_f32() } else { 1.0 }
+        thick_u8 = pbr_f32_to_u8(thick_f)
+    }
+
+    // 3. World Normal & Normalized Position.
+    let wnr = pbr_f32_to_u8(nx * 0.5 + 0.5)
+    let wng = pbr_f32_to_u8(ny * 0.5 + 0.5)
+    let wnb = pbr_f32_to_u8(nz * 0.5 + 0.5)
+    let pr = pbr_f32_to_u8((wx - bb_min_x) * inv_sx)
+    let pg = pbr_f32_to_u8((wy - bb_min_y) * inv_sy)
+    let pb = pbr_f32_to_u8((wz - bb_min_z) * inv_sz)
+
+    // 4. High-to-Low Tangent Normal via cage ray against high-poly BVH.
+    let tnr: u8 = 128
+    let tng: u8 = 128
+    let tnb: u8 = 255
+    if has_high {
+        let cage = diag * 0.04
+        let cox = wx + nx * cage
+        let coy = wy + ny * cage
+        let coz = wz + nz * cage
+        let h_hi = bake_ray_closest_hit(nodes, tri_geo, tri_norm, cox, coy, coz, -nx, -ny, -nz, 1e-5, cage * 2.4)
+        let got_hit = h_hi.4
+        let hnx = h_hi.1
+        let hny = h_hi.2
+        let hnz = h_hi.3
+        if !got_hit {
+            let h_out = bake_ray_closest_hit(nodes, tri_geo, tri_norm, wx - nx * eps, wy - ny * eps, wz - nz * eps, nx, ny, nz, 1e-5, cage)
+            if h_out.4 {
+                got_hit = true
+                hnx = h_out.1
+                hny = h_out.2
+                hnz = h_out.3
+            }
+        }
+        if got_hit {
+            let p4 = idx * 4
+            let tx = g_tan[p4]
+            let ty = g_tan[p4 + 1]
+            let tz = g_tan[p4 + 2]
+            let t_sign = g_tan[p4 + 3]
+            // Orthonormalize T against N and form B = sign * (N x T).
+            let dot_nt = nx * tx + ny * ty + nz * tz
+            let (otx, oty, otz) = pt_f32_norm3(tx - nx * dot_nt, ty - ny * dot_nt, tz - nz * dot_nt)
+            let bx = (ny * otz - nz * oty) * t_sign
+            let by = (nz * otx - nx * otz) * t_sign
+            let bz = (nx * oty - ny * otx) * t_sign
+            let lx = hnx * otx + hny * oty + hnz * otz
+            let ly = hnx * bx + hny * by + hnz * bz
+            let lz = hnx * nx + hny * ny + hnz * nz
+            let (ulx, uly, ulz) = pt_f32_norm3(lx, ly, lz)
+            tnr = pbr_f32_to_u8(ulx * 0.5 + 0.5)
+            tng = pbr_f32_to_u8(uly * 0.5 + 0.5)
+            tnb = pbr_f32_to_u8(ulz * 0.5 + 0.5)
+        }
+    }
+
+    (ao_u8, thick_u8, wnr, wng, wnb, pr, pg, pb, tnr, tng, tnb)
+}
+
+priv fn bake_finalize_maps(
+    move gbuf: BakeGbuf,
+    move ao_raw: Vec<u8>,
+    move thick_raw: Vec<u8>,
+    move wn_raw: Vec<u8>,
+    move pos_raw: Vec<u8>,
+    move tn_raw: Vec<u8>,
+    dilation_px: u32,
+) -> BakedMeshMaps {
+    let w = gbuf.w
+    let h = gbuf.h
+    let cov_v = gbuf.coverage.view_of()
+    let ao = if dilation_px > 0 { dilate_uv_r8(ao_raw.view_of(), cov_v, w, h, dilation_px) } else { ao_raw }
+    let curvature = if dilation_px > 0 { dilate_uv_r8(gbuf.curv.view_of(), cov_v, w, h, dilation_px) } else { gbuf.curv }
+    let thickness = if dilation_px > 0 { dilate_uv_r8(thick_raw.view_of(), cov_v, w, h, dilation_px) } else { thick_raw }
+    let world_normal = if dilation_px > 0 { dilate_uv_rgba(wn_raw.view_of(), cov_v, w, h, dilation_px) } else { wn_raw }
+    let position = if dilation_px > 0 { dilate_uv_rgba(pos_raw.view_of(), cov_v, w, h, dilation_px) } else { pos_raw }
+    let tangent_normal = if dilation_px > 0 { dilate_uv_rgba(tn_raw.view_of(), cov_v, w, h, dilation_px) } else { tn_raw }
+    BakedMeshMaps {
+        width: w,
+        height: h,
+        ao,
+        curvature,
+        thickness,
+        world_normal,
+        position,
+        tangent_normal,
+        coverage: gbuf.coverage,
+        gbuf_pos: gbuf.pos,
+        gbuf_norm: gbuf.norm,
+    }
+}
+
+priv fn bake_prepare_inputs(
+    low: PolySolid,
+    high: Option<PolySolid>,
+    cfg: BakeConfig,
+) -> (BakeGbuf, BakeBvh, bool, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32) fails { Error } {
+    if cfg.size < 8 {
+        fail make_error(.InvalidParameter, "BakeConfig.size must be >= 8")
+    }
+    let nf = low.fa.len()
+    let low_uv = if low.fuv_a.len() == nf && low.fuv_b.len() == nf && low.fuv_c.len() == nf && nf > 0 {
+        low.clone()
+    } else {
+        unwrap_atlas(low, 52.0, 4, cfg.size)?
+    }
+    let gbuf = rasterize_uv_gbuffer(low_uv, cfg.size, cfg.curvature_strength)
+    let has_high = high.is_some()
+    let bvh = match high {
+        .Some(hi) => build_bake_bvh(hi),
+        .None => build_bake_bvh(low_uv),
+    }
+    let bb = gbuf.bbox
+    let diag = std.f64.max(bb.diagonal(), 1e-4).to_f32()
+    let ao_rad = if cfg.ao_radius > 0.0 { cfg.ao_radius } else { diag * 0.28 }
+    let eps = std.f32.max(diag * 1e-4, 1e-4)
+    let sx = std.f64.max(bb.max.x - bb.min.x, 1e-6).to_f32()
+    let sy = std.f64.max(bb.max.y - bb.min.y, 1e-6).to_f32()
+    let sz = std.f64.max(bb.max.z - bb.min.z, 1e-6).to_f32()
+    (
+        gbuf,
+        bvh,
+        has_high,
+        diag,
+        ao_rad,
+        eps,
+        bb.min.x.to_f32(),
+        bb.min.y.to_f32(),
+        bb.min.z.to_f32(),
+        1.0 / sx,
+        1.0 / sy,
+        1.0 / sz,
+        0.0,
+    )
+}
+
+/// Bake AO, signed curvature, thickness, world normal, position, and optional high-to-low
+/// tangent normal maps onto `low`'s UV atlas (single-threaded scalar path, `caps: []`).
+pub fn bake_mesh_maps(
+    low: PolySolid,
+    high: Option<PolySolid>,
+    config: BakeConfig,
+) -> BakedMeshMaps fails { Error } {
+    let (gbuf, bvh, has_high, diag, ao_rad, eps, bmin_x, bmin_y, bmin_z, inv_sx, inv_sy, inv_sz, _) =
+        bake_prepare_inputs(low, high, config)?
+    let w = gbuf.w
+    let h = gbuf.h
+    let wu = w.to_u64()
+    let n = wu * h.to_u64()
+    let ao_raw: Vec<u8> = Vec.filled(n, 255)
+    let thick_raw: Vec<u8> = Vec.filled(n, 255)
+    let wn_raw: Vec<u8> = Vec.filled(n * 4, 0)
+    let pos_raw: Vec<u8> = Vec.filled(n * 4, 0)
+    let tn_raw: Vec<u8> = Vec.filled(n * 4, 255)
+    let seed_u32 = bake_seed_u32(config.seed)
+
+    let g_pos = gbuf.pos.view_of()
+    let g_norm = gbuf.norm.view_of()
+    let g_tan = gbuf.tan.view_of()
+    let g_cov = gbuf.coverage.view_of()
+    let nodes = bvh.nodes.view_of()
+    let tri_geo = bvh.tri_geo.view_of()
+    let tri_norm = bvh.tri_norm.view_of()
+
+    for py in 0..h {
+        let row = py.to_u64() * wu
+        for px in 0..w {
+            let idx = row + px.to_u64()
+            let r = bake_trace_texel(
+                idx, px, py,
+                g_pos, g_norm, g_tan, g_cov,
+                nodes, tri_geo, tri_norm, has_high,
+                config.ao_samples, ao_rad, config.thickness_samples,
+                diag, eps, bmin_x, bmin_y, bmin_z, inv_sx, inv_sy, inv_sz, seed_u32,
+            )
+            ao_raw[idx] = r.0
+            thick_raw[idx] = r.1
+            let p4 = idx * 4
+            wn_raw[p4] = r.2; wn_raw[p4 + 1] = r.3; wn_raw[p4 + 2] = r.4; wn_raw[p4 + 3] = 255
+            pos_raw[p4] = r.5; pos_raw[p4 + 1] = r.6; pos_raw[p4 + 2] = r.7; pos_raw[p4 + 3] = 255
+            tn_raw[p4] = r.8; tn_raw[p4 + 1] = r.9; tn_raw[p4 + 2] = r.10; tn_raw[p4 + 3] = 255
+        }
+    }
+    bake_finalize_maps(move gbuf, move ao_raw, move thick_raw, move wn_raw, move pos_raw, move tn_raw, config.dilation_px)
+}
+
+/// Multi-core parallel mesh map baker distributing UV rows across all CPU cores via `std.tasks`.
+/// Produces bit-identical output to `bake_mesh_maps` for the same `BakeConfig.seed`.
+pub fn bake_mesh_maps_parallel(
+    low: PolySolid,
+    high: Option<PolySolid>,
+    config: BakeConfig,
+) -> BakedMeshMaps needs { std.tasks.Tasks } fails { Error } {
+    if config.size < 64 || std.tasks.Tasks.width() <= 1 {
+        return bake_mesh_maps(low, high, config)?
+    }
+    let (gbuf, bvh, has_high, diag, ao_rad, eps, bmin_x, bmin_y, bmin_z, inv_sx, inv_sy, inv_sz, _) =
+        bake_prepare_inputs(low, high, config)?
+    let w = gbuf.w
+    let h = gbuf.h
+    let wu = w.to_u64()
+    let n = wu * h.to_u64()
+    let seed_u32 = bake_seed_u32(config.seed)
+
+    // Pack 11 bytes per texel: [ao, thick, wn_r, wn_g, wn_b, p_r, p_g, p_b, tn_r, tn_g, tn_b].
+    let packed: Vec<u8> = Vec.filled(n * 11, 0)
+    let workers = std.num.max(std.tasks.Tasks.width(), 1)
+    let rows_per_chunk = std.num.max((h.to_u64() + workers * 2 - 1) / (workers * 2), 1)
+    let chunk_len = rows_per_chunk * wu * 11
+
+    let g_pos = gbuf.pos.view_of()
+    let g_norm = gbuf.norm.view_of()
+    let g_tan = gbuf.tan.view_of()
+    let g_cov = gbuf.coverage.view_of()
+    let nodes = bvh.nodes.view_of()
+    let tri_geo = bvh.tri_geo.view_of()
+    let tri_norm = bvh.tri_norm.view_of()
+
+    std.tasks.par_for_chunks_mut(mut packed.items.slice_mut(0, n * 11), chunk_len, { ci, mut chunk =>
+        let y0 = (ci * rows_per_chunk).to_u32()
+        let nrows = (chunk.len() / (wu * 11)).to_u32()
+        for ly in 0..nrows {
+            let py = y0 + ly
+            let grow = py.to_u64() * wu
+            let crow = ly.to_u64() * wu * 11
+            for px in 0..w {
+                let idx = grow + px.to_u64()
+                let r = bake_trace_texel(
+                    idx, px, py,
+                    g_pos, g_norm, g_tan, g_cov,
+                    nodes, tri_geo, tri_norm, has_high,
+                    config.ao_samples, ao_rad, config.thickness_samples,
+                    diag, eps, bmin_x, bmin_y, bmin_z, inv_sx, inv_sy, inv_sz, seed_u32,
+                )
+                let oi = crow + px.to_u64() * 11
+                chunk[oi] = r.0
+                chunk[oi + 1] = r.1
+                chunk[oi + 2] = r.2
+                chunk[oi + 3] = r.3
+                chunk[oi + 4] = r.4
+                chunk[oi + 5] = r.5
+                chunk[oi + 6] = r.6
+                chunk[oi + 7] = r.7
+                chunk[oi + 8] = r.8
+                chunk[oi + 9] = r.9
+                chunk[oi + 10] = r.10
+            }
+        }
+    })
+
+    let ao_raw: Vec<u8> = Vec.with_capacity(n)
+    let thick_raw: Vec<u8> = Vec.with_capacity(n)
+    let wn_raw: Vec<u8> = Vec.with_capacity(n * 4)
+    let pos_raw: Vec<u8> = Vec.with_capacity(n * 4)
+    let tn_raw: Vec<u8> = Vec.with_capacity(n * 4)
+    for i in 0..n {
+        let oi = i * 11
+        ao_raw.push(packed[oi])
+        thick_raw.push(packed[oi + 1])
+        wn_raw.push(packed[oi + 2]); wn_raw.push(packed[oi + 3]); wn_raw.push(packed[oi + 4]); wn_raw.push(255)
+        pos_raw.push(packed[oi + 5]); pos_raw.push(packed[oi + 6]); pos_raw.push(packed[oi + 7]); pos_raw.push(255)
+        tn_raw.push(packed[oi + 8]); tn_raw.push(packed[oi + 9]); tn_raw.push(packed[oi + 10]); tn_raw.push(255)
+    }
+    bake_finalize_maps(move gbuf, move ao_raw, move thick_raw, move wn_raw, move pos_raw, move tn_raw, config.dilation_px)
+}

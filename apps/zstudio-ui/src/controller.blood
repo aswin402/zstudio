@@ -61,6 +61,7 @@ pub fn compute_cache_sig(state: StudioState) -> u64 {
     h = hash_mix(h, doc.revision)
     h = hash_mix(h, viewport_mode_index(state.viewport_mode))
     h = hash_mix(h, render_mode_index(state.render_mode))
+    h = hash_mix(h, channel_inspect_index(state.channel_inspect))
     let env_id: u64 = match state.env_override {
         .Some(ep) => env_preset_id(ep),
         .None => 0,
@@ -146,6 +147,7 @@ priv fn compute_pt_cam_sig(
     }
     h = hash_mix(h, state.pt_bounces.to_u64())
     h = hash_mix(h, if state.pt_denoise { 1u64 } else { 0u64 })
+    h = hash_mix(h, channel_inspect_index(state.channel_inspect))
     h = hash_mix(h, state.pt_scene_rev)
     h
 }
@@ -876,6 +878,463 @@ pub fn active_solid_clearcoat(state: StudioState) -> f32 {
                 0.0
             }
         }
+    }
+}
+
+priv fn clone_smart_mat_spec_ui(spec: zcad.SmartMatSpec) -> zcad.SmartMatSpec {
+    zcad.SmartMatSpec {
+        base_preset: spec.base_preset.clone(),
+        base_color: spec.base_color,
+        wear_amount: spec.wear_amount,
+        wear_color: spec.wear_color,
+        wear_roughness: spec.wear_roughness,
+        wear_metallic: spec.wear_metallic,
+        dirt_amount: spec.dirt_amount,
+        dirt_color: spec.dirt_color,
+        dirt_roughness: spec.dirt_roughness,
+        dust_amount: spec.dust_amount,
+        dust_color: spec.dust_color,
+        thin_glow_amount: spec.thin_glow_amount,
+        thin_glow_color: spec.thin_glow_color,
+        grunge_scale: spec.grunge_scale,
+        scale: spec.scale,
+        seed: spec.seed,
+    }
+}
+
+priv fn clone_smart_mat_recipe_ui(r: zstudio.ir.SmartMatRecipe) -> zstudio.ir.SmartMatRecipe {
+    zstudio.ir.SmartMatRecipe {
+        solid_name: r.solid_name.clone(),
+        mat_name: r.mat_name.clone(),
+        base_preset: r.base_preset.clone(),
+        size: r.size,
+        scale: r.scale,
+        seed: r.seed,
+        spec: clone_smart_mat_spec_ui(r.spec),
+    }
+}
+
+/// Find the `zstudio.ir.SmartMatRecipe` bound to `solid_name` (or its assigned material name).
+pub fn find_smart_mat_recipe_for_solid(doc: zstudio.ir.Document, solid_name: str) -> Option<zstudio.ir.SmartMatRecipe> {
+    let recipes = doc.smart_mats.view_of()
+    for i in 0..recipes.len() {
+        let r = recipes[i]
+        if !r.solid_name.is_empty() && r.solid_name == solid_name {
+            return .Some(clone_smart_mat_recipe_ui(r))
+        }
+    }
+    let mat_name = ""
+    for si in 0..doc.solids.parts.len() {
+        if doc.solids.parts[si].0 == solid_name {
+            let fmat = doc.solids.parts[si].1.fmat.view_of()
+            let mi: u64 = if fmat.len() > 0 { fmat[0].to_u64() } else { 0 }
+            if mi < doc.solids.materials.len() {
+                mat_name = doc.solids.materials[mi].name.clone()
+            }
+            break
+        }
+    }
+    if !mat_name.is_empty() {
+        for i in 0..recipes.len() {
+            let r = recipes[i]
+            if !r.mat_name.is_empty() && r.mat_name == mat_name {
+                return .Some(clone_smart_mat_recipe_ui(r))
+            }
+        }
+    }
+    .None
+}
+
+priv fn smart_field_name(field_idx: u64) -> Option<str> {
+    if field_idx == 0 {
+        .Some("wear")
+    } else if field_idx == 1 {
+        .Some("dirt")
+    } else if field_idx == 2 {
+        .Some("dust")
+    } else if field_idx == 3 {
+        .Some("thin_glow")
+    } else {
+        .None
+    }
+}
+
+/// Read effective smart-material weathering field (`0=wear`, `1=dirt`, `2=dust`, `3=thin_glow`).
+/// Active `solid(<name>).<field>` override takes precedence over `recipe.spec.*`.
+pub fn effective_smart_field(doc: zstudio.ir.Document, solid_name: str, field_idx: u64) -> f32 {
+    if smart_field_name(field_idx) is .Some(fname) {
+        let path = "solid(${solid_name}).${fname}"
+        if find_override_number(doc, path) is .Some(ov) {
+            return std.f32.clamp(ov, 0.0, 1.0)
+        }
+    }
+    if find_smart_mat_recipe_for_solid(doc, solid_name) is .Some(rec) {
+        let raw: f32 = if field_idx == 0 {
+            rec.spec.wear_amount
+        } else if field_idx == 1 {
+            rec.spec.dirt_amount
+        } else if field_idx == 2 {
+            rec.spec.dust_amount
+        } else if field_idx == 3 {
+            rec.spec.thin_glow_amount
+        } else {
+            0.0
+        }
+        return std.f32.clamp(raw, 0.0, 1.0)
+    }
+    0.0
+}
+
+priv fn solid_has_smart_ov(doc: zstudio.ir.Document, solid_name: str) -> bool {
+    let prefix = "solid(${solid_name})."
+    let entries = doc.overrides.entries
+    for i in 0..entries.len() {
+        let .Some(path) = entries.key_view_at(i) else { continue }
+        if path == "${prefix}wear"
+            || path == "${prefix}dirt"
+            || path == "${prefix}dust"
+            || path == "${prefix}thin_glow"
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// Build a compact metadata summary for a solid's baked/PBR textures (e.g. `"PBR 256px · AO · Curv · Thick"`).
+pub fn solid_material_meta_line(doc: zstudio.ir.Document, solid_idx: u64) -> Option<str> {
+    if solid_idx >= doc.solids.parts.len() {
+        return .None
+    }
+    let fmat = doc.solids.parts[solid_idx].1.fmat.view_of()
+    let mat_idx: u64 = if fmat.len() > 0 { fmat[0].to_u64() } else { 0 }
+    if mat_idx >= doc.solids.materials.len() {
+        return .None
+    }
+    let m = doc.solids.materials[mat_idx]
+    let has_pbr = m.pbr_maps.is_some()
+    let has_baked = m.baked_maps.is_some()
+    if !has_pbr && !has_baked {
+        return .None
+    }
+    let out = ""
+    if m.pbr_maps is .Some(pt) {
+        out = "PBR ${pt.width}px"
+    } else if m.baked_maps is .Some(bm) {
+        out = "Baked ${bm.width}px"
+    }
+    if m.baked_maps is .Some(bm) {
+        if !bm.ao.is_empty() {
+            out.push(" · AO")
+        }
+        if !bm.curvature.is_empty() {
+            out.push(" · Curv")
+        }
+        if !bm.thickness.is_empty() {
+            out.push(" · Thick")
+        }
+    }
+    .Some(out)
+}
+
+/// Parse persisted 3D paint strokes for `solid_name` from `solid(<name>).paint_strokes`.
+pub fn active_solid_paint_strokes(doc: zstudio.ir.Document, solid_name: str) -> Vec<zcad.BrushStroke3D> {
+    let path = "solid(${solid_name}).paint_strokes"
+    match find_override_text(doc, path) {
+        .Some(raw) => zstudio.ir.parse_paint_strokes_json(raw),
+        .None => [],
+    }
+}
+
+/// Auto-select the first 3D solid with a `SmartMatRecipe` or `pbr_maps` (falling back to solid 0).
+/// Returns `true` when at least one 3D solid exists.
+pub fn ensure_paint_solid_selected(mut state: StudioState) -> bool {
+    let doc = state.session.doc_view()
+    if doc.solids.parts.is_empty() {
+        return false
+    }
+    let cur_idx = if state.selected_solid < doc.solids.parts.len() { state.selected_solid } else { 0 }
+    let cur_name = doc.solids.parts[cur_idx].0
+    let cur_has_sm = find_smart_mat_recipe_for_solid(doc, cur_name).is_some()
+    let cur_has_pbr = {
+        let fm = doc.solids.parts[cur_idx].1.fmat.view_of()
+        let mi: u64 = if fm.len() > 0 { fm[0].to_u64() } else { 0 }
+        mi < doc.solids.materials.len() && doc.solids.materials[mi].pbr_maps.is_some()
+    }
+    if cur_has_sm || cur_has_pbr {
+        state.selected_solid = cur_idx
+        state.outliner_kind = .Solids
+        return true
+    }
+    for i in 0..doc.solids.parts.len() {
+        if find_smart_mat_recipe_for_solid(doc, doc.solids.parts[i].0).is_some() {
+            state.selected_solid = i
+            state.outliner_kind = .Solids
+            return true
+        }
+    }
+    for i in 0..doc.solids.parts.len() {
+        let fm = doc.solids.parts[i].1.fmat.view_of()
+        let mi: u64 = if fm.len() > 0 { fm[0].to_u64() } else { 0 }
+        if mi < doc.solids.materials.len() && doc.solids.materials[mi].pbr_maps.is_some() {
+            state.selected_solid = i
+            state.outliner_kind = .Solids
+            return true
+        }
+    }
+    state.selected_solid = cur_idx
+    state.outliner_kind = .Solids
+    true
+}
+
+priv fn build_brush_stroke_3d(state: StudioState, hit_pos: zcad.Vec3, ray_dir: zcad.Vec3) -> zcad.BrushStroke3D {
+    zcad.BrushStroke3D {
+        world_pos: hit_pos,
+        view_dir: ray_dir,
+        radius: std.f32.clamp(state.paint_radius, 0.25, 20.0),
+        hardness: std.f32.clamp(state.paint_hardness, 0.0, 0.99),
+        opacity: std.f32.clamp(state.paint_opacity, 0.05, 1.0),
+        color: paint_swatch_rgba(state.paint_color_idx),
+        paint_albedo: state.paint_ch_albedo,
+        roughness: std.f32.clamp(state.paint_rough_val, 0.04, 1.0),
+        paint_roughness: state.paint_ch_rough,
+        metallic: std.f32.clamp(state.paint_metal_val, 0.0, 1.0),
+        paint_metallic: state.paint_ch_metal,
+        height_delta: std.f32.clamp(state.paint_height_delta, -1.0, 1.0),
+        paint_height: state.paint_ch_height,
+    }
+}
+
+priv fn ray_from_viewport(
+    state: StudioState,
+    disp_x: f32,
+    disp_y: f32,
+    disp_w: f32,
+    disp_h: f32,
+) -> Option<(zcad.Vec3, zcad.Vec3)> {
+    if disp_w < 2.0 || disp_h < 2.0 || state.viewport_mode == .Quad {
+        return .None
+    }
+    let doc = state.session.doc_view()
+    if doc.solids.parts.is_empty() {
+        return .None
+    }
+    let eff_scene = match state.cached_eff_scene {
+        .Some(sc) => sc,
+        .None => doc.solids,
+    }
+    let foc_name = solid_name_opt(doc, state.focus_solid)
+    let (eye, target, up_hint, fov_deg) = active_3d_camera_for(state, eff_scene, foc_name)
+    let fx = target.x - eye.x
+    let fy = target.y - eye.y
+    let fz = target.z - eye.z
+    let flen = std.f64.sqrt(fx * fx + fy * fy + fz * fz)
+    if flen < 1e-8 {
+        return .None
+    }
+    let fnx = fx / flen
+    let fny = fy / flen
+    let fnz = fz / flen
+    let rx = fny * up_hint.z - fnz * up_hint.y
+    let ry = fnz * up_hint.x - fnx * up_hint.z
+    let rz = fnx * up_hint.y - fny * up_hint.x
+    let rlen = std.f64.sqrt(rx * rx + ry * ry + rz * rz)
+    if rlen < 1e-8 {
+        return .None
+    }
+    let rnx = rx / rlen
+    let rny = ry / rlen
+    let rnz = rz / rlen
+    let ux = rny * fnz - rnz * fny
+    let uy = rnz * fnx - rnx * fnz
+    let uz = rnx * fny - rny * fnx
+    let aspect = (disp_w / disp_h).to_f64()
+    let half_tan_y = std.f64.tan(fov_deg * (std.f64.PI / 360.0))
+    let half_tan_x = half_tan_y * aspect
+    let ndc_x = ((disp_x / disp_w).to_f64() - 0.5) * 2.0
+    let ndc_y = (0.5 - (disp_y / disp_h).to_f64()) * 2.0
+    let dx = fnx + rnx * (ndc_x * half_tan_x) + ux * (ndc_y * half_tan_y)
+    let dy = fny + rny * (ndc_x * half_tan_x) + uy * (ndc_y * half_tan_y)
+    let dz = fnz + rnz * (ndc_x * half_tan_x) + uz * (ndc_y * half_tan_y)
+    let dlen = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+    if dlen < 1e-9 {
+        return .None
+    }
+    .Some((eye, zcad.Vec3 { x: dx / dlen, y: dy / dlen, z: dz / dlen }))
+}
+
+priv fn ray_triangle_hit(
+    orig: zcad.Vec3,
+    dir: zcad.Vec3,
+    a: zcad.Vec3,
+    b: zcad.Vec3,
+    c: zcad.Vec3,
+) -> Option<f64> {
+    let e1x = b.x - a.x
+    let e1y = b.y - a.y
+    let e1z = b.z - a.z
+    let e2x = c.x - a.x
+    let e2y = c.y - a.y
+    let e2z = c.z - a.z
+    let hx = dir.y * e2z - dir.z * e2y
+    let hy = dir.z * e2x - dir.x * e2z
+    let hz = dir.x * e2y - dir.y * e2x
+    let det = e1x * hx + e1y * hy + e1z * hz
+    if det > -1e-8 && det < 1e-8 {
+        return .None
+    }
+    let inv_det = 1.0 / det
+    let sx = orig.x - a.x
+    let sy = orig.y - a.y
+    let sz = orig.z - a.z
+    let u = inv_det * (sx * hx + sy * hy + sz * hz)
+    if u < 0.0 || u > 1.0 {
+        return .None
+    }
+    let qx = sy * e1z - sz * e1y
+    let qy = sz * e1x - sx * e1z
+    let qz = sx * e1y - sy * e1x
+    let v = inv_det * (dir.x * qx + dir.y * qy + dir.z * qz)
+    if v < 0.0 || u + v > 1.0 {
+        return .None
+    }
+    let t = inv_det * (e2x * qx + e2y * qy + e2z * qz)
+    if t > 1e-4 {
+        .Some(t)
+    } else {
+        .None
+    }
+}
+
+priv fn ray_solid_closest_t(orig: zcad.Vec3, dir: zcad.Vec3, s: zcad.PolySolid) -> Option<f64> {
+    let nf = s.fa.len()
+    if nf == 0 || s.fb.len() < nf || s.fc.len() < nf {
+        return .None
+    }
+    let nv = s.vx.len()
+    let best_t: f64 = 1.0e30
+    let hit = false
+    for fi in 0..nf {
+        let ia = s.fa[fi].to_u64()
+        let ib = s.fb[fi].to_u64()
+        let ic = s.fc[fi].to_u64()
+        if ia >= nv || ib >= nv || ic >= nv {
+            continue
+        }
+        let va = zcad.Vec3 { x: s.vx[ia], y: s.vy[ia], z: s.vz[ia] }
+        let vb = zcad.Vec3 { x: s.vx[ib], y: s.vy[ib], z: s.vz[ib] }
+        let vc = zcad.Vec3 { x: s.vx[ic], y: s.vy[ic], z: s.vz[ic] }
+        if ray_triangle_hit(orig, dir, va, vb, vc) is .Some(t) {
+            if t < best_t {
+                best_t = t
+                hit = true
+            }
+        }
+    }
+    if hit { .Some(best_t) } else { .None }
+}
+
+/// Raycast the viewport pointer `(disp_x, disp_y)` against effective 3D solids.
+/// Returns `(solid_idx, solid_name, world_hit_pos, ray_dir)`.
+pub fn pick_solid_surface_hit(
+    state: StudioState,
+    disp_x: f32,
+    disp_y: f32,
+    disp_w: f32,
+    disp_h: f32,
+) -> Option<(u64, str, zcad.Vec3, zcad.Vec3)> {
+    let .Some((orig, dir)) = ray_from_viewport(state, disp_x, disp_y, disp_w, disp_h) else {
+        return .None
+    }
+    let doc = state.session.doc_view()
+    let eff_scene = match state.cached_eff_scene {
+        .Some(sc) => sc,
+        .None => doc.solids,
+    }
+    let best_t: f64 = 1.0e30
+    let best_idx: u64 = 0
+    let best_name = ""
+    let found = false
+    for i in 0..eff_scene.parts.len() {
+        let pname = eff_scene.parts[i].0
+        let solid = eff_scene.parts[i].1
+        if ray_solid_closest_t(orig, dir, solid) is .Some(t) {
+            if t < best_t {
+                best_t = t
+                best_name = pname.clone()
+                best_idx = match find_solid_index_by_name(doc, pname) {
+                    .Some(ri) => ri,
+                    .None => i,
+                }
+                found = true
+            }
+        }
+    }
+    if !found {
+        return .None
+    }
+    let hit_pos = zcad.Vec3 {
+        x: orig.x + dir.x * best_t,
+        y: orig.y + dir.y * best_t,
+        z: orig.z + dir.z * best_t,
+    }
+    .Some((best_idx, best_name, hit_pos, dir))
+}
+
+priv fn stamp_paint_dab(
+    mut state: StudioState,
+    disp_x: f32,
+    disp_y: f32,
+    disp_w: f32,
+    disp_h: f32,
+    is_drag_move: bool,
+) -> bool {
+    if state.read_only {
+        return false
+    }
+    ensure_render_caches(mut state)
+    let .Some((hit_idx, hit_name, hit_pos, ray_dir)) = pick_solid_surface_hit(state, disp_x, disp_y, disp_w, disp_h) else {
+        return false
+    }
+    let target_name = if is_drag_move {
+        match state.paint_drag_solid_name {
+            .Some(sn) => sn.clone(),
+            .None => hit_name.clone(),
+        }
+    } else {
+        state.selected_solid = hit_idx
+        state.outliner_kind = .Solids
+        hit_name.clone()
+    }
+    if is_drag_move {
+        if state.paint_last_hit is .Some(prev) {
+            let dx = hit_pos.x - prev.x
+            let dy = hit_pos.y - prev.y
+            let dz = hit_pos.z - prev.z
+            let min_step = std.f64.max(0.25, state.paint_radius.to_f64() * 0.35)
+            if dx * dx + dy * dy + dz * dz < min_step * min_step {
+                return false
+            }
+        }
+    }
+    let doc = state.session.doc_view()
+    let strokes = active_solid_paint_strokes(doc, target_name)
+    let dab = build_brush_stroke_3d(state, hit_pos, ray_dir)
+    strokes.push(dab)
+    let next_json = zstudio.ir.encode_paint_strokes_json(strokes.view_of())
+    let cmd = zstudio.ir.Command.SetOverride {
+        path: "solid(${target_name}).paint_strokes",
+        value: .Text(next_json),
+    }
+    let replace = is_drag_move && state.paint_drag_started
+    if apply_override_cmds_batch(mut state, [cmd], replace) {
+        state.paint_drag_started = true
+        state.paint_drag_solid_name = .Some(target_name.clone())
+        state.paint_last_hit = .Some(hit_pos)
+        state.status_text = "Painted ${target_name} (${strokes.len()} strokes)"
+        true
+    } else {
+        false
     }
 }
 
@@ -2106,6 +2565,7 @@ pub fn pt_step_once_parallel(mut state: StudioState) -> bool needs { std.tasks.T
         pt_samples: state.pt_target_spp,
         pt_bounces: state.pt_bounces,
         pt_denoise: state.pt_denoise,
+        channel_inspect: state.channel_inspect,
     }
     ensure_pt_scene_cache(mut state, cfg)
     let env_preset = active_env_preset(state)
@@ -2268,6 +2728,7 @@ pub fn render_viewport_parallel(mut state: StudioState, force_fast: bool) needs 
             pt_samples: pt_spp,
             pt_bounces: state.pt_bounces,
             pt_denoise: state.pt_denoise,
+            channel_inspect: state.channel_inspect,
         }
         let res = try zstudio.ir.render_frame_parallel(doc, comp.name, tick, opts)
         match res {
@@ -2304,6 +2765,7 @@ pub fn render_viewport_parallel(mut state: StudioState, force_fast: bool) needs 
                         pt_samples: pt_spp,
                         pt_bounces: state.pt_bounces,
                         pt_denoise: state.pt_denoise,
+                        channel_inspect: state.channel_inspect,
                     }
                     let raw_img = match try zstudio.ir.render_frame_parallel(doc, comp.name, tick, raw_opts) {
                         .Ok(rr) => rr.rgba,
@@ -2354,6 +2816,7 @@ pub fn render_viewport_parallel(mut state: StudioState, force_fast: bool) needs 
                 pt_samples: pt_spp,
                 pt_bounces: state.pt_bounces,
                 pt_denoise: state.pt_denoise,
+                channel_inspect: state.channel_inspect,
             }
             if state.render_mode == .Pathtrace && state.viewport_mode != .Quad {
                 let (eye, target, up, fov) = if state.orbit_active {
@@ -2440,7 +2903,7 @@ pub fn render_viewport_parallel(mut state: StudioState, force_fast: bool) needs 
     } else if doc.comps.len() > 0 {
         let comp = doc.comps[0]
         let tick = zmotion.Tick.from_frame(state.current_frame, comp.fps)
-        let res = try zstudio.ir.render_frame_parallel(doc, comp.name, tick, zstudio.ir.FrameRenderOptions { fast_preview: fast })
+        let res = try zstudio.ir.render_frame_parallel(doc, comp.name, tick, zstudio.ir.FrameRenderOptions { fast_preview: fast, channel_inspect: state.channel_inspect })
         match res {
             .Ok(r) => {
                 state.viewport_stage_rect = r.stage_rect
@@ -2541,6 +3004,7 @@ pub fn render_viewport(mut state: StudioState) {
             pt_samples: pt_spp,
             pt_bounces: state.pt_bounces,
             pt_denoise: state.pt_denoise,
+            channel_inspect: state.channel_inspect,
         }
         let res = try zstudio.ir.render_frame_with(doc, comp.name, tick, opts)
         match res {
@@ -2577,6 +3041,7 @@ pub fn render_viewport(mut state: StudioState) {
                         pt_samples: pt_spp,
                         pt_bounces: state.pt_bounces,
                         pt_denoise: state.pt_denoise,
+                        channel_inspect: state.channel_inspect,
                     }
                     let raw_img = match try zstudio.ir.render_frame_with(doc, comp.name, tick, raw_opts) {
                         .Ok(rr) => rr.rgba,
@@ -2622,6 +3087,7 @@ pub fn render_viewport(mut state: StudioState) {
                 pt_samples: pt_spp,
                 pt_bounces: state.pt_bounces,
                 pt_denoise: state.pt_denoise,
+                channel_inspect: state.channel_inspect,
             }
             let base_w: u32 = if fast { 640 } else { 1280 }
             let base_h: u32 = if fast { 360 } else { 720 }
@@ -2667,7 +3133,7 @@ pub fn render_viewport(mut state: StudioState) {
     } else if doc.comps.len() > 0 {
         let comp = doc.comps[0]
         let tick = zmotion.Tick.from_frame(state.current_frame, comp.fps)
-        let res = try zstudio.ir.render_frame_with(doc, comp.name, tick, zstudio.ir.FrameRenderOptions { fast_preview: fast })
+        let res = try zstudio.ir.render_frame_with(doc, comp.name, tick, zstudio.ir.FrameRenderOptions { fast_preview: fast, channel_inspect: state.channel_inspect })
         match res {
             .Ok(r) => {
                 state.viewport_stage_rect = r.stage_rect
@@ -3609,6 +4075,7 @@ priv fn build_export_frame_opts(state: StudioState, doc: zstudio.ir.Document) ->
         pt_samples: state.pt_target_spp,
         pt_bounces: state.pt_bounces,
         pt_denoise: state.pt_denoise,
+        channel_inspect: state.channel_inspect,
     }
 }
 
@@ -4375,6 +4842,7 @@ pub fn hit_test_transform_gizmo(mode: GizmoMode, gm: GizmoGeom, x: f32, y: f32) 
         }
         .Pen => .None,
         .Warp => .None,
+        .Paint3D => .None,
     }
 }
 
@@ -4828,6 +5296,30 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
             state.render_mode = next_rm
             state.toast_text = .Some("Shading: ${render_mode_label(next_rm)}")
             state.status_text = "Shading -> ${render_mode_label(next_rm)}"
+            schedule_hd_render(mut state)
+        }
+        .CycleChannelInspect => {
+            let next_ch = next_channel_inspect(state.channel_inspect)
+            state.channel_inspect = next_ch
+            if state.render_mode == .Pathtrace {
+                state.pt_current_spp = 0
+                state.pt_cam_sig = 0
+            }
+            let lbl = channel_inspect_short_label(next_ch)
+            state.toast_text = .Some("Channel: $lbl")
+            state.status_text = "Channel -> $lbl"
+            schedule_hd_render(mut state)
+        }
+        .SetChannelInspect(idx) => {
+            let next_ch = channel_inspect_from_index(idx)
+            state.channel_inspect = next_ch
+            if state.render_mode == .Pathtrace {
+                state.pt_current_spp = 0
+                state.pt_cam_sig = 0
+            }
+            let lbl = channel_inspect_short_label(next_ch)
+            state.toast_text = .Some("Channel: $lbl")
+            state.status_text = "Channel -> $lbl"
             schedule_hd_render(mut state)
         }
         .SetSectionRatio(val) => {
@@ -5453,6 +5945,10 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
             state.pen_drag_path_base = .None
             state.warp_drag_pin = -1
             state.warp_drag_started = false
+            state.paint_dragging = false
+            state.paint_drag_started = false
+            state.paint_drag_solid_name = .None
+            state.paint_last_hit = .None
             if state.gizmo_mode == .Pen {
                 if ensure_pen_path_layer_selected(mut state) {
                     if state.viewport_mode != .Comp2D {
@@ -5472,6 +5968,17 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
                     state.status_text = "Gizmo -> Warp"
                 } else {
                     state.status_text = "Warp (no 2D layer)"
+                }
+            } else if state.gizmo_mode == .Paint3D {
+                if ensure_paint_solid_selected(mut state) {
+                    state.active_tab = .Inspector
+                    if state.viewport_mode == .Comp2D || state.viewport_mode == .Quad {
+                        state.viewport_mode = .Iso
+                        schedule_hd_render(mut state)
+                    }
+                    state.status_text = "Gizmo -> Paint"
+                } else {
+                    state.status_text = "Paint (no 3D solid)"
                 }
             } else {
                 state.status_text = if state.gizmo_mode == .Off {
@@ -5623,6 +6130,7 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
                     }
                     .Pen => {}
                     .Warp => {}
+                    .Paint3D => {}
                 }
             } else if doc.solids.parts.len() > 0 {
                 let si = if state.selected_solid < doc.solids.parts.len() { state.selected_solid } else { 0 }
@@ -5691,6 +6199,7 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
                     }
                     .Pen => {}
                     .Warp => {}
+                    .Paint3D => {}
                 }
             }
         }
@@ -6439,6 +6948,137 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
             ensure_doc_caches(mut state)
             schedule_interactive_render(mut state, 160)
             state.status_text = "Clearcoat -> ${format_fixed2(clamped.to_f64())}"
+        }
+        .SetSolidSmartField(field_idx, val) => {
+            if state.read_only {
+                return ()
+            }
+            let .Some(fname) = smart_field_name(field_idx) else {
+                return ()
+            }
+            let clamped = std.f32.clamp(if std.f32.is_finite(val) { val } else { 0.0 }, 0.0, 1.0)
+            let doc = state.session.doc_view()
+            if doc.solids.parts.len() == 0 {
+                return ()
+            }
+            let si = if state.selected_solid < doc.solids.parts.len() { state.selected_solid } else { 0 }
+            let sname = doc.solids.parts[si].0.clone()
+            let path = "solid(${sname}).${fname}"
+            let cmd = zstudio.ir.Command.SetOverride { path, value: .Number(clamped.to_f64()) }
+            if apply_override_cmds_batch(mut state, [cmd], false) {
+                state.status_text = "${fname} -> ${format_fixed2(clamped.to_f64())}"
+            }
+        }
+        .ResetSolidSmartMat => {
+            if state.read_only {
+                return ()
+            }
+            let doc = state.session.doc_view()
+            if doc.solids.parts.len() == 0 {
+                return ()
+            }
+            let si = if state.selected_solid < doc.solids.parts.len() { state.selected_solid } else { 0 }
+            let sname = doc.solids.parts[si].0
+            if !solid_has_smart_ov(doc, sname) {
+                return ()
+            }
+            let prefix = "solid(${sname})."
+            let cmds: Vec<zstudio.ir.Command> = []
+            let entries = doc.overrides.entries
+            for i in 0..entries.len() {
+                let .Some(path) = entries.key_view_at(i) else { continue }
+                if path == "${prefix}wear"
+                    || path == "${prefix}dirt"
+                    || path == "${prefix}dust"
+                    || path == "${prefix}thin_glow"
+                {
+                    cmds.push(.ClearOverride { path: path.to_owned() })
+                }
+            }
+            if !cmds.is_empty() && apply_override_cmds_batch(mut state, cmds.view_of(), false) {
+                state.toast_text = .Some("Smart material reset")
+                state.status_text = "Smart material reset"
+                schedule_hd_render(mut state)
+            }
+        }
+        .Paint3DPointerDown(x, y, disp_w, disp_h) => {
+            state.paint_hover_xy = .Some((x, y))
+            state.vp_disp_w = disp_w
+            state.vp_disp_h = disp_h
+            if state.read_only || state.gizmo_mode != .Paint3D {
+                return ()
+            }
+            state.paint_dragging = true
+            state.paint_drag_started = false
+            state.paint_drag_solid_name = .None
+            state.paint_last_hit = .None
+            let _ = stamp_paint_dab(mut state, x, y, disp_w, disp_h, false)
+        }
+        .Paint3DPointerMove(x, y, disp_w, disp_h) => {
+            state.paint_hover_xy = .Some((x, y))
+            state.vp_disp_w = disp_w
+            state.vp_disp_h = disp_h
+            if !state.paint_dragging || state.read_only || state.gizmo_mode != .Paint3D {
+                return ()
+            }
+            let _ = stamp_paint_dab(mut state, x, y, disp_w, disp_h, true)
+        }
+        .Paint3DPointerUp => {
+            let was_painting = state.paint_dragging && state.paint_drag_started
+            state.paint_dragging = false
+            state.paint_drag_started = false
+            state.paint_drag_solid_name = .None
+            state.paint_last_hit = .None
+            if was_painting {
+                schedule_hd_render(mut state)
+            }
+        }
+        .SetPaintColor(idx) => {
+            let clamped = if idx <= 4 { idx } else { 0u8 }
+            state.paint_color_idx = clamped
+            state.status_text = "Brush -> ${paint_swatch_name(clamped)}"
+        }
+        .SetPaintRadius(val) => {
+            let r = std.f32.clamp(if std.f32.is_finite(val) { val } else { 2.4 }, 0.25, 20.0)
+            state.paint_radius = r
+            state.status_text = "Brush radius -> ${format_fixed1(r.to_f64())}"
+        }
+        .SetPaintOpacity(val) => {
+            let op = std.f32.clamp(if std.f32.is_finite(val) { val } else { 0.85 }, 0.05, 1.0)
+            state.paint_opacity = op
+            state.status_text = "Brush opacity -> ${format_fixed2(op.to_f64())}"
+        }
+        .TogglePaintChannel(ch) => {
+            if ch == 0 {
+                state.paint_ch_albedo = !state.paint_ch_albedo
+            } else if ch == 1 {
+                state.paint_ch_rough = !state.paint_ch_rough
+            } else if ch == 2 {
+                state.paint_ch_metal = !state.paint_ch_metal
+            } else if ch == 3 {
+                state.paint_ch_height = !state.paint_ch_height
+            }
+        }
+        .ClearSolidPaint => {
+            if state.read_only {
+                return ()
+            }
+            let doc = state.session.doc_view()
+            if doc.solids.parts.len() == 0 {
+                return ()
+            }
+            let si = if state.selected_solid < doc.solids.parts.len() { state.selected_solid } else { 0 }
+            let sname = doc.solids.parts[si].0.clone()
+            let path = "solid(${sname}).paint_strokes"
+            if find_override_text(doc, path).is_none() {
+                return ()
+            }
+            let cmd = zstudio.ir.Command.ClearOverride { path }
+            if apply_override_cmds_batch(mut state, [cmd], false) {
+                state.toast_text = .Some("Cleared paint on ${sname}")
+                state.status_text = "Cleared paint on ${sname}"
+                schedule_hd_render(mut state)
+            }
         }
         .SetParamNumber(param_idx, val) => {
             if state.read_only {

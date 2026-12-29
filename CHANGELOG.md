@@ -6,6 +6,36 @@ The format follows user-facing release notes organized by capability, highlighti
 
 ---
 
+## [0.3.0] — 2026-12-29
+
+**MaterialCraft + TextureCraft 3D PBR Material Graph, Watertight UV Atlas & MikkTSpace Tangents, 16-Core SAH-BVH Mesh Map Baker, Procedural Smart Materials, Seam-Free 3D Surface Painting, Live 8-Mode Diagnostic Channel Inspection & glTF 2.0 PNG-Embedded Textured `.glb` + Texture-Set Export** — **100% pure native Blood (`0.0.24`)** with zero external runtime binaries and `caps: []` across all 9 engine & community packages.
+
+### ✨ New Features
+
+#### MaterialCraft Seamless Procedural PBR Texture Graph (`pkg/zcad/src/pbr_graph.blood`, `zstudio.dsl`, `zstudio.ir`)
+- **Seamless Periodic `f32` Texture Plane Engine (`TexPlane`):** Integer-wrapped lattice generators guaranteeing zero-seam tiling at any resolution: `tex_perlin` (fBm), `tex_worley` (F1 / F2−F1 cracks / cell ID), `tex_brick` (beveled staggered bricks + per-brick height), `tex_hex_tile`, `tex_weave` (twill/carbon over-under), `tex_scratches`, and `tex_tile_splatter`.
+- **Procedural Surface Filters & Physical Height Blending:** `tex_directional_warp`, `tex_warp`, `tex_slope_blur` (erode/dilate chipped stone & worn paint), `tex_flood_fill_random` (periodic connected-component island randomization), `tex_levels`, `tex_gradient_map`, `height_to_normal` (3×3 Scharr), `height_to_ao` (8-direction horizon AO), `height_to_curvature` (discrete Laplacian), and **`height_blend_pbr`** (physically blending two complete PBR materials by height & contrast).
+- **8 Tileable PBR Material Presets (`| pbr_mat(...)`) & Engine Channel Packing (`pack_pbr_channels`):** Built-in `brushed_titanium`, `forged_carbon`, `weathered_brick`, `hex_armor`, `mossy_stone` (height-blended), `woven_kevlar`, `hammered_copper`, and `scratched_paint`, plus `--export-textures <dir> --texture-preset gltf|unreal|unity` writing packed PNG channel maps (`ORM`, DirectX-flipped `ARM`, `MetallicSmoothness`).
+
+#### TextureCraft UV Atlas, 16-Core BVH Mesh Baker, Smart Materials, 3D Painting & Textured `.glb` (`pkg/zcad/src/{atlas,bake,smart_mat,export_mesh,raster3d,pathtrace}.blood`)
+- **Watertight Smart UV Atlas & MikkTSpace Tangents (`| unwrap("atlas")`, `atlas.blood`):** Stores non-overlapping per-face-corner UVs (`PolySolid.fuv_a/b/c`) without duplicating topological vertices (`verify_manifold().watertight == true` strictly preserved!) using dihedral-angle BFS chart segmentation, uniform texel-density projection, Skyline gutter-padded bin packing, and orthogonal MikkTSpace corner tangents (`compute_mikktspace_tangents`).
+- **16-Core SAH-BVH Mesh Map Baker (`| bake(...)`, `bake.blood`):** UV-space G-buffer rasterizer + 8-bin SAH-BVH ray tracer baking **Ambient Occlusion**, **Signed Dihedral Edge Curvature**, **Inward Ray-Traced Thickness**, **World Normal**, **Position**, and **High-to-Low Cage-Ray Tangent Normal**, finished with iterative 8-neighbor UV island dilation padding (`dilate_uv_r8` / `dilate_uv_rgba`) to eliminate mipmap seam bleed (scalar == parallel bit-identical).
+- **Procedural Smart Materials (`| smart_mat(...)`, `smart_mat.blood`):** Drives realistic edge wear (convex Curvature + grunge exposing gleaming bare metal on beveled edges), cavity grime/dirt (inverted AO pooling inside gear teeth & recesses), top dust/snow (World Normal `+Z`), and thin-edge glow (inverted Thickness) across 7 presets (`worn_titanium`, `aged_brass`, `painted_armor`, `dusty_ceramic`, `rusted_iron`, `mossy_relic`, `carbon_weathered`).
+- **Seam-Free 3D Surface Painting (`| paint3d(...)`, `paint_stroke_3d`):** Projects brush strokes in 3D world space across UV seams using the baked UV G-buffer with camera backface visibility culling, hardness falloff, multi-channel painting (`Albedo` / `Roughness` / `Metallic` / `Height` with local normal re-derivation), and non-destructive `solid(<s>).paint_strokes` override persistence.
+- **UV PBR Sampling, 8-Mode Channel Diagnostics & Real Textured `.glb`:** Wired UV `PbrTextureSet` + MikkTSpace tangent-space normal mapping and un-tonemapped `ChannelInspectMode` (`Final`, `Albedo`, `Normal`, `Ao`, `Curvature`, `Thickness`, `Roughness`, `Metallic`) into BOTH `raster3d.blood` and `pathtrace.blood`; upgraded `export_glb` to emit split per-corner `TEXCOORD_0` + `TANGENT` and embed PNG `baseColorTexture`, `normalTexture`, packed `ORM` (`occlusionTexture` + `metallicRoughnessTexture`), and `emissiveTexture` directly inside the `.glb` binary chunk!
+
+#### Studio UI Live 3D Painting, Channel Inspector & Smart Weathering Sliders (`apps/zstudio-ui`)
+- **Interactive 3D Paint Brush (`Shift+P` / `--gizmo paint`):** Added 6th Paint icon in the top Gizmo pill with Möller–Trumbore 3D raycast stroke painting on 3D solids, glowing viewport reticle, 5 color swatches, `Radius`/`Opacity` sliders, `Col | Rgh | Met | Hgt` channel toggles, and single-step undo/redo.
+- **Diagnostic Channel Pill (`Shift+C` / `--channel <mode>`):** Compact top-bar channel switcher inspecting `Final`, `Albedo`, `Normal`, `AO`, `Curv`, `Thick`, `Rough`, and `Metal` live in the 3D viewport.
+- **Live Smart Material Weathering Card:** Displays `PBR <N>px · AO · Curv · Thick` telemetry and live `Wear`, `Dirt`, `Dust`, `Glow` sliders + `Reset` in the 3D Inspector persisted non-destructively via `solid(<s>).wear|dirt|dust|thin_glow`.
+- **Flagship Showcase 16 (`examples/material-texture-studio/forge.zs`):** Unites height-blended `mossy_stone`, BVH-baked `worn_titanium` housing with seam-free `paint3d` marks, BVH-baked `aged_brass` involute gear, `hammered_copper` orb, `hex_armor` & `forged_carbon` pillars, a live right-side `AO / Curvature / Normal` diagnostic monitor strip, and verified `2.2 MB` textured `.glb` (24 embedded PNG PBR textures) + 30 packed texture-set PNGs (`lint errors=0 warnings=0`, `audit PASS`).
+
+### 🔧 Improvements
+
+- Bumped all 12 workspace `package.blood` manifests to `0.3.0` and expanded the pure-Blood automated test suite from 309 to **323 passing tests** (`0 failed`, 0 warnings, 0 new lint advice) while preserving `core_spec().len() <= 2,400` (`2,310` bytes) and `zstudio-mcp` schema `<= 4,400` (`3,621` bytes).
+
+---
+
 ## [0.2.0] — 2026-12-29
 
 **PhotoCraft + FilmCraft Pro Finishing & NLE Studio: All 27 ISO/PSD Blend Modes, SDF Bevel & Emboss / InnerShadow, PatchMatch Inpainting & Poisson Seamless Healing, Guided-Filter Refine Edge, MLS Liquify & Animated Puppet Warp, R/G/B Curves & Levels, 16-Core Dense Optical Flow (Slow-Mo, Motion-Compensated Temporal Denoiser & 2D Warp Stabilizer), OkLab Shot Color Matching, Formal NLE Edit Algebra, Multicam Sync, STFT Voice Polish, Automated Mixer Curves, Layered `.psd` & `.fcpxml` v1.10 Export (25 Pure-Blood Formats)** — **100% pure native Blood (`0.0.24`)** with zero external runtime binaries and `caps: []` across all 9 engine & community packages.
