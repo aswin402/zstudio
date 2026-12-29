@@ -1,0 +1,833 @@
+namespace zvector
+
+// Pure-Blood FilmCraft dense optical flow, slow-mo frame synthesis, temporal denoiser,
+// robust 2D similarity motion estimation, and Gaussian-smoothed warp stabilizer.
+
+/// Dense per-pixel 2D optical flow vector field `(u, v)` mapping frame A -> frame B.
+pub struct FlowField {
+    pub width: u32,
+    pub height: u32,
+    pub u: Vec<f32>,
+    pub v: Vec<f32>,
+}
+
+/// 2D similarity frame-to-frame camera motion transform centered on the frame.
+@derive(Copy)
+pub struct MotionTransform2D {
+    pub dx: f32,
+    pub dy: f32,
+    pub d_angle_rad: f32,
+    pub d_scale: f32,
+}
+
+priv fn rgba_to_gray_level(rgba: [u8], w: u32, h: u32) -> GrayLevel {
+    let npix = w.to_u64() * h.to_u64()
+    let data: Vec<f32> = Vec.with_capacity(npix)
+    let inv255: f32 = 1.0 / 255.0
+    for i in 0..npix {
+        let off = i * 4
+        let r = rgba[off].to_f32() * inv255
+        let g = rgba[off + 1].to_f32() * inv255
+        let b = rgba[off + 2].to_f32() * inv255
+        data.push(0.2126 * r + 0.7152 * g + 0.0722 * b)
+    }
+    GrayLevel { w, h, data }
+}
+
+priv fn build_luma_pyramid(rgba: [u8], w: u32, h: u32, max_levels: u32) -> Vec<GrayLevel> {
+    let levels: Vec<GrayLevel> = Vec.with_capacity(max_levels.to_u64())
+    levels.push(rgba_to_gray_level(rgba, w, h))
+    let l: u32 = 1
+    while l < max_levels {
+        let prev_idx = levels.len() - 1
+        let nw = (levels[prev_idx].w + 1) / 2
+        let nh = (levels[prev_idx].h + 1) / 2
+        if nw < 8 || nh < 8 {
+            break
+        }
+        let next = downsample_gaussian_2x(levels[prev_idx])
+        levels.push(next)
+        l += 1
+    }
+    levels
+}
+
+priv fn upsample_flow_2x(src_u: [f32], src_v: [f32], sw: u32, sh: u32, dw: u32, dh: u32) -> (Vec<f32>, Vec<f32>) {
+    let swu = sw.to_u64()
+    let shu = sh.to_u64()
+    let dwu = dw.to_u64()
+    let dhu = dh.to_u64()
+    let du: Vec<f32> = Vec.filled(dwu * dhu, 0.0)
+    let dv: Vec<f32> = Vec.filled(dwu * dhu, 0.0)
+    let sx_scale = if dw > 1 { (sw - 1).to_f32() / (dw - 1).to_f32() } else { 0.0 }
+    let sy_scale = if dh > 1 { (sh - 1).to_f32() / (dh - 1).to_f32() } else { 0.0 }
+    let max_sx = (sw - 1).to_f32()
+    let max_sy = (sh - 1).to_f32()
+    for y in 0..dhu {
+        let fy = clamp_f32(y.to_f32() * sy_scale, 0.0, max_sy)
+        let y0 = std.f32.floor(fy).to_u64()
+        let y1 = if y0 + 1 < shu { y0 + 1 } else { y0 }
+        let ty = fy - y0.to_f32()
+        let drow = y * dwu
+        for x in 0..dwu {
+            let fx = clamp_f32(x.to_f32() * sx_scale, 0.0, max_sx)
+            let x0 = std.f32.floor(fx).to_u64()
+            let x1 = if x0 + 1 < swu { x0 + 1 } else { x0 }
+            let tx = fx - x0.to_f32()
+            let i00 = y0 * swu + x0
+            let i10 = y0 * swu + x1
+            let i01 = y1 * swu + x0
+            let i11 = y1 * swu + x1
+            let u_val = lerp_f32(lerp_f32(src_u[i00], src_u[i10], tx), lerp_f32(src_u[i01], src_u[i11], tx), ty)
+            let v_val = lerp_f32(lerp_f32(src_v[i00], src_v[i10], tx), lerp_f32(src_v[i01], src_v[i11], tx), ty)
+            du[drow + x] = u_val * 2.0
+            dv[drow + x] = v_val * 2.0
+        }
+    }
+    (du, dv)
+}
+
+priv fn flow_sample_bilinear(field: [f32], w: u32, h: u32, x: f32, y: f32) -> f32 {
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let cx = clamp_f32(x, 0.0, (w - 1).to_f32())
+    let cy = clamp_f32(y, 0.0, (h - 1).to_f32())
+    let x0 = std.f32.floor(cx).to_u64()
+    let y0 = std.f32.floor(cy).to_u64()
+    let x1 = if x0 + 1 < wu { x0 + 1 } else { x0 }
+    let y1 = if y0 + 1 < hu { y0 + 1 } else { y0 }
+    let tx = cx - x0.to_f32()
+    let ty = cy - y0.to_f32()
+    let r0 = y0 * wu
+    let r1 = y1 * wu
+    let top = lerp_f32(field[r0 + x0], field[r0 + x1], tx)
+    let bot = lerp_f32(field[r1 + x0], field[r1 + x1], tx)
+    lerp_f32(top, bot, ty)
+}
+
+priv fn refine_flow_level(
+    lv_a: GrayLevel,
+    lv_b: GrayLevel,
+    mut u: Vec<f32>,
+    mut v: Vec<f32>,
+    win_r: u32,
+    iters: u32,
+) {
+    let w = lv_a.w
+    let h = lv_a.h
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let npix = wu * hu
+    let wi = w.to_i32()
+    let hi = h.to_i32()
+
+    // Spatial gradients and structure tensor components computed once per level.
+    let ix: Vec<f32> = Vec.filled(npix, 0.0)
+    let iy: Vec<f32> = Vec.filled(npix, 0.0)
+    let ixx: Vec<f32> = Vec.filled(npix, 0.0)
+    let iyy: Vec<f32> = Vec.filled(npix, 0.0)
+    let ixy: Vec<f32> = Vec.filled(npix, 0.0)
+    for y in 0..hi {
+        let row = y.to_u64() * wu
+        for x in 0..wi {
+            let idx = row + x.to_u64()
+            let gx = 0.5 * (sample_gray_clamped(lv_a, x + 1, y) - sample_gray_clamped(lv_a, x - 1, y))
+            let gy = 0.5 * (sample_gray_clamped(lv_a, x, y + 1) - sample_gray_clamped(lv_a, x, y - 1))
+            ix[idx] = gx
+            iy[idx] = gy
+            ixx[idx] = gx * gx
+            iyy[idx] = gy * gy
+            ixy[idx] = gx * gy
+        }
+    }
+    let sxx = box_filter_f32(ixx.view_of(), w, h, win_r)
+    let syy = box_filter_f32(iyy.view_of(), w, h, win_r)
+    let sxy = box_filter_f32(ixy.view_of(), w, h, win_r)
+
+    let ixt: Vec<f32> = Vec.filled(npix, 0.0)
+    let iyt: Vec<f32> = Vec.filled(npix, 0.0)
+    let eps: f32 = 0.002
+
+    for _it in 0..iters {
+        for y in 0..hu {
+            let yf = y.to_f32()
+            let row = y * wu
+            for x in 0..wu {
+                let idx = row + x
+                let bw = sample_gray_bilinear(lv_b, x.to_f32() + u[idx], yf + v[idx])
+                let it_v = bw - lv_a.data[idx]
+                ixt[idx] = ix[idx] * it_v
+                iyt[idx] = iy[idx] * it_v
+            }
+        }
+        let sxt = box_filter_f32(ixt.view_of(), w, h, win_r)
+        let syt = box_filter_f32(iyt.view_of(), w, h, win_r)
+
+        for i in 0..npix {
+            let a00 = sxx[i] + eps
+            let a11 = syy[i] + eps
+            let a01 = sxy[i]
+            let det = a00 * a11 - a01 * a01
+            if det > 1e-7 {
+                let inv_d = 1.0 / det
+                let b0 = -sxt[i]
+                let b1 = -syt[i]
+                let du = clamp_f32((a11 * b0 - a01 * b1) * inv_d, -4.0, 4.0)
+                let dv = clamp_f32((-a01 * b0 + a00 * b1) * inv_d, -4.0, 4.0)
+                u[i] += du
+                v[i] += dv
+            }
+        }
+        let su = box_filter_f32(u.view_of(), w, h, 1)
+        let sv = box_filter_f32(v.view_of(), w, h, 1)
+        for i in 0..npix {
+            u[i] = su[i]
+            v[i] = sv[i]
+        }
+    }
+}
+
+/// Compute coarse-to-fine dense Lucas-Kanade optical flow from `a_rgba` to `b_rgba`.
+pub fn compute_dense_optical_flow(
+    a_rgba: [u8],
+    b_rgba: [u8],
+    w: u32,
+    h: u32,
+    levels: u32 = 3,
+    win_radius: u32 = 3,
+) -> FlowField {
+    let npix = w.to_u64() * h.to_u64()
+    if w == 0 || h == 0 || a_rgba.len() < npix * 4 || b_rgba.len() < npix * 4 {
+        return FlowField { width: w, height: h, u: Vec.filled(npix, 0.0), v: Vec.filled(npix, 0.0) }
+    }
+    let lv_cap = clamp_u32(levels, 1, 5)
+    let win_r = clamp_u32(win_radius, 1, 10)
+    let pyr_a = build_luma_pyramid(a_rgba, w, h, lv_cap)
+    let pyr_b = build_luma_pyramid(b_rgba, w, h, lv_cap)
+    let n_lv = if pyr_a.len() < pyr_b.len() { pyr_a.len() } else { pyr_b.len() }
+
+    let top = n_lv - 1
+    let top_n = pyr_a[top].w.to_u64() * pyr_a[top].h.to_u64()
+    let u: Vec<f32> = Vec.filled(top_n, 0.0)
+    let v: Vec<f32> = Vec.filled(top_n, 0.0)
+    let prev_w = pyr_a[top].w
+    let prev_h = pyr_a[top].h
+
+    let li = n_lv
+    while li > 0 {
+        li -= 1
+        let cw = pyr_a[li].w
+        let ch = pyr_a[li].h
+        if li + 1 < n_lv {
+            let (uu, uv) = upsample_flow_2x(u.view_of(), v.view_of(), prev_w, prev_h, cw, ch)
+            u = uu
+            v = uv
+        }
+        let iters: u32 = if li == 0 { 4 } else { 6 }
+        refine_flow_level(pyr_a[li], pyr_b[li], mut u, mut v, win_r, iters)
+        prev_w = cw
+        prev_h = ch
+    }
+    FlowField { width: w, height: h, u, v }
+}
+
+/// Multi-core parallel dense optical flow (`std.tasks.par_for_chunks_mut` on the finest warp step).
+pub fn compute_dense_optical_flow_parallel(
+    a_rgba: [u8],
+    b_rgba: [u8],
+    w: u32,
+    h: u32,
+    levels: u32 = 3,
+    win_radius: u32 = 3,
+) -> FlowField needs { std.tasks.Tasks } {
+    if h < 64 || std.tasks.Tasks.width() <= 1 {
+        return compute_dense_optical_flow(a_rgba, b_rgba, w, h, levels, win_radius)
+    }
+    let npix = w.to_u64() * h.to_u64()
+    if w == 0 || h == 0 || a_rgba.len() < npix * 4 || b_rgba.len() < npix * 4 {
+        return FlowField { width: w, height: h, u: Vec.filled(npix, 0.0), v: Vec.filled(npix, 0.0) }
+    }
+    let lv_cap = clamp_u32(levels, 1, 5)
+    let win_r = clamp_u32(win_radius, 1, 10)
+    let pyr_a = build_luma_pyramid(a_rgba, w, h, lv_cap)
+    let pyr_b = build_luma_pyramid(b_rgba, w, h, lv_cap)
+    let n_lv = if pyr_a.len() < pyr_b.len() { pyr_a.len() } else { pyr_b.len() }
+
+    let top = n_lv - 1
+    let top_n = pyr_a[top].w.to_u64() * pyr_a[top].h.to_u64()
+    let u: Vec<f32> = Vec.filled(top_n, 0.0)
+    let v: Vec<f32> = Vec.filled(top_n, 0.0)
+    let prev_w = pyr_a[top].w
+    let prev_h = pyr_a[top].h
+
+    let li = n_lv
+    while li > 0 {
+        li -= 1
+        let cw = pyr_a[li].w
+        let ch = pyr_a[li].h
+        if li + 1 < n_lv {
+            let (uu, uv) = upsample_flow_2x(u.view_of(), v.view_of(), prev_w, prev_h, cw, ch)
+            u = uu
+            v = uv
+        }
+        if li == 0 {
+            let wu = cw.to_u64()
+            let hu = ch.to_u64()
+            let wi = cw.to_i32()
+            let hi = ch.to_i32()
+            let n0 = wu * hu
+            let chunk_rows = parallel_chunk_rows(hu)
+            let chunk_len = wu * chunk_rows
+            let lv_a_v = pyr_a[0].data.view_of()
+            let lv_b_v = pyr_b[0].data.view_of()
+            let ix: Vec<f32> = Vec.filled(n0, 0.0)
+            let iy: Vec<f32> = Vec.filled(n0, 0.0)
+            let ixx: Vec<f32> = Vec.filled(n0, 0.0)
+            let iyy: Vec<f32> = Vec.filled(n0, 0.0)
+            let ixy: Vec<f32> = Vec.filled(n0, 0.0)
+            for y in 0..hi {
+                let row = y.to_u64() * wu
+                for x in 0..wi {
+                    let idx = row + x.to_u64()
+                    let xm = clamp_i32(x - 1, 0, wi - 1).to_u64()
+                    let xp = clamp_i32(x + 1, 0, wi - 1).to_u64()
+                    let ym = clamp_i32(y - 1, 0, hi - 1).to_u64() * wu
+                    let yp = clamp_i32(y + 1, 0, hi - 1).to_u64() * wu
+                    let gx = 0.5 * (lv_a_v[row + xp] - lv_a_v[row + xm])
+                    let gy = 0.5 * (lv_a_v[yp + x.to_u64()] - lv_a_v[ym + x.to_u64()])
+                    ix[idx] = gx
+                    iy[idx] = gy
+                    ixx[idx] = gx * gx
+                    iyy[idx] = gy * gy
+                    ixy[idx] = gx * gy
+                }
+            }
+            let sxx = box_filter_f32(ixx.view_of(), cw, ch, win_r)
+            let syy = box_filter_f32(iyy.view_of(), cw, ch, win_r)
+            let sxy = box_filter_f32(ixy.view_of(), cw, ch, win_r)
+            let ix_v = ix.view_of()
+            let iy_v = iy.view_of()
+            let ixt: Vec<f32> = Vec.filled(n0, 0.0)
+            let iyt: Vec<f32> = Vec.filled(n0, 0.0)
+            let eps: f32 = 0.002
+            for _it in 0..4u32 {
+                let uv_r = u.view_of()
+                let vv_r = v.view_of()
+                std.tasks.par_for_chunks_mut(mut ixt.items.slice_mut(0, n0), chunk_len, { ci, mut chunk =>
+                    let y0 = ci * chunk_rows
+                    let nrows = chunk.len() / wu
+                    for ly in 0..nrows {
+                        let y = y0 + ly
+                        let yf = y.to_f32()
+                        let row = y * wu
+                        let crow = ly * wu
+                        for x in 0..wu {
+                            let idx = row + x
+                            let bw = flow_sample_bilinear(lv_b_v, cw, ch, x.to_f32() + uv_r[idx], yf + vv_r[idx])
+                            chunk[crow + x] = ix_v[idx] * (bw - lv_a_v[idx])
+                        }
+                    }
+                })
+                std.tasks.par_for_chunks_mut(mut iyt.items.slice_mut(0, n0), chunk_len, { ci, mut chunk =>
+                    let y0 = ci * chunk_rows
+                    let nrows = chunk.len() / wu
+                    for ly in 0..nrows {
+                        let y = y0 + ly
+                        let yf = y.to_f32()
+                        let row = y * wu
+                        let crow = ly * wu
+                        for x in 0..wu {
+                            let idx = row + x
+                            let bw = flow_sample_bilinear(lv_b_v, cw, ch, x.to_f32() + uv_r[idx], yf + vv_r[idx])
+                            chunk[crow + x] = iy_v[idx] * (bw - lv_a_v[idx])
+                        }
+                    }
+                })
+                let sxt = box_filter_f32(ixt.view_of(), cw, ch, win_r)
+                let syt = box_filter_f32(iyt.view_of(), cw, ch, win_r)
+                for i in 0..n0 {
+                    let a00 = sxx[i] + eps
+                    let a11 = syy[i] + eps
+                    let a01 = sxy[i]
+                    let det = a00 * a11 - a01 * a01
+                    if det > 1e-7 {
+                        let inv_d = 1.0 / det
+                        u[i] += clamp_f32((a11 * (-sxt[i]) - a01 * (-syt[i])) * inv_d, -4.0, 4.0)
+                        v[i] += clamp_f32((-a01 * (-sxt[i]) + a00 * (-syt[i])) * inv_d, -4.0, 4.0)
+                    }
+                }
+                let su = box_filter_f32(u.view_of(), cw, ch, 1)
+                let sv = box_filter_f32(v.view_of(), cw, ch, 1)
+                for i in 0..n0 {
+                    u[i] = su[i]
+                    v[i] = sv[i]
+                }
+            }
+        } else {
+            refine_flow_level(pyr_a[li], pyr_b[li], mut u, mut v, win_r, 6)
+        }
+        prev_w = cw
+        prev_h = ch
+    }
+    FlowField { width: w, height: h, u, v }
+}
+
+// --- 2. Bidirectional Occlusion-Weighted Optical-Flow Slow-Mo Synthesis ---
+
+/// Synthesize an intermediate frame at fraction `t in [0, 1]` using forward+backward optical flow.
+pub fn interpolate_frame_optical_flow(
+    a_rgba: [u8],
+    b_rgba: [u8],
+    w: u32,
+    h: u32,
+    t: f32,
+) -> Vec<u8> {
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let npix = wu * hu
+    let total = npix * 4
+    if w == 0 || h == 0 || a_rgba.len() < total || b_rgba.len() < total {
+        return clone_u8_slice(a_rgba)
+    }
+    let tc = clamp_f32(t, 0.0, 1.0)
+    if tc <= 0.001 {
+        return clone_u8_slice(a_rgba)
+    }
+    if tc >= 0.999 {
+        return clone_u8_slice(b_rgba)
+    }
+
+    let f_ab = compute_dense_optical_flow(a_rgba, b_rgba, w, h, 3, 3)
+    let f_ba = compute_dense_optical_flow(b_rgba, a_rgba, w, h, 3, 3)
+
+    // Forward-splat both forward and backward flow fields to the intermediate timestamp `t`
+    // so moving foreground objects occupy their exact midpoint coordinates without ghosting.
+    let mv_u: Vec<f32> = Vec.filled(npix, 0.0)
+    let mv_v: Vec<f32> = Vec.filled(npix, 0.0)
+    let mv_w: Vec<f32> = Vec.filled(npix, 0.0)
+    let wi = w.to_i32()
+    let hi = h.to_i32()
+    let one_m_t = 1.0 - tc
+
+    for y in 0..hu {
+        let yf = y.to_f32()
+        let row = y * wu
+        for x in 0..wu {
+            let idx = row + x
+            let fx = f_ab.u[idx]
+            let fy = f_ab.v[idx]
+            let tx = (x.to_f32() + tc * fx + 0.5).to_i32()
+            let ty = (yf + tc * fy + 0.5).to_i32()
+            if tx >= 0 && tx < wi && ty >= 0 && ty < hi {
+                let tidx = ty.to_u64() * wu + tx.to_u64()
+                let mag_w = 1.0 + std.f32.sqrt(fx * fx + fy * fy) * 0.25
+                mv_u[tidx] += fx * mag_w
+                mv_v[tidx] += fy * mag_w
+                mv_w[tidx] += mag_w
+            }
+            let bx = f_ba.u[idx]
+            let by = f_ba.v[idx]
+            let txb = (x.to_f32() + one_m_t * bx + 0.5).to_i32()
+            let tyb = (yf + one_m_t * by + 0.5).to_i32()
+            if txb >= 0 && txb < wi && tyb >= 0 && tyb < hi {
+                let tidx = tyb.to_u64() * wu + txb.to_u64()
+                let mag_w = 1.0 + std.f32.sqrt(bx * bx + by * by) * 0.25
+                mv_u[tidx] += (-bx) * mag_w
+                mv_v[tidx] += (-by) * mag_w
+                mv_w[tidx] += mag_w
+            }
+        }
+    }
+
+    // Normalize splatted field and fill any tiny disocclusion holes via 1px fallback to symmetric average.
+    for i in 0..npix {
+        if mv_w[i] > 1e-4 {
+            let inv_w = 1.0 / mv_w[i]
+            mv_u[i] *= inv_w
+            mv_v[i] *= inv_w
+        } else {
+            mv_u[i] = 0.5 * (f_ab.u[i] - f_ba.u[i])
+            mv_v[i] = 0.5 * (f_ab.v[i] - f_ba.v[i])
+        }
+    }
+
+    let out: Vec<u8> = Vec.filled(total, 0)
+    for y in 0..hu {
+        let yf = y.to_f32()
+        let row = y * wu
+        for x in 0..wu {
+            let xf = x.to_f32()
+            let idx = row + x
+            let vx = mv_u[idx]
+            let vy = mv_v[idx]
+
+            let ax = xf - tc * vx
+            let ay = yf - tc * vy
+            let bx = xf + one_m_t * vx
+            let by = yf + one_m_t * vy
+
+            let (ar, ag, ab, aa) = sample_rgba_bilinear(a_rgba, w, h, ax, ay)
+            let (br, bg, bb, ba) = sample_rgba_bilinear(b_rgba, w, h, bx, by)
+
+            // Forward-backward flow consistency weights down occluded samples cleanly.
+            let ab_u = flow_sample_bilinear(f_ab.u.view_of(), w, h, ax, ay)
+            let ab_v = flow_sample_bilinear(f_ab.v.view_of(), w, h, ax, ay)
+            let ba_at_b_u = flow_sample_bilinear(f_ba.u.view_of(), w, h, ax + ab_u, ay + ab_v)
+            let ba_at_b_v = flow_sample_bilinear(f_ba.v.view_of(), w, h, ax + ab_u, ay + ab_v)
+            let err_a = std.f32.sqrt((ab_u + ba_at_b_u) * (ab_u + ba_at_b_u) + (ab_v + ba_at_b_v) * (ab_v + ba_at_b_v))
+
+            let ba_u = flow_sample_bilinear(f_ba.u.view_of(), w, h, bx, by)
+            let ba_v = flow_sample_bilinear(f_ba.v.view_of(), w, h, bx, by)
+            let ab_at_a_u = flow_sample_bilinear(f_ab.u.view_of(), w, h, bx + ba_u, by + ba_v)
+            let ab_at_a_v = flow_sample_bilinear(f_ab.v.view_of(), w, h, bx + ba_u, by + ba_v)
+            let err_b = std.f32.sqrt((ba_u + ab_at_a_u) * (ba_u + ab_at_a_u) + (ba_v + ab_at_a_v) * (ba_v + ab_at_a_v))
+
+            let wa = one_m_t * std.f32.exp(-err_a * 0.25)
+            let wb = tc * std.f32.exp(-err_b * 0.25)
+            let inv_ws = if wa + wb > 1e-6 { 1.0 / (wa + wb) } else { 1.0 }
+            let oidx = idx * 4
+            out[oidx] = f32_to_u8((ar * wa + br * wb) * inv_ws)
+            out[oidx + 1] = f32_to_u8((ag * wa + bg * wb) * inv_ws)
+            out[oidx + 2] = f32_to_u8((ab * wa + bb * wb) * inv_ws)
+            out[oidx + 3] = f32_to_u8((aa * wa + ba * wb) * inv_ws)
+        }
+    }
+    out
+}
+
+// --- 3. Motion-Compensated Temporal Denoiser ---
+
+/// Temporally denoise `cur_rgba` using flow-warped `prev_rgba` and `next_rgba` with
+/// photometric consistency weighting to prevent ghosting on moving edges.
+pub fn temporal_denoise_frame(
+    prev_rgba: [u8],
+    cur_rgba: [u8],
+    next_rgba: [u8],
+    w: u32,
+    h: u32,
+    strength: f32 = 0.65,
+) -> Vec<u8> {
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let npix = wu * hu
+    let total = npix * 4
+    if w == 0 || h == 0 || cur_rgba.len() < total || prev_rgba.len() < total || next_rgba.len() < total {
+        return clone_u8_slice(cur_rgba)
+    }
+    let s = clamp_f32(strength, 0.0, 1.0)
+    if s <= 1e-5 {
+        return clone_u8_slice(cur_rgba)
+    }
+
+    let f_cp = compute_dense_optical_flow(cur_rgba, prev_rgba, w, h, 3, 3)
+    let f_cn = compute_dense_optical_flow(cur_rgba, next_rgba, w, h, 3, 3)
+    let sigma = 0.04 + s * 0.16
+    let inv_2s2 = 1.0 / (2.0 * sigma * sigma)
+    let inv255: f32 = 1.0 / 255.0
+
+    let out: Vec<u8> = Vec.filled(total, 0)
+    for y in 0..hu {
+        let yf = y.to_f32()
+        let row = y * wu
+        for x in 0..wu {
+            let xf = x.to_f32()
+            let idx = row + x
+            let pi = idx * 4
+            let cr = cur_rgba[pi].to_f32() * inv255
+            let cg = cur_rgba[pi + 1].to_f32() * inv255
+            let cb = cur_rgba[pi + 2].to_f32() * inv255
+
+            let (pr, pg, pb, _pa) = sample_rgba_bilinear(prev_rgba, w, h, xf + f_cp.u[idx], yf + f_cp.v[idx])
+            let (nr, ng, nb, _na) = sample_rgba_bilinear(next_rgba, w, h, xf + f_cn.u[idx], yf + f_cn.v[idx])
+
+            let dp = (pr - cr) * (pr - cr) + (pg - cg) * (pg - cg) + (pb - cb) * (pb - cb)
+            let dn = (nr - cr) * (nr - cr) + (ng - cg) * (ng - cg) + (nb - cb) * (nb - cb)
+            let wp = s * std.f32.exp(-dp * inv_2s2)
+            let wn = s * std.f32.exp(-dn * inv_2s2)
+            let inv_ws = 1.0 / (1.0 + wp + wn)
+
+            out[pi] = f32_to_u8((cr + pr * wp + nr * wn) * inv_ws)
+            out[pi + 1] = f32_to_u8((cg + pg * wp + ng * wn) * inv_ws)
+            out[pi + 2] = f32_to_u8((cb + pb * wp + nb * wn) * inv_ws)
+            out[pi + 3] = cur_rgba[pi + 3]
+        }
+    }
+    out
+}
+
+// --- 4. Robust 2D Similarity Motion Estimation & Warp Stabilizer ---
+
+priv fn fit_similarity_4x4(
+    samples_x: [f32],
+    samples_y: [f32],
+    samples_dx: [f32],
+    samples_dy: [f32],
+    active: [u8],
+    cx: f32,
+    cy: f32,
+) -> (f32, f32, f32, f32) {
+    // Normal equations for x' = a*x - b*y + tx, y' = b*x + a*y + ty around (cx, cy).
+    let n = samples_x.len()
+    let sx: f64 = 0.0
+    let sy: f64 = 0.0
+    let sxx: f64 = 0.0
+    let su: f64 = 0.0
+    let sv: f64 = 0.0
+    let sxu_yv: f64 = 0.0
+    let sxv_yu: f64 = 0.0
+    let count: f64 = 0.0
+    for i in 0..n {
+        if active[i] == 0 { continue }
+        let x = (samples_x[i] - cx).to_f64()
+        let y = (samples_y[i] - cy).to_f64()
+        let u = (x + samples_dx[i].to_f64())
+        let v = (y + samples_dy[i].to_f64())
+        sx += x
+        sy += y
+        sxx += x * x + y * y
+        su += u
+        sv += v
+        sxu_yv += x * u + y * v
+        sxv_yu += x * v - y * u
+        count += 1.0
+    }
+    if count < 2.0 {
+        return (1.0, 0.0, 0.0, 0.0)
+    }
+    let denom = count * sxx - sx * sx - sy * sy
+    if abs_f64(denom) < 1e-6 {
+        return (1.0, 0.0, ((su - sx) / count).to_f32(), ((sv - sy) / count).to_f32())
+    }
+    let inv_d = 1.0 / denom
+    let a = (count * sxu_yv - sx * su - sy * sv) * inv_d
+    let b = (count * sxv_yu - sx * sv + sy * su) * inv_d
+    let tx = (su - a * sx + b * sy) / count
+    let ty = (sv - b * sx - a * sy) / count
+    (a.to_f32(), b.to_f32(), tx.to_f32(), ty.to_f32())
+}
+
+/// Estimate robust 2D similarity camera motion `(dx, dy, d_angle_rad, d_scale)` from `a_rgba` to `b_rgba`.
+pub fn estimate_frame_motion_affine(
+    a_rgba: [u8],
+    b_rgba: [u8],
+    w: u32,
+    h: u32,
+) -> MotionTransform2D {
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let npix = wu * hu
+    if w < 4 || h < 4 || a_rgba.len() < npix * 4 || b_rgba.len() < npix * 4 {
+        return MotionTransform2D { dx: 0.0, dy: 0.0, d_angle_rad: 0.0, d_scale: 1.0 }
+    }
+    let flow = compute_dense_optical_flow(a_rgba, b_rgba, w, h, 3, 3)
+    let gray = rgba_to_gray_level(a_rgba, w, h)
+    let stride: u64 = if w >= 128 && h >= 128 { 4 } else if w >= 48 && h >= 48 { 2 } else { 1 }
+    let wi = w.to_i32()
+    let hi = h.to_i32()
+
+    let sx: Vec<f32> = []
+    let sy: Vec<f32> = []
+    let sdx: Vec<f32> = []
+    let sdy: Vec<f32> = []
+    let y: u64 = 1
+    while y + 1 < hu {
+        let x: u64 = 1
+        while x + 1 < wu {
+            let xi = x.to_i32()
+            let yi = y.to_i32()
+            let gx = 0.5 * (sample_gray_clamped(gray, xi + 1, yi) - sample_gray_clamped(gray, xi - 1, yi))
+            let gy = 0.5 * (sample_gray_clamped(gray, xi, yi + 1) - sample_gray_clamped(gray, xi, yi - 1))
+            let gmag = std.f32.sqrt(gx * gx + gy * gy)
+            if gmag > 0.025 && xi > 0 && xi + 1 < wi && yi > 0 && yi + 1 < hi {
+                let idx = y * wu + x
+                sx.push(x.to_f32())
+                sy.push(y.to_f32())
+                sdx.push(flow.u[idx])
+                sdy.push(flow.v[idx])
+            }
+            x += stride
+        }
+        y += stride
+    }
+    let n = sx.len()
+    if n < 3 {
+        return MotionTransform2D { dx: 0.0, dy: 0.0, d_angle_rad: 0.0, d_scale: 1.0 }
+    }
+    let cx = (w.to_f32() - 1.0) * 0.5
+    let cy = (h.to_f32() - 1.0) * 0.5
+    let active: Vec<u8> = Vec.filled(n, 1)
+    let (a, b, tx, ty) = fit_similarity_4x4(sx.view_of(), sy.view_of(), sdx.view_of(), sdy.view_of(), active.view_of(), cx, cy)
+
+    // 2 rounds of trimmed least squares rejecting the worst 25% residuals.
+    let errs: Vec<f32> = Vec.filled(n, 0.0)
+    for _r in 0..2u32 {
+        for i in 0..n {
+            let rx = sx[i] - cx
+            let ry = sy[i] - cy
+            let px = a * rx - b * ry + tx
+            let py = b * rx + a * ry + ty
+            let ex = px - (rx + sdx[i])
+            let ey = py - (ry + sdy[i])
+            errs[i] = ex * ex + ey * ey
+        }
+        // Copy and sort residuals to pick 75th percentile threshold.
+        let sorted: Vec<f32> = Vec.with_capacity(n)
+        for i in 0..n { sorted.push(errs[i]) }
+        for i in 1..n {
+            let key = sorted[i]
+            let j = i
+            while j > 0 && sorted[j - 1] > key {
+                sorted[j] = sorted[j - 1]
+                j -= 1
+            }
+            sorted[j] = key
+        }
+        let thr_idx = (n * 3) / 4
+        let thr = sorted[if thr_idx < n { thr_idx } else { n - 1 }] + 1e-4
+        let kept: u64 = 0
+        for i in 0..n {
+            if errs[i] <= thr {
+                active[i] = 1
+                kept += 1
+            } else {
+                active[i] = 0
+            }
+        }
+        if kept < 3 {
+            break
+        }
+        let (na, nb, ntx, nty) = fit_similarity_4x4(sx.view_of(), sy.view_of(), sdx.view_of(), sdy.view_of(), active.view_of(), cx, cy)
+        a = na
+        b = nb
+        tx = ntx
+        ty = nty
+    }
+
+    let scale = clamp_f32(std.f32.sqrt(a * a + b * b), 0.5, 2.0)
+    let angle = std.f32.atan2(b, a)
+    MotionTransform2D { dx: tx, dy: ty, d_angle_rad: angle, d_scale: scale }
+}
+
+priv fn smooth_trajectory_gaussian(traj: [f32], radius: u32) -> Vec<f32> {
+    let n = traj.len()
+    if n == 0 || radius == 0 {
+        let out: Vec<f32> = Vec.with_capacity(n)
+        for i in 0..n { out.push(traj[i]) }
+        return out
+    }
+    let r = radius.to_i64()
+    let sigma = max_f32(radius.to_f32() * 0.5, 0.5)
+    let inv_2s2 = 1.0 / (2.0 * sigma * sigma)
+    let out: Vec<f32> = Vec.filled(n, 0.0)
+    let ni = n.to_i64()
+    for i in 0..ni {
+        let sum: f32 = 0.0
+        let wsum: f32 = 0.0
+        for k in -r..=r {
+            let idx = if i + k < 0 { 0i64 } else if i + k >= ni { ni - 1 } else { i + k }
+            let kf = k.to_f32()
+            let wt = std.f32.exp(-(kf * kf) * inv_2s2)
+            sum += traj[idx.to_u64()] * wt
+            wsum += wt
+        }
+        out[i.to_u64()] = sum / wsum
+    }
+    out
+}
+
+/// Stabilize a sequence of RGBA8 video frames by Gaussian-smoothing accumulated 2D similarity
+/// camera trajectory and applying minimal auto-zoom cropping when `auto_crop == true`.
+pub fn stabilize_video_frames(
+    frames: [Vec<u8>],
+    w: u32,
+    h: u32,
+    smooth_radius: u32 = 4,
+    auto_crop: bool = true,
+) -> Vec<Vec<u8>> {
+    let n = frames.len()
+    let out: Vec<Vec<u8>> = Vec.with_capacity(n)
+    if n <= 1 || w < 4 || h < 4 {
+        for i in 0..n {
+            out.push(clone_u8_slice(frames[i].view_of()))
+        }
+        return out
+    }
+
+    let traj_x: Vec<f32> = Vec.filled(n, 0.0)
+    let traj_y: Vec<f32> = Vec.filled(n, 0.0)
+    let traj_a: Vec<f32> = Vec.filled(n, 0.0)
+    let traj_ls: Vec<f32> = Vec.filled(n, 0.0)
+
+    for i in 1..n {
+        let m = estimate_frame_motion_affine(frames[i - 1].view_of(), frames[i].view_of(), w, h)
+        traj_x[i] = traj_x[i - 1] + m.dx
+        traj_y[i] = traj_y[i - 1] + m.dy
+        traj_a[i] = traj_a[i - 1] + m.d_angle_rad
+        traj_ls[i] = traj_ls[i - 1] + std.f32.ln(max_f32(m.d_scale, 0.25))
+    }
+
+    let sm_x = smooth_trajectory_gaussian(traj_x.view_of(), smooth_radius)
+    let sm_y = smooth_trajectory_gaussian(traj_y.view_of(), smooth_radius)
+    let sm_a = smooth_trajectory_gaussian(traj_a.view_of(), smooth_radius)
+    let sm_ls = smooth_trajectory_gaussian(traj_ls.view_of(), smooth_radius)
+
+    let cdx: Vec<f32> = Vec.filled(n, 0.0)
+    let cdy: Vec<f32> = Vec.filled(n, 0.0)
+    let ca: Vec<f32> = Vec.filled(n, 0.0)
+    let cs: Vec<f32> = Vec.filled(n, 1.0)
+    for i in 0..n {
+        // Inverse of frame trajectory difference cancels jitter back toward the smooth camera path.
+        cdx[i] = traj_x[i] - sm_x[i]
+        cdy[i] = traj_y[i] - sm_y[i]
+        ca[i] = traj_a[i] - sm_a[i]
+        cs[i] = std.f32.exp(traj_ls[i] - sm_ls[i])
+    }
+
+    let cx = (w.to_f32() - 1.0) * 0.5
+    let cy = (h.to_f32() - 1.0) * 0.5
+    let auto_zoom: f32 = 1.0
+    if auto_crop {
+        let half_w = max_f32(cx, 1.0)
+        let half_h = max_f32(cy, 1.0)
+        for i in 0..n {
+            let need_x = 1.0 + abs_f32(cdx[i]) / half_w
+            let need_y = 1.0 + abs_f32(cdy[i]) / half_h
+            let need_s = max_f32(need_x, need_y)
+            let ang_pad = 1.0 + abs_f32(std.f32.sin(ca[i])) * 0.5
+            let z = clamp_f32(need_s * ang_pad * max_f32(cs[i], 0.5), 1.0, 2.0)
+            if z > auto_zoom {
+                auto_zoom = z
+            }
+        }
+    }
+
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let total = wu * hu * 4
+    for i in 0..n {
+        let dst: Vec<u8> = Vec.filled(total, 0)
+        let src = frames[i].view_of()
+        let inv_scale = max_f32(cs[i], 0.5) / auto_zoom
+        let cos_a = std.f32.cos(ca[i]) * inv_scale
+        let sin_a = std.f32.sin(ca[i]) * inv_scale
+        let sx_off = cdx[i]
+        let sy_off = cdy[i]
+        for y in 0..hu {
+            let dy = y.to_f32() - cy
+            let row = y * wu
+            for x in 0..wu {
+                let dx = x.to_f32() - cx
+                let src_x = cx + (cos_a * dx - sin_a * dy) + sx_off
+                let src_y = cy + (sin_a * dx + cos_a * dy) + sy_off
+                let (r, g, b, a) = sample_rgba_bilinear(src, w, h, src_x, src_y)
+                let oidx = (row + x) * 4
+                dst[oidx] = f32_to_u8(r)
+                dst[oidx + 1] = f32_to_u8(g)
+                dst[oidx + 2] = f32_to_u8(b)
+                dst[oidx + 3] = f32_to_u8(a)
+            }
+        }
+        out.push(dst)
+    }
+    out
+}

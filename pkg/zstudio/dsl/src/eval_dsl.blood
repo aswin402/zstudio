@@ -767,6 +767,11 @@ priv fn decode_image_asset(env: Env, path_str: str, line: u32, col: u32, name: s
             pixels.push(255)
         }
         zmedia.ImageRgba { width: w, height: h, pixels }
+    } else if low.ends_with(".psd") || (bytes_v.len() >= 4 && bytes_v[0] == 0x38 && bytes_v[1] == 0x42 && bytes_v[2] == 0x50 && bytes_v[3] == 0x53) {
+        let psd = zmedia.decode_psd(bytes_v.view_of()) catch {
+            zmedia.Error { detail, .. } => fail make_error(.EvalError, line, col, "$name PSD decode failed: $detail"),
+        }
+        zmedia.ImageRgba { width: psd.width, height: psd.height, pixels: psd.composite }
     } else {
         zmedia.decode_png(bytes_v.view_of()) catch {
             zmedia.Error { detail, .. } => fail make_error(.EvalError, line, col, "$name PNG decode failed: $detail"),
@@ -1132,19 +1137,9 @@ priv fn parse_text_align(s: str, line: u32, col: u32) -> zfont.TextAlign fails {
 }
 
 priv fn parse_blend_mode_name(s: str, line: u32, col: u32) -> zvector.BlendMode fails { Error } {
-    let k = ascii_lower_str(s.trim())
-    if k == "normal" {
-        .Normal
-    } else if k == "multiply" {
-        .Multiply
-    } else if k == "screen" {
-        .Screen
-    } else if k == "overlay" {
-        .Overlay
-    } else if k == "add" || k == "plus-lighter" {
-        .Add
-    } else {
-        fail make_error(.EvalError, line, col, "unknown blend mode '$s'; expected normal, multiply, screen, overlay, or add")
+    match zstudio.ir.parse_blend_mode(s) {
+        .Some(bm) => bm,
+        .None => fail make_error(.EvalError, line, col, "unknown blend mode '$s'"),
     }
 }
 
@@ -1162,6 +1157,8 @@ priv struct PendingTone {
     duck_depth_db: f64 = -10.0,
     duck_attack_s: f64 = 0.04,
     duck_release_s: f64 = 0.30,
+    j_cut_sec: f64 = 0.0,
+    l_cut_sec: f64 = 0.0,
 }
 
 priv fn fill_tone_duck_meta(mut pt: PendingTone, evaled: [EvalArg], line: u32, col: u32, name: str) fails { Error } {
@@ -1171,6 +1168,12 @@ priv fn fill_tone_duck_meta(mut pt: PendingTone, evaled: [EvalArg], line: u32, c
     pt.duck_depth_db = opt_num(evaled, 99, "duck_db", -10.0, line, col, name)?
     pt.duck_attack_s = std.f64.max(0.001, opt_num(evaled, 99, "duck_attack", 0.04, line, col, name)?)
     pt.duck_release_s = std.f64.max(0.001, opt_num(evaled, 99, "duck_release", 0.30, line, col, name)?)
+    if find_kw(evaled, "j_cut") is .Some(jv) {
+        pt.j_cut_sec = parse_duration_arg(jv, 30.0, line, col, "$name j_cut")?
+    }
+    if find_kw(evaled, "l_cut") is .Some(lv) {
+        pt.l_cut_sec = parse_duration_arg(lv, 30.0, line, col, "$name l_cut")?
+    }
 }
 
 priv fn parse_corner_pin_arg(cpv: Value, line: u32, col: u32, name: str) -> Option<zvector.CornerPinParams> fails { Error } {
@@ -1256,6 +1259,161 @@ priv fn apply_layer_composite_kwargs(
             fail make_error(.EvalError, line, col, "unknown matte_mode '$ms'; expected alpha, alpha_inv, luma, or luma_inv")
         }
         layer.matte_mode = parsed
+    }
+    if find_kw(evaled, "bevel_emboss") is .Some(bev) {
+        let enabled = match bev {
+            .Bool(b) => b,
+            .Num(n) => n > 0.0,
+            _ => true,
+        }
+        if enabled {
+            let depth = opt_num(evaled, 99, "bevel_depth", 4.0, line, col, name)?.to_f32()
+            let size = opt_num(evaled, 99, "bevel_size", 6.0, line, col, name)?.to_f32()
+            let angle_deg = opt_num(evaled, 99, "bevel_angle", 120.0, line, col, name)?.to_f32()
+            let altitude_deg = opt_num(evaled, 99, "bevel_altitude", 35.0, line, col, name)?.to_f32()
+            let hi = match find_kw(evaled, "bevel_hi") {
+                .Some(hv) => value_to_color(hv, line, col, "$name bevel_hi")?,
+                .None => zvector.Color.white(),
+            }
+            let sh = match find_kw(evaled, "bevel_sh") {
+                .Some(sv) => value_to_color(sv, line, col, "$name bevel_sh")?,
+                .None => zvector.Color.black(),
+            }
+            layer.bevel_emboss = .Some(zvector.BevelEmbossStyle {
+                depth,
+                size,
+                angle_deg,
+                altitude_deg,
+                highlight_color: hi,
+                highlight_opacity: 0.72,
+                shadow_color: sh,
+                shadow_opacity: 0.65,
+            })
+        }
+    }
+    if find_kw(evaled, "inner_shadow") is .Some(isv) {
+        let col_is = value_to_color(isv, line, col, "$name inner_shadow")?
+        let ox = opt_num(evaled, 99, "inner_shadow_x", 2.0, line, col, name)?.to_f32()
+        let oy = opt_num(evaled, 99, "inner_shadow_y", 3.0, line, col, name)?.to_f32()
+        let blur = opt_num(evaled, 99, "inner_shadow_blur", 6.0, line, col, name)?.to_f32()
+        layer.inner_shadow = .Some(zvector.InnerShadowStyle {
+            offset_x: ox,
+            offset_y: oy,
+            blur,
+            color: col_is,
+        })
+    }
+    if find_kw(evaled, "puppet_pins") is .Some(ppv) {
+        match ppv {
+            .List(items) => {
+                let pins: Vec<zvector.PuppetPin> = []
+                for pi in 0..items.len() {
+                    match items[pi] {
+                        .List(coords) => {
+                            if coords.len() < 4 {
+                                fail make_error(.EvalError, line, col, "$name puppet_pins entry must be [sx, sy, dx, dy]")
+                            }
+                            pins.push(zvector.PuppetPin {
+                                src_x: value_to_num(coords[0], line, col, "$name puppet_pins")?.to_f32(),
+                                src_y: value_to_num(coords[1], line, col, "$name puppet_pins")?.to_f32(),
+                                dst_x: value_to_num(coords[2], line, col, "$name puppet_pins")?.to_f32(),
+                                dst_y: value_to_num(coords[3], line, col, "$name puppet_pins")?.to_f32(),
+                            })
+                        }
+                        _ => fail make_error(.TypeMismatch, line, col, "$name puppet_pins entry must be [sx, sy, dx, dy]"),
+                    }
+                }
+                layer.puppet_pins = pins
+            }
+            _ => fail make_error(.TypeMismatch, line, col, "$name puppet_pins must be a list of [sx, sy, dx, dy]"),
+        }
+    }
+    if find_kw(evaled, "liquify") is .Some(lqv) {
+        match lqv {
+            .List(items) => {
+                let strokes: Vec<zvector.LiquifyStroke> = []
+                for si in 0..items.len() {
+                    match items[si] {
+                        .List(entry) => {
+                            if entry.len() < 5 {
+                                fail make_error(.EvalError, line, col, "$name liquify entry must be [kind, x, y, radius, strength, (dx, dy)]")
+                            }
+                            let ks = ascii_lower_str(value_to_str(entry[0], line, col, "$name liquify")?.trim())
+                            let kind: zvector.LiquifyKind = if ks == "bloat" {
+                                .Bloat
+                            } else if ks == "pinch" {
+                                .Pinch
+                            } else if ks == "twirl" {
+                                .Twirl
+                            } else if ks == "push" {
+                                .Push
+                            } else {
+                                fail make_error(.EvalError, line, col, "unknown liquify kind '$ks'; expected push, bloat, pinch, or twirl")
+                            }
+                            let sx = value_to_num(entry[1], line, col, "$name liquify")?.to_f32()
+                            let sy = value_to_num(entry[2], line, col, "$name liquify")?.to_f32()
+                            let rad = value_to_num(entry[3], line, col, "$name liquify")?.to_f32()
+                            let str_v = value_to_num(entry[4], line, col, "$name liquify")?.to_f32()
+                            let dx: f32 = if entry.len() >= 6 { value_to_num(entry[5], line, col, "$name liquify")?.to_f32() } else { 0.0 }
+                            let dy: f32 = if entry.len() >= 7 { value_to_num(entry[6], line, col, "$name liquify")?.to_f32() } else { 0.0 }
+                            strokes.push(zvector.LiquifyStroke { kind, x: sx, y: sy, dx, dy, radius: rad, strength: str_v })
+                        }
+                        _ => fail make_error(.TypeMismatch, line, col, "$name liquify entry must be a list"),
+                    }
+                }
+                layer.liquify_strokes = strokes
+            }
+            _ => fail make_error(.TypeMismatch, line, col, "$name liquify must be a list"),
+        }
+    }
+    if find_kw(evaled, "inpaint") is .Some(ipv) {
+        match ipv {
+            .List(vals) => {
+                if vals.len() < 4 {
+                    fail make_error(.EvalError, line, col, "$name inpaint expects [x, y, w, h]")
+                }
+                layer.inpaint_rect = .Some([
+                    value_to_num(vals[0], line, col, "$name inpaint")?.to_f32(),
+                    value_to_num(vals[1], line, col, "$name inpaint")?.to_f32(),
+                    value_to_num(vals[2], line, col, "$name inpaint")?.to_f32(),
+                    value_to_num(vals[3], line, col, "$name inpaint")?.to_f32(),
+                ])
+            }
+            _ => fail make_error(.TypeMismatch, line, col, "$name inpaint must be [x, y, w, h]"),
+        }
+    }
+    if find_kw(evaled, "color_match") is .Some(cmv) {
+        layer.color_match_ref = value_to_str(cmv, line, col, "$name color_match")?
+        layer.color_match_strength = opt_num(evaled, 99, "color_match_strength", 0.85, line, col, name)?.to_f32()
+    }
+    if find_kw(evaled, "sharpen") is .Some(shv) {
+        layer.sharpen_amount = value_to_num(shv, line, col, "$name sharpen")?.to_f32()
+        layer.sharpen_radius = opt_num(evaled, 99, "sharpen_radius", 1.5, line, col, name)?.to_f32()
+    }
+    if find_kw(evaled, "bilateral") is .Some(blv) {
+        let br = std.f64.round(std.f64.max(value_to_num(blv, line, col, "$name bilateral")?, 0.0)).to_u32()
+        layer.bilateral_radius = br
+        layer.bilateral_sigma = opt_num(evaled, 99, "bilateral_sigma", 0.12, line, col, name)?.to_f32()
+    }
+    if find_kw(evaled, "high_pass") is .Some(hpv) {
+        layer.high_pass_radius = value_to_num(hpv, line, col, "$name high_pass")?.to_f32()
+    }
+    if find_kw(evaled, "interp") is .Some(itv) {
+        let iv = ascii_lower_str(value_to_str(itv, line, col, "$name interp")?.trim())
+        if iv == "optical_flow" || iv == "blend" || iv == "nearest" {
+            layer.video_interp = iv
+        } else {
+            fail make_error(.EvalError, line, col, "unknown interp '$iv'; expected nearest, blend, or optical_flow")
+        }
+    }
+    if find_kw(evaled, "stabilize") is .Some(stv) {
+        layer.stabilize_smooth = std.f64.round(std.f64.max(value_to_num(stv, line, col, "$name stabilize")?, 0.0)).to_u32()
+    }
+    if find_kw(evaled, "j_cut") is .Some(jv) {
+        layer.j_cut_sec = parse_duration_arg(jv, 30.0, line, col, "$name j_cut")?
+    }
+    if find_kw(evaled, "l_cut") is .Some(lv) {
+        layer.l_cut_sec = parse_duration_arg(lv, 30.0, line, col, "$name l_cut")?
     }
 }
 
@@ -4325,6 +4483,29 @@ priv fn parse_dsl_hsl_band(v: Value, line: u32, col: u32, ctx: str) -> zvector.H
     }
 }
 
+priv fn parse_dsl_curve_list(cv: Value, line: u32, col: u32, ctx: str) -> Vec<(f32, f32)> fails { Error } {
+    let out: Vec<(f32, f32)> = []
+    match cv {
+        .List(pts) => {
+            for pi in 0..pts.len() {
+                match pts[pi] {
+                    .List(pair) => {
+                        if pair.len() != 2 {
+                            fail make_error(.EvalError, line, col, "$ctx point must be [x, y]")
+                        }
+                        let cx = value_to_num(pair[0], line, col, ctx)?.to_f32()
+                        let cy = value_to_num(pair[1], line, col, ctx)?.to_f32()
+                        out.push((cx, cy))
+                    }
+                    _ => fail make_error(.TypeMismatch, line, col, "$ctx point must be [x, y]"),
+                }
+            }
+        }
+        _ => fail make_error(.TypeMismatch, line, col, "$ctx must be a list of [x, y] pairs"),
+    }
+    out
+}
+
 priv fn parse_dsl_color_grade(
     env: Env,
     evaled: [EvalArg],
@@ -4355,24 +4536,33 @@ priv fn parse_dsl_color_grade(
     if find_kw(evaled, "lift") is .Some(v) { g.lift = parse_dsl_color_wheel(v, line, col, "lift")? }
     if find_kw(evaled, "gamma") is .Some(v) { g.gamma = parse_dsl_color_wheel(v, line, col, "gamma")? }
     if find_kw(evaled, "gain") is .Some(v) { g.gain = parse_dsl_color_wheel(v, line, col, "gain")? }
-    if find_kw(evaled, "curve") is .Some(cv) {
-        match cv {
-            .List(pts) => {
-                for pi in 0..pts.len() {
-                    match pts[pi] {
-                        .List(pair) => {
-                            if pair.len() != 2 {
-                                fail make_error(.EvalError, line, col, "curve point must be [x, y]")
-                            }
-                            let cx = value_to_num(pair[0], line, col, "curve")?.to_f32()
-                            let cy = value_to_num(pair[1], line, col, "curve")?.to_f32()
-                            g.curve_points.push((cx, cy))
-                        }
-                        _ => fail make_error(.TypeMismatch, line, col, "curve point must be [x, y]"),
-                    }
+    if find_kw(evaled, "curve") is .Some(cv) { g.curve_points = parse_dsl_curve_list(cv, line, col, "curve")? }
+    if find_kw(evaled, "curve_r") is .Some(cv) { g.curve_r = parse_dsl_curve_list(cv, line, col, "curve_r")? }
+    if find_kw(evaled, "curve_g") is .Some(cv) { g.curve_g = parse_dsl_curve_list(cv, line, col, "curve_g")? }
+    if find_kw(evaled, "curve_b") is .Some(cv) { g.curve_b = parse_dsl_curve_list(cv, line, col, "curve_b")? }
+    if find_kw(evaled, "levels") is .Some(lv) {
+        match lv {
+            .List(vals) => {
+                if vals.len() < 3 {
+                    fail make_error(.EvalError, line, col, "levels expects [black, gamma, white]")
                 }
+                g.levels_black = value_to_num(vals[0], line, col, "levels")?.to_f32()
+                g.levels_gamma = value_to_num(vals[1], line, col, "levels")?.to_f32()
+                g.levels_white = value_to_num(vals[2], line, col, "levels")?.to_f32()
             }
-            _ => fail make_error(.TypeMismatch, line, col, "curve must be a list of [x, y] pairs"),
+            _ => fail make_error(.TypeMismatch, line, col, "levels must be [black, gamma, white]"),
+        }
+    }
+    if find_kw(evaled, "levels_out") is .Some(lov) {
+        match lov {
+            .List(vals) => {
+                if vals.len() < 2 {
+                    fail make_error(.EvalError, line, col, "levels_out expects [out_black, out_white]")
+                }
+                g.levels_out_black = value_to_num(vals[0], line, col, "levels_out")?.to_f32()
+                g.levels_out_white = value_to_num(vals[1], line, col, "levels_out")?.to_f32()
+            }
+            _ => fail make_error(.TypeMismatch, line, col, "levels_out must be [out_black, out_white]"),
         }
     }
     if find_kw(evaled, "hsl_red") is .Some(v) { g.hsl_bands.push((0, parse_dsl_hsl_band(v, line, col, "hsl_red")?)) }
@@ -5590,6 +5780,9 @@ priv fn eval_layer_call_inner(
         let eq_low = opt_num(evaled.view_of(), 99, "eq_low", 0.0, line, col, name)?
         let eq_mid = opt_num(evaled.view_of(), 99, "eq_mid", 0.0, line, col, name)?
         let eq_high = opt_num(evaled.view_of(), 99, "eq_high", 0.0, line, col, name)?
+        let denoise = opt_num(evaled.view_of(), 99, "denoise", 0.0, line, col, name)?
+        let gate_db = opt_num(evaled.view_of(), 99, "gate_db", -120.0, line, col, name)?
+        let deess = opt_num(evaled.view_of(), 99, "deess", 0.0, line, col, name)?
         comp.audio_fx = .Some(zstudio.ir.AudioMasterFx {
             normalize_lufs: norm_opt,
             reverb_mix,
@@ -5604,7 +5797,164 @@ priv fn eval_layer_call_inner(
             eq_low_db: eq_low,
             eq_mid_db: eq_mid,
             eq_high_db: eq_high,
+            denoise,
+            gate_db,
+            deess,
         })
+        return true
+    }
+
+    if name == "marker" {
+        let fps_f = comp.fps.to_f64()
+        let at_sec: f64 = match get_arg(evaled.view_of(), 0, "at") {
+            .Some(v) => parse_duration_arg(v, fps_f, line, col, "marker at")?,
+            .None => 0.0,
+        }
+        let dur_sec: f64 = match find_kw(evaled.view_of(), "dur") {
+            .Some(v) => parse_duration_arg(v, fps_f, line, col, "marker dur")?,
+            .None => 0.0,
+        }
+        let label = opt_str(evaled.view_of(), 1, "label", "Marker", line, col, name)?
+        let color = opt_str(evaled.view_of(), 99, "color", "#38bdf8", line, col, name)?
+        let kind_s = ascii_lower_str(opt_str(evaled.view_of(), 99, "kind", "point", line, col, name)?.trim())
+        let kind: zmotion.MarkerKind = if kind_s == "chapter" {
+            .Chapter
+        } else if kind_s == "comment" {
+            .Comment
+        } else {
+            .Point
+        }
+        let mid = opt_str(evaled.view_of(), 99, "id", "m_${comp.markers.len()}", line, col, name)?
+        comp.markers.push(zmotion.TimelineMarker {
+            id: mid,
+            at: zmotion.Tick.from_seconds(std.f64.max(at_sec, 0.0)),
+            duration: zmotion.Tick.from_seconds(std.f64.max(dur_sec, 0.0)),
+            label,
+            color,
+            kind,
+        })
+        return true
+    }
+
+    if name == "temporal_denoise" {
+        let strength = opt_num(evaled.view_of(), 0, "strength", 0.65, line, col, name)?
+        comp.temporal_denoise = std.f32.clamp(strength.to_f32(), 0.0, 1.0)
+        return true
+    }
+
+    if name == "multicam" {
+        let .Some(src_val) = get_arg(evaled.view_of(), 0, "sources") else {
+            fail make_error(.EvalError, line, col, "multicam requires a list of source comp or asset names")
+        }
+        let sources: Vec<str> = []
+        match src_val {
+            .List(items) => {
+                for si in 0..items.len() {
+                    sources.push(value_to_str(items[si], line, col, "multicam sources")?)
+                }
+            }
+            _ => fail make_error(.TypeMismatch, line, col, "multicam sources must be a list of strings"),
+        }
+        if sources.is_empty() {
+            fail make_error(.EvalError, line, col, "multicam requires at least 1 source")
+        }
+        let fps_f = comp.fps.to_f64()
+        let cuts: Vec<zmotion.MulticamCut> = []
+        if find_kw(evaled.view_of(), "cuts") is .Some(cv) {
+            match cv {
+                .List(citems) => {
+                    for ci in 0..citems.len() {
+                        match citems[ci] {
+                            .List(pair) => {
+                                if pair.len() < 2 {
+                                    fail make_error(.EvalError, line, col, "multicam cut entry must be [at, angle_index]")
+                                }
+                                let t_sec = parse_duration_arg(pair[0], fps_f, line, col, "multicam cuts")?
+                                let ang = std.f64.round(std.f64.max(value_to_num(pair[1], line, col, "multicam cuts")?, 0.0)).to_u64()
+                                cuts.push(zmotion.MulticamCut {
+                                    at: zmotion.Tick.from_seconds(std.f64.max(t_sec, 0.0)),
+                                    angle_index: ang,
+                                })
+                            }
+                            _ => fail make_error(.TypeMismatch, line, col, "multicam cut entry must be [at, angle_index]"),
+                        }
+                    }
+                }
+                _ => fail make_error(.TypeMismatch, line, col, "multicam cuts must be a list"),
+            }
+        }
+        let x = opt_num(evaled.view_of(), 99, "x", 0.0, line, col, name)?.to_f32()
+        let y = opt_num(evaled.view_of(), 99, "y", 0.0, line, col, name)?.to_f32()
+        let w = opt_num(evaled.view_of(), 99, "w", comp.width.to_f64(), line, col, name)?.to_f32()
+        let h = opt_num(evaled.view_of(), 99, "h", comp.height.to_f64(), line, col, name)?.to_f32()
+        let z_idx = opt_num(evaled.view_of(), 99, "z", 2.0, line, col, name)?.to_i32()
+        let opacity = opt_num(evaled.view_of(), 99, "opacity", 1.0, line, col, name)?.to_f32()
+        let mc_name = opt_str(evaled.view_of(), 99, "name", "mc_$layer_counter", line, col, name)?
+        let blend_val: zvector.BlendMode = match find_kw(evaled.view_of(), "blend") {
+            .Some(bv) => parse_blend_mode_name(value_to_str(bv, line, col, name)?, line, col)?,
+            .None => .Normal,
+        }
+        let seq_tag: Option<str> = if seq_name.is_empty() { .None } else { .Some(seq_name.clone()) }
+        for ai in 0..sources.len() {
+            let src = sources[ai]
+            let low = ascii_lower_str(src.trim())
+            let kind: zstudio.ir.LayerKind = if low.ends_with(".mp4") || low.ends_with(".mkv") || low.ends_with(".gif") || low.ends_with(".apng") {
+                let .Some(bytes_v) = env.assets.get_view(src.trim()) else {
+                    fail make_error(.EvalError, line, col, "multicam video asset '$src' not loaded")
+                }
+                let clip = zmedia.decode_video_auto(bytes_v.view_of(), src) catch {
+                    zmedia.Error { detail, .. } => fail make_error(.EvalError, line, col, "multicam video decode failed: $detail"),
+                }
+                .Video { path: src.clone(), clip, trim_in_s: 0.0, trim_out_s: 0.0, speed: 1.0, loop_mode: .Loop, fit: "cover", rx: 0.0 }
+            } else if low.ends_with(".png") || low.ends_with(".jpg") || low.ends_with(".jpeg") || low.ends_with(".psd") || low.ends_with(".exr") {
+                let img = decode_image_asset(env, src.trim(), line, col, "multicam")?
+                .Raster { path: src.clone(), image: img, fit: "cover", rx: 0.0 }
+            } else {
+                .Precomp { comp_name: src.clone(), offset_ticks: 0, speed: 1.0, loop_comp: false }
+            }
+            let kfs: Vec<zmotion.Keyframe> = []
+            if cuts.is_empty() {
+                kfs.push(zmotion.Keyframe {
+                    tick: zmotion.Tick { value: 0 },
+                    value: if ai == 0 { opacity.to_f64() } else { 0.0 },
+                    easing: .Hold,
+                })
+            } else {
+                let start_ang = zmotion.resolve_multicam_angle_at(cuts.view_of(), zmotion.Tick { value: 0 })
+                kfs.push(zmotion.Keyframe {
+                    tick: zmotion.Tick { value: 0 },
+                    value: if start_ang == ai { opacity.to_f64() } else { 0.0 },
+                    easing: .Hold,
+                })
+                for ci in 0..cuts.len() {
+                    let ct = cuts[ci].at
+                    let active = zmotion.resolve_multicam_angle_at(cuts.view_of(), ct)
+                    kfs.push(zmotion.Keyframe {
+                        tick: ct,
+                        value: if active == ai { opacity.to_f64() } else { 0.0 },
+                        easing: .Hold,
+                    })
+                }
+            }
+            comp.layers.push(zstudio.ir.Layer {
+                name: "${mc_name}_a${ai}",
+                layout: zlayout.Style {
+                    position: .Absolute,
+                    inset: zlayout.Edges { top: y, left: x },
+                    width: .Px(w),
+                    height: .Px(h),
+                    z_index: z_idx,
+                },
+                kind,
+                fill: .None,
+                stroke: .None,
+                opacity,
+                blend: blend_val,
+                tracks: [zmotion.Track { property: "opacity", blend: .Replace, keyframes: kfs }],
+                children: [],
+            })
+            layer_seq_tags.push(clone_opt_str(seq_tag))
+        }
         return true
     }
 
@@ -6191,7 +6541,14 @@ priv fn eval_layer_call_inner(
                 } else {
                     false
                 }
-                hit_layer || s == "grade" || s == "vfx" || is_named_solid(env, s) || stage3d_has_solid(comp, s)
+                let hit_audio = for ti in 0..pending_tones.len() {
+                    if !pending_tones[ti].track_name.is_empty() && pending_tones[ti].track_name == s {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                hit_layer || hit_audio || s == "grade" || s == "vfx" || is_named_solid(env, s) || stage3d_has_solid(comp, s)
             }
             _ => false,
         }
@@ -6976,6 +7333,8 @@ priv fn eval_root_stmt(prog: Program, prog_idx: u32, mut env: Env, sid: StmtId) 
                     duck_depth_db: cue.duck_depth_db,
                     duck_attack_s: cue.duck_attack_s,
                     duck_release_s: cue.duck_release_s,
+                    j_cut_sec: cue.j_cut_sec,
+                    l_cut_sec: cue.l_cut_sec,
                 })
             }
             // Normalize solid-name reactions to stage3d + part.<solid>.<prop> to mirror anim(...).
@@ -7021,6 +7380,61 @@ priv fn eval_root_stmt(prog: Program, prog_idx: u32, mut env: Env, sid: StmtId) 
             }
             for ai in 0..pending_anims.len() {
                 let pa = pending_anims[ai]
+                if pa.layer_name is .Some(aname) && (pa.prop == "gain" || pa.prop == "pan") {
+                    let audio_idx: Option<u64> = for mi in 0..comp.audio_meta.len() {
+                        if !comp.audio_meta[mi].name.is_empty() && comp.audio_meta[mi].name == aname {
+                            break .Some(mi)
+                        }
+                    } else {
+                        .None
+                    }
+                    if audio_idx is .Some(ami) {
+                        let (win_start, win_end): (u64, u64) = match pa.seq_name {
+                            .Some(sname) => {
+                                let ws: u64 = 0
+                                let we: u64 = comp.duration_ticks
+                                for si in 0..resolved_spans.len() {
+                                    if resolved_spans[si].name == sname {
+                                        ws = resolved_spans[si].start.value
+                                        we = resolved_spans[si].end.value
+                                        break
+                                    }
+                                }
+                                (ws, we)
+                            }
+                            .None => (0u64, comp.duration_ticks),
+                        }
+                        let start_offset = match pa.rel_start_sec {
+                            .Some(rs) => zmotion.Tick.from_seconds(std.f64.max(0.0, rs)).value,
+                            .None => 0u64,
+                        }
+                        let st = win_start + start_offset
+                        let et = match pa.dur_sec {
+                            .Some(d) => st + zmotion.Tick.from_seconds(std.f64.max(0.0, d)).value,
+                            .None => win_end,
+                        }
+                        if et <= st { et = st + 1 }
+                        let akfs: Vec<zmotion.Keyframe> = []
+                        if !pa.keys.is_empty() {
+                            let span = (et - st).to_f64()
+                            for ki in 0..pa.keys.len() {
+                                let (tf, kv) = pa.keys[ki]
+                                let kt = st + std.f64.round(std.f64.clamp(tf, 0.0, 1.0) * span).to_u64()
+                                akfs.push(zmotion.Keyframe { tick: zmotion.Tick { value: kt }, value: kv, easing: pa.ease })
+                            }
+                        } else {
+                            akfs.push(zmotion.Keyframe { tick: zmotion.Tick { value: st }, value: pa.from_val, easing: pa.ease })
+                            akfs.push(zmotion.Keyframe { tick: zmotion.Tick { value: et }, value: pa.to_val, easing: pa.ease })
+                        }
+                        let tr = zmotion.Track { property: pa.prop.clone(), blend: .Replace, keyframes: akfs }
+                        if pa.prop == "gain" {
+                            comp.audio_meta[ami].gain_track = .Some(tr)
+                        } else {
+                            comp.audio_meta[ami].pan_track = .Some(tr)
+                        }
+                        continue
+                    }
+                }
                 let eff_prop = pa.prop.clone()
                 let target_idx_opt: Option<u64> = match pa.layer_name {
                     .Some(tname) => {
@@ -7348,6 +7762,25 @@ pub fn collect_load_paths(source: str) -> Vec<str> {
                         if prog.exprs[a_idx].kind is .Str(p) && !p.is_empty() {
                             if seen.insert(p.clone()) {
                                 out.push(p.clone())
+                            }
+                        }
+                    }
+                }
+            } else if name == "multicam" {
+                let a_idx = args[0].value.index.to_u64()
+                if a_idx < prog.exprs.len() {
+                    if prog.exprs[a_idx].kind is .List(items) {
+                        for ii in 0..items.len() {
+                            let ei = items[ii].index.to_u64()
+                            if ei < prog.exprs.len() {
+                                if prog.exprs[ei].kind is .Str(p) && !p.is_empty() {
+                                    let low = ascii_lower_str(p.trim())
+                                    if low.ends_with(".png") || low.ends_with(".jpg") || low.ends_with(".jpeg") || low.ends_with(".psd") || low.ends_with(".exr") || low.ends_with(".mp4") || low.ends_with(".mkv") || low.ends_with(".gif") || low.ends_with(".apng") {
+                                        if seen.insert(p.clone()) {
+                                            out.push(p.clone())
+                                        }
+                                    }
+                                }
                             }
                         }
                     }

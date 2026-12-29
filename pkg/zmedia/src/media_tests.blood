@@ -1684,3 +1684,345 @@ test "midi smf format 1 handles tempo change running status note-on vel 0 sysex 
     assert parse_synth_patch("ELECTRIC_PIANO") is .Some(ep) && ep == .ElectricPiano
     assert parse_synth_patch("Sub_Bass") is .Some(sb) && sb == .SubBass
 }
+
+@overflow(wrap)
+priv fn make_lcg_noise(seed: u64, n: u64, amp: f64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(n)
+    let state = seed
+    for _ in 0..n {
+        state = state * 6364136223846793005 + 1442695040888963407
+        let v = ((state >> 33).to_f64() / 2147483647.5) - 1.0
+        out.push(v * amp)
+    }
+    out
+}
+
+priv fn channel_rms_range(buf: AudioBuffer, start_frame: u64, end_frame: u64, channel: u64) -> f64 {
+    let ch = buf.channels.to_u64()
+    if end_frame <= start_frame {
+        return 0.0
+    }
+    let acc: f64 = 0.0
+    for i in start_frame..end_frame {
+        let v = buf.samples[i * ch + channel].to_f64()
+        acc += v * v
+    }
+    std.f64.sqrt(acc / (end_frame - start_frame).to_f64())
+}
+
+test "psd blend modes and packbits rle roundtrip" {
+    assert blend_mode_to_psd_key("normal") == "norm"
+    assert blend_mode_to_psd_key("multiply") == "mul "
+    assert blend_mode_to_psd_key("screen") == "scrn"
+    assert blend_mode_to_psd_key("overlay") == "over"
+    assert blend_mode_to_psd_key("darken") == "dark"
+    assert blend_mode_to_psd_key("lighten") == "lite"
+    assert blend_mode_to_psd_key("color_dodge") == "div "
+    assert blend_mode_to_psd_key("color_burn") == "idiv"
+    assert blend_mode_to_psd_key("linear_dodge") == "lddg"
+    assert blend_mode_to_psd_key("linear_burn") == "lbrn"
+    assert blend_mode_to_psd_key("darker_color") == "dkCl"
+    assert blend_mode_to_psd_key("lighter_color") == "lgCl"
+    assert blend_mode_to_psd_key("soft_light") == "sLit"
+    assert blend_mode_to_psd_key("hard_light") == "hLit"
+    assert blend_mode_to_psd_key("vivid_light") == "vLit"
+    assert blend_mode_to_psd_key("linear_light") == "lLit"
+    assert blend_mode_to_psd_key("pin_light") == "pLit"
+    assert blend_mode_to_psd_key("hard_mix") == "hMix"
+    assert blend_mode_to_psd_key("difference") == "diff"
+    assert blend_mode_to_psd_key("exclusion") == "smud"
+    assert blend_mode_to_psd_key("subtract") == "fsub"
+    assert blend_mode_to_psd_key("divide") == "fdiv"
+    assert blend_mode_to_psd_key("hue") == "hue "
+    assert blend_mode_to_psd_key("saturation") == "sat "
+    assert blend_mode_to_psd_key("color") == "colr"
+    assert blend_mode_to_psd_key("luminosity") == "lum "
+    assert blend_mode_to_psd_key("add") == "lddg"
+
+    assert psd_key_to_blend_mode("mul ") == "multiply"
+    assert psd_key_to_blend_mode("div ") == "color_dodge"
+    assert psd_key_to_blend_mode("smud") == "exclusion"
+    assert psd_key_to_blend_mode("lum ") == "luminosity"
+    assert psd_key_to_blend_mode("lddg") == "linear_dodge"
+
+    // Mixed repeats + literals + long run > 128 bytes
+    let row: Vec<u8> = Vec.with_capacity(300)
+    for _ in 0..150 {
+        row.push(42)
+    }
+    for i in 0..100u8 {
+        row.push(i)
+    }
+    for _ in 0..50 {
+        row.push(200)
+    }
+    let enc = packbits_encode_row(row)
+    assert enc.len() < row.len()
+    let dec = packbits_decode_row(enc, row.len())?
+    assert dec.len() == row.len()
+    for i in 0..row.len() {
+        assert dec[i] == row[i]
+    }
+    // No-op 0x80 byte inside PackBits stream
+    let with_noop: [u8; 4] = [0x80, 0xFE, 0x55, 0x80]
+    let dec_noop = packbits_decode_row(with_noop, 3)?
+    assert dec_noop.len() == 3 && dec_noop[0] == 0x55 && dec_noop[1] == 0x55 && dec_noop[2] == 0x55
+}
+
+test "psd multilayer encode and decode roundtrip" {
+    let bg = make_solid_rgba(16, 12, 20, 40, 80, 255)
+    let mid = make_gradient_rgba(10, 8)
+    let hidden = make_solid_rgba(6, 6, 255, 0, 0, 255)
+
+    let doc = PsdDocument {
+        width: 16,
+        height: 12,
+        layers: [
+            PsdLayer {
+                name: "Background",
+                x: 0,
+                y: 0,
+                width: 16,
+                height: 12,
+                pixels: bg.pixels.clone(),
+                opacity: 255,
+                blend_key: blend_mode_to_psd_key("normal"),
+                visible: true,
+            },
+            PsdLayer {
+                name: "Mid",
+                x: 3,
+                y: 2,
+                width: 10,
+                height: 8,
+                pixels: mid.pixels.clone(),
+                opacity: 180,
+                blend_key: blend_mode_to_psd_key("multiply"),
+                visible: true,
+            },
+            PsdLayer {
+                name: "HiddenOverlay",
+                x: 1,
+                y: 1,
+                width: 6,
+                height: 6,
+                pixels: hidden.pixels.clone(),
+                opacity: 128,
+                blend_key: blend_mode_to_psd_key("screen"),
+                visible: false,
+            },
+        ],
+    }
+
+    let bytes = encode_psd(doc)?
+    // Verify 26-byte header
+    assert bytes.len() > 26
+    assert bytes[0] == 0x38 && bytes[1] == 0x42 && bytes[2] == 0x50 && bytes[3] == 0x53 // 8BPS
+    assert bytes[4] == 0 && bytes[5] == 1 // version 1
+    assert bytes[12] == 0 && bytes[13] == 4 // channels 4
+    assert read_u32_be_at(bytes, 14) == 12 // height
+    assert read_u32_be_at(bytes, 18) == 16 // width
+    assert bytes[22] == 0 && bytes[23] == 8 // depth 8
+    assert bytes[24] == 0 && bytes[25] == 3 // RGB mode
+
+    let decoded = decode_psd(bytes)?
+    assert decoded.width == 16
+    assert decoded.height == 12
+    assert decoded.layers.len() == 3
+
+    assert decoded.layers[0].name == "Background"
+    assert decoded.layers[0].x == 0 && decoded.layers[0].y == 0
+    assert decoded.layers[0].width == 16 && decoded.layers[0].height == 12
+    assert decoded.layers[0].opacity == 255
+    assert decoded.layers[0].blend_key == "norm"
+    assert decoded.layers[0].visible == true
+    for i in 0..bg.pixels.len() {
+        assert decoded.layers[0].pixels[i] == bg.pixels[i]
+    }
+
+    assert decoded.layers[1].name == "Mid"
+    assert decoded.layers[1].x == 3 && decoded.layers[1].y == 2
+    assert decoded.layers[1].width == 10 && decoded.layers[1].height == 8
+    assert decoded.layers[1].opacity == 180
+    assert decoded.layers[1].blend_key == "mul "
+    assert decoded.layers[1].visible == true
+    for i in 0..mid.pixels.len() {
+        assert decoded.layers[1].pixels[i] == mid.pixels[i]
+    }
+
+    assert decoded.layers[2].name == "HiddenOverlay"
+    assert decoded.layers[2].x == 1 && decoded.layers[2].y == 1
+    assert decoded.layers[2].width == 6 && decoded.layers[2].height == 6
+    assert decoded.layers[2].opacity == 128
+    assert decoded.layers[2].blend_key == "scrn"
+    assert decoded.layers[2].visible == false
+    for i in 0..hidden.pixels.len() {
+        assert decoded.layers[2].pixels[i] == hidden.pixels[i]
+    }
+
+    // Verify merged composite reflects background (top-left pixel untouched by mid & hidden is invisible)
+    assert decoded.composite.len() == 16 * 12 * 4
+    assert decoded.composite[0] == 20
+    assert decoded.composite[1] == 40
+    assert decoded.composite[2] == 80
+    assert decoded.composite[3] == 255
+    // At (1,1), hidden red layer must NOT have painted over background
+    let off_1_1 = (1 * 16 + 1) * 4
+    assert decoded.composite[off_1_1] == 20
+    assert decoded.composite[off_1_1 + 1] == 40
+    assert decoded.composite[off_1_1 + 2] == 80
+    // At (3,2), mid layer (gradient pixel (0,0) = (0,0,0,255)) blended at opacity 180/255 darkens background
+    let off_3_2 = (2 * 16 + 3) * 4
+    assert decoded.composite[off_3_2] < 20
+    assert decoded.composite[off_3_2 + 1] < 40
+    assert decoded.composite[off_3_2 + 2] < 80
+
+    // Reject bad headers / truncated PSD
+    assert (try decode_psd([0x00, 0x01, 0x02])) is .Err(e1) && e1.kind == .Truncated
+    let bad_sig = bytes.clone()
+    bad_sig[0] = 0x58
+    assert (try decode_psd(bad_sig)) is .Err(e2) && e2.kind == .BadHeader
+}
+
+test "apply_spectral_denoise reduces broadband noise while preserving 440Hz tone" {
+    let sr: u32 = 48000
+    let frames: u64 = 24000 // 0.5 s: [0..8000 noise][8000..16000 tone+noise][16000..24000 noise]
+    let noise = make_lcg_noise(1234567, frames, 0.08)
+    let samples: Vec<f32> = Vec.with_capacity(frames * 2)
+    for i in 0..frames {
+        let tone = if i >= 8000 && i < 16000 {
+            0.45 * std.f64.sin(std.f64.TAU * 440.0 * i.to_f64() / sr.to_f64())
+        } else {
+            0.0
+        }
+        let v = (tone + noise[i]).to_f32()
+        samples.push(v)
+        samples.push(v)
+    }
+    let src = AudioBuffer { sample_rate: sr, channels: 2, samples: samples }
+    let denoised = apply_spectral_denoise(src, 1.5, -36.0)
+    assert denoised.samples.len() == src.samples.len()
+
+    let noise_before = channel_rms_range(src, 1024, 7000, 0)
+    let noise_after = channel_rms_range(denoised, 1024, 7000, 0)
+    let tone_before = channel_rms_range(src, 9000, 15000, 0)
+    let tone_after = channel_rms_range(denoised, 9000, 15000, 0)
+
+    // Broadband noise region drops significantly (< 40% of original RMS)
+    assert noise_after < noise_before * 0.40
+    // 440 Hz tone energy is strongly preserved (> 80% of original RMS)
+    assert tone_after > tone_before * 0.80
+
+    // Pure clean 440 Hz sine wave stays virtually untouched
+    let clean = make_sine_stereo(sr, 12000, 440.0, 0.5)
+    let clean_out = apply_spectral_denoise(clean, 1.2, -36.0)
+    let clean_rms_in = channel_rms_range(clean, 1000, 11000, 0)
+    let clean_rms_out = channel_rms_range(clean_out, 1000, 11000, 0)
+    assert clean_rms_out > clean_rms_in * 0.95
+}
+
+test "apply_noise_gate silences quiet floor and passes loud signal" {
+    let sr: u32 = 48000
+    let frames: u64 = 24000 // 0.5 s: [0..8000 quiet][8000..16000 loud][16000..24000 quiet]
+    let samples: Vec<f32> = Vec.with_capacity(frames * 2)
+    for i in 0..frames {
+        let amp = if i >= 8000 && i < 16000 { 0.5 } else { 0.01 } // -6 dB vs -40 dB
+        let v = (amp * std.f64.sin(std.f64.TAU * 500.0 * i.to_f64() / sr.to_f64())).to_f32()
+        samples.push(v)
+        samples.push(v)
+    }
+    let src = AudioBuffer { sample_rate: sr, channels: 2, samples: samples }
+    let gated = apply_noise_gate(src, -24.0, -48.0, 3.0, 40.0)
+    assert gated.samples.len() == src.samples.len()
+
+    let quiet_in = channel_rms_range(src, 0, 7000, 0)
+    let quiet_out = channel_rms_range(gated, 0, 7000, 0)
+    let loud_in = channel_rms_range(src, 10000, 15500, 0)
+    let loud_out = channel_rms_range(gated, 10000, 15500, 0)
+
+    assert quiet_out < quiet_in * 0.05
+    assert loud_out > loud_in * 0.98
+}
+
+test "apply_deesser attenuates 7.5kHz sibilance while preserving 300Hz fundamental" {
+    let sr: u32 = 48000
+    let frames: u64 = 24000
+    let low_samples: Vec<f32> = Vec.with_capacity(frames * 2)
+    let hi_samples: Vec<f32> = Vec.with_capacity(frames * 2)
+    for i in 0..frames {
+        let t = i.to_f64() / sr.to_f64()
+        let vl = (0.5 * std.f64.sin(std.f64.TAU * 300.0 * t)).to_f32()
+        let vh = (0.5 * std.f64.sin(std.f64.TAU * 7500.0 * t)).to_f32()
+        low_samples.push(vl)
+        low_samples.push(vl)
+        hi_samples.push(vh)
+        hi_samples.push(vh)
+    }
+    let low_buf = AudioBuffer { sample_rate: sr, channels: 2, samples: low_samples }
+    let hi_buf = AudioBuffer { sample_rate: sr, channels: 2, samples: hi_samples }
+
+    let low_out = apply_deesser(low_buf, 6500.0, -18.0, 6.0)
+    let hi_out = apply_deesser(hi_buf, 6500.0, -18.0, 6.0)
+
+    let low_in_rms = channel_rms_range(low_buf, 4000, 20000, 0)
+    let low_out_rms = channel_rms_range(low_out, 4000, 20000, 0)
+    let hi_in_rms = channel_rms_range(hi_buf, 4000, 20000, 0)
+    let hi_out_rms = channel_rms_range(hi_out, 4000, 20000, 0)
+
+    // 300 Hz fundamental essentially untouched
+    assert low_out_rms > low_in_rms * 0.98
+    // 7.5 kHz sibilance significantly attenuated
+    assert hi_out_rms < hi_in_rms * 0.72
+}
+
+test "apply_gain_pan_automation performs smooth ramp and constant-power pan sweep" {
+    let sr: u32 = 48000
+    let frames: u64 = 48000 // 1.0 s
+    let samples: Vec<f32> = Vec.filled(frames * 2, 0.5)
+    let src = AudioBuffer { sample_rate: sr, channels: 2, samples: samples }
+
+    // Pass keys unsorted to verify sorting + linear interpolation
+    let gain_keys: [AudioAutoKey; 2] = [
+        AudioAutoKey { time_s: 1.0, value: 1.0 },
+        AudioAutoKey { time_s: 0.0, value: 0.0 },
+    ]
+    let pan_keys: [AudioAutoKey; 2] = [
+        AudioAutoKey { time_s: 0.0, value: -1.0 }, // hard left
+        AudioAutoKey { time_s: 1.0, value: 1.0 },  // hard right
+    ]
+    let out = apply_gain_pan_automation(src, gain_keys, pan_keys)
+    assert out.channels == 2
+    assert out.samples.len() == frames * 2
+
+    // At t = 0: gain = 0
+    assert std.f32.abs(out.samples[0]) < 1e-4
+    assert std.f32.abs(out.samples[1]) < 1e-4
+
+    // At t = 0.5 s (frame 24000): gain = 0.5, pan = 0.0 -> L = R = 0.5 * 0.5 * sqrt(0.5)
+    let mid = 24000 * 2
+    let expected_mid = (0.25 * std.f64.sqrt(0.5)).to_f32()
+    assert std.f32.abs(out.samples[mid] - expected_mid) < 0.002
+    assert std.f32.abs(out.samples[mid + 1] - expected_mid) < 0.002
+
+    // At t = 1.0 s (last frame): gain ~ 1.0, pan ~ +1.0 -> L ~ 0, R ~ 0.5
+    let last = (frames - 1) * 2
+    assert std.f32.abs(out.samples[last]) < 0.002
+    assert std.f32.abs(out.samples[last + 1] - 0.5) < 0.002
+
+    // Constant-power check at t = 0.25 s (frame 12000): L^2 + R^2 == (s * gain)^2
+    let qtr = 12000 * 2
+    let ql = out.samples[qtr].to_f64()
+    let qr = out.samples[qtr + 1].to_f64()
+    let p_sum = ql * ql + qr * qr
+    let expected_p = (0.5 * 0.25) * (0.5 * 0.25)
+    assert std.f64.abs(p_sum - expected_p) < 0.0005
+    assert ql > qr
+
+    // Mono input with pan keys upmixes cleanly to stereo
+    let mono = AudioBuffer { sample_rate: sr, channels: 1, samples: Vec.filled(4800, 0.8) }
+    let mono_panned = apply_gain_pan_automation(mono, [], [AudioAutoKey { time_s: 0.0, value: -1.0 }])
+    assert mono_panned.channels == 2
+    assert mono_panned.samples.len() == 9600
+    assert std.f32.abs(mono_panned.samples[0] - 0.8) < 1e-4
+    assert std.f32.abs(mono_panned.samples[1]) < 1e-4
+}

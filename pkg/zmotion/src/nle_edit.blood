@@ -1,0 +1,717 @@
+namespace zmotion
+
+@derive(Copy, Eq)
+pub enum MarkerKind {
+    Point,
+    Chapter,
+    Comment,
+}
+
+pub struct TimelineMarker {
+    pub id: str,
+    pub at: Tick,
+    pub duration: Tick = Tick { value: 0 },
+    pub label: str = "",
+    pub color: str = "#38bdf8",
+    pub kind: MarkerKind = .Point,
+}
+
+pub struct NleClip {
+    pub id: str,
+    pub name: str,
+    pub source: str,
+    pub start: Tick,
+    pub duration: Tick,
+    pub source_in: Tick = Tick { value: 0 },
+    pub source_duration: Tick = Tick { value: 0 },
+    pub speed: f64 = 1.0,
+    pub audio_offset_in: i64 = 0,
+    pub audio_offset_out: i64 = 0,
+    pub muted: bool = false,
+    pub locked: bool = false,
+}
+
+pub struct NleTrack {
+    pub name: str,
+    pub kind: str = "video",
+    pub clips: Vec<NleClip>,
+}
+
+pub struct NleSequence {
+    pub name: str,
+    pub fps: FrameRate,
+    pub tracks: Vec<NleTrack>,
+    pub markers: Vec<TimelineMarker> = [],
+}
+
+@derive(Copy, Eq)
+pub struct MulticamCut {
+    pub at: Tick,
+    pub angle_index: u64,
+}
+
+priv fn abs_i64_to_u64(x: i64) -> u64 {
+    if x >= 0 {
+        x.to_u64()
+    } else if x == std.i64.MIN {
+        9_223_372_036_854_775_808
+    } else {
+        (-x).to_u64()
+    }
+}
+
+priv fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b {
+        std.u64.MAX
+    } else {
+        a + b
+    }
+}
+
+priv fn sat_sub_u64(a: u64, b: u64) -> u64 {
+    if b >= a { 0 } else { a - b }
+}
+
+priv fn sat_add_signed_u64(base: u64, delta: i64) -> u64 {
+    if delta >= 0 {
+        sat_add_u64(base, delta.to_u64())
+    } else {
+        sat_sub_u64(base, abs_i64_to_u64(delta))
+    }
+}
+
+priv fn clamp_speed(s: f64) -> f64 {
+    if !std.f64.is_finite(s) {
+        return 1.0
+    }
+    std.f64.clamp(s, 0.1, 16.0)
+}
+
+priv fn one_frame_ticks(fps: FrameRate) -> u64 {
+    let t = Tick.from_frame(1, fps).value
+    if t == 0 { 1 } else { t }
+}
+
+priv fn active_source_span(duration_ticks: u64, speed: f64) -> u64 {
+    let spd = clamp_speed(speed)
+    let raw = duration_ticks.to_f64() * spd
+    if !std.f64.is_finite(raw) || raw <= 0.0 {
+        return 0
+    }
+    if raw >= std.u64.MAX.to_f64() {
+        return std.u64.MAX
+    }
+    std.f64.round(raw).to_u64()
+}
+
+priv fn max_timeline_dur_for_source(avail_src: u64, speed: f64) -> u64 {
+    let spd = clamp_speed(speed)
+    let raw = avail_src.to_f64() / spd
+    if !std.f64.is_finite(raw) || raw <= 0.0 {
+        return 0
+    }
+    if raw >= std.u64.MAX.to_f64() {
+        return std.u64.MAX
+    }
+    std.f64.floor(raw).to_u64()
+}
+
+priv fn validate_track_idx(seq: NleSequence, track_idx: u64) fails { Error } {
+    if track_idx >= seq.tracks.len() {
+        fail make_error(.InvalidParameter, "track index out of bounds")
+    }
+}
+
+priv fn find_clip_idx(track: NleTrack, clip_id: str) -> u64 fails { Error } {
+    for i in 0..track.clips.len() {
+        if track.clips[i].id == clip_id {
+            return i
+        }
+    }
+    fail make_error(.InvalidParameter, "clip id not found on track")
+}
+
+priv fn ensure_unlocked(clip: NleClip) fails { Error } {
+    if clip.locked {
+        fail make_error(.InvalidParameter, "clip is locked")
+    }
+}
+
+/// Splits an unlocked clip on `track_idx` spanning strictly `clip.start < at < clip.start + clip.duration`
+/// into `<id>` (left) and `<id>_b` (right) with continuous speed-adjusted `source_in`.
+pub fn nle_razor_split(mut seq: NleSequence, track_idx: u64, at: Tick) -> bool fails { Error } {
+    validate_track_idx(seq, track_idx)?
+    let count = seq.tracks[track_idx].clips.len()
+    for i in 0..count {
+        if seq.tracks[track_idx].clips[i].locked {
+            continue
+        }
+        let c_start = seq.tracks[track_idx].clips[i].start.value
+        let c_dur = seq.tracks[track_idx].clips[i].duration.value
+        if at.value > c_start && at.value - c_start < c_dur {
+            let left_dur = at.value - c_start
+            let right_dur = c_dur - left_dur
+            let spd = clamp_speed(seq.tracks[track_idx].clips[i].speed)
+            let src_advance = active_source_span(left_dur, spd)
+            let right_src_in = sat_add_u64(seq.tracks[track_idx].clips[i].source_in.value, src_advance)
+
+            let right_clip = NleClip {
+                id: "${seq.tracks[track_idx].clips[i].id}_b",
+                name: seq.tracks[track_idx].clips[i].name.clone(),
+                source: seq.tracks[track_idx].clips[i].source.clone(),
+                start: at,
+                duration: Tick { value: right_dur },
+                source_in: Tick { value: right_src_in },
+                source_duration: seq.tracks[track_idx].clips[i].source_duration,
+                speed: seq.tracks[track_idx].clips[i].speed,
+                audio_offset_in: 0,
+                audio_offset_out: seq.tracks[track_idx].clips[i].audio_offset_out,
+                muted: seq.tracks[track_idx].clips[i].muted,
+                locked: false,
+            }
+
+            seq.tracks[track_idx].clips[i].duration = Tick { value: left_dur }
+            seq.tracks[track_idx].clips[i].audio_offset_out = 0
+            seq.tracks[track_idx].clips.push(move right_clip)
+            let j = seq.tracks[track_idx].clips.len() - 1
+            while j > i + 1 {
+                seq.tracks[track_idx].clips.swap(j, j - 1)
+                j -= 1
+            }
+            return true
+        }
+    }
+    false
+}
+
+/// Trims the in-edge or out-edge of `clip_id`, clamping duration >= 1 frame and `source_in >= 0`,
+/// and shifts all downstream clips on the track by the exact resulting duration change.
+pub fn nle_ripple_trim(
+    mut seq: NleSequence,
+    track_idx: u64,
+    clip_id: str,
+    trim_out_edge: bool,
+    delta_ticks: i64,
+) fails { Error } {
+    validate_track_idx(seq, track_idx)?
+    let idx = find_clip_idx(seq.tracks[track_idx], clip_id)?
+    ensure_unlocked(seq.tracks[track_idx].clips[idx])?
+
+    let min_dur = one_frame_ticks(seq.fps)
+    let old_dur = seq.tracks[track_idx].clips[idx].duration.value
+    let old_src_in = seq.tracks[track_idx].clips[idx].source_in.value
+    let src_dur = seq.tracks[track_idx].clips[idx].source_duration.value
+    let spd = clamp_speed(seq.tracks[track_idx].clips[idx].speed)
+
+    let shift_pos = true
+    let shift_mag: u64 = 0
+
+    if trim_out_edge {
+        let new_dur = sat_add_signed_u64(old_dur, delta_ticks)
+        if new_dur < min_dur {
+            new_dur = min_dur
+        }
+        if new_dur > old_dur && src_dur > 0 {
+            let avail_src = sat_sub_u64(src_dur, old_src_in)
+            let max_dur = max_timeline_dur_for_source(avail_src, spd)
+            if max_dur >= min_dur && new_dur > max_dur {
+                new_dur = max_dur
+            } else if max_dur < min_dur {
+                new_dur = old_dur
+            }
+        }
+        seq.tracks[track_idx].clips[idx].duration = Tick { value: new_dur }
+        if new_dur >= old_dur {
+            shift_pos = true
+            shift_mag = new_dur - old_dur
+        } else {
+            shift_pos = false
+            shift_mag = old_dur - new_dur
+        }
+    } else {
+        if delta_ticks >= 0 {
+            let max_trim = sat_sub_u64(old_dur, min_dur)
+            let actual_trim = std.num.min(delta_ticks.to_u64(), max_trim)
+            let src_adv = active_source_span(actual_trim, spd)
+            let new_src_in = sat_add_u64(old_src_in, src_adv)
+            let new_dur = old_dur - actual_trim
+            seq.tracks[track_idx].clips[idx].source_in = Tick { value: new_src_in }
+            seq.tracks[track_idx].clips[idx].duration = Tick { value: new_dur }
+            shift_pos = false
+            shift_mag = actual_trim
+        } else {
+            let ext_req = abs_i64_to_u64(delta_ticks)
+            let max_ext = max_timeline_dur_for_source(old_src_in, spd)
+            let actual_ext = std.num.min(ext_req, max_ext)
+            let src_pull = std.num.min(old_src_in, active_source_span(actual_ext, spd))
+            let new_src_in = old_src_in - src_pull
+            let new_dur = sat_add_u64(old_dur, actual_ext)
+            seq.tracks[track_idx].clips[idx].source_in = Tick { value: new_src_in }
+            seq.tracks[track_idx].clips[idx].duration = Tick { value: new_dur }
+            shift_pos = true
+            shift_mag = actual_ext
+        }
+    }
+
+    if shift_mag > 0 {
+        let count = seq.tracks[track_idx].clips.len()
+        for j in (idx + 1)..count {
+            let s = seq.tracks[track_idx].clips[j].start.value
+            let updated = if shift_pos {
+                sat_add_u64(s, shift_mag)
+            } else {
+                sat_sub_u64(s, shift_mag)
+            }
+            seq.tracks[track_idx].clips[j].start = Tick { value: updated }
+        }
+    }
+}
+
+/// Deletes `clip_id` and shifts all downstream clips left by the removed clip's duration.
+pub fn nle_ripple_delete(mut seq: NleSequence, track_idx: u64, clip_id: str) fails { Error } {
+    validate_track_idx(seq, track_idx)?
+    let idx = find_clip_idx(seq.tracks[track_idx], clip_id)?
+    ensure_unlocked(seq.tracks[track_idx].clips[idx])?
+
+    let removed_dur = seq.tracks[track_idx].clips[idx].duration.value
+    let _ = seq.tracks[track_idx].clips.remove(idx) catch {
+        NotFound => fail make_error(.InvalidParameter, "clip id not found on track"),
+    }
+    let count = seq.tracks[track_idx].clips.len()
+    for j in idx..count {
+        let s = seq.tracks[track_idx].clips[j].start.value
+        seq.tracks[track_idx].clips[j].start = Tick { value: sat_sub_u64(s, removed_dur) }
+    }
+}
+
+/// Deletes `clip_id` leaving a gap (downstream clips keep their exact timeline positions).
+pub fn nle_lift_delete(mut seq: NleSequence, track_idx: u64, clip_id: str) fails { Error } {
+    validate_track_idx(seq, track_idx)?
+    let idx = find_clip_idx(seq.tracks[track_idx], clip_id)?
+    ensure_unlocked(seq.tracks[track_idx].clips[idx])?
+
+    let _ = seq.tracks[track_idx].clips.remove(idx) catch {
+        NotFound => fail make_error(.InvalidParameter, "clip id not found on track"),
+    }
+}
+
+/// Moves the shared cut boundary between adjacent `left_clip_id` and `right_clip_id`
+/// while keeping total track duration strictly invariant.
+pub fn nle_roll_edit(
+    mut seq: NleSequence,
+    track_idx: u64,
+    left_clip_id: str,
+    right_clip_id: str,
+    delta_ticks: i64,
+) fails { Error } {
+    validate_track_idx(seq, track_idx)?
+    let left_idx = find_clip_idx(seq.tracks[track_idx], left_clip_id)?
+    let right_idx = find_clip_idx(seq.tracks[track_idx], right_clip_id)?
+    ensure_unlocked(seq.tracks[track_idx].clips[left_idx])?
+    ensure_unlocked(seq.tracks[track_idx].clips[right_idx])?
+
+    if left_idx + 1 != right_idx {
+        fail make_error(.InvalidParameter, "roll edit requires adjacent clips in track order")
+    }
+    let l_start = seq.tracks[track_idx].clips[left_idx].start.value
+    let l_dur = seq.tracks[track_idx].clips[left_idx].duration.value
+    let r_start = seq.tracks[track_idx].clips[right_idx].start.value
+    let r_dur = seq.tracks[track_idx].clips[right_idx].duration.value
+    if sat_add_u64(l_start, l_dur) != r_start {
+        fail make_error(.InvalidParameter, "roll edit requires clips to share an exact boundary")
+    }
+
+    let min_dur = one_frame_ticks(seq.fps)
+    let r_spd = clamp_speed(seq.tracks[track_idx].clips[right_idx].speed)
+    let r_src_in = seq.tracks[track_idx].clips[right_idx].source_in.value
+    let l_src_in = seq.tracks[track_idx].clips[left_idx].source_in.value
+    let l_src_dur = seq.tracks[track_idx].clips[left_idx].source_duration.value
+    let l_spd = clamp_speed(seq.tracks[track_idx].clips[left_idx].speed)
+
+    if delta_ticks >= 0 {
+        let max_move = sat_sub_u64(r_dur, min_dur)
+        if l_src_dur > 0 {
+            let avail_l = sat_sub_u64(l_src_dur, l_src_in)
+            let max_l_dur = max_timeline_dur_for_source(avail_l, l_spd)
+            let max_l_ext = sat_sub_u64(max_l_dur, l_dur)
+            max_move = std.num.min(max_move, max_l_ext)
+        }
+        let actual = std.num.min(delta_ticks.to_u64(), max_move)
+        let r_src_adv = active_source_span(actual, r_spd)
+
+        seq.tracks[track_idx].clips[left_idx].duration = Tick { value: l_dur + actual }
+        seq.tracks[track_idx].clips[right_idx].start = Tick { value: r_start + actual }
+        seq.tracks[track_idx].clips[right_idx].duration = Tick { value: r_dur - actual }
+        seq.tracks[track_idx].clips[right_idx].source_in = Tick { value: sat_add_u64(r_src_in, r_src_adv) }
+    } else {
+        let max_move = sat_sub_u64(l_dur, min_dur)
+        let actual = std.num.min(abs_i64_to_u64(delta_ticks), max_move)
+        let r_src_pull = active_source_span(actual, r_spd)
+
+        seq.tracks[track_idx].clips[left_idx].duration = Tick { value: l_dur - actual }
+        seq.tracks[track_idx].clips[right_idx].start = Tick { value: r_start - actual }
+        seq.tracks[track_idx].clips[right_idx].duration = Tick { value: r_dur + actual }
+        seq.tracks[track_idx].clips[right_idx].source_in = Tick { value: sat_sub_u64(r_src_in, r_src_pull) }
+    }
+}
+
+/// Slides `source_in` of `clip_id` without changing its timeline `start` or `duration`.
+/// Clamps to `[0, source_duration - active_source_span]` when `source_duration > 0`.
+pub fn nle_slip_edit(
+    mut seq: NleSequence,
+    track_idx: u64,
+    clip_id: str,
+    delta_ticks: i64,
+) fails { Error } {
+    validate_track_idx(seq, track_idx)?
+    let idx = find_clip_idx(seq.tracks[track_idx], clip_id)?
+    ensure_unlocked(seq.tracks[track_idx].clips[idx])?
+
+    let old_in = seq.tracks[track_idx].clips[idx].source_in.value
+    let src_dur = seq.tracks[track_idx].clips[idx].source_duration.value
+    let dur = seq.tracks[track_idx].clips[idx].duration.value
+    let spd = clamp_speed(seq.tracks[track_idx].clips[idx].speed)
+
+    let new_in = sat_add_signed_u64(old_in, delta_ticks)
+    if src_dur > 0 {
+        let span = active_source_span(dur, spd)
+        let max_in = sat_sub_u64(src_dur, span)
+        if new_in > max_in {
+            new_in = max_in
+        }
+    }
+    seq.tracks[track_idx].clips[idx].source_in = Tick { value: new_in }
+}
+
+/// Slides `clip_id` along the timeline while symmetrically trimming the preceding clip's
+/// out-edge and the following clip's in-edge, keeping total track duration invariant.
+pub fn nle_slide_edit(
+    mut seq: NleSequence,
+    track_idx: u64,
+    clip_id: str,
+    delta_ticks: i64,
+) fails { Error } {
+    validate_track_idx(seq, track_idx)?
+    let idx = find_clip_idx(seq.tracks[track_idx], clip_id)?
+    let count = seq.tracks[track_idx].clips.len()
+    if idx == 0 || idx + 1 >= count {
+        fail make_error(.InvalidParameter, "slide edit requires both a preceding and following clip")
+    }
+    let prev_idx = idx - 1
+    let next_idx = idx + 1
+    ensure_unlocked(seq.tracks[track_idx].clips[prev_idx])?
+    ensure_unlocked(seq.tracks[track_idx].clips[idx])?
+    ensure_unlocked(seq.tracks[track_idx].clips[next_idx])?
+
+    let p_start = seq.tracks[track_idx].clips[prev_idx].start.value
+    let p_dur = seq.tracks[track_idx].clips[prev_idx].duration.value
+    let c_start = seq.tracks[track_idx].clips[idx].start.value
+    let c_dur = seq.tracks[track_idx].clips[idx].duration.value
+    let n_start = seq.tracks[track_idx].clips[next_idx].start.value
+    let n_dur = seq.tracks[track_idx].clips[next_idx].duration.value
+    if sat_add_u64(p_start, p_dur) != c_start || sat_add_u64(c_start, c_dur) != n_start {
+        fail make_error(.InvalidParameter, "slide edit requires adjacent clips with no gaps")
+    }
+
+    let min_dur = one_frame_ticks(seq.fps)
+    let n_spd = clamp_speed(seq.tracks[track_idx].clips[next_idx].speed)
+    let n_src_in = seq.tracks[track_idx].clips[next_idx].source_in.value
+
+    if delta_ticks >= 0 {
+        let max_move = sat_sub_u64(n_dur, min_dur)
+        let actual = std.num.min(delta_ticks.to_u64(), max_move)
+        let n_src_adv = active_source_span(actual, n_spd)
+
+        seq.tracks[track_idx].clips[prev_idx].duration = Tick { value: p_dur + actual }
+        seq.tracks[track_idx].clips[idx].start = Tick { value: c_start + actual }
+        seq.tracks[track_idx].clips[next_idx].start = Tick { value: n_start + actual }
+        seq.tracks[track_idx].clips[next_idx].duration = Tick { value: n_dur - actual }
+        seq.tracks[track_idx].clips[next_idx].source_in = Tick { value: sat_add_u64(n_src_in, n_src_adv) }
+    } else {
+        let max_move = sat_sub_u64(p_dur, min_dur)
+        let actual = std.num.min(abs_i64_to_u64(delta_ticks), max_move)
+        let n_src_pull = active_source_span(actual, n_spd)
+
+        seq.tracks[track_idx].clips[prev_idx].duration = Tick { value: p_dur - actual }
+        seq.tracks[track_idx].clips[idx].start = Tick { value: c_start - actual }
+        seq.tracks[track_idx].clips[next_idx].start = Tick { value: n_start - actual }
+        seq.tracks[track_idx].clips[next_idx].duration = Tick { value: n_dur + actual }
+        seq.tracks[track_idx].clips[next_idx].source_in = Tick { value: sat_sub_u64(n_src_in, n_src_pull) }
+    }
+}
+
+/// Stretches or compresses `clip_id` to `new_duration`, updating `speed` clamped to `[0.1, 16.0]`.
+pub fn nle_rate_stretch(
+    mut seq: NleSequence,
+    track_idx: u64,
+    clip_id: str,
+    new_duration: Tick,
+) fails { Error } {
+    validate_track_idx(seq, track_idx)?
+    if new_duration.value == 0 {
+        fail make_error(.NonPositiveDuration, "new duration must be > 0")
+    }
+    let idx = find_clip_idx(seq.tracks[track_idx], clip_id)?
+    ensure_unlocked(seq.tracks[track_idx].clips[idx])?
+
+    let old_dur = seq.tracks[track_idx].clips[idx].duration.value
+    let old_speed = clamp_speed(seq.tracks[track_idx].clips[idx].speed)
+    let ratio = old_dur.to_f64() / new_duration.value.to_f64()
+    seq.tracks[track_idx].clips[idx].speed = clamp_speed(old_speed * ratio)
+    seq.tracks[track_idx].clips[idx].duration = new_duration
+}
+
+/// Sets J-Cut (`j_cut_ticks` < 0 = audio starts before video) and L-Cut
+/// (`l_cut_ticks` > 0 = audio trails past video) offsets on `clip_id`.
+pub fn nle_split_audio_trim(
+    mut seq: NleSequence,
+    track_idx: u64,
+    clip_id: str,
+    j_cut_ticks: i64,
+    l_cut_ticks: i64,
+) fails { Error } {
+    validate_track_idx(seq, track_idx)?
+    let idx = find_clip_idx(seq.tracks[track_idx], clip_id)?
+    ensure_unlocked(seq.tracks[track_idx].clips[idx])?
+
+    seq.tracks[track_idx].clips[idx].audio_offset_in = j_cut_ticks
+    seq.tracks[track_idx].clips[idx].audio_offset_out = l_cut_ticks
+}
+
+priv fn clone_marker(m: TimelineMarker) -> TimelineMarker {
+    TimelineMarker {
+        id: m.id.clone(),
+        at: m.at,
+        duration: m.duration,
+        label: m.label.clone(),
+        color: m.color.clone(),
+        kind: m.kind,
+    }
+}
+
+/// Inserts a marker keeping `seq.markers` stably sorted by timestamp.
+pub fn nle_add_marker(mut seq: NleSequence, marker: TimelineMarker) {
+    let at_val = marker.at.value
+    seq.markers.push(clone_marker(marker))
+    let j = seq.markers.len() - 1
+    while j > 0 && seq.markers[j - 1].at.value > at_val {
+        seq.markers.swap(j, j - 1)
+        j -= 1
+    }
+}
+
+/// Returns the earliest marker strictly after `after_tick`, if any.
+pub fn nle_next_marker(seq: NleSequence, after_tick: Tick) -> Option<TimelineMarker> {
+    let found = false
+    let best_idx: u64 = 0
+    let best_at: u64 = std.u64.MAX
+    for i in 0..seq.markers.len() {
+        let t = seq.markers[i].at.value
+        if t > after_tick.value && (!found || t < best_at) {
+            found = true
+            best_idx = i
+            best_at = t
+        }
+    }
+    if found {
+        .Some(clone_marker(seq.markers[best_idx]))
+    } else {
+        .None
+    }
+}
+
+/// Returns the latest marker strictly before `before_tick`, if any.
+pub fn nle_prev_marker(seq: NleSequence, before_tick: Tick) -> Option<TimelineMarker> {
+    let found = false
+    let best_idx: u64 = 0
+    let best_at: u64 = 0
+    for i in 0..seq.markers.len() {
+        let t = seq.markers[i].at.value
+        if t < before_tick.value && (!found || t >= best_at) {
+            found = true
+            best_idx = i
+            best_at = t
+        }
+    }
+    if found {
+        .Some(clone_marker(seq.markers[best_idx]))
+    } else {
+        .None
+    }
+}
+
+priv fn rms_envelope_at_rate(buf: zmedia.AudioBuffer, env_hz: f64) -> Vec<f64> {
+    if buf.sample_rate == 0 || buf.channels == 0 || buf.samples.is_empty() || env_hz <= 0.0 {
+        return []
+    }
+    let ch = buf.channels.to_u64()
+    let total_frames = buf.samples.len() / ch
+    if total_frames == 0 {
+        return []
+    }
+    let sr = buf.sample_rate.to_f64()
+    let total_sec = total_frames.to_f64() / sr
+    let bins = std.f64.ceil(total_sec * env_hz).to_u64()
+    if bins == 0 {
+        return []
+    }
+    let env: Vec<f64> = Vec.with_capacity(bins)
+    for b in 0..bins {
+        let f_start = std.f64.floor((b.to_f64() / env_hz) * sr).to_u64()
+        let f_end = std.f64.floor(((b + 1).to_f64() / env_hz) * sr).to_u64()
+        if f_start >= total_frames {
+            break
+        }
+        if f_end > total_frames {
+            f_end = total_frames
+        }
+        if f_end <= f_start {
+            env.push(0.0)
+            continue
+        }
+        let sum_sq = 0.0
+        for f in f_start..f_end {
+            let base = f * ch
+            let mono = 0.0
+            for c in 0..ch {
+                mono += buf.samples[base + c].to_f64()
+            }
+            mono /= ch.to_f64()
+            sum_sq += mono * mono
+        }
+        let rms = std.f64.sqrt(sum_sq / (f_end - f_start).to_f64())
+        env.push(rms)
+    }
+    env
+}
+
+priv fn compute_ncc_at_lag(
+    ref_z: [f64],
+    cam_z: [f64],
+    lag: i64,
+    denom: f64,
+) -> f64 {
+    let n_ref = ref_z.len().to_i64()
+    let n_cam = cam_z.len().to_i64()
+    let start_i = if lag < 0 { -lag } else { 0 }
+    let end_i = std.num.min(n_ref, n_cam - lag)
+    if end_i <= start_i || denom <= 1e-12 {
+        return 0.0
+    }
+    let num = 0.0
+    for i in start_i..end_i {
+        let rv = ref_z[i.to_u64()]
+        let cv = cam_z[(i + lag).to_u64()]
+        num += rv * cv
+    }
+    num / denom
+}
+
+/// Downsamples two audio buffers into ~100 Hz RMS envelopes and runs zero-mean
+/// normalized cross-correlation over `[-max_lag_sec, +max_lag_sec]` with parabolic
+/// peak interpolation to return the offset (seconds) aligning `cam_audio` onto `ref_audio`.
+pub fn sync_multicam_audio_offset(
+    ref_audio: zmedia.AudioBuffer,
+    cam_audio: zmedia.AudioBuffer,
+    max_lag_sec: f64 = 5.0,
+) -> f64 {
+    let env_hz = 100.0
+    let ref_env = rms_envelope_at_rate(ref_audio, env_hz)
+    let cam_env = rms_envelope_at_rate(cam_audio, env_hz)
+    let n_ref = ref_env.len()
+    let n_cam = cam_env.len()
+    if n_ref < 3 || n_cam < 3 || !std.f64.is_finite(max_lag_sec) || max_lag_sec < 0.0 {
+        return 0.0
+    }
+
+    let ref_mean = 0.0
+    for i in 0..n_ref {
+        ref_mean += ref_env[i]
+    }
+    ref_mean /= n_ref.to_f64()
+
+    let cam_mean = 0.0
+    for i in 0..n_cam {
+        cam_mean += cam_env[i]
+    }
+    cam_mean /= n_cam.to_f64()
+
+    let ref_z: Vec<f64> = Vec.with_capacity(n_ref)
+    let er = 0.0
+    for i in 0..n_ref {
+        let v = ref_env[i] - ref_mean
+        er += v * v
+        ref_z.push(v)
+    }
+    let cam_z: Vec<f64> = Vec.with_capacity(n_cam)
+    let ec = 0.0
+    for i in 0..n_cam {
+        let v = cam_env[i] - cam_mean
+        ec += v * v
+        cam_z.push(v)
+    }
+    let norm_denom = std.f64.sqrt(er * ec)
+    if norm_denom <= 1e-12 {
+        return 0.0
+    }
+
+    let max_lag_bins = std.f64.round(max_lag_sec * env_hz).to_i64()
+    let ref_limit = n_ref.to_i64() - 3
+    let cam_limit = n_cam.to_i64() - 3
+    let neg_bound = -std.num.min(max_lag_bins, ref_limit)
+    let pos_bound = std.num.min(max_lag_bins, cam_limit)
+    if pos_bound < neg_bound {
+        return 0.0
+    }
+
+    let best_lag: i64 = 0
+    let best_corr = -2.0
+    let lag_count = (pos_bound - neg_bound + 1).to_u64()
+    let scores: Vec<f64> = Vec.with_capacity(lag_count)
+    let best_pos: u64 = 0
+
+    for k in 0..lag_count {
+        let lag = neg_bound + k.to_i64()
+        let c = compute_ncc_at_lag(ref_z, cam_z, lag, norm_denom)
+        scores.push(c)
+        if c > best_corr {
+            best_corr = c
+            best_lag = lag
+            best_pos = k
+        }
+    }
+
+    if best_corr <= 0.0 {
+        return 0.0
+    }
+
+    let refined = best_lag.to_f64()
+    if best_pos > 0 && best_pos + 1 < lag_count {
+        let y_m = scores[best_pos - 1]
+        let y_0 = scores[best_pos]
+        let y_p = scores[best_pos + 1]
+        let denom = y_m - 2.0 * y_0 + y_p
+        if std.f64.abs(denom) > 1e-12 {
+            let frac = std.f64.clamp(0.5 * (y_m - y_p) / denom, -0.5, 0.5)
+            refined += frac
+        }
+    }
+
+    refined / env_hz
+}
+
+/// Returns the active multicam angle index at tick `at` (defaults to `0` before the first cut).
+pub fn resolve_multicam_angle_at(cuts: [MulticamCut], at: Tick) -> u64 {
+    let found = false
+    let best_at: u64 = 0
+    let angle: u64 = 0
+    for i in 0..cuts.len() {
+        let t = cuts[i].at.value
+        if t <= at.value && (!found || t >= best_at) {
+            found = true
+            best_at = t
+            angle = cuts[i].angle_index
+        }
+    }
+    angle
+}

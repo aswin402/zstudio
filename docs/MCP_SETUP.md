@@ -1,6 +1,6 @@
-# ZStudio MCP & AI Agent Setup Guide (`v0.1.0`)
+# ZStudio MCP & AI Agent Setup Guide (`v0.2.0`)
 
-**`zstudio-mcp`** is a pure-Blood, zero-external-binary Model Context Protocol (MCP) server speaking newline-delimited JSON-RPC 2.0 over `stdio`. Its entire 5-tool schema fits in **`<= 4,400` characters** and its `.zs` core specification fits in **`<= 2,400` characters** — giving AI coding agents full 2D vector, kinetic video, watertight 3D CAD, path tracing, polyphonic audio, and 23-format export powers without bloating the context window.
+**`zstudio-mcp`** is a pure-Blood, zero-external-binary Model Context Protocol (MCP) server speaking newline-delimited JSON-RPC 2.0 over `stdio`. Its entire 5-tool schema fits in **`<= 4,400` characters** and its `.zs` core specification fits in **`<= 2,400` characters** — giving AI coding agents full 2D vector & photo finishing, kinetic video & NLE timelines, watertight 3D CAD, volumetric path tracing, polyphonic music, and **25-format** pure-Blood export powers (including layered `.psd` and `.fcpxml` v1.10) without bloating the context window.
 
 ---
 
@@ -102,7 +102,7 @@ ZStudio ships a ready-to-use agent skill at [`skills/zstudio/SKILL.md`](../skill
 | `inspect` | Non-mutating queries: part manifold metrics, 4-state `clearance`, planar `section`, MRT `pick`, `recipes`, on-demand `topic` docs, perceptual `audit`, or SSIM `diff` | Topics: `core`, `2d`, `3d`, `motion`, `shaders`, `recipes`, `audio`, `color`, `gbnf`, `audit`, `diff` |
 | `tx` | Instant copy-on-write `checkpoint`, `rollback`, `undo`, `redo`, `reset` | Synced atomically with `--journal` |
 | `lint` | Static pre-render check across CAD manifold/contacts, layout/text overflow, timeline/rig cycles, audio clipping/LUFS, and `STALE_OVERRIDE_PATH` drift | Pass `overrides` to validate `.zs.overrides.json` |
-| `export` | Export one `path` or batch `paths[]` across all **23** pure-Blood formats | Supports `--mode pathtrace`, `samples`, `bounces`, `frames`, `view`, `transparent` |
+| `export` | Export one `path` or batch `paths[]` across all **25** pure-Blood formats (including layered `.psd` & `.fcpxml`) | Supports `--mode pathtrace`, `samples`, `bounces`, `frames`, `view`, `transparent` |
 
 ### Recommended Agent Loop
 
@@ -126,5 +126,5 @@ Run the native Vulkan desktop Studio side-by-side with your AI agent:
 ```
 
 - **Agent edits `scene.zs`:** `zstudio-ui` hot-reloads immediately while preserving the human's 360° camera orbit, playhead position, active panel tab (`Params` / `Scene` / `Mixer` / `Color` / `Lint`), broadcast scope mode, and work-area loop.
-- **Human tweaks visuals in the UI:** Color grades, transform gizmos, Bezier curves, 2D Vector Pen paths, and per-track Audio Mixer gain/pan/mute/solo changes save cleanly into `scene.zs.overrides.json` without clobbering the agent's `.zs` source code.
+- **Human tweaks visuals in the UI:** R/G/B Curves & Levels, transform gizmos, Bezier curves, 2D Vector Pen paths, Puppet Warp pins, Timeline Markers, Dopesheet clip trims, and per-track Audio Mixer gain/pan/mute/solo changes save cleanly into `scene.zs.overrides.json` without clobbering the agent's `.zs` source code.
 - **Agent reads human state:** Passing `overrides: "scene.zs.overrides.json"` to `eval` or `lint` applies the human's non-destructive tweaks directly in headless renders and flags any `STALE_OVERRIDE_PATH` if the agent renames a solid, layer, or audio track.

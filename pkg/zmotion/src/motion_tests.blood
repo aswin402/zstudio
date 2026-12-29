@@ -1157,3 +1157,328 @@ test "deterministic rigid-body drop, corner tumble, settling, and collisions" {
     let rp = rolled.get("roller")?
     assert std.f64.abs(rp.rot_deg.y) > 5.0
 }
+
+priv fn nle_track_end(track: NleTrack) -> u64 {
+    let max_end: u64 = 0
+    for i in 0..track.clips.len() {
+        let e = track.clips[i].start.value + track.clips[i].duration.value
+        if e > max_end {
+            max_end = e
+        }
+    }
+    max_end
+}
+
+priv fn f24(frames: u64) -> Tick {
+    Tick.from_frame(frames, FrameRate.fps_24())
+}
+
+test "filmcraft nle edit algebra, j/l cuts, and markers" {
+    let fps = FrameRate.fps_24()
+    let seq = NleSequence {
+        name: "Edit Test",
+        fps: fps,
+        tracks: [
+            NleTrack {
+                name: "V1",
+                kind: "video",
+                clips: [
+                    NleClip {
+                        id: "c1",
+                        name: "Intro",
+                        source: "intro.mov",
+                        start: f24(0),
+                        duration: f24(48),
+                        source_in: f24(0),
+                        source_duration: f24(120),
+                        speed: 1.0,
+                    },
+                    NleClip {
+                        id: "c2",
+                        name: "Body",
+                        source: "body.mov",
+                        start: f24(48),
+                        duration: f24(72),
+                        source_in: f24(24),
+                        source_duration: f24(200),
+                        speed: 2.0,
+                    },
+                    NleClip {
+                        id: "c3",
+                        name: "Outro",
+                        source: "outro.mov",
+                        start: f24(120),
+                        duration: f24(48),
+                        source_in: f24(10),
+                        source_duration: f24(120),
+                        speed: 1.0,
+                    },
+                ],
+            },
+        ],
+    }
+
+    let orig_total = nle_track_end(seq.tracks[0])
+    assert orig_total == f24(168).value
+
+    // Razor split on speed=2.0 clip checks continuous speed-adjusted source_in
+    assert !(nle_razor_split(mut seq, 0, f24(48))?) // exact boundary does not split
+    assert nle_razor_split(mut seq, 0, f24(60))?
+    assert seq.tracks[0].clips.len() == 4
+    assert seq.tracks[0].clips[1].id == "c2"
+    assert seq.tracks[0].clips[1].duration.value == f24(12).value
+    assert seq.tracks[0].clips[2].id == "c2_b"
+    assert seq.tracks[0].clips[2].start.value == f24(60).value
+    assert seq.tracks[0].clips[2].duration.value == f24(60).value
+    assert seq.tracks[0].clips[2].source_in.value == f24(24 + 24).value // 12 frames * 2.0 speed
+
+    // Roll edit moves shared boundary keeping total duration strictly invariant
+    let before_roll = nle_track_end(seq.tracks[0])
+    nle_roll_edit(mut seq, 0, "c1", "c2", f24(6).value.to_i64())?
+    assert seq.tracks[0].clips[0].duration.value == f24(54).value
+    assert seq.tracks[0].clips[1].start.value == f24(54).value
+    assert seq.tracks[0].clips[1].duration.value == f24(6).value
+    assert seq.tracks[0].clips[1].source_in.value == f24(24 + 12).value
+    assert nle_track_end(seq.tracks[0]) == before_roll
+
+    // Roll edit back past left edge clamps at >= 1 frame
+    nle_roll_edit(mut seq, 0, "c1", "c2", -(f24(200).value.to_i64()))?
+    assert seq.tracks[0].clips[0].duration.value == f24(1).value
+    assert seq.tracks[0].clips[1].start.value == f24(1).value
+    assert nle_track_end(seq.tracks[0]) == before_roll
+
+    // Reset c1/c2 boundary via roll edit
+    nle_roll_edit(mut seq, 0, "c1", "c2", f24(47).value.to_i64())?
+    assert seq.tracks[0].clips[0].duration.value == f24(48).value
+    assert nle_track_end(seq.tracks[0]) == before_roll
+
+    // Slip edit clamps strictly within [0, source_duration - active_source_span]
+    nle_slip_edit(mut seq, 0, "c3", f24(500).value.to_i64())?
+    assert seq.tracks[0].clips[3].start.value == f24(120).value
+    assert seq.tracks[0].clips[3].duration.value == f24(48).value
+    assert seq.tracks[0].clips[3].source_in.value == f24(120 - 48).value
+    nle_slip_edit(mut seq, 0, "c3", -(f24(500).value.to_i64()))?
+    assert seq.tracks[0].clips[3].source_in.value == 0
+
+    // Slide edit keeps total duration and sliding clip's duration strictly invariant
+    let before_slide = nle_track_end(seq.tracks[0])
+    let c2_b_dur = seq.tracks[0].clips[2].duration.value
+    nle_slide_edit(mut seq, 0, "c2_b", f24(12).value.to_i64())?
+    assert seq.tracks[0].clips[2].start.value == f24(72).value
+    assert seq.tracks[0].clips[2].duration.value == c2_b_dur
+    assert seq.tracks[0].clips[1].duration.value == f24(24).value
+    assert seq.tracks[0].clips[3].start.value == f24(132).value
+    assert seq.tracks[0].clips[3].duration.value == f24(36).value
+    assert nle_track_end(seq.tracks[0]) == before_slide
+
+    // Ripple trim out-edge shifts downstream clips identically
+    nle_ripple_trim(mut seq, 0, "c1", true, -(f24(8).value.to_i64()))?
+    assert seq.tracks[0].clips[0].duration.value == f24(40).value
+    assert seq.tracks[0].clips[1].start.value == f24(40).value
+    assert seq.tracks[0].clips[2].start.value == f24(64).value
+    assert seq.tracks[0].clips[3].start.value == f24(124).value
+
+    // Ripple trim in-edge clamps source_in >= 0 and duration >= 1 frame
+    let old_c3_in = seq.tracks[0].clips[3].source_in.value
+    nle_ripple_trim(mut seq, 0, "c3", false, f24(10).value.to_i64())?
+    assert seq.tracks[0].clips[3].source_in.value == old_c3_in + f24(10).value
+    assert seq.tracks[0].clips[3].duration.value == f24(26).value
+    nle_ripple_trim(mut seq, 0, "c3", false, -(f24(1000).value.to_i64()))?
+    assert seq.tracks[0].clips[3].source_in.value == 0
+
+    // Rate stretch updates speed clamped to [0.1, 16.0]
+    nle_rate_stretch(mut seq, 0, "c1", f24(20))?
+    assert seq.tracks[0].clips[0].duration.value == f24(20).value
+    assert approx_eq(seq.tracks[0].clips[0].speed, 2.0, 1e-9)
+    nle_rate_stretch(mut seq, 0, "c1", f24(1))?
+    assert approx_eq(seq.tracks[0].clips[0].speed, 16.0, 1e-9)
+    nle_rate_stretch(mut seq, 0, "c1", f24(1000))?
+    assert approx_eq(seq.tracks[0].clips[0].speed, 0.1, 1e-9)
+
+    // Split audio trim (J-cut negative in, L-cut positive out)
+    let j_ticks = -(f24(6).value.to_i64())
+    let l_ticks = f24(12).value.to_i64()
+    nle_split_audio_trim(mut seq, 0, "c1", j_ticks, l_ticks)?
+    assert seq.tracks[0].clips[0].audio_offset_in == j_ticks
+    assert seq.tracks[0].clips[0].audio_offset_out == l_ticks
+
+    // Ripple delete closes gap
+    let before_del = seq.tracks[0].clips[2].start.value
+    let c2_dur = seq.tracks[0].clips[1].duration.value
+    nle_ripple_delete(mut seq, 0, "c2")?
+    assert seq.tracks[0].clips.len() == 3
+    assert seq.tracks[0].clips[1].id == "c2_b"
+    assert seq.tracks[0].clips[1].start.value == before_del - c2_dur
+
+    // Lift delete leaves gap
+    let outro_start = seq.tracks[0].clips[2].start.value
+    nle_lift_delete(mut seq, 0, "c2_b")?
+    assert seq.tracks[0].clips.len() == 2
+    assert seq.tracks[0].clips[1].id == "c3"
+    assert seq.tracks[0].clips[1].start.value == outro_start
+
+    // Locked clip rejects edit
+    seq.tracks[0].clips[0].locked = true
+    assert (try nle_lift_delete(mut seq, 0, "c1")) is .Err(e) && e.kind == .InvalidParameter
+
+    // Markers add / next / prev navigation
+    nle_add_marker(mut seq, TimelineMarker { id: "m2", at: f24(96), label: "Beat", kind: .Chapter })
+    nle_add_marker(mut seq, TimelineMarker { id: "m1", at: f24(24), label: "Open", kind: .Point })
+    nle_add_marker(mut seq, TimelineMarker { id: "m3", at: f24(144), label: "Note", kind: .Comment })
+    assert seq.markers.len() == 3
+    assert seq.markers[0].id == "m1" && seq.markers[1].id == "m2" && seq.markers[2].id == "m3"
+    assert nle_next_marker(seq, f24(0)) is .Some(mn1) && mn1.id == "m1"
+    assert nle_next_marker(seq, f24(24)) is .Some(mn2) && mn2.id == "m2"
+    assert nle_next_marker(seq, f24(144)) is .None
+    assert nle_prev_marker(seq, f24(144)) is .Some(mp1) && mp1.id == "m2"
+    assert nle_prev_marker(seq, f24(24)) is .None
+}
+
+test "multicam audio sync offset and angle resolution" {
+    let sr: u32 = 8000
+    let dur_sec = 3.0
+    let n = (sr.to_f64() * dur_sec).to_u64()
+    let ref_samples: Vec<f32> = Vec.filled(n, 0.0)
+    let cam_samples: Vec<f32> = Vec.filled(n, 0.0)
+
+    // Place a sharp clap/tone burst at 0.80s and a second smaller burst at 1.40s in ref;
+    // shift cam by exactly +0.35s (so bursts land at 1.15s and 1.75s).
+    let ref_p1 = (0.80 * sr.to_f64()).to_u64()
+    let ref_p2 = (1.40 * sr.to_f64()).to_u64()
+    let shift_s = (0.35 * sr.to_f64()).to_u64()
+    let burst_len = (0.04 * sr.to_f64()).to_u64()
+    for i in 0..burst_len {
+        let env = std.f64.sin(std.f64.PI * i.to_f64() / burst_len.to_f64())
+        let carrier = std.f64.sin(2.0 * std.f64.PI * 1000.0 * i.to_f64() / sr.to_f64())
+        let v1 = (env * carrier * 0.9).to_f32()
+        let v2 = (env * carrier * 0.5).to_f32()
+        ref_samples[ref_p1 + i] = v1
+        cam_samples[ref_p1 + shift_s + i] = v1
+        ref_samples[ref_p2 + i] = v2
+        cam_samples[ref_p2 + shift_s + i] = v2
+    }
+
+    let ref_buf = zmedia.AudioBuffer { sample_rate: sr, channels: 1, samples: move ref_samples }
+    let cam_buf = zmedia.AudioBuffer { sample_rate: sr, channels: 1, samples: move cam_samples }
+    let offset = sync_multicam_audio_offset(ref_buf, cam_buf, 2.0)
+    assert approx_eq(offset, 0.35, 0.02)
+
+    let cuts: Vec<MulticamCut> = [
+        MulticamCut { at: Tick.from_seconds(1.0), angle_index: 1 },
+        MulticamCut { at: Tick.from_seconds(2.5), angle_index: 2 },
+        MulticamCut { at: Tick.from_seconds(4.0), angle_index: 0 },
+    ]
+    assert resolve_multicam_angle_at(cuts, Tick.from_seconds(0.0)) == 0
+    assert resolve_multicam_angle_at(cuts, Tick.from_seconds(0.99)) == 0
+    assert resolve_multicam_angle_at(cuts, Tick.from_seconds(1.0)) == 1
+    assert resolve_multicam_angle_at(cuts, Tick.from_seconds(2.49)) == 1
+    assert resolve_multicam_angle_at(cuts, Tick.from_seconds(2.5)) == 2
+    assert resolve_multicam_angle_at(cuts, Tick.from_seconds(5.0)) == 0
+}
+
+test "fcpxml v1.10 and otio markers interchange round-trip" {
+    let tl = InterchangeTimeline {
+        name: "Launch & Demo <Cut>",
+        fps: FrameRate.fps_23976(),
+        tracks: [
+            InterchangeTrack {
+                name: "V1",
+                kind: "Video",
+                clips: [
+                    InterchangeClip {
+                        name: "Hero \"Intro\"",
+                        source: "media/hero&intro.mov",
+                        start_frame: 0,
+                        duration_frames: 48,
+                        source_in_frame: 24,
+                    },
+                    InterchangeClip {
+                        name: "Product Spin",
+                        source: "media/spin_01.mov",
+                        start_frame: 60,
+                        duration_frames: 72,
+                        source_in_frame: 0,
+                        transition_in: "Cross Dissolve",
+                        transition_frames: 12,
+                    },
+                ],
+            },
+            InterchangeTrack {
+                name: "A1",
+                kind: "Audio",
+                clips: [
+                    InterchangeClip {
+                        name: "Score Bed",
+                        source: "audio/score_master.wav",
+                        start_frame: 0,
+                        duration_frames: 132,
+                        source_in_frame: 0,
+                    },
+                ],
+            },
+        ],
+        markers: [
+            InterchangeMarker { frame: 12, duration_frames: 1, label: "Logo Hit", color: "#ff5a36" },
+            InterchangeMarker { frame: 52, duration_frames: 2, label: "Gap Note", color: "#38bdf8" },
+            InterchangeMarker { frame: 96, duration_frames: 1, label: "CTA & End", color: "#22c55e" },
+        ],
+    }
+
+    let xml = export_fcpxml(tl)
+    assert xml.contains("<?xml version=\"1.0\" encoding=\"UTF-8\"?>")
+    assert xml.contains("<!DOCTYPE fcpxml>")
+    assert xml.contains("<fcpxml version=\"1.10\">")
+    assert xml.contains("frameDuration=\"1001/24000s\"")
+    assert xml.contains("&amp;")
+    assert xml.contains("&quot;")
+    assert xml.contains("<gap ")
+    assert xml.contains("<transition ")
+    assert xml.contains("<marker ")
+
+    let rt = import_fcpxml(xml)?
+    assert rt.name == "Launch & Demo <Cut>"
+    assert rt.fps == FrameRate.fps_23976()
+    assert rt.tracks.len() == 2
+    assert rt.tracks[0].kind == "Video"
+    assert rt.tracks[0].clips.len() == 2
+    assert rt.tracks[0].clips[0].name == "Hero \"Intro\""
+    assert rt.tracks[0].clips[0].source == "media/hero&intro.mov"
+    assert rt.tracks[0].clips[0].start_frame == 0
+    assert rt.tracks[0].clips[0].duration_frames == 48
+    assert rt.tracks[0].clips[0].source_in_frame == 24
+    assert rt.tracks[0].clips[1].name == "Product Spin"
+    assert rt.tracks[0].clips[1].source == "media/spin_01.mov"
+    assert rt.tracks[0].clips[1].start_frame == 60
+    assert rt.tracks[0].clips[1].duration_frames == 72
+    assert rt.tracks[0].clips[1].transition_in == "Cross Dissolve"
+    assert rt.tracks[0].clips[1].transition_frames == 12
+    assert rt.tracks[1].kind == "Audio"
+    assert rt.tracks[1].clips.len() == 1
+    assert rt.tracks[1].clips[0].name == "Score Bed"
+    assert rt.tracks[1].clips[0].source == "audio/score_master.wav"
+    assert rt.tracks[1].clips[0].start_frame == 0
+    assert rt.tracks[1].clips[0].duration_frames == 132
+
+    assert rt.markers.len() == 3
+    assert rt.markers[0].frame == 12
+    assert rt.markers[0].label == "Logo Hit"
+    assert rt.markers[0].color == "#ff5a36"
+    assert rt.markers[1].frame == 52
+    assert rt.markers[1].duration_frames == 2
+    assert rt.markers[1].label == "Gap Note"
+    assert rt.markers[2].frame == 96
+    assert rt.markers[2].label == "CTA & End"
+    assert rt.markers[2].color == "#22c55e"
+
+    // Invalid XML rejected
+    let bad = try import_fcpxml("<notfcpxml/>")
+    assert bad is .Err(e) && e.kind == .InvalidInterchange
+
+    // OTIO also round-trips markers
+    let otio_text = export_otio(tl)
+    assert otio_text.contains("\"Marker.1\"")
+    let rt_otio = import_otio(otio_text)?
+    assert rt_otio.markers.len() == 3
+    assert rt_otio.markers[0].frame == 12 && rt_otio.markers[0].label == "Logo Hit"
+    assert rt_otio.markers[2].frame == 96 && rt_otio.markers[2].color == "#22c55e"
+}

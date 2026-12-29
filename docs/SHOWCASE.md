@@ -1,4 +1,4 @@
-# ZStudio Showcase Book (`v0.1.0`)
+# ZStudio Showcase Book (`v0.2.0`)
 
 Every scene in [`examples/`](../examples) is authored in a single declarative `.zs` script and rendered, synthesized, and exported using **100% pure native Blood (`0.0.24`)** — zero FFmpeg, zero Chromium, zero Blender, zero Node/Python runtime dependencies.
 
@@ -6,7 +6,23 @@ Every scene in [`examples/`](../examples) is authored in a single declarative `.
 
 ---
 
-## Flagship Showcases (`v0.0.1` – `v0.1.0`)
+## Flagship Showcases (`v0.0.1` – `v0.2.0`)
+
+### 15. PhotoCraft + FilmCraft Pro Finishing & NLE Studio — *v0.2.0 Flagship* (`examples/photocraft-filmcraft-studio/studio_pro.zs`)
+
+| Interactive R/G/B Curves, Levels & NLE Markers (`--color --curve r --dopesheet`) | Interactive Puppet Warp Pin Handles (`--gizmo warp --layer warp_ribbon`) |
+|---|---|
+| ![ZStudio R/G/B Curves, Levels & NLE Markers UI](images/studio-curves-markers-ui.png) | ![ZStudio Interactive Puppet Warp Pins UI](images/studio-puppet-warp-ui.png) |
+
+- **Highlights:** All **27 ISO/Photoshop blend modes** (`color_dodge`, `screen`, `luminosity`, etc.), SDF **`bevel_emboss`** & **`inner_shadow`**, animated **MLS `puppet_pins`** warp & **`liquify`** twirl, **`smart_sharpen`**, **OkLab `color_match`**, per-channel **`curve_r`/`curve_g`/`curve_b`** + **`levels`**, color-coded **NLE Timeline `marker(...)`** flags, **`multicam(...)`** PiP angle switching, **STFT spectral voice denoise + noise gate + LR4 de-esser**, keyframeable mixer **`gain`/`pan`** automation, J/L-cut offsets, and pure-Blood **layered `.psd`** (24th format) + **`.fcpxml` v1.10** (25th format) export.
+- **Try it:**
+  ```sh
+  ./target/zstudio-ui examples/photocraft-filmcraft-studio/studio_pro.zs --color --curve r --dopesheet --at 0.85
+  ./target/zstudio-ui examples/photocraft-filmcraft-studio/studio_pro.zs --gizmo warp --layer warp_ribbon --at 0.85
+  ./target/zstudio eval --strict --at 0.85 --out out/studio_pro.png --out out/studio_pro.psd --out out/studio_pro.fcpxml examples/photocraft-filmcraft-studio/studio_pro.zs
+  ```
+
+---
 
 ### 14. Volumetric Music World — *v0.1.0 Flagship* (`examples/volumetric-music-world/world.zs`)
 

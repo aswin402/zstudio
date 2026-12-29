@@ -294,6 +294,499 @@ pub fn active_pen_path(state: StudioState) -> Option<(u64, str, str, zvector.Vec
     .Some((li, comp.name.clone(), layer.name.clone(), eff_vp, base_x + tx.to_f32(), base_y + ty.to_f32()))
 }
 
+priv fn json_f32_arr(node: std.json.DocNode) -> Vec<f32> {
+    let out: Vec<f32> = []
+    if !node.is_array() {
+        return out
+    }
+    let it = node.elems()
+    while it.next(node) is .Some(el) {
+        if el.as_f64() is .Some(v) && std.f64.is_finite(v) {
+            out.push(v.to_f32())
+        }
+    }
+    out
+}
+
+/// Encode curve control points `[(x, y), ...]` as compact JSON (`[[0,0],[0.5,0.6],[1,1]]`).
+pub fn encode_curve_pairs_json(pts: [(f32, f32)]) -> str {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for i in 0..pts.len() {
+        let (x, y) = pts[i]
+        let cx = std.f32.clamp(if std.f32.is_finite(x) { x } else { 0.0 }, 0.0, 1.0)
+        let cy = std.f32.clamp(if std.f32.is_finite(y) { y } else { 0.0 }, 0.0, 1.0)
+        w.begin_array()
+        w.f64(cx.to_f64())
+        w.f64(cy.to_f64())
+        w.end_array()
+    }
+    w.end_array()
+    w.finish()
+}
+
+/// Decode curve control points from compact JSON `[[x, y], ...]`.
+pub fn decode_curve_pairs_json_ui(json_str: str) -> Option<Vec<(f32, f32)>> {
+    let doc = std.json.Doc.parse(json_str) catch {
+        std.json.Bad { .. } => return .None
+    }
+    let root = doc.root()
+    if !root.is_array() {
+        return .None
+    }
+    let out: Vec<(f32, f32)> = []
+    let it = root.elems()
+    while it.next(root) is .Some(el) {
+        if el.is_array() {
+            let vals = json_f32_arr(el)
+            if vals.len() >= 2 {
+                out.push((std.f32.clamp(vals[0], 0.0, 1.0), std.f32.clamp(vals[1], 0.0, 1.0)))
+            }
+        }
+    }
+    if out.len() >= 2 {
+        out.sort_by { a, b =>
+            if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal }
+        }
+        .Some(out)
+    } else {
+        .None
+    }
+}
+
+/// Default 5-knot identity tone curve `(0,0) -> (0.25,0.25) -> (0.5,0.5) -> (0.75,0.75) -> (1,1)`.
+pub fn default_curve_knots() -> Vec<(f32, f32)> {
+    [(0.0, 0.0), (0.25, 0.25), (0.5, 0.5), (0.75, 0.75), (1.0, 1.0)]
+}
+
+/// Evaluate a monotone cubic Hermite (Fritsch-Carlson) tone curve at normalized `x` in `[0, 1]`.
+pub fn eval_monotone_curve_at(pts: [(f32, f32)], x: f32) -> f32 {
+    let n = pts.len()
+    if n == 0 {
+        return std.f32.clamp(x, 0.0, 1.0)
+    }
+    if n == 1 {
+        return std.f32.clamp(pts[0].1, 0.0, 1.0)
+    }
+    let qx = std.f32.clamp(x, 0.0, 1.0)
+    if qx <= pts[0].0 {
+        return std.f32.clamp(pts[0].1, 0.0, 1.0)
+    }
+    if qx >= pts[n - 1].0 {
+        return std.f32.clamp(pts[n - 1].1, 0.0, 1.0)
+    }
+    let seg_n = n - 1
+    let d: Vec<f32> = Vec.with_capacity(seg_n)
+    let dx: Vec<f32> = Vec.with_capacity(seg_n)
+    for i in 0..seg_n {
+        let h = std.f32.max(pts[i + 1].0 - pts[i].0, 1e-5)
+        dx.push(h)
+        d.push((pts[i + 1].1 - pts[i].1) / h)
+    }
+    let m: Vec<f32> = Vec.with_capacity(n)
+    m.push(d[0])
+    for i in 1..seg_n {
+        if d[i - 1] * d[i] <= 0.0 {
+            m.push(0.0)
+        } else {
+            m.push(0.5 * (d[i - 1] + d[i]))
+        }
+    }
+    m.push(d[seg_n - 1])
+    for i in 0..seg_n {
+        if std.f32.abs(d[i]) < 1e-6 {
+            m[i] = 0.0
+            m[i + 1] = 0.0
+        } else {
+            let a = m[i] / d[i]
+            let b = m[i + 1] / d[i]
+            let s2 = a * a + b * b
+            if s2 > 9.0 {
+                let tau = 3.0 / std.f32.sqrt(s2)
+                m[i] = tau * a * d[i]
+                m[i + 1] = tau * b * d[i]
+            }
+        }
+    }
+    let idx: u64 = 0
+    for i in 0..seg_n {
+        if qx <= pts[i + 1].0 {
+            idx = i
+            break
+        }
+    }
+    let h = dx[idx]
+    let t = std.f32.clamp((qx - pts[idx].0) / h, 0.0, 1.0)
+    let t2 = t * t
+    let t3 = t2 * t
+    let h00 = 2.0 * t3 - 3.0 * t2 + 1.0
+    let h10 = t3 - 2.0 * t2 + t
+    let h01 = -2.0 * t3 + 3.0 * t2
+    let h11 = t3 - t2
+    let val = h00 * pts[idx].1 + h10 * h * m[idx] + h01 * pts[idx + 1].1 + h11 * h * m[idx + 1]
+    std.f32.clamp(val, 0.0, 1.0)
+}
+
+/// Effective control knots for the requested curve channel (`0=RGB/Master`, `1=R`, `2=G`, `3=B`).
+pub fn active_curve_knots(state: StudioState, channel: u8) -> Vec<(f32, f32)> {
+    let g = active_comp_grade(state)
+    let src: [(f32, f32)] = if channel == 1 {
+        g.curve_r.view_of()
+    } else if channel == 2 {
+        g.curve_g.view_of()
+    } else if channel == 3 {
+        g.curve_b.view_of()
+    } else {
+        g.curve_r.view_of()
+    }
+    if src.len() >= 2 {
+        let out: Vec<(f32, f32)> = Vec.with_capacity(src.len())
+        for i in 0..src.len() {
+            out.push((std.f32.clamp(src[i].0, 0.0, 1.0), std.f32.clamp(src[i].1, 0.0, 1.0)))
+        }
+        out
+    } else {
+        default_curve_knots()
+    }
+}
+
+priv fn curve_override_paths(comp_name: str, channel: u8) -> Vec<str> {
+    if channel == 1 {
+        ["comp(${comp_name}).grade.curve_r"]
+    } else if channel == 2 {
+        ["comp(${comp_name}).grade.curve_g"]
+    } else if channel == 3 {
+        ["comp(${comp_name}).grade.curve_b"]
+    } else {
+        [
+            "comp(${comp_name}).grade.curve_r",
+            "comp(${comp_name}).grade.curve_g",
+            "comp(${comp_name}).grade.curve_b",
+        ]
+    }
+}
+
+/// Encode puppet warp pins as compact JSON `[[src_x,src_y,dst_x,dst_y],...]`.
+pub fn encode_puppet_pins_json_ui(pins: [zvector.PuppetPin]) -> str {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for i in 0..pins.len() {
+        let p = pins[i]
+        w.begin_array()
+        w.f64(p.src_x.to_f64())
+        w.f64(p.src_y.to_f64())
+        w.f64(p.dst_x.to_f64())
+        w.f64(p.dst_y.to_f64())
+        w.end_array()
+    }
+    w.end_array()
+    w.finish()
+}
+
+/// Decode puppet warp pins from compact JSON `[[src_x,src_y,dst_x,dst_y],...]`.
+pub fn decode_puppet_pins_json_ui(json_str: str) -> Option<Vec<zvector.PuppetPin>> {
+    let doc = std.json.Doc.parse(json_str) catch {
+        std.json.Bad { .. } => return .None
+    }
+    let root = doc.root()
+    if !root.is_array() {
+        return .None
+    }
+    let out: Vec<zvector.PuppetPin> = []
+    let it = root.elems()
+    while it.next(root) is .Some(el) {
+        if el.is_array() {
+            let vals = json_f32_arr(el)
+            if vals.len() >= 4 {
+                out.push(zvector.PuppetPin {
+                    src_x: vals[0],
+                    src_y: vals[1],
+                    dst_x: vals[2],
+                    dst_y: vals[3],
+                })
+            }
+        }
+    }
+    .Some(out)
+}
+
+priv fn layer_has_eff_puppet_pins(doc: zstudio.ir.Document, comp_name: str, layer: zstudio.ir.Layer) -> bool {
+    let ov_path = "comp(${comp_name}).layer(${layer.name}).puppet_pins"
+    match find_override_text(doc, ov_path) {
+        .Some(s) => match decode_puppet_pins_json_ui(s) {
+            .Some(pins) => !pins.is_empty(),
+            .None => !layer.puppet_pins.is_empty(),
+        },
+        .None => !layer.puppet_pins.is_empty(),
+    }
+}
+
+/// Ensure `state.selected_layer` points at a puppet-warpable layer (preferring one that already has `puppet_pins`).
+pub fn ensure_warp_layer_selected(mut state: StudioState) -> bool {
+    let doc = state.session.doc_view()
+    if doc.comps.len() == 0 {
+        return false
+    }
+    let comp = doc.comps[0]
+    let layers = comp.layers.view_of()
+    if layers.is_empty() {
+        return false
+    }
+    if state.selected_layer < layers.len() && layer_has_eff_puppet_pins(doc, comp.name, layers[state.selected_layer]) {
+        state.outliner_kind = .Layers
+        return true
+    }
+    for i in 0..layers.len() {
+        if layer_has_eff_puppet_pins(doc, comp.name, layers[i]) {
+            state.selected_layer = i
+            state.outliner_kind = .Layers
+            state.warp_selected_pin = 0
+            state.warp_drag_pin = -1
+            state.warp_drag_started = false
+            return true
+        }
+    }
+    // Fallback: keep selected 2D non-Stage3D layer, or select the first non-Stage3D layer.
+    if state.selected_layer < layers.len() && !(layers[state.selected_layer].kind is .Stage3D { .. }) {
+        state.outliner_kind = .Layers
+        return true
+    }
+    for i in 0..layers.len() {
+        if !(layers[i].kind is .Stage3D { .. }) {
+            state.selected_layer = i
+            state.outliner_kind = .Layers
+            state.warp_selected_pin = 0
+            state.warp_drag_pin = -1
+            state.warp_drag_started = false
+            return true
+        }
+    }
+    false
+}
+
+/// Resolve the active layer's effective puppet pins `(layer_idx, comp_name, layer_name, pins)`.
+pub fn active_warp_layer(state: StudioState) -> Option<(u64, str, str, Vec<zvector.PuppetPin>)> {
+    let doc = state.session.doc_view()
+    if doc.comps.len() == 0 {
+        return .None
+    }
+    let comp = doc.comps[0]
+    if comp.layers.is_empty() {
+        return .None
+    }
+    let li = if state.selected_layer < comp.layers.len() { state.selected_layer } else { 0 }
+    let layer = comp.layers[li]
+    if layer.kind is .Stage3D { .. } {
+        return .None
+    }
+    let ov_path = "comp(${comp.name}).layer(${layer.name}).puppet_pins"
+    let pins: Vec<zvector.PuppetPin> = match find_override_text(doc, ov_path) {
+        .Some(s) => match decode_puppet_pins_json_ui(s) {
+            .Some(ps) => ps,
+            .None => {
+                let cp: Vec<zvector.PuppetPin> = Vec.with_capacity(layer.puppet_pins.len())
+                for i in 0..layer.puppet_pins.len() { cp.push(layer.puppet_pins[i]) }
+                cp
+            }
+        },
+        .None => {
+            let cp: Vec<zvector.PuppetPin> = Vec.with_capacity(layer.puppet_pins.len())
+            for i in 0..layer.puppet_pins.len() { cp.push(layer.puppet_pins[i]) }
+            cp
+        }
+    }
+    .Some((li, comp.name.clone(), layer.name.clone(), pins))
+}
+
+/// Hit-test puppet warp destination pin handles `(dst_x, dst_y)` in display coordinates.
+/// Returns pin index `>= 0` or `-1` when clicking empty space.
+pub fn hit_test_warp_pins(state: StudioState, disp: ui.Size, x: f32, y: f32) -> i32 {
+    if state.gizmo_mode != .Warp || state.viewport_mode != .Comp2D {
+        return -1
+    }
+    let .Some((_li, _cn, _ln, pins)) = active_warp_layer(state) else {
+        return -1
+    }
+    let doc = state.session.doc_view()
+    if doc.comps.len() == 0 {
+        return -1
+    }
+    let comp = doc.comps[0]
+    let cw = if comp.width > 0 { comp.width.to_f32() } else { 640.0 }
+    let ch = if comp.height > 0 { comp.height.to_f32() } else { 360.0 }
+    let best_i: i32 = -1
+    let best_d2: f32 = 144.0 // 12pt hit radius squared
+    for i in 0..pins.len() {
+        let p = pins[i]
+        let (dx, dy) = comp_px_to_disp(p.dst_x, p.dst_y, cw, ch, disp, state.canvas2d_zoom, state.canvas2d_pan_x, state.canvas2d_pan_y)
+        let d2 = (x - dx) * (x - dx) + (y - dy) * (y - dy)
+        if d2 <= best_d2 {
+            best_d2 = d2
+            best_i = i.to_i32()
+        }
+    }
+    best_i
+}
+
+priv fn marker_kind_str_ui(k: zmotion.MarkerKind) -> str {
+    match k {
+        .Point => "point",
+        .Chapter => "chapter",
+        .Comment => "comment",
+    }
+}
+
+priv fn marker_kind_from_str_ui(s: str) -> zmotion.MarkerKind {
+    if s == "chapter" {
+        .Chapter
+    } else if s == "comment" {
+        .Comment
+    } else {
+        .Point
+    }
+}
+
+/// Encode timeline markers as JSON matching `zstudio.ir`'s `comp(<c>).markers` override format.
+pub fn encode_markers_json_ui(markers: [zmotion.TimelineMarker]) -> str {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for i in 0..markers.len() {
+        let mk = markers[i]
+        w.begin_object()
+        w.field_str("id", mk.id)
+        w.field_u64("at", mk.at.value)
+        w.field_u64("dur", mk.duration.value)
+        w.field_str("label", mk.label)
+        w.field_str("color", mk.color)
+        w.field_str("kind", marker_kind_str_ui(mk.kind))
+        w.end_object()
+    }
+    w.end_array()
+    w.finish()
+}
+
+/// Decode timeline markers from `comp(<c>).markers` override JSON.
+pub fn decode_markers_json_ui(json_str: str) -> Option<Vec<zmotion.TimelineMarker>> {
+    let doc = std.json.Doc.parse(json_str) catch {
+        std.json.Bad { .. } => return .None
+    }
+    let root = doc.root()
+    if !root.is_array() {
+        return .None
+    }
+    let out: Vec<zmotion.TimelineMarker> = []
+    let it = root.elems()
+    while it.next(root) is .Some(el) {
+        if !el.is_object() {
+            continue
+        }
+        let ks = el.get("kind").map { move v => v.as_str() ?? "point" } ?? "point"
+        out.push(zmotion.TimelineMarker {
+            id: el.get("id").map { move v => v.as_str() ?? "m_${out.len()}" } ?? "m_${out.len()}",
+            at: zmotion.Tick { value: el.get("at").map { move v => v.as_u64() ?? 0 } ?? 0 },
+            duration: zmotion.Tick { value: el.get("dur").map { move v => v.as_u64() ?? 0 } ?? 0 },
+            label: el.get("label").map { move v => v.as_str() ?? "" } ?? "",
+            color: el.get("color").map { move v => v.as_str() ?? "#38bdf8" } ?? "#38bdf8",
+            kind: marker_kind_from_str_ui(ks),
+        })
+    }
+    .Some(out)
+}
+
+/// Resolve the active composition's effective timeline markers (overrides take precedence).
+pub fn active_comp_markers(doc: zstudio.ir.Document) -> Vec<zmotion.TimelineMarker> {
+    if doc.comps.len() == 0 {
+        return []
+    }
+    let comp = doc.comps[0]
+    let ov_path = "comp(${comp.name}).markers"
+    if find_override_text(doc, ov_path) is .Some(json_str) {
+        if decode_markers_json_ui(json_str) is .Some(ms) {
+            return ms
+        }
+    }
+    let out: Vec<zmotion.TimelineMarker> = Vec.with_capacity(comp.markers.len())
+    for i in 0..comp.markers.len() {
+        let mk = comp.markers[i]
+        out.push(zmotion.TimelineMarker {
+            id: mk.id.clone(),
+            at: mk.at,
+            duration: mk.duration,
+            label: mk.label.clone(),
+            color: mk.color.clone(),
+            kind: mk.kind,
+        })
+    }
+    out
+}
+
+priv fn clone_anchor_ui(a: zmotion.Anchor) -> zmotion.Anchor {
+    match a {
+        .Absolute(t) => .Absolute(t),
+        .Beat(b) => .Beat(b),
+        .After { target, offset_ticks } => .After { target: target.clone(), offset_ticks },
+        .With { target, offset_ticks } => .With { target: target.clone(), offset_ticks },
+    }
+}
+
+/// Resolve effective `zmotion.SequenceSpec` entries with `comp(<c>).seq(<s>).start|dur` overrides applied.
+pub fn resolve_effective_seq_spans(doc: zstudio.ir.Document) -> Vec<zmotion.ResolvedSpan> {
+    if doc.comps.len() == 0 || doc.comps[0].sequences.is_empty() {
+        return []
+    }
+    let comp = doc.comps[0]
+    let specs: Vec<zmotion.SequenceSpec> = Vec.with_capacity(comp.sequences.len())
+    for i in 0..comp.sequences.len() {
+        let s = comp.sequences[i]
+        let start = clone_anchor_ui(s.start)
+        let dur = s.duration_ticks
+        let sp = "comp(${comp.name}).seq(${s.name}).start"
+        let dp = "comp(${comp.name}).seq(${s.name}).dur"
+        if find_override_number(doc, sp) is .Some(sn) && sn >= 0.0 {
+            start = .Absolute(zmotion.Tick { value: sn.to_u64() })
+        }
+        if find_override_number(doc, dp) is .Some(dn) && dn > 0.0 {
+            dur = dn.to_u64()
+        }
+        specs.push(zmotion.SequenceSpec {
+            name: s.name.clone(),
+            start,
+            duration_ticks: dur,
+        })
+    }
+    zmotion.resolve_timeline(specs.view_of(), doc.brand.bpm) catch {
+        zmotion.Error { .. } => [],
+    }
+}
+
+/// Check if the active composition has any `comp(<c>).seq(...)` trim overrides.
+pub fn comp_has_seq_overrides(doc: zstudio.ir.Document, comp_name: str) -> bool {
+    let prefix = "comp(${comp_name}).seq("
+    let entries = doc.overrides.entries
+    for i in 0..entries.len() {
+        let .Some(path) = entries.key_view_at(i) else { continue }
+        if path.starts_with(prefix) {
+            return true
+        }
+    }
+    false
+}
+
+/// Compute `<stem><ext>` export output path using `state.project_path` when available.
+pub fn export_output_path_for(state: StudioState) -> str {
+    let ext = export_format_ext(state.export_format)
+    match state.project_path {
+        .Some(pp) => {
+            if pp.ends_with(".zs") && pp.len() > 3 {
+                "${pp[0..(pp.len() - 3)]}${ext}"
+            } else {
+                "${pp}${ext}"
+            }
+        }
+        .None => export_format_filename(state.export_format),
+    }
+}
+
 /// Effective opacity of the currently selected layer (override takes precedence over base).
 pub fn active_layer_opacity(state: StudioState) -> f32 {
     let doc = state.session.doc_view()
@@ -411,6 +904,12 @@ priv fn grade_field_name(field_idx: u64) -> Option<str> {
         .Some("grain")
     } else if field_idx == 7 {
         .Some("halation")
+    } else if field_idx == 8 {
+        .Some("levels_black")
+    } else if field_idx == 9 {
+        .Some("levels_gamma")
+    } else if field_idx == 10 {
+        .Some("levels_white")
     } else {
         .None
     }
@@ -424,6 +923,12 @@ priv fn clamp_grade_field(field_idx: u64, val: f32) -> f32 {
         std.f32.clamp(v, -0.5, 1.0)
     } else if field_idx == 6 || field_idx == 7 {
         std.f32.clamp(v, 0.0, 1.0)
+    } else if field_idx == 8 {
+        std.f32.clamp(v, 0.0, 0.45)
+    } else if field_idx == 9 {
+        std.f32.clamp(if std.f32.is_finite(val) { val } else { 1.0 }, 0.35, 2.4)
+    } else if field_idx == 10 {
+        std.f32.clamp(if std.f32.is_finite(val) { val } else { 1.0 }, 0.55, 1.0)
     } else {
         std.f32.clamp(v, -1.0, 1.0)
     }
@@ -436,6 +941,14 @@ priv fn apply_grade_override_entry(mut g: zvector.ColorGrade, field: str, val: z
                 g.preset = p
             }
         }
+    } else if field == "curve_r" || field == "curve_g" || field == "curve_b" {
+        if val is .Text(s) {
+            if decode_curve_pairs_json_ui(s) is .Some(pts) {
+                if field == "curve_r" { g.curve_r = pts }
+                else if field == "curve_g" { g.curve_g = pts }
+                else { g.curve_b = pts }
+            }
+        }
     } else if val is .Number(n) && std.f64.is_finite(n) {
         let f = n.to_f32()
         if field == "exposure" { g.exposure = f }
@@ -446,6 +959,9 @@ priv fn apply_grade_override_entry(mut g: zvector.ColorGrade, field: str, val: z
         else if field == "vignette" { g.vignette = f }
         else if field == "grain" { g.grain = f }
         else if field == "halation" { g.halation = f }
+        else if field == "levels_black" { g.levels_black = f }
+        else if field == "levels_gamma" { g.levels_gamma = f }
+        else if field == "levels_white" { g.levels_white = f }
     }
 }
 
@@ -1155,9 +1671,7 @@ pub fn resolve_seq_frames(doc: zstudio.ir.Document) -> Vec<(str, u64, u64)> {
         return out
     }
     let comp = doc.comps[0]
-    let spans = zmotion.resolve_timeline(comp.sequences.view_of(), doc.brand.bpm) catch {
-        zmotion.Error { .. } => return out,
-    }
+    let spans = resolve_effective_seq_spans(doc)
     for i in 0..spans.len() {
         let f0 = zmotion.Tick.to_frame(spans[i].start, comp.fps)
         let f1 = zmotion.Tick.to_frame(spans[i].end, comp.fps)
@@ -3315,6 +3829,20 @@ pub fn export_active_format_to(state: StudioState, out_path: str) -> (bool, str)
             }
             (true, "Exported $out_path")
         }
+        .Psd => {
+            if doc.comps.len() == 0 {
+                return (false, "PSD export requires a composition")
+            }
+            let comp = doc.comps[0]
+            let at_sec = zmotion.Tick.to_seconds(zmotion.Tick.from_frame(state.current_frame, comp.fps))
+            let psd_bytes = zstudio.ir.export_comp_psd(doc, comp.name, at_sec, 0, 0) catch {
+                zstudio.ir.Error { detail, .. } => return (false, "PSD error: $detail"),
+            }
+            std.sys.Fs.write_atomic(out_path, psd_bytes.view_of()) catch {
+                std.sys.IoError { .. } => return (false, "PSD write failed"),
+            }
+            (true, "Exported $out_path")
+        }
         .Otio => {
             if doc.comps.len() == 0 {
                 return (false, "OTIO export requires a composition")
@@ -3338,6 +3866,38 @@ pub fn export_active_format_to(state: StudioState, out_path: str) -> (bool, str)
             let bytes = str_to_bytes(zmotion.export_edl(tl))
             std.sys.Fs.write_atomic(out_path, bytes.view_of()) catch {
                 std.sys.IoError { .. } => return (false, "EDL write failed"),
+            }
+            (true, "Exported $out_path")
+        }
+        .Fcpxml => {
+            if doc.comps.len() == 0 {
+                return (false, "FCPXML export requires a composition")
+            }
+            let comp = doc.comps[0]
+            let fcpxml_txt = zstudio.ir.export_comp_fcpxml(doc, comp.name) catch {
+                zstudio.ir.Error { detail, .. } => return (false, "FCPXML error: $detail"),
+            }
+            let eff_markers = active_comp_markers(doc)
+            if eff_markers.len() > 0 && find_override_text(doc, "comp(${comp.name}).markers").is_some() {
+                if (try zmotion.import_fcpxml(fcpxml_txt)) is .Ok(tl) {
+                    let fps = comp.fps
+                    let out_mks: Vec<zmotion.InterchangeMarker> = Vec.with_capacity(eff_markers.len())
+                    for mi in 0..eff_markers.len() {
+                        let mk = eff_markers[mi]
+                        out_mks.push(zmotion.InterchangeMarker {
+                            frame: mk.at.to_frame(fps),
+                            duration_frames: std.num.max(mk.duration.to_frame(fps), 1),
+                            label: mk.label.clone(),
+                            color: mk.color.clone(),
+                        })
+                    }
+                    tl.markers = out_mks
+                    fcpxml_txt = zmotion.export_fcpxml(tl)
+                }
+            }
+            let bytes = str_to_bytes(fcpxml_txt)
+            std.sys.Fs.write_atomic(out_path, bytes.view_of()) catch {
+                std.sys.IoError { .. } => return (false, "FCPXML write failed"),
             }
             (true, "Exported $out_path")
         }
@@ -3414,12 +3974,12 @@ pub fn export_active_format_parallel_to(state: StudioState, out_path: str) -> (b
 
 /// Export using the active format's default output filename (single-threaded helper).
 pub fn export_active_format(state: StudioState) -> (bool, str) needs { std.sys.Fs } {
-    export_active_format_to(state, export_format_filename(state.export_format))
+    export_active_format_to(state, export_output_path_for(state))
 }
 
 /// Export using the active format's default output filename on all available CPU cores.
 pub fn export_active_format_parallel(state: StudioState) -> (bool, str) needs { std.sys.Fs, std.tasks.Tasks } {
-    export_active_format_parallel_to(state, export_format_filename(state.export_format))
+    export_active_format_parallel_to(state, export_output_path_for(state))
 }
 
 /// Compute display-space `(pad_x, pad_y, usable_w, usable_h)` for the Graph Editor curve canvas.
@@ -3813,7 +4373,8 @@ pub fn hit_test_transform_gizmo(mode: GizmoMode, gm: GizmoGeom, x: f32, y: f32) 
                 .None
             }
         }
-        .Pen => .None
+        .Pen => .None,
+        .Warp => .None,
     }
 }
 
@@ -4890,6 +5451,8 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
             state.pen_drag_target = .None
             state.pen_drag_started = false
             state.pen_drag_path_base = .None
+            state.warp_drag_pin = -1
+            state.warp_drag_started = false
             if state.gizmo_mode == .Pen {
                 if ensure_pen_path_layer_selected(mut state) {
                     if state.viewport_mode != .Comp2D {
@@ -4899,6 +5462,16 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
                     state.status_text = "Gizmo -> Pen"
                 } else {
                     state.status_text = "Pen (no Path layer)"
+                }
+            } else if state.gizmo_mode == .Warp {
+                if ensure_warp_layer_selected(mut state) {
+                    if state.viewport_mode != .Comp2D {
+                        state.viewport_mode = .Comp2D
+                        schedule_hd_render(mut state)
+                    }
+                    state.status_text = "Gizmo -> Warp"
+                } else {
+                    state.status_text = "Warp (no 2D layer)"
                 }
             } else {
                 state.status_text = if state.gizmo_mode == .Off {
@@ -5049,6 +5622,7 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
                         }
                     }
                     .Pen => {}
+                    .Warp => {}
                 }
             } else if doc.solids.parts.len() > 0 {
                 let si = if state.selected_solid < doc.solids.parts.len() { state.selected_solid } else { 0 }
@@ -5116,6 +5690,7 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
                         }
                     }
                     .Pen => {}
+                    .Warp => {}
                 }
             }
         }
@@ -5318,6 +5893,169 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
         .PenSelectAnchor(idx) => {
             state.pen_selected_anchor = idx
         }
+        .WarpPointerDown(x, y, disp_w, disp_h) => {
+            if state.read_only || state.gizmo_mode != .Warp {
+                return ()
+            }
+            let disp = ui.Size { w: disp_w, h: disp_h }
+            state.vp_disp_w = disp_w
+            state.vp_disp_h = disp_h
+            let hit = hit_test_warp_pins(state, disp, x, y)
+            if hit >= 0 {
+                state.warp_selected_pin = hit.to_u32()
+                state.warp_drag_pin = hit
+                state.warp_drag_started = false
+            } else {
+                let doc = state.session.doc_view()
+                if doc.comps.len() == 0 {
+                    return ()
+                }
+                let comp = doc.comps[0]
+                let cw = if comp.width > 0 { comp.width.to_f32() } else { 640.0 }
+                let ch = if comp.height > 0 { comp.height.to_f32() } else { 360.0 }
+                let (cx, cy) = disp_to_comp_px(x, y, cw, ch, disp, state.canvas2d_zoom, state.canvas2d_pan_x, state.canvas2d_pan_y)
+                apply_msg(mut state, .WarpAddPin(cx, cy))
+            }
+        }
+        .WarpPointerMove(x, y) => {
+            if state.read_only || state.warp_drag_pin < 0 {
+                return ()
+            }
+            let .Some((_li, cname, lname, pins)) = active_warp_layer(state) else {
+                return ()
+            }
+            let idx = state.warp_drag_pin.to_u64()
+            if idx >= pins.len() {
+                return ()
+            }
+            let doc = state.session.doc_view()
+            if doc.comps.len() == 0 {
+                return ()
+            }
+            let comp = doc.comps[0]
+            let cw = if comp.width > 0 { comp.width.to_f32() } else { 640.0 }
+            let ch = if comp.height > 0 { comp.height.to_f32() } else { 360.0 }
+            let dw = if state.vp_disp_w > 1.0 { state.vp_disp_w } else { cw }
+            let dh = if state.vp_disp_h > 1.0 { state.vp_disp_h } else { ch }
+            let (cx, cy) = disp_to_comp_px(x, y, cw, ch, ui.Size { w: dw, h: dh }, state.canvas2d_zoom, state.canvas2d_pan_x, state.canvas2d_pan_y)
+            pins[idx] = zvector.PuppetPin {
+                src_x: pins[idx].src_x,
+                src_y: pins[idx].src_y,
+                dst_x: std.f32.clamp(cx, 0.0, cw),
+                dst_y: std.f32.clamp(cy, 0.0, ch),
+            }
+            let cmd = zstudio.ir.Command.SetOverride {
+                path: "comp(${cname}).layer(${lname}).puppet_pins",
+                value: .Text(encode_puppet_pins_json_ui(pins.view_of())),
+            }
+            let replace = state.warp_drag_started
+            if apply_override_cmds_batch(mut state, [cmd], replace) {
+                state.warp_drag_started = true
+                state.status_text = "Pin ${idx + 1} -> (${format_fixed1(pins[idx].dst_x.to_f64())}, ${format_fixed1(pins[idx].dst_y.to_f64())})"
+            }
+        }
+        .WarpPointerUp => {
+            let was = state.warp_drag_pin >= 0 && state.warp_drag_started
+            state.warp_drag_pin = -1
+            state.warp_drag_started = false
+            if was {
+                schedule_hd_render(mut state)
+            }
+        }
+        .WarpAddPin(px, py) => {
+            if state.read_only {
+                return ()
+            }
+            let .Some((_li, cname, lname, pins)) = active_warp_layer(state) else {
+                return ()
+            }
+            let doc = state.session.doc_view()
+            let cw = if doc.comps.len() > 0 && doc.comps[0].width > 0 { doc.comps[0].width.to_f32() } else { 640.0 }
+            let ch = if doc.comps.len() > 0 && doc.comps[0].height > 0 { doc.comps[0].height.to_f32() } else { 360.0 }
+            let cx = std.f32.clamp(if std.f32.is_finite(px) { px } else { cw * 0.5 }, 0.0, cw)
+            let cy = std.f32.clamp(if std.f32.is_finite(py) { py } else { ch * 0.5 }, 0.0, ch)
+            pins.push(zvector.PuppetPin { src_x: cx, src_y: cy, dst_x: cx, dst_y: cy })
+            let new_idx = pins.len() - 1
+            let cmd = zstudio.ir.Command.SetOverride {
+                path: "comp(${cname}).layer(${lname}).puppet_pins",
+                value: .Text(encode_puppet_pins_json_ui(pins.view_of())),
+            }
+            if apply_override_cmds_batch(mut state, [cmd], false) {
+                state.warp_selected_pin = new_idx.to_u32()
+                state.status_text = "Added pin ${new_idx + 1}"
+            }
+        }
+        .WarpAddCenterPin => {
+            let doc = state.session.doc_view()
+            if doc.comps.len() == 0 {
+                return ()
+            }
+            let cw = if doc.comps[0].width > 0 { doc.comps[0].width.to_f32() } else { 640.0 }
+            let ch = if doc.comps[0].height > 0 { doc.comps[0].height.to_f32() } else { 360.0 }
+            let offset = match active_warp_layer(state) {
+                .Some((_li, _cn, _ln, pins)) => (pins.len() % 5).to_f32() * 18.0 - 36.0,
+                .None => 0.0,
+            }
+            apply_msg(mut state, .WarpAddPin(cw * 0.5 + offset, ch * 0.5))
+        }
+        .WarpDeleteSelectedPin => {
+            if state.read_only {
+                return ()
+            }
+            let .Some((_li, cname, lname, pins)) = active_warp_layer(state) else {
+                return ()
+            }
+            if pins.is_empty() {
+                return ()
+            }
+            let del_i = if state.warp_selected_pin.to_u64() < pins.len() {
+                state.warp_selected_pin.to_u64()
+            } else {
+                pins.len() - 1
+            }
+            let next: Vec<zvector.PuppetPin> = Vec.with_capacity(pins.len() - 1)
+            for i in 0..pins.len() {
+                if i != del_i {
+                    next.push(pins[i])
+                }
+            }
+            let cmd = zstudio.ir.Command.SetOverride {
+                path: "comp(${cname}).layer(${lname}).puppet_pins",
+                value: .Text(encode_puppet_pins_json_ui(next.view_of())),
+            }
+            if apply_override_cmds_batch(mut state, [cmd], false) {
+                state.warp_selected_pin = if next.is_empty() { 0u32 } else if del_i >= next.len() { (next.len() - 1).to_u32() } else { del_i.to_u32() }
+                state.status_text = "Removed pin ${del_i + 1}"
+            }
+        }
+        .WarpResetPins => {
+            if state.read_only {
+                return ()
+            }
+            let .Some((_li, cname, lname, pins)) = active_warp_layer(state) else {
+                return ()
+            }
+            if pins.is_empty() {
+                return ()
+            }
+            for i in 0..pins.len() {
+                pins[i] = zvector.PuppetPin {
+                    src_x: pins[i].src_x,
+                    src_y: pins[i].src_y,
+                    dst_x: pins[i].src_x,
+                    dst_y: pins[i].src_y,
+                }
+            }
+            let cmd = zstudio.ir.Command.SetOverride {
+                path: "comp(${cname}).layer(${lname}).puppet_pins",
+                value: .Text(encode_puppet_pins_json_ui(pins.view_of())),
+            }
+            if apply_override_cmds_batch(mut state, [cmd], false) {
+                state.toast_text = .Some("Pins reset")
+                state.status_text = "Reset ${pins.len()} puppet pins"
+                schedule_hd_render(mut state)
+            }
+        }
         .ToggleMute => {
             state.audio_muted = !state.audio_muted
             let lbl = if state.audio_muted { "Audio muted" } else { "Audio unmuted" }
@@ -5366,6 +6104,175 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
             state.current_frame = target
             schedule_hd_render(mut state)
             state.status_text = "Keyframe f${target}"
+        }
+        .AddMarkerAtPlayhead => {
+            if state.read_only {
+                return ()
+            }
+            let doc = state.session.doc_view()
+            if doc.comps.len() == 0 {
+                return ()
+            }
+            let cname = doc.comps[0].name.clone()
+            let fps = doc.comps[0].fps
+            let cur_tick = zmotion.Tick.from_frame(state.current_frame, fps)
+            let markers = active_comp_markers(doc)
+            let n = markers.len() + 1
+            let col = if (n % 2) == 1 { "#38bdf8" } else { "#f59e0b" }
+            let lbl = "M$n"
+            markers.push(zmotion.TimelineMarker {
+                id: "m_$n",
+                at: cur_tick,
+                duration: zmotion.Tick { value: 0 },
+                label: lbl.clone(),
+                color: col,
+                kind: .Point,
+            })
+            let cmd = zstudio.ir.Command.SetOverride {
+                path: "comp(${cname}).markers",
+                value: .Text(encode_markers_json_ui(markers.view_of())),
+            }
+            if apply_override_cmds_batch(mut state, [cmd], false) {
+                state.toast_text = .Some("Marker $lbl")
+                state.status_text = "Added marker $lbl @ f${state.current_frame + 1}"
+            }
+        }
+        .JumpPrevMarker => {
+            let doc = state.session.doc_view()
+            if doc.comps.len() == 0 {
+                return ()
+            }
+            let fps = doc.comps[0].fps
+            let markers = active_comp_markers(doc)
+            let seq = zmotion.NleSequence { name: doc.comps[0].name.clone(), fps, tracks: [], markers }
+            let cur_tick = zmotion.Tick.from_frame(state.current_frame, fps)
+            if zmotion.nle_prev_marker(seq, cur_tick) is .Some(mk) {
+                let target = zmotion.Tick.to_frame(mk.at, fps)
+                let max_f = if state.total_frames > 0 { state.total_frames - 1 } else { 0 }
+                state.playing = false
+                state.current_frame = if target > max_f { max_f } else { target }
+                schedule_hd_render(mut state)
+                state.status_text = "Marker ${mk.label} (f${state.current_frame + 1})"
+            } else {
+                state.status_text = "No previous marker"
+            }
+        }
+        .JumpNextMarker => {
+            let doc = state.session.doc_view()
+            if doc.comps.len() == 0 {
+                return ()
+            }
+            let fps = doc.comps[0].fps
+            let markers = active_comp_markers(doc)
+            let seq = zmotion.NleSequence { name: doc.comps[0].name.clone(), fps, tracks: [], markers }
+            let cur_tick = zmotion.Tick.from_frame(state.current_frame, fps)
+            if zmotion.nle_next_marker(seq, cur_tick) is .Some(mk) {
+                let target = zmotion.Tick.to_frame(mk.at, fps)
+                let max_f = if state.total_frames > 0 { state.total_frames - 1 } else { 0 }
+                state.playing = false
+                state.current_frame = if target > max_f { max_f } else { target }
+                schedule_hd_render(mut state)
+                state.status_text = "Marker ${mk.label} (f${state.current_frame + 1})"
+            } else {
+                state.status_text = "No next marker"
+            }
+        }
+        .SeqTrimDown(seq_idx, edge, x, _lane_w) => {
+            if state.read_only {
+                return ()
+            }
+            let doc = state.session.doc_view()
+            let spans = resolve_effective_seq_spans(doc)
+            if seq_idx >= spans.len() {
+                return ()
+            }
+            let sp = spans[seq_idx]
+            let dur = if sp.end.value > sp.start.value { sp.end.value - sp.start.value } else { 1 }
+            state.seq_trim_idx = seq_idx.to_i32()
+            state.seq_trim_edge = edge
+            state.seq_trim_start_x = x
+            state.seq_trim_base_start = sp.start.value
+            state.seq_trim_base_dur = dur
+            state.seq_trim_started = false
+        }
+        .SeqTrimMove(x, lane_w) => {
+            if state.read_only || state.seq_trim_idx < 0 {
+                return ()
+            }
+            let doc = state.session.doc_view()
+            if doc.comps.len() == 0 {
+                return ()
+            }
+            let comp = doc.comps[0]
+            let si = state.seq_trim_idx.to_u64()
+            if si >= comp.sequences.len() {
+                return ()
+            }
+            let sname = comp.sequences[si].name.clone()
+            let total_ticks = if comp.duration_ticks > 0 { comp.duration_ticks.to_f64() } else { 1000.0 }
+            let uw = std.f64.max(20.0, lane_w.to_f64())
+            let dt_ticks = ((x - state.seq_trim_start_x).to_f64() / uw) * total_ticks
+            let one_frame_t = zmotion.Tick.from_frame(1, comp.fps).value
+            let min_dur: u64 = if one_frame_t > 0 { one_frame_t } else { 1 }
+            let base_s = state.seq_trim_base_start
+            let base_d = state.seq_trim_base_dur
+            let base_end = base_s + base_d
+            let replace = state.seq_trim_started
+            let cmds: Vec<zstudio.ir.Command> = []
+            let badge = ""
+            if state.seq_trim_edge == 0 {
+                let raw_s = base_s.to_f64() + dt_ticks
+                let max_s = if base_end > min_dur { (base_end - min_dur).to_f64() } else { 0.0 }
+                let next_s = std.f64.clamp(raw_s, 0.0, max_s).to_u64()
+                let next_d = if base_end > next_s { base_end - next_s } else { min_dur }
+                cmds.push(.SetOverride { path: "comp(${comp.name}).seq(${sname}).start", value: .Number(next_s.to_f64()) })
+                cmds.push(.SetOverride { path: "comp(${comp.name}).seq(${sname}).dur", value: .Number(next_d.to_f64()) })
+                badge = "Trim $sname in ${format_fixed2(zmotion.Tick.to_seconds(zmotion.Tick { value: next_s }))}s"
+            } else {
+                let raw_d = base_d.to_f64() + dt_ticks
+                let max_d = if total_ticks > base_s.to_f64() { total_ticks - base_s.to_f64() } else { min_dur.to_f64() }
+                let next_d = std.f64.clamp(raw_d, min_dur.to_f64(), max_d).to_u64()
+                cmds.push(.SetOverride { path: "comp(${comp.name}).seq(${sname}).dur", value: .Number(next_d.to_f64()) })
+                badge = "Trim $sname dur ${format_fixed2(zmotion.Tick.to_seconds(zmotion.Tick { value: next_d }))}s"
+            }
+            if apply_override_cmds_batch(mut state, cmds.view_of(), replace) {
+                state.seq_trim_started = true
+                state.status_text = badge
+            }
+        }
+        .SeqTrimUp => {
+            let was = state.seq_trim_idx >= 0 && state.seq_trim_started
+            state.seq_trim_idx = -1
+            state.seq_trim_started = false
+            if was {
+                schedule_hd_render(mut state)
+            }
+        }
+        .ResetSeqTrims => {
+            if state.read_only {
+                return ()
+            }
+            let doc = state.session.doc_view()
+            if doc.comps.len() == 0 {
+                return ()
+            }
+            let cname = doc.comps[0].name.clone()
+            let prefix = "comp(${cname}).seq("
+            let cmds: Vec<zstudio.ir.Command> = []
+            let entries = doc.overrides.entries
+            for i in 0..entries.len() {
+                let .Some(path) = entries.key_view_at(i) else { continue }
+                if path.starts_with(prefix) {
+                    cmds.push(.ClearOverride { path: path.to_owned() })
+                }
+            }
+            if cmds.is_empty() {
+                return ()
+            }
+            if apply_override_cmds_batch(mut state, cmds.view_of(), false) {
+                state.toast_text = .Some("Trim reset")
+                state.status_text = "Sequence trims reset"
+            }
         }
         .ResetCamera => {
             state.target_yaw = -43.0
@@ -5421,6 +6328,9 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
             state.pen_drag_target = .None
             state.pen_drag_started = false
             state.pen_drag_path_base = .None
+            state.warp_selected_pin = 0
+            state.warp_drag_pin = -1
+            state.warp_drag_started = false
         }
         .SelectSolid(idx) => {
             state.selected_solid = idx
@@ -5648,6 +6558,13 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
                         cmds.push(.SetOverride { path: "comp(${cname}).grade.${fname}", value: .Number(0.0) })
                     }
                 }
+                cmds.push(.SetOverride { path: "comp(${cname}).grade.levels_black", value: .Number(0.0) })
+                cmds.push(.SetOverride { path: "comp(${cname}).grade.levels_gamma", value: .Number(1.0) })
+                cmds.push(.SetOverride { path: "comp(${cname}).grade.levels_white", value: .Number(1.0) })
+                let id_json = encode_curve_pairs_json(default_curve_knots().view_of())
+                cmds.push(.SetOverride { path: "comp(${cname}).grade.curve_r", value: .Text(id_json.clone()) })
+                cmds.push(.SetOverride { path: "comp(${cname}).grade.curve_g", value: .Text(id_json.clone()) })
+                cmds.push(.SetOverride { path: "comp(${cname}).grade.curve_b", value: .Text(id_json) })
             } else {
                 return ()
             }
@@ -5664,6 +6581,143 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
             state.status_text = "Grade reset"
             ensure_doc_caches(mut state)
             schedule_hd_render(mut state)
+        }
+        .SetCurveChannel(ch) => {
+            state.curve_channel = if ch <= 3 { ch } else { 0u8 }
+            state.curve_drag_idx = -1
+            state.curve_drag_started = false
+            state.curve_pre_drag_overrides.clear()
+            state.status_text = "Curve -> ${curve_channel_label(state.curve_channel)}"
+        }
+        .CurvePointerDown(x, y, w, h) => {
+            if state.read_only {
+                return ()
+            }
+            let doc = state.session.doc_view()
+            if doc.comps.len() == 0 {
+                return ()
+            }
+            let pad: f32 = 10.0
+            let uw = std.num.max<f32>(20.0, w - pad * 2.0)
+            let uh = std.num.max<f32>(20.0, h - pad * 2.0)
+            let knots = active_curve_knots(state, state.curve_channel)
+            let best_i: i32 = -1
+            let best_d2: f32 = 196.0 // 14pt radius
+            for i in 0..knots.len() {
+                let kx = pad + knots[i].0 * uw
+                let ky = pad + (1.0 - knots[i].1) * uh
+                let d2 = (x - kx) * (x - kx) + (y - ky) * (y - ky)
+                if d2 <= best_d2 {
+                    best_d2 = d2
+                    best_i = i.to_i32()
+                }
+            }
+            if best_i >= 0 {
+                state.curve_drag_idx = best_i
+                state.curve_drag_started = false
+                let cname = doc.comps[0].name
+                let saved: Vec<(str, str)> = []
+                let paths = curve_override_paths(cname, state.curve_channel)
+                for pi in 0..paths.len() {
+                    let prev_txt = find_override_text(doc, paths[pi]) ?? ""
+                    saved.push((paths[pi].clone(), prev_txt))
+                }
+                state.curve_pre_drag_overrides = saved
+            }
+        }
+        .CurvePointerMove(x, y, w, h) => {
+            if state.read_only || state.curve_drag_idx < 0 {
+                return ()
+            }
+            let doc = state.session.doc_view()
+            if doc.comps.len() == 0 {
+                return ()
+            }
+            let cname = doc.comps[0].name.clone()
+            let knots = active_curve_knots(state, state.curve_channel)
+            let idx = state.curve_drag_idx.to_u64()
+            if idx >= knots.len() {
+                return ()
+            }
+            let pad: f32 = 10.0
+            let uw = std.num.max<f32>(20.0, w - pad * 2.0)
+            let uh = std.num.max<f32>(20.0, h - pad * 2.0)
+            let nx = std.f32.clamp((x - pad) / uw, 0.0, 1.0)
+            let ny = std.f32.clamp(1.0 - (y - pad) / uh, 0.0, 1.0)
+            let clamped_x: f32 = if idx == 0 {
+                0.0
+            } else if idx + 1 == knots.len() {
+                1.0
+            } else {
+                let lo = knots[idx - 1].0 + 0.04
+                let hi = knots[idx + 1].0 - 0.04
+                std.f32.clamp(nx, lo, hi)
+            }
+            knots[idx] = (clamped_x, ny)
+            let json = encode_curve_pairs_json(knots.view_of())
+            let paths = curve_override_paths(cname, state.curve_channel)
+            let cmds: Vec<zstudio.ir.Command> = Vec.with_capacity(paths.len())
+            for pi in 0..paths.len() {
+                cmds.push(.SetOverride { path: paths[pi].clone(), value: .Text(json.clone()) })
+            }
+            let replace = state.curve_drag_started
+            if apply_override_cmds_batch(mut state, cmds.view_of(), replace) {
+                state.curve_drag_started = true
+                state.status_text = "${curve_channel_label(state.curve_channel)} curve (${format_fixed2(clamped_x.to_f64())}, ${format_fixed2(ny.to_f64())})"
+            }
+        }
+        .CurvePointerUp => {
+            let was = state.curve_drag_idx >= 0 && state.curve_drag_started
+            state.curve_drag_idx = -1
+            state.curve_drag_started = false
+            state.curve_pre_drag_overrides.clear()
+            if was {
+                schedule_hd_render(mut state)
+            }
+        }
+        .ResetActiveCurve => {
+            if state.read_only {
+                return ()
+            }
+            let doc = state.session.doc_view()
+            if doc.comps.len() == 0 {
+                return ()
+            }
+            let cname = doc.comps[0].name.clone()
+            let paths = curve_override_paths(cname, state.curve_channel)
+            let base_has_curve = match doc.comps[0].grade {
+                .Some(bg) => if state.curve_channel == 1 {
+                    bg.curve_r.len() >= 2
+                } else if state.curve_channel == 2 {
+                    bg.curve_g.len() >= 2
+                } else if state.curve_channel == 3 {
+                    bg.curve_b.len() >= 2
+                } else {
+                    bg.curve_r.len() >= 2 || bg.curve_g.len() >= 2 || bg.curve_b.len() >= 2
+                },
+                .None => false,
+            }
+            let cmds: Vec<zstudio.ir.Command> = []
+            if base_has_curve {
+                let id_json = encode_curve_pairs_json(default_curve_knots().view_of())
+                for pi in 0..paths.len() {
+                    cmds.push(.SetOverride { path: paths[pi].clone(), value: .Text(id_json.clone()) })
+                }
+            } else {
+                for pi in 0..paths.len() {
+                    if find_override_text(doc, paths[pi]).is_some() {
+                        cmds.push(.ClearOverride { path: paths[pi].clone() })
+                    }
+                }
+            }
+            if cmds.is_empty() {
+                return ()
+            }
+            if apply_override_cmds_batch(mut state, cmds.view_of(), false) {
+                state.toast_text = .Some("${curve_channel_label(state.curve_channel)} curve reset")
+                state.status_text = "${curve_channel_label(state.curve_channel)} curve reset"
+                schedule_hd_render(mut state)
+            }
         }
         .ToggleSplitCompare => {
             let doc = state.session.doc_view()

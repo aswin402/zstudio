@@ -4,6 +4,7 @@ priv enum OverrideTarget {
     CompLayer { comp: str, layer: str, prop: str },
     CompTrack { comp: str, target: str, prop: str },
     CompAudio { comp: str, track: str, prop: str },
+    CompSeq { comp: str, seq: str, prop: str },
     Comp { comp: str, prop: str },
     Solid { solid: str, prop: str },
     Param { key: str },
@@ -73,6 +74,18 @@ priv fn parse_override_path(raw: str) -> Option<OverrideTarget> {
                 return .None
             }
             .Some(.CompAudio { comp, track, prop })
+        } else if rest.starts_with("seq(") {
+            let .Some((seq, after_seq)) = extract_wrapped(rest, "seq(") else {
+                return .None
+            }
+            if after_seq >= rest.len() || rest.byte(after_seq) != 46 {
+                return .None
+            }
+            let prop = rest[(after_seq + 1)..rest.len()].trim()
+            if prop.is_empty() {
+                return .None
+            }
+            .Some(.CompSeq { comp, seq, prop })
         } else {
             let prop = rest.trim()
             if prop.is_empty() {
@@ -166,6 +179,7 @@ priv fn is_known_layer_prop(prop: str) -> bool {
         || prop == "x"
         || prop == "y"
         || prop == "visible"
+        || prop == "puppet_pins"
         || prop.starts_with("param.")
 }
 
@@ -188,6 +202,14 @@ priv fn is_known_comp_grade_prop(field: str) -> bool {
         || field == "halation"
         || field == "chromatic_aberration"
         || field == "lut_strength"
+        || field == "levels_black"
+        || field == "levels_gamma"
+        || field == "levels_white"
+        || field == "levels_out_black"
+        || field == "levels_out_white"
+        || field == "curve_r"
+        || field == "curve_g"
+        || field == "curve_b"
 }
 
 priv fn is_known_audio_prop(prop: str) -> bool {
@@ -284,13 +306,75 @@ priv fn apply_audio_mixer_overrides(
 }
 
 priv fn is_known_comp_prop(prop: str) -> bool {
-    if prop == "background" || prop == "width" || prop == "height" || prop == "duration_ticks" {
+    if prop == "background" || prop == "width" || prop == "height" || prop == "duration_ticks" || prop == "markers" || prop == "temporal_denoise" {
         return true
     }
     if prop.starts_with("grade.") {
         return is_known_comp_grade_prop(prop[6..prop.len()])
     }
     false
+}
+
+priv fn decode_curve_pairs_json(json_str: str) -> Option<Vec<(f32, f32)>> {
+    let doc = std.json.Doc.parse(json_str) catch {
+        std.json.Bad { .. } => return .None
+    }
+    let root = doc.root()
+    if !root.is_array() {
+        return .None
+    }
+    .Some(read_curve_pairs(root))
+}
+
+priv fn decode_puppet_pins_json(json_str: str) -> Option<Vec<zvector.PuppetPin>> {
+    let doc = std.json.Doc.parse(json_str) catch {
+        std.json.Bad { .. } => return .None
+    }
+    let root = doc.root()
+    if !root.is_array() {
+        return .None
+    }
+    let out: Vec<zvector.PuppetPin> = []
+    let it = root.elems()
+    while it.next(root) is .Some(el) {
+        if el.is_array() {
+            let vals = read_f32_array(el)
+            if vals.len() >= 4 {
+                out.push(zvector.PuppetPin {
+                    src_x: vals[0], src_y: vals[1],
+                    dst_x: vals[2], dst_y: vals[3],
+                })
+            }
+        }
+    }
+    .Some(out)
+}
+
+priv fn decode_markers_json(json_str: str) -> Option<Vec<zmotion.TimelineMarker>> {
+    let doc = std.json.Doc.parse(json_str) catch {
+        std.json.Bad { .. } => return .None
+    }
+    let root = doc.root()
+    if !root.is_array() {
+        return .None
+    }
+    let out: Vec<zmotion.TimelineMarker> = []
+    let it = root.elems()
+    while it.next(root) is .Some(el) {
+        if !el.is_object() {
+            continue
+        }
+        let ks = el.get("kind").map { move v => v.as_str() ?? "point" } ?? "point"
+        out.push(zmotion.TimelineMarker {
+            id: el.get("id").map { move v => v.as_str() ?? "m_${out.len()}" } ?? "m_${out.len()}",
+            at: zmotion.Tick { value: el.get("at").map { move v => v.as_u64() ?? 0 } ?? 0 },
+            duration: zmotion.Tick { value: el.get("dur").map { move v => v.as_u64() ?? 0 } ?? 0 },
+            label: el.get("label").map { move v => v.as_str() ?? "" } ?? "",
+            color: el.get("color").map { move v => v.as_str() ?? "#38bdf8" } ?? "#38bdf8",
+            kind: marker_kind_from_str(ks),
+        })
+    }
+    .Some(out)
 }
 
 priv fn apply_comp_grade_override(mut comp: Composition, field: str, val: ParamValue) {
@@ -302,6 +386,14 @@ priv fn apply_comp_grade_override(mut comp: Composition, field: str, val: ParamV
         if val is .Text(s) {
             if zvector.parse_grade_preset(s) is .Some(p) {
                 g.preset = p
+            }
+        }
+    } else if field == "curve_r" || field == "curve_g" || field == "curve_b" {
+        if val is .Text(s) {
+            if decode_curve_pairs_json(s) is .Some(pts) {
+                if field == "curve_r" { g.curve_r = pts }
+                else if field == "curve_g" { g.curve_g = pts }
+                else { g.curve_b = pts }
             }
         }
     } else if val is .Number(n) {
@@ -323,6 +415,11 @@ priv fn apply_comp_grade_override(mut comp: Composition, field: str, val: ParamV
         else if field == "halation" { g.halation = f }
         else if field == "chromatic_aberration" { g.chromatic_aberration = f }
         else if field == "lut_strength" { g.lut_strength = f }
+        else if field == "levels_black" { g.levels_black = f }
+        else if field == "levels_gamma" { g.levels_gamma = f }
+        else if field == "levels_white" { g.levels_white = f }
+        else if field == "levels_out_black" { g.levels_out_black = f }
+        else if field == "levels_out_white" { g.levels_out_white = f }
     }
     comp.grade = .Some(g)
 }
@@ -663,6 +760,25 @@ priv fn validate_override_path(doc: Document, path: str) -> Option<str> {
             }
             .None
         }
+        .CompSeq { comp, seq, prop } => {
+            let .Some(ci) = find_comp_index(doc, comp) else {
+                return .Some("override references unknown comp '$comp'")
+            }
+            let found_s = for si in 0..doc.comps[ci].sequences.len() {
+                if doc.comps[ci].sequences[si].name == seq {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !found_s {
+                return .Some("override references unknown seq '$seq' in comp '$comp'")
+            }
+            if prop != "start" && prop != "dur" {
+                return .Some("override references unknown seq property '$prop' on seq '$seq'")
+            }
+            .None
+        }
         .Comp { comp, prop } => {
             let .Some(_ci) = find_comp_index(doc, comp) else {
                 return .Some("override references unknown comp '$comp'")
@@ -870,6 +986,12 @@ priv fn apply_layer_override(mut layer: Layer, visible: bool, prop: str, val: Pa
         if val is .Bool(b) {
             out_visible = b
         }
+    } else if prop == "puppet_pins" {
+        if val is .Text(s) {
+            if decode_puppet_pins_json(s) is .Some(pins) {
+                layer.puppet_pins = pins
+            }
+        }
     } else if prop.starts_with("param.") {
         let key = prop[6..prop.len()].clone()
         if layer.kind is .RecipeRef { recipe_id, params } {
@@ -917,6 +1039,23 @@ priv fn resolve_effective_comp(doc: Document, comp: Composition) -> (Composition
                     apply_comp_track_override(mut eff, tt, prop, json_str)
                 }
             }
+            .CompSeq { comp: tc, seq, prop } => {
+                if tc != eff.name {
+                    continue
+                }
+                if val is .Number(n) && std.f64.is_finite(n) && n >= 0.0 {
+                    for si in 0..eff.sequences.len() {
+                        if eff.sequences[si].name == seq {
+                            if prop == "start" {
+                                eff.sequences[si].start = .Absolute(zmotion.Tick { value: n.to_u64() })
+                            } else if prop == "dur" && n > 0.0 {
+                                eff.sequences[si].duration_ticks = n.to_u64()
+                            }
+                            break
+                        }
+                    }
+                }
+            }
             .Comp { comp: tc, prop } => {
                 if tc != eff.name {
                     continue
@@ -936,6 +1075,16 @@ priv fn resolve_effective_comp(doc: Document, comp: Composition) -> (Composition
                 } else if prop == "duration_ticks" {
                     if val is .Number(n) && n > 0.0 {
                         eff.duration_ticks = n.to_u64()
+                    }
+                } else if prop == "temporal_denoise" {
+                    if val is .Number(n) {
+                        eff.temporal_denoise = clamp_f32(n.to_f32(), 0.0, 1.0)
+                    }
+                } else if prop == "markers" {
+                    if val is .Text(s) {
+                        if decode_markers_json(s) is .Some(ms) {
+                            eff.markers = ms
+                        }
                     }
                 } else if prop.starts_with("grade.") {
                     let field = prop[6..prop.len()]

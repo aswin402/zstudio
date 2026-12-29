@@ -5,7 +5,7 @@ Pure-Blood, zero-FFI (`caps: []`) Flexbox and CSS Grid layout engine for ZStudio
 ## Install
 
 ```sh
-blood pkg add github:aswin402/zstudio@v0.1.0 --path pkg/zlayout
+blood pkg add github:aswin402/zstudio@v0.2.0 --path pkg/zlayout
 ```
 
 Zero runtime capabilities (`caps: []`), zero C/C++ FFI.

@@ -6,6 +6,41 @@ The format follows user-facing release notes organized by capability, highlighti
 
 ---
 
+## [0.2.0] — 2026-12-29
+
+**PhotoCraft + FilmCraft Pro Finishing & NLE Studio: All 27 ISO/PSD Blend Modes, SDF Bevel & Emboss / InnerShadow, PatchMatch Inpainting & Poisson Seamless Healing, Guided-Filter Refine Edge, MLS Liquify & Animated Puppet Warp, R/G/B Curves & Levels, 16-Core Dense Optical Flow (Slow-Mo, Motion-Compensated Temporal Denoiser & 2D Warp Stabilizer), OkLab Shot Color Matching, Formal NLE Edit Algebra, Multicam Sync, STFT Voice Polish, Automated Mixer Curves, Layered `.psd` & `.fcpxml` v1.10 Export (25 Pure-Blood Formats)** — **100% pure native Blood (`0.0.24`)** with zero external runtime binaries and `caps: []` across all 9 engine & community packages.
+
+### ✨ New Features
+
+#### PhotoCraft Pro Raster, 27 Blend Modes, Layer Styles, Retouching & Layered `.psd` (`pkg/zvector`, `pkg/zmedia/src/psd.blood`, `zstudio.ir`, `zstudio.dsl`)
+- **All 27 ISO 32000-1 / Photoshop Blend Modes (`pkg/zvector/src/{style,raster}.blood`):** Expanded compositing with all 18 missing PSD blend modes — `Darken`, `Lighten`, `ColorDodge`, `ColorBurn`, `LinearDodge`, `LinearBurn`, `DarkerColor`, `LighterColor`, `VividLight`, `LinearLight`, `PinLight`, `HardMix`, `Subtract`, `Divide`, and the 4 non-separable W3C HSL modes (`Hue`, `Saturation`, `Color`, `Luminosity`).
+- **SDF Layer Styles (`bevel_emboss`, `inner_shadow`):** Added 2-pass chamfer distance-field `BevelEmboss` (smoothed height field, Sobel normals, `(angle_deg, altitude_deg)` directional highlight/shadow) and offset-blurred `InnerShadow` composited strictly inside shape alpha.
+- **Computational Retouching, Matting & Warps (`pkg/zvector/src/retouch.blood`):** Clean-room **Pérez et al. Poisson Seamless Clone/Heal** (mixed-gradient Gauss-Seidel SOR), deterministic **Barnes et al. PatchMatch Content-Aware Inpainting (`inpaint=[x,y,w,h]`)**, **OkLab Color Range** & **Magic Wand** selections, **He et al. O(N) Guided-Filter Refine Edge** alpha matting, and 16-core **Schaefer MLS Puppet Warp (`puppet_pins`, animatable `pin_0_x`..`pin_7_y`)** & **Liquify (`push`/`bloat`/`pinch`/`twirl`)**.
+- **Per-Channel R/G/B Curves, Levels, Pro Photo Filters & OkLab Shot Color Match (`pkg/zvector/src/grade.blood`):** Added 1024-entry Fritsch-Carlson `curve_r`/`curve_g`/`curve_b` tone curves, `levels`/`levels_out`, 16-core **Bilateral Surface Blur**, **Smart Sharpen** (damped Richardson–Lucy deconvolution + edge-aware Unsharp Mask), **High-Pass** frequency separation, and Reinhard **OkLab Shot Color Match (`color_match="layer"`)**.
+- **Pure-Blood Layered Adobe `.psd` v1 Encoder & Decoder (`pkg/zmedia/src/psd.blood` — 24th Pure-Blood Format):** Reads & writes spec-compliant `8BPS` 8-bit RGBA `.psd` documents preserving layer names, bounding rects, opacity, visibility, all 27 Photoshop blend keys, PackBits RLE channel compression, and merged composite (wired into CLI, MCP, `image("art.psd")`, and Studio UI `Ctrl+E`).
+
+#### FilmCraft 16-Core Dense Optical Flow, Formal NLE Edit Algebra, Multicam, STFT Voice Polish & FCPXML v1.10 (`pkg/zvector/src/flow.blood`, `pkg/zmotion/src/{nle_edit,interchange}.blood`, `pkg/zmedia/src/channel_strip.blood`)
+- **16-Core Dense Pyramid Optical Flow (`pkg/zvector/src/flow.blood`):** Coarse-to-fine Gaussian-pyramid Lucas–Kanade motion vector solver powering:
+  - **Optical-Flow Slow-Mo Retiming (`video(..., interp="optical_flow")`):** Occlusion-weighted bidirectional motion-compensated frame synthesis.
+  - **Motion-Compensated Temporal Denoiser (`temporal_denoise(strength=0.6)`):** Warps adjacent frames onto `cur` with photometric consistency gating — reducing both video noise and 3D path-tracer Monte Carlo flicker without ghosting.
+  - **2D Warp Video Stabilizer (`stabilize=4`):** Trimmed similarity motion estimation, Gaussian trajectory smoothing, and automatic border-free zoom crop.
+- **Formal NLE Edit Algebra, Markers & Multicam (`pkg/zmotion/src/nle_edit.blood`):** Tick-exact `nle_razor_split`, `nle_ripple_trim`, `nle_ripple_delete`, `nle_lift_delete`, `nle_roll_edit`, `nle_slip_edit`, `nle_slide_edit`, `nle_rate_stretch`, and `nle_split_audio_trim` (J/L-cut split audio/video); color-coded **`marker(...)`** ruler markers (`Point`/`Chapter`/`Comment`); and **`multicam(...)`** angle switching + 100 Hz audio-envelope cross-correlation sync (`sync_multicam_audio_offset`).
+- **Apple / DaVinci FCPXML v1.10 Interchange (`pkg/zmotion/src/interchange.blood` — 25th Pure-Blood Format):** Full `export_fcpxml` / `import_fcpxml` round-trip with exact rational `frameDuration`, `<asset-clip>`, connected audio lanes, `<transition>`, and color-coded `<marker>` tags (plus OTIO `Marker.1` support).
+- **STFT Spectral Voice Polish & Animated Mixer Curves (`pkg/zmedia/src/channel_strip.blood`):** Added 512-pt Hann COLA **Wiener Spectral Voice Denoiser (`denoise=`)**, **Soft-Knee Noise Gate (`gate_db=`)**, **phase-aligned LR4 Linkwitz-Riley Split-Band De-Esser (`deess=`)**, and sample-accurate constant-power **Audio Track Gain/Pan Automation (`anim("track", "gain"|"pan", ...)`)**.
+
+#### Interactive Studio UI Finishing & NLE Upgrade (`apps/zstudio-ui`)
+- **Interactive R/G/B Curves & Levels Editor (`C` / `--color --curve rgb|r|g|b`):** Added channel switcher pills (`RGB | R | G | B`), draggable 5-knot Fritsch-Carlson spline canvas, and `Blk`/`Gam`/`Wht` Levels sliders with non-destructive `.zs.overrides.json` persistence and undo/redo.
+- **Interactive Puppet Warp Pin Handles (`Shift+W` / `--gizmo warp`):** Added 5th Warp Pin icon in the top Gizmo pill rendering amber source anchors, dashed displacement connectors, draggable cyan pin discs, and Inspector `+ Pin` / `− Pin` / `Reset Pins` controls.
+- **NLE Timeline Markers & Dopesheet Clip Trimming (`Shift+M`, `Alt+,`/`Alt+.`, `D`):** Color-coded downward marker flags & active marker pill on the timeline ruler, `clips · trim` sequence bars with draggable in/out handles in the Dopesheet, and direct **`PSD`** & **`FCPXML`** export options in `Ctrl+E`.
+- **Flagship Showcase 15 (`examples/photocraft-filmcraft-studio/studio_pro.zs`):** Unites beveled 3D optical lens & dispersive glass prism, `color_dodge` & `screen` blends, SDF `bevel_emboss` & `inner_shadow`, animated MLS `puppet_pins` ribbon, `liquify` twirl, `smart_sharpen`, OkLab `color_match`, R/G/B Curves + Levels, 4 timeline markers, Multicam A/B PiP monitor, STFT voice polish, automated gain/pan curves, and verified `.png` + layered `.psd` + `.fcpxml` v1.10 exports (`lint errors=0 warnings=0`, `audit PASS`).
+
+### 🐛 Bug Fixes & 🔧 Improvements
+
+- **Clean `--headless-render` Capture State (`apps/zstudio-ui/src/{main,view,state}.blood`):** Isolated synthetic smoke input events emitted by `pkg/ui`'s `--headless-render` harness (while still honoring `.Quit`) so headless Vulkan UI captures preserve the exact CLI tab, frame, gizmo, and curve state.
+- Bumped all 12 workspace `package.blood` manifests to `0.2.0` and expanded the pure-Blood automated test suite from 285 to **309 passing tests** (`0 failed`, 0 warnings, 0 new lint advice) while preserving `core_spec().len() <= 2,400` (`2,310` bytes) and `zstudio-mcp` schema `<= 4,400` (`3,509` bytes).
+
+---
+
 ## [0.1.0] — 2026-12-29
 
 **Flagship Public Milestone Release: Polyphonic Music & Standard MIDI (`.mid`) Synthesizer, Volumetric God Rays in BVH Path Tracer, Procedural 3D Terrain / Surface Scatter / Watertight Voronoi Fracture, Multi-Track Broadcast Audio Mixer & Live LUFS Meter in `zstudio-ui`, GitHub Actions CI/CD, Standalone Community Crate Docs, Showcase Book & MCP Setup Guide** — **100% pure native Blood (`0.0.24`)** with zero external runtime binaries and `caps: []` across all 9 engine & community packages.

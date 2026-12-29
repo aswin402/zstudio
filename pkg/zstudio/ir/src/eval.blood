@@ -435,6 +435,26 @@ priv fn scale_effect(eff: zvector.LayerEffect, sc: f32) -> zvector.LayerEffect {
         }),
         .OuterGlow { color, radius, intensity } => .OuterGlow { color, radius: radius * sc, intensity },
         .InnerGlow { color, radius, intensity } => .InnerGlow { color, radius: radius * sc, intensity },
+        .BevelEmboss { style } => .BevelEmboss {
+            style: zvector.BevelEmbossStyle {
+                depth: style.depth * sc,
+                size: style.size * sc,
+                angle_deg: style.angle_deg,
+                altitude_deg: style.altitude_deg,
+                highlight_color: style.highlight_color,
+                highlight_opacity: style.highlight_opacity,
+                shadow_color: style.shadow_color,
+                shadow_opacity: style.shadow_opacity,
+            },
+        },
+        .InnerShadow { style } => .InnerShadow {
+            style: zvector.InnerShadowStyle {
+                offset_x: style.offset_x * sc,
+                offset_y: style.offset_y * sc,
+                blur: style.blur * sc,
+                color: style.color,
+            },
+        },
         .BackdropBlur { sigma } => .BackdropBlur { sigma: sigma * sc },
         .ColorMatrix { matrix } => .ColorMatrix { matrix: clone_f32_vec(matrix.view_of()) },
     }
@@ -448,6 +468,18 @@ priv fn attach_layer_effects_and_clip(
 ) fails { Error } {
     for i in 0..layer.effects.len() {
         let se = scale_effect(layer.effects[i], preview_scale)
+        canvas.add_effect(node_id, move se) catch {
+            zvector.Error { detail, .. } => fail make_error(.EvalFailed, detail)
+        }
+    }
+    if layer.bevel_emboss is .Some(be) {
+        let se = scale_effect(.BevelEmboss { style: be }, preview_scale)
+        canvas.add_effect(node_id, move se) catch {
+            zvector.Error { detail, .. } => fail make_error(.EvalFailed, detail)
+        }
+    }
+    if layer.inner_shadow is .Some(ish) {
+        let se = scale_effect(.InnerShadow { style: ish }, preview_scale)
         canvas.add_effect(node_id, move se) catch {
             zvector.Error { detail, .. } => fail make_error(.EvalFailed, detail)
         }
@@ -1892,12 +1924,294 @@ priv fn resolve_effective_corner_pin(
     .Some(zvector.CornerPinParams { tl_x, tl_y, tr_x, tr_y, br_x, br_y, bl_x, bl_y })
 }
 
+priv fn has_puppet_pin_tracks(tracks: [zmotion.Track]) -> bool {
+    for i in 0..tracks.len() {
+        let p = tracks[i].property
+        if p.starts_with("pin_") && (p.ends_with("_x") || p.ends_with("_y")) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn resolve_puppet_pins(
+    pins: [zvector.PuppetPin],
+    tracks: [zmotion.Track],
+    eval_tick: zmotion.Tick,
+    preview_scale: f32,
+) -> Vec<zvector.PuppetPin> {
+    let sc = if preview_scale > 0.0 { preview_scale } else { 1.0 }
+    let out: Vec<zvector.PuppetPin> = Vec.with_capacity(pins.len())
+    for i in 0..pins.len() {
+        let p = pins[i]
+        let dx = p.dst_x
+        let dy = p.dst_y
+        if i < 8 {
+            let px_name = "pin_${i}_x"
+            let py_name = "pin_${i}_y"
+            if has_track_prop(tracks, px_name) {
+                dx = eval_prop(tracks, px_name, eval_tick, dx.to_f64()).to_f32()
+            }
+            if has_track_prop(tracks, py_name) {
+                dy = eval_prop(tracks, py_name, eval_tick, dy.to_f64()).to_f32()
+            }
+        }
+        out.push(zvector.PuppetPin {
+            src_x: p.src_x * sc,
+            src_y: p.src_y * sc,
+            dst_x: dx * sc,
+            dst_y: dy * sc,
+        })
+    }
+    out
+}
+
+priv fn build_inpaint_rect_mask(w: u32, h: u32, rect: [f32; 4], preview_scale: f32) -> Vec<u8> {
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let mask: Vec<u8> = Vec.filled(wu * hu, 0)
+    let sc = if preview_scale > 0.0 { preview_scale } else { 1.0 }
+    let rx0 = std.num.clamp((rect[0] * sc).to_i64(), 0, w.to_i64()).to_u64()
+    let ry0 = std.num.clamp((rect[1] * sc).to_i64(), 0, h.to_i64()).to_u64()
+    let rx1 = std.num.clamp(((rect[0] + rect[2]) * sc).to_i64(), 0, w.to_i64()).to_u64()
+    let ry1 = std.num.clamp(((rect[1] + rect[3]) * sc).to_i64(), 0, h.to_i64()).to_u64()
+    for y in ry0..ry1 {
+        let row = y * wu
+        for x in rx0..rx1 {
+            mask[row + x] = 255
+        }
+    }
+    mask
+}
+
+priv fn layer_has_photocraft_fx(layer: Layer, tracks: [zmotion.Track]) -> bool {
+    !layer.puppet_pins.is_empty()
+        || !layer.liquify_strokes.is_empty()
+        || layer.inpaint_rect.is_some()
+        || (!layer.color_match_ref.is_empty() && layer.color_match_strength > 1e-4)
+        || layer.sharpen_amount > 1e-4
+        || layer.bilateral_radius > 0
+        || layer.high_pass_radius > 1e-4
+        || has_puppet_pin_tracks(tracks)
+}
+
+priv fn scale_liquify_strokes(strokes: [zvector.LiquifyStroke], preview_scale: f32) -> Vec<zvector.LiquifyStroke> {
+    let sc = if preview_scale > 0.0 { preview_scale } else { 1.0 }
+    let out: Vec<zvector.LiquifyStroke> = Vec.with_capacity(strokes.len())
+    for i in 0..strokes.len() {
+        let s = strokes[i]
+        out.push(zvector.LiquifyStroke {
+            kind: s.kind,
+            x: s.x * sc,
+            y: s.y * sc,
+            dx: s.dx * sc,
+            dy: s.dy * sc,
+            radius: s.radius * sc,
+            strength: s.strength,
+        })
+    }
+    out
+}
+
+priv fn apply_photocraft_plate_fx_parallel(
+    move plate: zmedia.ImageRgba,
+    layer: Layer,
+    tracks: [zmotion.Track],
+    eval_tick: zmotion.Tick,
+    preview_scale: f32,
+    ref_img: Option<zmedia.ImageRgba>,
+) -> zmedia.ImageRgba needs { std.tasks.Tasks } {
+    let w = plate.width
+    let h = plate.height
+    let pixels = plate.pixels
+    if layer.inpaint_rect is .Some(rect) {
+        let mask = build_inpaint_rect_mask(w, h, rect, preview_scale)
+        pixels = zvector.inpaint_patchmatch(pixels.view_of(), mask.view_of(), w, h, 3, 4, 1)
+    }
+    if !layer.liquify_strokes.is_empty() {
+        let strokes = scale_liquify_strokes(layer.liquify_strokes.view_of(), preview_scale)
+        pixels = zvector.apply_liquify_parallel(pixels.view_of(), w, h, strokes.view_of())
+    }
+    if !layer.puppet_pins.is_empty() {
+        let pins = resolve_puppet_pins(layer.puppet_pins.view_of(), tracks, eval_tick, preview_scale)
+        pixels = zvector.apply_puppet_warp_parallel(pixels.view_of(), w, h, pins.view_of(), 1.5)
+    }
+    if layer.bilateral_radius > 0 {
+        let rad = std.num.max(std.f32.round(layer.bilateral_radius.to_f32() * preview_scale).to_u32(), 1)
+        pixels = zvector.apply_bilateral_blur_parallel(pixels.view_of(), w, h, rad, rad.to_f32(), layer.bilateral_sigma)
+    }
+    if layer.sharpen_amount > 1e-4 {
+        let sr = std.f32.max(layer.sharpen_radius * preview_scale, 0.35)
+        pixels = zvector.apply_smart_sharpen(pixels.view_of(), w, h, layer.sharpen_amount, sr, 0.02, 2)
+    }
+    if layer.high_pass_radius > 1e-4 {
+        let hr = std.f32.max(layer.high_pass_radius * preview_scale, 0.35)
+        pixels = zvector.apply_high_pass(pixels.view_of(), w, h, hr)
+    }
+    if !layer.color_match_ref.is_empty() && layer.color_match_strength > 1e-4 {
+        if ref_img is .Some(rimg) {
+            pixels = zvector.apply_color_match(pixels.view_of(), w, h, rimg.pixels.view_of(), rimg.width, rimg.height, layer.color_match_strength)
+        }
+    }
+    zmedia.ImageRgba { width: w, height: h, pixels }
+}
+
+priv fn apply_photocraft_plate_fx_scalar(
+    move plate: zmedia.ImageRgba,
+    layer: Layer,
+    tracks: [zmotion.Track],
+    eval_tick: zmotion.Tick,
+    preview_scale: f32,
+    ref_img: Option<zmedia.ImageRgba>,
+) -> zmedia.ImageRgba {
+    let w = plate.width
+    let h = plate.height
+    let pixels = plate.pixels
+    if layer.inpaint_rect is .Some(rect) {
+        let mask = build_inpaint_rect_mask(w, h, rect, preview_scale)
+        pixels = zvector.inpaint_patchmatch(pixels.view_of(), mask.view_of(), w, h, 3, 4, 1)
+    }
+    if !layer.liquify_strokes.is_empty() {
+        let strokes = scale_liquify_strokes(layer.liquify_strokes.view_of(), preview_scale)
+        pixels = zvector.apply_liquify(pixels.view_of(), w, h, strokes.view_of())
+    }
+    if !layer.puppet_pins.is_empty() {
+        let pins = resolve_puppet_pins(layer.puppet_pins.view_of(), tracks, eval_tick, preview_scale)
+        pixels = zvector.apply_puppet_warp(pixels.view_of(), w, h, pins.view_of(), 1.5)
+    }
+    if layer.bilateral_radius > 0 {
+        let rad = std.num.max(std.f32.round(layer.bilateral_radius.to_f32() * preview_scale).to_u32(), 1)
+        pixels = zvector.apply_bilateral_blur(pixels.view_of(), w, h, rad, rad.to_f32(), layer.bilateral_sigma)
+    }
+    if layer.sharpen_amount > 1e-4 {
+        let sr = std.f32.max(layer.sharpen_radius * preview_scale, 0.35)
+        pixels = zvector.apply_smart_sharpen(pixels.view_of(), w, h, layer.sharpen_amount, sr, 0.02, 2)
+    }
+    if layer.high_pass_radius > 1e-4 {
+        let hr = std.f32.max(layer.high_pass_radius * preview_scale, 0.35)
+        pixels = zvector.apply_high_pass(pixels.view_of(), w, h, hr)
+    }
+    if !layer.color_match_ref.is_empty() && layer.color_match_strength > 1e-4 {
+        if ref_img is .Some(rimg) {
+            pixels = zvector.apply_color_match(pixels.view_of(), w, h, rimg.pixels.view_of(), rimg.width, rimg.height, layer.color_match_strength)
+        }
+    }
+    zmedia.ImageRgba { width: w, height: h, pixels }
+}
+
+priv fn blend_rgba_linear(a: zmedia.ImageRgba, b: zmedia.ImageRgba, frac: f32) -> zmedia.ImageRgba {
+    let n = std.num.min(a.pixels.len(), b.pixels.len())
+    let out: Vec<u8> = Vec.with_capacity(n)
+    let f = std.f32.clamp(frac, 0.0, 1.0)
+    let inv = 1.0 - f
+    for i in 0..n {
+        let v = a.pixels[i].to_f32() * inv + b.pixels[i].to_f32() * f
+        out.push(std.f32.round(std.f32.clamp(v, 0.0, 255.0)).to_u8())
+    }
+    zmedia.ImageRgba { width: a.width, height: a.height, pixels: out }
+}
+
+priv fn sample_video_frame_ex(
+    clip: zmedia.VideoClip,
+    local_t: f64,
+    trim_in_s: f64,
+    trim_out_s: f64,
+    speed: f64,
+    loop_mode: zmedia.ClipLoopMode,
+    interp: str,
+    stabilize_smooth: u32,
+    fast_preview: bool,
+) -> Option<zmedia.ImageRgba> {
+    if clip.frames.is_empty() {
+        return .None
+    }
+    let work_frames: Vec<Vec<u8>> = []
+    let use_stab = stabilize_smooth > 0 && clip.frames.len() > 1 && !fast_preview
+    let use_interp = !fast_preview && (interp == "optical_flow" || interp == "blend") && clip.frames.len() > 1
+    if !use_stab && !use_interp {
+        return clip.sample_at(local_t, trim_in_s, trim_out_s, speed, loop_mode)
+    }
+
+    let w = clip.width
+    let h = clip.height
+    if use_stab {
+        let raw_frames: Vec<Vec<u8>> = Vec.with_capacity(clip.frames.len())
+        for i in 0..clip.frames.len() {
+            raw_frames.push(clone_u8_vec(clip.frames[i].pixels.view_of()))
+        }
+        work_frames = zvector.stabilize_video_frames(raw_frames.view_of(), w, h, stabilize_smooth, true)
+    }
+
+    let eff_fps = if clip.fps > 0.0 && clip.fps == clip.fps { clip.fps } else { 30.0 }
+    let dur = clip.duration_sec()
+    let eff_in = std.f64.clamp(if trim_in_s == trim_in_s { trim_in_s } else { 0.0 }, 0.0, dur)
+    let eff_out = if trim_out_s > 0.0 && trim_out_s == trim_out_s {
+        std.f64.clamp(trim_out_s, eff_in, dur)
+    } else {
+        dur
+    }
+    let span = eff_out - eff_in
+    let max_idx = clip.frames.len() - 1
+    if span <= 0.0 {
+        let idx = std.num.clamp(std.f64.floor(eff_in * eff_fps).to_i64(), 0, max_idx.to_i64()).to_u64()
+        let px = if use_stab { clone_u8_vec(work_frames[idx].view_of()) } else { clone_u8_vec(clip.frames[idx].pixels.view_of()) }
+        return .Some(zmedia.ImageRgba { width: w, height: h, pixels: px })
+    }
+    let safe_t = if local_t == local_t { local_t } else { 0.0 }
+    let safe_speed = if speed == speed { speed } else { 1.0 }
+    let local = safe_t * safe_speed
+    let mapped: f64 = match loop_mode {
+        .Clamp => std.f64.clamp(local, 0.0, span),
+        .Loop => {
+            let m = local - std.f64.floor(local / span) * span
+            std.f64.clamp(m, 0.0, span)
+        }
+        .PingPong => {
+            let period = 2.0 * span
+            let p = local - std.f64.floor(local / period) * period
+            if p <= span { p } else { period - p }
+        }
+    }
+    let src_t = eff_in + mapped
+    let fpos = std.f64.clamp(src_t * eff_fps, 0.0, max_idx.to_f64())
+    let i0 = std.f64.floor(fpos).to_u64()
+    let i1 = if i0 < max_idx { i0 + 1 } else { max_idx }
+    let frac = (fpos - i0.to_f64()).to_f32()
+    let img0 = if use_stab {
+        zmedia.ImageRgba { width: w, height: h, pixels: clone_u8_vec(work_frames[i0].view_of()) }
+    } else {
+        clone_image_rgba(clip.frames[i0])
+    }
+    if !use_interp || i0 == i1 || frac <= 0.001 {
+        return .Some(img0)
+    }
+    let img1 = if use_stab {
+        zmedia.ImageRgba { width: w, height: h, pixels: clone_u8_vec(work_frames[i1].view_of()) }
+    } else {
+        clone_image_rgba(clip.frames[i1])
+    }
+    if interp == "optical_flow" {
+        let px = zvector.interpolate_frame_optical_flow(img0.pixels.view_of(), img1.pixels.view_of(), w, h, frac)
+        .Some(zmedia.ImageRgba { width: w, height: h, pixels: px })
+    } else {
+        .Some(blend_rgba_linear(img0, img1, frac))
+    }
+}
+
 priv fn layer_needs_full_plate(layer: Layer, tracks: [zmotion.Track]) -> bool {
-    layer.corner_pin.is_some() || !layer.matte_target.is_empty() || has_corner_pin_tracks(tracks)
+    layer.corner_pin.is_some()
+        || !layer.matte_target.is_empty()
+        || has_corner_pin_tracks(tracks)
+        || layer_has_photocraft_fx(layer, tracks)
 }
 
 priv fn layer_needs_nonraster_fx(layer: Layer, tracks: [zmotion.Track]) -> bool {
-    layer.chroma_key.is_some() || layer.displace.is_some() || layer.corner_pin.is_some() || !layer.matte_target.is_empty() || has_corner_pin_tracks(tracks)
+    layer.chroma_key.is_some()
+        || layer.displace.is_some()
+        || layer.corner_pin.is_some()
+        || !layer.matte_target.is_empty()
+        || has_corner_pin_tracks(tracks)
+        || layer_has_photocraft_fx(layer, tracks)
 }
 
 priv fn eval_apply_captions_layer(
@@ -2097,11 +2411,15 @@ priv fn composite_post_plate_parallel(
     eval_tick: zmotion.Tick,
     preview_scale: f32,
     matte_img: Option<zmedia.ImageRgba>,
+    ref_img: Option<zmedia.ImageRgba>,
     cw_p: u32,
     ch_p: u32,
     eff_opacity: f32,
 ) needs { std.tasks.Tasks } fails { Error } {
     let out = plate
+    if layer_has_photocraft_fx(layer, tracks) {
+        out = apply_photocraft_plate_fx_parallel(move out, layer, tracks, eval_tick, preview_scale, ref_img)
+    }
     if resolve_effective_corner_pin(layer, tracks, eval_tick, cw_p, ch_p, preview_scale) is .Some(pin) {
         out = zvector.apply_corner_pin_parallel(out, cw_p, ch_p, pin)
     }
@@ -2313,7 +2631,7 @@ priv fn emit_layer_into_canvas(
                 },
                 .None => eval_t,
             }
-            let .Some(frame_img) = clip.sample_at(local_t, trim_in_s, trim_out_s, speed, loop_mode) else {
+            let .Some(frame_img) = sample_video_frame_ex(clip, local_t, trim_in_s, trim_out_s, speed, loop_mode, layer.video_interp, layer.stabilize_smooth, options.fast_preview) else {
                 return
             }
             let plate = apply_layer_raster_fx(move frame_img, layer, seed)
@@ -2619,7 +2937,23 @@ priv fn render_scene_pass_parallel(
             } else {
                 .None
             }
-            composite_post_plate_parallel(mut canvas, move processed, layer, tracks.view_of(), eval_tick, preview_scale, matte_opt, cw_p, ch_p, eff_opacity)?
+            let ref_opt: Option<zmedia.ImageRgba> = if !layer.color_match_ref.is_empty() && layer.color_match_strength > 1e-4 {
+                let named_ref = render_matte_source_img(
+                    doc, comp, visible, entries, parent_of, layer.color_match_ref, eval_tick, options,
+                    preview_scale, cw_p, ch_p, audio_ctx, react_metrics, expr_map, depth,
+                )?
+                if named_ref.is_some() {
+                    named_ref
+                } else {
+                    let bg_img = zvector.render_rgba_parallel(canvas) catch {
+                        zvector.Error { detail, .. } => fail make_error(.EvalFailed, detail)
+                    }
+                    .Some(bg_img)
+                }
+            } else {
+                .None
+            }
+            composite_post_plate_parallel(mut canvas, move processed, layer, tracks.view_of(), eval_tick, preview_scale, matte_opt, ref_opt, cw_p, ch_p, eff_opacity)?
         } else {
             emit_layer_into_canvas(
                 mut canvas, doc, comp, font, font_map, layer, tracks.view_of(), eval_tick, options,
@@ -2830,7 +3164,8 @@ priv fn render_frame_with_temporal_parallel(
     let comp = doc.comps[ci]
     let use_mb = !options.fast_preview && comp.motion_blur_shutter_deg > 0.0 && comp.motion_blur_samples > 1
     let use_echo = !options.fast_preview && comp.echo_copies > 0
-    if !use_mb && !use_echo {
+    let use_td = !options.fast_preview && comp.temporal_denoise > 0.0
+    if !use_mb && !use_echo && !use_td {
         return render_single_tick_parallel(doc, comp_name, tick, options, 0)?
     }
 
@@ -2911,6 +3246,44 @@ priv fn render_frame_with_temporal_parallel(
         }
     }
 
+    if use_td {
+        let dt = 1.0 / fps_f
+        let t_center = tick.to_seconds()
+        let dur_s = zmotion.Tick { value: comp.duration_ticks }.to_seconds()
+        let t_prev = std.f64.max(0.0, t_center - dt)
+        let t_next = std.f64.min(dur_s, t_center + dt)
+        let sub_opts = FrameRenderOptions {
+            include_svg: false,
+            include_pdf: false,
+            fast_preview: options.fast_preview,
+            camera_override: options.camera_override,
+            render_mode_override: options.render_mode_override,
+            section_z_override: options.section_z_override,
+            env_override: options.env_override,
+            cached_env: match options.cached_env {
+                .Some(ce) => .Some(zcad.clone_env_map(ce)),
+                .None => .None,
+            },
+            isolate_part: clone_opt_str(options.isolate_part),
+            focus_part: clone_opt_str(options.focus_part),
+            skip_comp_grade: options.skip_comp_grade,
+            pt_samples: options.pt_samples,
+            pt_bounces: options.pt_bounces,
+            pt_denoise: options.pt_denoise,
+        }
+        let prev_res = render_single_tick_parallel(doc, comp_name, zmotion.Tick.from_seconds(t_prev), sub_opts, 0)?
+        let next_res = render_single_tick_parallel(doc, comp_name, zmotion.Tick.from_seconds(t_next), sub_opts, 0)?
+        let denoised_px = zvector.temporal_denoise_frame(
+            prev_res.rgba.pixels.view_of(),
+            out_rgba.pixels.view_of(),
+            next_res.rgba.pixels.view_of(),
+            out_rgba.width,
+            out_rgba.height,
+            comp.temporal_denoise,
+        )
+        out_rgba = zmedia.ImageRgba { width: out_rgba.width, height: out_rgba.height, pixels: denoised_px }
+    }
+
     let pdf: Option<Vec<u8>> = if options.include_pdf {
         let bytes = zvector.export_pdf_rgba(out_rgba) catch {
             zvector.Error { detail, .. } => fail make_error(.EvalFailed, detail)
@@ -2948,11 +3321,15 @@ priv fn composite_post_plate_scalar(
     eval_tick: zmotion.Tick,
     preview_scale: f32,
     matte_img: Option<zmedia.ImageRgba>,
+    ref_img: Option<zmedia.ImageRgba>,
     cw_p: u32,
     ch_p: u32,
     eff_opacity: f32,
 ) fails { Error } {
     let out = plate
+    if layer_has_photocraft_fx(layer, tracks) {
+        out = apply_photocraft_plate_fx_scalar(move out, layer, tracks, eval_tick, preview_scale, ref_img)
+    }
     if resolve_effective_corner_pin(layer, tracks, eval_tick, cw_p, ch_p, preview_scale) is .Some(pin) {
         out = fxs_apply_corner_pin(out, cw_p, ch_p, pin)
     }
@@ -3143,7 +3520,7 @@ priv fn emit_layer_into_canvas_scalar(
                 },
                 .None => eval_t,
             }
-            let .Some(frame_img) = clip.sample_at(local_t, trim_in_s, trim_out_s, speed, loop_mode) else { return }
+            let .Some(frame_img) = sample_video_frame_ex(clip, local_t, trim_in_s, trim_out_s, speed, loop_mode, layer.video_interp, layer.stabilize_smooth, options.fast_preview) else { return }
             let plate = apply_layer_raster_fx_scalar(move frame_img, layer, seed)
             let rid = canvas.add_raster_fit(plate, px, py, pw, ph, fit, rx * preview_scale)
             apply_canvas_node_style(mut canvas, rid, layer_xf, eff_opacity, layer.blend)?
@@ -3376,7 +3753,23 @@ priv fn render_scene_pass_scalar(
             } else {
                 .None
             }
-            composite_post_plate_scalar(mut canvas, move processed, layer, tracks.view_of(), eval_tick, preview_scale, matte_opt, cw_p, ch_p, eff_opacity)?
+            let ref_opt: Option<zmedia.ImageRgba> = if !layer.color_match_ref.is_empty() && layer.color_match_strength > 1e-4 {
+                let named_ref = render_matte_source_img_scalar(
+                    doc, comp, visible, entries, parent_of, layer.color_match_ref, eval_tick, options,
+                    preview_scale, cw_p, ch_p, audio_ctx, react_metrics, expr_map, depth,
+                )?
+                if named_ref.is_some() {
+                    named_ref
+                } else {
+                    let bg_img = zvector.render_rgba(canvas) catch {
+                        zvector.Error { detail, .. } => fail make_error(.EvalFailed, detail)
+                    }
+                    .Some(bg_img)
+                }
+            } else {
+                .None
+            }
+            composite_post_plate_scalar(mut canvas, move processed, layer, tracks.view_of(), eval_tick, preview_scale, matte_opt, ref_opt, cw_p, ch_p, eff_opacity)?
         } else {
             emit_layer_into_canvas_scalar(
                 mut canvas, doc, comp, font, font_map, layer, tracks.view_of(), eval_tick, options,
@@ -3488,7 +3881,8 @@ priv fn render_frame_with_temporal_scalar(
     let comp = doc.comps[ci]
     let use_mb = !options.fast_preview && comp.motion_blur_shutter_deg > 0.0 && comp.motion_blur_samples > 1
     let use_echo = !options.fast_preview && comp.echo_copies > 0
-    if !use_mb && !use_echo {
+    let use_td = !options.fast_preview && comp.temporal_denoise > 0.0
+    if !use_mb && !use_echo && !use_td {
         return render_single_tick_scalar(doc, comp_name, tick, options, 0)?
     }
 
@@ -3562,6 +3956,44 @@ priv fn render_frame_with_temporal_scalar(
         }
         echo_frames.push(out_rgba)
         out_rgba = fxs_composite_echo(echo_frames.view_of(), comp.echo_decay, comp.echo_blend)?
+    }
+
+    if use_td {
+        let dt = 1.0 / fps_f
+        let t_center = tick.to_seconds()
+        let dur_s = zmotion.Tick { value: comp.duration_ticks }.to_seconds()
+        let t_prev = std.f64.max(0.0, t_center - dt)
+        let t_next = std.f64.min(dur_s, t_center + dt)
+        let sub_opts = FrameRenderOptions {
+            include_svg: false,
+            include_pdf: false,
+            fast_preview: options.fast_preview,
+            camera_override: options.camera_override,
+            render_mode_override: options.render_mode_override,
+            section_z_override: options.section_z_override,
+            env_override: options.env_override,
+            cached_env: match options.cached_env {
+                .Some(ce) => .Some(zcad.clone_env_map(ce)),
+                .None => .None,
+            },
+            isolate_part: clone_opt_str(options.isolate_part),
+            focus_part: clone_opt_str(options.focus_part),
+            skip_comp_grade: options.skip_comp_grade,
+            pt_samples: options.pt_samples,
+            pt_bounces: options.pt_bounces,
+            pt_denoise: options.pt_denoise,
+        }
+        let prev_res = render_single_tick_scalar(doc, comp_name, zmotion.Tick.from_seconds(t_prev), sub_opts, 0)?
+        let next_res = render_single_tick_scalar(doc, comp_name, zmotion.Tick.from_seconds(t_next), sub_opts, 0)?
+        let denoised_px = zvector.temporal_denoise_frame(
+            prev_res.rgba.pixels.view_of(),
+            out_rgba.pixels.view_of(),
+            next_res.rgba.pixels.view_of(),
+            out_rgba.width,
+            out_rgba.height,
+            comp.temporal_denoise,
+        )
+        out_rgba = zmedia.ImageRgba { width: out_rgba.width, height: out_rgba.height, pixels: denoised_px }
     }
 
     let pdf: Option<Vec<u8>> = if options.include_pdf {
@@ -3670,6 +4102,15 @@ priv fn apply_audio_master_fx(move buf: zmedia.AudioBuffer, fx_opt: Option<Audio
     if fx.reverb_mix > 0.0 {
         out = zmedia.apply_stereo_reverb(out, fx.reverb_mix, fx.reverb_decay)
     }
+    if fx.denoise > 0.0 {
+        out = zmedia.apply_spectral_denoise(out, fx.denoise, -36.0)
+    }
+    if fx.gate_db > -119.0 {
+        out = zmedia.apply_noise_gate(out, fx.gate_db, -40.0, 5.0, 80.0)
+    }
+    if fx.deess > 0.0 {
+        out = zmedia.apply_deesser(out, 6500.0, -18.0, 1.0 + fx.deess * 7.0)
+    }
     if fx.normalize_lufs is .Some(target) {
         out = zmedia.normalize_lufs(out, target, fx.limiter_db ?? -1.0)
     } else if fx.limiter_db is .Some(ceil_db) {
@@ -3678,7 +4119,58 @@ priv fn apply_audio_master_fx(move buf: zmedia.AudioBuffer, fx_opt: Option<Audio
     out
 }
 
+priv fn sample_audio_auto_keys(tr_opt: Option<zmotion.Track>, dur_s: f64) -> Vec<zmedia.AudioAutoKey> {
+    let .Some(tr) = tr_opt else {
+        return []
+    }
+    if tr.keyframes.is_empty() {
+        return []
+    }
+    let out: Vec<zmedia.AudioAutoKey> = []
+    let steps = std.num.max(std.f64.ceil(dur_s * 50.0).to_u64(), 1)
+    let ts: Vec<zmotion.Track> = [clone_track(tr)]
+    for s in 0..=steps {
+        let t_s = std.f64.min(dur_s, s.to_f64() * 0.02)
+        let v = zmotion.evaluate_tracks(ts.view_of(), zmotion.Tick.from_seconds(t_s), 1.0)
+        out.push(zmedia.AudioAutoKey { time_s: t_s, value: v.to_f32() })
+    }
+    out
+}
+
+priv fn prepare_audio_tracks_with_auto_and_jl(comp: Composition) -> Vec<zmedia.AudioTrack> {
+    let out: Vec<zmedia.AudioTrack> = Vec.with_capacity(comp.audio_tracks.len())
+    for i in 0..comp.audio_tracks.len() {
+        let tr = clone_audio_track(comp.audio_tracks[i])
+        if i < comp.audio_meta.len() {
+            let m = comp.audio_meta[i]
+            let sr = std.num.max(tr.buffer.sample_rate, 1).to_f64()
+            if std.f64.abs(m.j_cut_sec) > 1e-9 {
+                let delta_s = std.f64.round(m.j_cut_sec * sr).to_i64()
+                let next_s = tr.start_sample.to_i64() + delta_s
+                tr.start_sample = if next_s < 0 { 0 } else { next_s.to_u64() }
+            }
+            if m.l_cut_sec > 1e-9 {
+                let extra_f = std.f64.round(m.l_cut_sec * sr).to_u64()
+                let ch = std.num.max(tr.buffer.channels.to_u64(), 1)
+                for _ in 0..(extra_f * ch) {
+                    tr.buffer.samples.push(0.0)
+                }
+            }
+            if m.gain_track.is_some() || m.pan_track.is_some() {
+                let ch = std.num.max(tr.buffer.channels.to_u64(), 1)
+                let dur_s = (tr.buffer.samples.len() / ch).to_f64() / sr
+                let gkeys = sample_audio_auto_keys(m.gain_track, dur_s)
+                let pkeys = sample_audio_auto_keys(m.pan_track, dur_s)
+                tr.buffer = zmedia.apply_gain_pan_automation(tr.buffer, gkeys.view_of(), pkeys.view_of())
+            }
+        }
+        out.push(tr)
+    }
+    out
+}
+
 priv fn mix_comp_audio_with_ducking(comp: Composition, sr: u32, total_samples: u64) -> zmedia.AudioBuffer fails { Error } {
+    let base_tracks = prepare_audio_tracks_with_auto_and_jl(comp)
     let has_duck = for i in 0..comp.audio_meta.len() {
         if !comp.audio_meta[i].duck_by.is_empty() {
             break true
@@ -3687,7 +4179,7 @@ priv fn mix_comp_audio_with_ducking(comp: Composition, sr: u32, total_samples: u
         false
     }
     if !has_duck {
-        return zmedia.mix_tracks(comp.audio_tracks.view_of(), sr, total_samples) catch {
+        return zmedia.mix_tracks(base_tracks.view_of(), sr, total_samples) catch {
             zmedia.Error { detail, .. } => fail make_error(.EvalFailed, detail)
         }
     }
@@ -3700,9 +4192,9 @@ priv fn mix_comp_audio_with_ducking(comp: Composition, sr: u32, total_samples: u
             continue
         }
         let trig_tracks: Vec<zmedia.AudioTrack> = []
-        for j in 0..comp.audio_tracks.len() {
+        for j in 0..base_tracks.len() {
             if j < comp.audio_meta.len() && comp.audio_meta[j].name == dk {
-                trig_tracks.push(clone_audio_track(comp.audio_tracks[j]))
+                trig_tracks.push(clone_audio_track(base_tracks[j]))
             }
         }
         if !trig_tracks.is_empty() {
@@ -3713,9 +4205,9 @@ priv fn mix_comp_audio_with_ducking(comp: Composition, sr: u32, total_samples: u
         }
     }
 
-    let eff_tracks: Vec<zmedia.AudioTrack> = Vec.with_capacity(comp.audio_tracks.len())
-    for i in 0..comp.audio_tracks.len() {
-        let tr = comp.audio_tracks[i]
+    let eff_tracks: Vec<zmedia.AudioTrack> = Vec.with_capacity(base_tracks.len())
+    for i in 0..base_tracks.len() {
+        let tr = base_tracks[i]
         if i < comp.audio_meta.len() && !comp.audio_meta[i].duck_by.is_empty() {
             let m = comp.audio_meta[i]
             if triggers.get_view(m.duck_by) is .Some(trig_buf) {
@@ -4127,10 +4619,154 @@ pub fn build_interchange_timeline(doc: Document, comp_name: str) -> zmotion.Inte
         tracks.push(zmotion.InterchangeTrack { name: "A1", kind: "Audio", clips: a1_clips })
     }
 
+    let markers: Vec<zmotion.InterchangeMarker> = Vec.with_capacity(comp.markers.len())
+    for mi in 0..comp.markers.len() {
+        let mk = comp.markers[mi]
+        let mf = mk.at.to_frame(fps)
+        let md = std.num.max(mk.duration.to_frame(fps), 1)
+        markers.push(zmotion.InterchangeMarker {
+            frame: mf,
+            duration_frames: md,
+            label: mk.label.clone(),
+            color: mk.color.clone(),
+        })
+    }
+
     zmotion.InterchangeTimeline {
         name: comp.name.clone(),
         fps,
         tracks,
+        markers,
+    }
+}
+
+/// Export a composition timeline (including markers) as Apple Final Cut Pro / DaVinci Resolve FCPXML v1.10.
+pub fn export_comp_fcpxml(doc: Document, comp_name: str) -> str fails { Error } {
+    let tl = build_interchange_timeline(doc, comp_name)?
+    zmotion.export_fcpxml(tl)
+}
+
+/// Export a single frame of `comp_name` as a multi-layer Adobe Photoshop `.psd` (v1, 8-bit RGBA, PackBits RLE).
+pub fn export_comp_psd(
+    doc: Document,
+    comp_name: str,
+    at_sec: f64,
+    width_override: u32 = 0,
+    height_override: u32 = 0,
+) -> Vec<u8> fails { Error } {
+    let .Some(ci) = find_comp_index(doc, comp_name) else {
+        fail make_error(.UnknownComp, "unknown composition '$comp_name'")
+    }
+    let work_doc = clone_document(doc)
+    if width_override > 0 {
+        work_doc.comps[ci].width = width_override
+    }
+    if height_override > 0 {
+        work_doc.comps[ci].height = height_override
+    }
+    let eval_tick = zmotion.Tick.from_seconds(std.f64.max(at_sec, 0.0))
+    let (eff_comp, visible) = resolve_effective_comp(work_doc, work_doc.comps[ci])
+    let w = eff_comp.width
+    let h = eff_comp.height
+    if w == 0 || h == 0 {
+        fail make_error(.EvalFailed, "composition '$comp_name' has zero dimensions")
+    }
+    let full_res = render_frame(work_doc, comp_name, eval_tick, false)?
+    let psd_layers: Vec<zmedia.PsdLayer> = []
+
+    if eff_comp.background.a > 0.001 {
+        let total = w.to_u64() * h.to_u64() * 4
+        let bg_px: Vec<u8> = Vec.with_capacity(total)
+        let br = std.f32.round(std.f32.clamp(eff_comp.background.r, 0.0, 1.0) * 255.0).to_u8()
+        let bg = std.f32.round(std.f32.clamp(eff_comp.background.g, 0.0, 1.0) * 255.0).to_u8()
+        let bb = std.f32.round(std.f32.clamp(eff_comp.background.b, 0.0, 1.0) * 255.0).to_u8()
+        let ba = std.f32.round(std.f32.clamp(eff_comp.background.a, 0.0, 1.0) * 255.0).to_u8()
+        for _ in 0..(w.to_u64() * h.to_u64()) {
+            bg_px.push(br)
+            bg_px.push(bg)
+            bg_px.push(bb)
+            bg_px.push(ba)
+        }
+        psd_layers.push(zmedia.PsdLayer {
+            name: "Background",
+            x: 0,
+            y: 0,
+            width: w,
+            height: h,
+            pixels: bg_px,
+            opacity: 255,
+            blend_key: "norm",
+            visible: true,
+        })
+    }
+
+    let (entries, parent_of) = compute_frame_layout_entries(eff_comp)?
+    let eff_brand = resolve_effective_brand(work_doc)
+    let expr_map = build_expr_overrides(eff_comp, visible.view_of(), parent_of.view_of(), eval_tick, eff_brand.bpm, .None)
+    let audio_ctx = prepare_audio_react_state(eff_comp)
+    let react_metrics = eval_audio_frame_metrics(audio_ctx, eval_tick.to_seconds())
+    let fopts = FrameRenderOptions {}
+
+    for ei in 0..entries.len() {
+        let entry = entries[ei]
+        let li = entry.layer_idx
+        if li >= eff_comp.layers.len() || li >= visible.len() {
+            continue
+        }
+        if !visible[li] {
+            continue
+        }
+        let layer = eff_comp.layers[li]
+        if layer.name.starts_with("__") {
+            continue
+        }
+        if layer.kind is .Group || layer.kind is .Adjustment {
+            continue
+        }
+        let lc = zvector.Canvas2D.new(w, h, zvector.Color.rgba(0.0, 0.0, 0.0, 0.0)) catch {
+            zvector.Error { detail, .. } => fail make_error(.EvalFailed, detail)
+        }
+        let lf = zfont.Font.builtin_sans()
+        let lfm = load_doc_fonts(work_doc, mut lc)
+        let (tracks, layer_xf, eff_opacity) = compute_layer_eval_state(work_doc, eff_comp, visible.view_of(), parent_of.view_of(), li, layer, eval_tick, 1.0, react_metrics, expr_map)
+        let dmrt: Option<zcad.FrameMrt> = .None
+        let drect: Option<(f32, f32, f32, f32)> = .None
+        emit_layer_into_canvas_scalar(
+            mut lc, work_doc, eff_comp, lf, lfm, layer, tracks.view_of(), eval_tick, fopts,
+            1.0, w, h, entry.abs_x, entry.abs_y, entry.width, entry.height, layer_xf, 1.0,
+            audio_ctx, react_metrics, expr_map, 0, mut dmrt, mut drect,
+        )?
+        let limg = zvector.render_rgba(lc) catch {
+            zvector.Error { detail, .. } => fail make_error(.EvalFailed, detail)
+        }
+        let lpx = if layer_has_photocraft_fx(layer, tracks.view_of()) {
+            apply_photocraft_plate_fx_scalar(move limg, layer, tracks.view_of(), eval_tick, 1.0, .Some(clone_image_rgba(full_res.rgba))).pixels
+        } else {
+            limg.pixels
+        }
+        let op_u8 = std.f32.round(std.f32.clamp(eff_opacity, 0.0, 1.0) * 255.0).to_u8()
+        let bkey = zmedia.blend_mode_to_psd_key(blend_mode_name(layer.blend))
+        psd_layers.push(zmedia.PsdLayer {
+            name: layer.name.clone(),
+            x: 0,
+            y: 0,
+            width: w,
+            height: h,
+            pixels: lpx,
+            opacity: op_u8,
+            blend_key: bkey,
+            visible: true,
+        })
+    }
+
+    let psd_doc = zmedia.PsdDocument {
+        width: w,
+        height: h,
+        layers: psd_layers,
+        composite: full_res.rgba.pixels,
+    }
+    zmedia.encode_psd(psd_doc) catch {
+        zmedia.Error { detail, .. } => fail make_error(.EvalFailed, detail)
     }
 }
 

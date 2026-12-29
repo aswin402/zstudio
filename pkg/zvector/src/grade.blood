@@ -454,6 +454,14 @@ pub struct ColorGrade {
     pub gamma: ColorWheel = ColorWheel {},
     pub gain: ColorWheel = ColorWheel {},
     pub curve_points: Vec<(f32, f32)> = [],
+    pub curve_r: Vec<(f32, f32)> = [],
+    pub curve_g: Vec<(f32, f32)> = [],
+    pub curve_b: Vec<(f32, f32)> = [],
+    pub levels_black: f32 = 0.0,
+    pub levels_gamma: f32 = 1.0,
+    pub levels_white: f32 = 1.0,
+    pub levels_out_black: f32 = 0.0,
+    pub levels_out_white: f32 = 1.0,
     pub hsl_bands: Vec<(u8, HslBand)> = [],
     pub grain: f32 = 0.0,
     pub grain_size: f32 = 1.0,
@@ -479,12 +487,20 @@ pub fn clone_local_mask(m: LocalMask) -> LocalMask {
     }
 }
 
+priv fn clone_f32_pairs(src: [(f32, f32)]) -> Vec<(f32, f32)> {
+    let out: Vec<(f32, f32)> = Vec.with_capacity(src.len())
+    for i in 0..src.len() {
+        out.push(src[i])
+    }
+    out
+}
+
 /// Deep-clone a `ColorGrade` including curve points, HSL bands, `.cube` LUT, and local masks.
 pub fn clone_color_grade(g: ColorGrade) -> ColorGrade {
-    let curve_points: Vec<(f32, f32)> = Vec.with_capacity(g.curve_points.len())
-    for i in 0..g.curve_points.len() {
-        curve_points.push(g.curve_points[i])
-    }
+    let curve_points = clone_f32_pairs(g.curve_points.view_of())
+    let curve_r = clone_f32_pairs(g.curve_r.view_of())
+    let curve_g = clone_f32_pairs(g.curve_g.view_of())
+    let curve_b = clone_f32_pairs(g.curve_b.view_of())
     let hsl_bands: Vec<(u8, HslBand)> = Vec.with_capacity(g.hsl_bands.len())
     for i in 0..g.hsl_bands.len() {
         hsl_bands.push(g.hsl_bands[i])
@@ -515,6 +531,14 @@ pub fn clone_color_grade(g: ColorGrade) -> ColorGrade {
         gamma: g.gamma,
         gain: g.gain,
         curve_points,
+        curve_r,
+        curve_g,
+        curve_b,
+        levels_black: g.levels_black,
+        levels_gamma: g.levels_gamma,
+        levels_white: g.levels_white,
+        levels_out_black: g.levels_out_black,
+        levels_out_white: g.levels_out_white,
         hsl_bands,
         grain: g.grain,
         grain_size: g.grain_size,
@@ -526,6 +550,22 @@ pub fn clone_color_grade(g: ColorGrade) -> ColorGrade {
         lut_strength: g.lut_strength,
         local_masks,
     }
+}
+
+priv fn grade_has_levels(g: ColorGrade) -> bool {
+    abs_f32(g.levels_black) > 1e-5
+        || abs_f32(g.levels_gamma - 1.0) > 1e-5
+        || abs_f32(g.levels_white - 1.0) > 1e-5
+        || abs_f32(g.levels_out_black) > 1e-5
+        || abs_f32(g.levels_out_white - 1.0) > 1e-5
+}
+
+priv fn apply_levels_channel(x: f32, blk: f32, gamma: f32, wht: f32, out_blk: f32, out_wht: f32) -> f32 {
+    let span = max_f32(wht - blk, 1e-4)
+    let t = clamp_f32((x - blk) / span, 0.0, 1.0)
+    let gm = clamp_f32(gamma, 0.1, 10.0)
+    let curved = std.f32.pow(t, 1.0 / gm)
+    clamp_f32(out_blk + curved * (out_wht - out_blk), 0.0, 1.0)
 }
 
 priv fn has_active_hsl(bands: [(u8, HslBand)]) -> bool {
@@ -558,6 +598,10 @@ pub fn ColorGrade.is_identity(g: ColorGrade) -> bool {
         && wheel_is_zero(g.gamma)
         && wheel_is_zero(g.gain)
         && g.curve_points.len() < 2
+        && g.curve_r.len() < 2
+        && g.curve_g.len() < 2
+        && g.curve_b.len() < 2
+        && !grade_has_levels(g)
         && !has_active_hsl(g.hsl_bands.view_of())
         && abs_f32(g.grain) < 1e-5
         && abs_f32(g.vignette) < 1e-5
@@ -782,6 +826,14 @@ pub fn merge_preset_with_grade(g: ColorGrade) -> ColorGrade {
         gamma: merge_wheel(base.gamma, g.gamma),
         gain: merge_wheel(base.gain, g.gain),
         curve_points: curve_out,
+        curve_r: clone_f32_pairs(g.curve_r.view_of()),
+        curve_g: clone_f32_pairs(g.curve_g.view_of()),
+        curve_b: clone_f32_pairs(g.curve_b.view_of()),
+        levels_black: g.levels_black,
+        levels_gamma: g.levels_gamma,
+        levels_white: g.levels_white,
+        levels_out_black: g.levels_out_black,
+        levels_out_white: g.levels_out_white,
         hsl_bands: hsl_out,
         grain: clamp_f32(base.grain + g.grain, 0.0, 1.0),
         grain_size: if abs_f32(g.grain_size - 1.0) > 1e-4 { g.grain_size } else { base.grain_size },
@@ -1199,20 +1251,59 @@ priv fn apply_grade_pixel(
         b = max_f32(0.0, nb)
     }
 
-    // 6. Compiled 1024-entry monotone cubic Tone Curve (applied in perceptual space preserving chroma ratio).
-    if has_curve {
+    // 6. Levels + compiled 1024-entry monotone cubic Master & per-channel R/G/B Tone Curves.
+    let has_levels = grade_has_levels(g)
+    if has_curve || has_levels || g.curve_r.len() >= 2 || g.curve_g.len() >= 2 || g.curve_b.len() >= 2 {
         let cr = linear_to_srgb(soft_shoulder(r))
         let cg = linear_to_srgb(soft_shoulder(gr))
         let cb = linear_to_srgb(soft_shoulder(b))
-        let nr = sample_curve_lut(curve_lut, cr)
-        let ng = sample_curve_lut(curve_lut, cg)
-        let nb = sample_curve_lut(curve_lut, cb)
-        r = srgb_to_linear(nr)
-        gr = srgb_to_linear(ng)
-        b = srgb_to_linear(nb)
+        if has_levels {
+            cr = apply_levels_channel(cr, g.levels_black, g.levels_gamma, g.levels_white, g.levels_out_black, g.levels_out_white)
+            cg = apply_levels_channel(cg, g.levels_black, g.levels_gamma, g.levels_white, g.levels_out_black, g.levels_out_white)
+            cb = apply_levels_channel(cb, g.levels_black, g.levels_gamma, g.levels_white, g.levels_out_black, g.levels_out_white)
+        }
+        if has_curve {
+            cr = sample_curve_lut(curve_lut, cr)
+            cg = sample_curve_lut(curve_lut, cg)
+            cb = sample_curve_lut(curve_lut, cb)
+        }
+        r = srgb_to_linear(cr)
+        gr = srgb_to_linear(cg)
+        b = srgb_to_linear(cb)
     }
 
     (r, gr, b)
+}
+
+priv fn apply_rgb_curve_luts(
+    mut buf_r: Vec<f32>,
+    mut buf_g: Vec<f32>,
+    mut buf_b: Vec<f32>,
+    curve_r_pts: [(f32, f32)],
+    curve_g_pts: [(f32, f32)],
+    curve_b_pts: [(f32, f32)],
+) {
+    let has_r = curve_r_pts.len() >= 2
+    let has_g = curve_g_pts.len() >= 2
+    let has_b = curve_b_pts.len() >= 2
+    if !has_r && !has_g && !has_b {
+        return
+    }
+    let lut_r: Vec<f32> = if has_r { build_monotone_curve_lut(curve_r_pts) } else { [] }
+    let lut_g: Vec<f32> = if has_g { build_monotone_curve_lut(curve_g_pts) } else { [] }
+    let lut_b: Vec<f32> = if has_b { build_monotone_curve_lut(curve_b_pts) } else { [] }
+    let n = buf_r.len()
+    for i in 0..n {
+        if has_r {
+            buf_r[i] = srgb_to_linear(sample_curve_lut(lut_r.view_of(), linear_to_srgb(soft_shoulder(buf_r[i]))))
+        }
+        if has_g {
+            buf_g[i] = srgb_to_linear(sample_curve_lut(lut_g.view_of(), linear_to_srgb(soft_shoulder(buf_g[i]))))
+        }
+        if has_b {
+            buf_b[i] = srgb_to_linear(sample_curve_lut(lut_b.view_of(), linear_to_srgb(soft_shoulder(buf_b[i]))))
+        }
+    }
 }
 
 priv fn eval_mask_shape(shape: MaskShape, u: f32, v: f32, l: f32, c: f32, h_deg: f32) -> f32 {
@@ -1421,6 +1512,7 @@ pub fn apply_color_grade(img: zmedia.ImageRgba, grade: ColorGrade, seed: u32 = 0
         buf_g[i] = ng
         buf_b[i] = nb
     }
+    apply_rgb_curve_luts(mut buf_r, mut buf_g, mut buf_b, g.curve_r.view_of(), g.curve_g.view_of(), g.curve_b.view_of())
 
     // 4. Composable local masks (Add / Subtract / Intersect) evaluated in normalized [0..1] + OkLCh space.
     for mi in 0..g.local_masks.len() {
@@ -1605,6 +1697,12 @@ priv struct GradeScalars {
     lift: ColorWheel,
     gamma: ColorWheel,
     gain: ColorWheel,
+    levels_black: f32,
+    levels_gamma: f32,
+    levels_white: f32,
+    levels_out_black: f32,
+    levels_out_white: f32,
+    has_levels: bool,
     has_curve: bool,
     has_wheels: bool,
     has_hsl: bool,
@@ -1626,6 +1724,12 @@ priv fn grade_scalars_from(g: ColorGrade, has_curve: bool, has_wheels: bool, has
         lift: g.lift,
         gamma: g.gamma,
         gain: g.gain,
+        levels_black: g.levels_black,
+        levels_gamma: g.levels_gamma,
+        levels_white: g.levels_white,
+        levels_out_black: g.levels_out_black,
+        levels_out_white: g.levels_out_white,
+        has_levels: grade_has_levels(g),
         has_curve,
         has_wheels,
         has_hsl,
@@ -1757,16 +1861,23 @@ priv fn apply_grade_pixel_flat(
         gr = max_f32(0.0, ng)
         b = max_f32(0.0, nb)
     }
-    if gs.has_curve {
+    if gs.has_curve || gs.has_levels {
         let cr = linear_to_srgb(soft_shoulder(r))
         let cg = linear_to_srgb(soft_shoulder(gr))
         let cb = linear_to_srgb(soft_shoulder(b))
-        let nr = sample_curve_lut(curve_lut, cr)
-        let ng = sample_curve_lut(curve_lut, cg)
-        let nb = sample_curve_lut(curve_lut, cb)
-        r = srgb_to_linear(nr)
-        gr = srgb_to_linear(ng)
-        b = srgb_to_linear(nb)
+        if gs.has_levels {
+            cr = apply_levels_channel(cr, gs.levels_black, gs.levels_gamma, gs.levels_white, gs.levels_out_black, gs.levels_out_white)
+            cg = apply_levels_channel(cg, gs.levels_black, gs.levels_gamma, gs.levels_white, gs.levels_out_black, gs.levels_out_white)
+            cb = apply_levels_channel(cb, gs.levels_black, gs.levels_gamma, gs.levels_white, gs.levels_out_black, gs.levels_out_white)
+        }
+        if gs.has_curve {
+            cr = sample_curve_lut(curve_lut, cr)
+            cg = sample_curve_lut(curve_lut, cg)
+            cb = sample_curve_lut(curve_lut, cb)
+        }
+        r = srgb_to_linear(cr)
+        gr = srgb_to_linear(cg)
+        b = srgb_to_linear(cb)
     }
     (r, gr, b)
 }
@@ -2198,6 +2309,26 @@ pub fn apply_color_grade_parallel(
             chunk[oi + 2] = nb
         }
     })
+    let has_cr = g.curve_r.len() >= 2
+    let has_cg = g.curve_g.len() >= 2
+    let has_cb = g.curve_b.len() >= 2
+    if has_cr || has_cg || has_cb {
+        let lut_r: Vec<f32> = if has_cr { build_monotone_curve_lut(g.curve_r.view_of()) } else { [] }
+        let lut_g: Vec<f32> = if has_cg { build_monotone_curve_lut(g.curve_g.view_of()) } else { [] }
+        let lut_b: Vec<f32> = if has_cb { build_monotone_curve_lut(g.curve_b.view_of()) } else { [] }
+        let lr_v = lut_r.view_of()
+        let lg_v = lut_g.view_of()
+        let lb_v = lut_b.view_of()
+        std.tasks.par_for_chunks_mut(mut rgb.items.slice_mut(0, rgb_total), rgb_chunk_len, { _ci, mut chunk =>
+            let np = chunk.len() / 3
+            for i in 0..np {
+                let oi = i * 3
+                if has_cr { chunk[oi] = srgb_to_linear(sample_curve_lut(lr_v, linear_to_srgb(soft_shoulder(chunk[oi])))) }
+                if has_cg { chunk[oi + 1] = srgb_to_linear(sample_curve_lut(lg_v, linear_to_srgb(soft_shoulder(chunk[oi + 1])))) }
+                if has_cb { chunk[oi + 2] = srgb_to_linear(sample_curve_lut(lb_v, linear_to_srgb(soft_shoulder(chunk[oi + 2])))) }
+            }
+        })
+    }
 
     // 4. Parallel composable local masks pass.
     for mi in 0..g.local_masks.len() {
@@ -2387,4 +2518,393 @@ pub fn compute_histogram(img: zmedia.ImageRgba, bins: u32 = 64) -> Histogram {
         if l_bins[i] > max_count { max_count = l_bins[i] }
     }
     Histogram { r: r_bins, g: g_bins, b: b_bins, luma: l_bins, max_count }
+}
+
+// --- PhotoCraft Pro Photo Filters & OkLCh Shot Color Matching ---
+
+priv fn bilateral_row_kernel(
+    pixels: [u8],
+    wu: u64,
+    hu: u64,
+    y: u64,
+    rad: i32,
+    space_w: [f32],
+    inv_2sr2: f32,
+    mut out_buf: [u8],
+    out_off: u64,
+) {
+    let side = (rad * 2 + 1).to_u64()
+    let wi = wu.to_i32()
+    let hi = hu.to_i32()
+    let yi = y.to_i32()
+    let inv255: f32 = 1.0 / 255.0
+    for x in 0..wu {
+        let xi = x.to_i32()
+        let cidx = (y * wu + x) * 4
+        let cr = pixels[cidx].to_f32() * inv255
+        let cg = pixels[cidx + 1].to_f32() * inv255
+        let cb = pixels[cidx + 2].to_f32() * inv255
+        let sr: f32 = 0.0
+        let sg: f32 = 0.0
+        let sb: f32 = 0.0
+        let wsum: f32 = 0.0
+        for ky in -rad..=rad {
+            let sy = clamp_i32(yi + ky, 0, hi - 1).to_u64()
+            let srow = sy * wu
+            let ky_off = (ky + rad).to_u64() * side
+            for kx in -rad..=rad {
+                let sx = clamp_i32(xi + kx, 0, wi - 1).to_u64()
+                let sidx = (srow + sx) * 4
+                let nr = pixels[sidx].to_f32() * inv255
+                let ng = pixels[sidx + 1].to_f32() * inv255
+                let nb = pixels[sidx + 2].to_f32() * inv255
+                let dr = nr - cr
+                let dg = ng - cg
+                let db = nb - cb
+                let d2 = dr * dr + dg * dg + db * db
+                let wt = space_w[ky_off + (kx + rad).to_u64()] * std.f32.exp(-d2 * inv_2sr2)
+                sr += nr * wt
+                sg += ng * wt
+                sb += nb * wt
+                wsum += wt
+            }
+        }
+        let inv_w = if wsum > 1e-8 { 1.0 / wsum } else { 1.0 }
+        let oidx = out_off + x * 4
+        out_buf[oidx] = f32_to_u8(sr * inv_w)
+        out_buf[oidx + 1] = f32_to_u8(sg * inv_w)
+        out_buf[oidx + 2] = f32_to_u8(sb * inv_w)
+        out_buf[oidx + 3] = pixels[cidx + 3]
+    }
+}
+
+priv fn build_bilateral_space_kernel(rad: i32, sigma_space: f32) -> Vec<f32> {
+    let side = (rad * 2 + 1).to_u64()
+    let ss = max_f32(sigma_space, 0.25)
+    let inv_2ss2 = 1.0 / (2.0 * ss * ss)
+    let k: Vec<f32> = Vec.with_capacity(side * side)
+    for ky in -rad..=rad {
+        let kyf = ky.to_f32()
+        for kx in -rad..=rad {
+            let kxf = kx.to_f32()
+            k.push(std.f32.exp(-(kxf * kxf + kyf * kyf) * inv_2ss2))
+        }
+    }
+    k
+}
+
+/// Edge-preserving Surface Blur / Bilateral filter operating on RGBA8 pixels.
+pub fn apply_bilateral_blur(pixels: [u8], w: u32, h: u32, radius: u32, sigma_space: f32, sigma_range: f32) -> Vec<u8> {
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let total = wu * hu * 4
+    let out: Vec<u8> = Vec.filled(pixels.len(), 0)
+    if w == 0 || h == 0 || pixels.len() < total || radius == 0 {
+        for i in 0..pixels.len() { out[i] = pixels[i] }
+        return out
+    }
+    let rad = clamp_u32(radius, 1, 16).to_i32()
+    let sr = max_f32(sigma_range, 0.01)
+    let inv_2sr2 = 1.0 / (2.0 * sr * sr)
+    let space_w = build_bilateral_space_kernel(rad, sigma_space)
+    let row_stride = wu * 4
+    for y in 0..hu {
+        bilateral_row_kernel(pixels, wu, hu, y, rad, space_w.view_of(), inv_2sr2, mut out.items.slice_mut(0, total), y * row_stride)
+    }
+    out
+}
+
+/// Multi-core parallel edge-preserving Bilateral filter (`std.tasks.par_for_chunks_mut`).
+pub fn apply_bilateral_blur_parallel(
+    pixels: [u8],
+    w: u32,
+    h: u32,
+    radius: u32,
+    sigma_space: f32,
+    sigma_range: f32,
+) -> Vec<u8> needs { std.tasks.Tasks } {
+    if h < 64 || std.tasks.Tasks.width() <= 1 || radius == 0 {
+        return apply_bilateral_blur(pixels, w, h, radius, sigma_space, sigma_range)
+    }
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let row_stride = wu * 4
+    let total = hu * row_stride
+    if w == 0 || pixels.len() < total {
+        let copy: Vec<u8> = Vec.with_capacity(pixels.len())
+        for i in 0..pixels.len() { copy.push(pixels[i]) }
+        return copy
+    }
+    let rad = clamp_u32(radius, 1, 16).to_i32()
+    let sr = max_f32(sigma_range, 0.01)
+    let inv_2sr2 = 1.0 / (2.0 * sr * sr)
+    let space_w = build_bilateral_space_kernel(rad, sigma_space)
+    let sw_v = space_w.view_of()
+    let out: Vec<u8> = Vec.filled(pixels.len(), 0)
+    let chunk_rows = parallel_chunk_rows(hu)
+    let chunk_len = row_stride * chunk_rows
+    std.tasks.par_for_chunks_mut(mut out.items.slice_mut(0, total), chunk_len, { ci, mut chunk =>
+        let y0 = ci * chunk_rows
+        let nrows = chunk.len() / row_stride
+        for ly in 0..nrows {
+            let y = y0 + ly
+            bilateral_row_kernel(pixels, wu, hu, y, rad, sw_v, inv_2sr2, mut chunk, ly * row_stride)
+        }
+    })
+    out
+}
+
+/// Edge-aware Unsharp Mask + damped Richardson-Lucy deconvolution sharpening with halo clamping.
+pub fn apply_smart_sharpen(
+    pixels: [u8],
+    w: u32,
+    h: u32,
+    amount: f32,
+    radius: f32,
+    threshold: f32 = 0.02,
+    iterations: u32 = 2,
+) -> Vec<u8> {
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let npix = wu * hu
+    let total = npix * 4
+    let out: Vec<u8> = Vec.filled(pixels.len(), 0)
+    for i in 0..pixels.len() { out[i] = pixels[i] }
+    if w == 0 || h == 0 || pixels.len() < total || (amount <= 1e-4 && iterations == 0) {
+        return out
+    }
+    let sigma = max_f32(radius, 0.35)
+    let inv255: f32 = 1.0 / 255.0
+    let orig_r: Vec<f32> = Vec.filled(npix, 0.0)
+    let orig_g: Vec<f32> = Vec.filled(npix, 0.0)
+    let orig_b: Vec<f32> = Vec.filled(npix, 0.0)
+    let est_r: Vec<f32> = Vec.filled(npix, 0.0)
+    let est_g: Vec<f32> = Vec.filled(npix, 0.0)
+    let est_b: Vec<f32> = Vec.filled(npix, 0.0)
+    for i in 0..npix {
+        let pi = i * 4
+        let lr = srgb_to_linear(pixels[pi].to_f32() * inv255)
+        let lg = srgb_to_linear(pixels[pi + 1].to_f32() * inv255)
+        let lb = srgb_to_linear(pixels[pi + 2].to_f32() * inv255)
+        orig_r[i] = lr
+        orig_g[i] = lg
+        orig_b[i] = lb
+        est_r[i] = max_f32(lr, 1e-4)
+        est_g[i] = max_f32(lg, 1e-4)
+        est_b[i] = max_f32(lb, 1e-4)
+    }
+
+    // Stage 1: Damped Richardson-Lucy deconvolution.
+    let iters = clamp_u32(iterations, 0, 8)
+    let rl_damp: f32 = 0.55
+    for _it in 0..iters {
+        let br = blur_plane_separable(est_r.view_of(), w, h, sigma)
+        let bg = blur_plane_separable(est_g.view_of(), w, h, sigma)
+        let bb = blur_plane_separable(est_b.view_of(), w, h, sigma)
+        let rr: Vec<f32> = Vec.filled(npix, 0.0)
+        let rg: Vec<f32> = Vec.filled(npix, 0.0)
+        let rb: Vec<f32> = Vec.filled(npix, 0.0)
+        for i in 0..npix {
+            rr[i] = clamp_f32(max_f32(orig_r[i], 1e-4) / max_f32(br[i], 1e-4), 0.25, 4.0)
+            rg[i] = clamp_f32(max_f32(orig_g[i], 1e-4) / max_f32(bg[i], 1e-4), 0.25, 4.0)
+            rb[i] = clamp_f32(max_f32(orig_b[i], 1e-4) / max_f32(bb[i], 1e-4), 0.25, 4.0)
+        }
+        let cr = blur_plane_separable(rr.view_of(), w, h, sigma)
+        let cg = blur_plane_separable(rg.view_of(), w, h, sigma)
+        let cb = blur_plane_separable(rb.view_of(), w, h, sigma)
+        for i in 0..npix {
+            est_r[i] = clamp_f32(est_r[i] * lerp_f32(1.0, cr[i], rl_damp), 0.0, 1.5)
+            est_g[i] = clamp_f32(est_g[i] * lerp_f32(1.0, cg[i], rl_damp), 0.0, 1.5)
+            est_b[i] = clamp_f32(est_b[i] * lerp_f32(1.0, cb[i], rl_damp), 0.0, 1.5)
+        }
+    }
+
+    // Stage 2: Edge-aware thresholded Unsharp Mask with halo clamping.
+    let br_final = blur_plane_separable(orig_r.view_of(), w, h, sigma)
+    let bg_final = blur_plane_separable(orig_g.view_of(), w, h, sigma)
+    let bb_final = blur_plane_separable(orig_b.view_of(), w, h, sigma)
+    let thr = clamp_f32(threshold, 0.0, 0.5)
+    let amt = clamp_f32(amount, 0.0, 5.0)
+    let halo_cap: f32 = 0.28
+    for i in 0..npix {
+        let rl_mix = clamp_f32(amt * 0.45, 0.0, 1.0)
+        let base_r = lerp_f32(orig_r[i], est_r[i], rl_mix)
+        let base_g = lerp_f32(orig_g[i], est_g[i], rl_mix)
+        let base_b = lerp_f32(orig_b[i], est_b[i], rl_mix)
+
+        let sr_o = linear_to_srgb(orig_r[i])
+        let sg_o = linear_to_srgb(orig_g[i])
+        let sb_o = linear_to_srgb(orig_b[i])
+        let dr = sr_o - linear_to_srgb(br_final[i])
+        let dg = sg_o - linear_to_srgb(bg_final[i])
+        let db = sb_o - linear_to_srgb(bb_final[i])
+        let mag = max_f32(abs_f32(dr), max_f32(abs_f32(dg), abs_f32(db)))
+        let edge_w = if thr > 1e-5 { smoothstep_f32(thr * 0.5, thr * 1.5, mag) } else { 1.0 }
+
+        let out_r = clamp_f32(linear_to_srgb(base_r) + clamp_f32(dr * amt * edge_w, -halo_cap, halo_cap), 0.0, 1.0)
+        let out_g = clamp_f32(linear_to_srgb(base_g) + clamp_f32(dg * amt * edge_w, -halo_cap, halo_cap), 0.0, 1.0)
+        let out_b = clamp_f32(linear_to_srgb(base_b) + clamp_f32(db * amt * edge_w, -halo_cap, halo_cap), 0.0, 1.0)
+        let pi = i * 4
+        out[pi] = f32_to_u8(out_r)
+        out[pi + 1] = f32_to_u8(out_g)
+        out[pi + 2] = f32_to_u8(out_b)
+        out[pi + 3] = pixels[pi + 3]
+    }
+    out
+}
+
+/// Frequency-separation High-Pass filter centered at `0.5` gray (`128`).
+pub fn apply_high_pass(pixels: [u8], w: u32, h: u32, radius: f32) -> Vec<u8> {
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let npix = wu * hu
+    let total = npix * 4
+    let out: Vec<u8> = Vec.filled(pixels.len(), 0)
+    if w == 0 || h == 0 || pixels.len() < total {
+        for i in 0..pixels.len() { out[i] = pixels[i] }
+        return out
+    }
+    let sigma = max_f32(radius, 0.35)
+    let inv255: f32 = 1.0 / 255.0
+    let pr: Vec<f32> = Vec.filled(npix, 0.0)
+    let pg: Vec<f32> = Vec.filled(npix, 0.0)
+    let pb: Vec<f32> = Vec.filled(npix, 0.0)
+    for i in 0..npix {
+        let pi = i * 4
+        pr[i] = pixels[pi].to_f32() * inv255
+        pg[i] = pixels[pi + 1].to_f32() * inv255
+        pb[i] = pixels[pi + 2].to_f32() * inv255
+    }
+    let br = blur_plane_separable(pr.view_of(), w, h, sigma)
+    let bg = blur_plane_separable(pg.view_of(), w, h, sigma)
+    let bb = blur_plane_separable(pb.view_of(), w, h, sigma)
+    for i in 0..npix {
+        let pi = i * 4
+        out[pi] = f32_to_u8(clamp_f32(pr[i] - br[i] + 0.5, 0.0, 1.0))
+        out[pi + 1] = f32_to_u8(clamp_f32(pg[i] - bg[i] + 0.5, 0.0, 1.0))
+        out[pi + 2] = f32_to_u8(clamp_f32(pb[i] - bb[i] + 0.5, 0.0, 1.0))
+        out[pi + 3] = pixels[pi + 3]
+    }
+    out
+}
+
+priv fn compute_oklab_stats(pixels: [u8], npix: u64) -> (f32, f32, f32, f32, f32, f32) {
+    let inv255: f32 = 1.0 / 255.0
+    let sl: f64 = 0.0
+    let sa: f64 = 0.0
+    let sb: f64 = 0.0
+    let count: u64 = 0
+    for i in 0..npix {
+        let pi = i * 4
+        if pixels[pi + 3] == 0 {
+            continue
+        }
+        let (l, a, b) = linear_rgb_to_oklab(
+            srgb_to_linear(pixels[pi].to_f32() * inv255),
+            srgb_to_linear(pixels[pi + 1].to_f32() * inv255),
+            srgb_to_linear(pixels[pi + 2].to_f32() * inv255),
+        )
+        sl += l.to_f64()
+        sa += a.to_f64()
+        sb += b.to_f64()
+        count += 1
+    }
+    if count == 0 {
+        for i in 0..npix {
+            let pi = i * 4
+            let (l, a, b) = linear_rgb_to_oklab(
+                srgb_to_linear(pixels[pi].to_f32() * inv255),
+                srgb_to_linear(pixels[pi + 1].to_f32() * inv255),
+                srgb_to_linear(pixels[pi + 2].to_f32() * inv255),
+            )
+            sl += l.to_f64()
+            sa += a.to_f64()
+            sb += b.to_f64()
+            count += 1
+        }
+    }
+    if count == 0 {
+        return (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    }
+    let nf = count.to_f64()
+    let ml = (sl / nf).to_f32()
+    let ma = (sa / nf).to_f32()
+    let mb = (sb / nf).to_f32()
+    let vl: f64 = 0.0
+    let va: f64 = 0.0
+    let vb: f64 = 0.0
+    let used_alpha = pixels[3] != 0 || count < npix
+    for i in 0..npix {
+        let pi = i * 4
+        if used_alpha && pixels[pi + 3] == 0 {
+            continue
+        }
+        let (l, a, b) = linear_rgb_to_oklab(
+            srgb_to_linear(pixels[pi].to_f32() * inv255),
+            srgb_to_linear(pixels[pi + 1].to_f32() * inv255),
+            srgb_to_linear(pixels[pi + 2].to_f32() * inv255),
+        )
+        let dl = (l - ml).to_f64()
+        let da = (a - ma).to_f64()
+        let db = (b - mb).to_f64()
+        vl += dl * dl
+        va += da * da
+        vb += db * db
+    }
+    (
+        ml, ma, mb,
+        std.f64.sqrt(vl / nf).to_f32(),
+        std.f64.sqrt(va / nf).to_f32(),
+        std.f64.sqrt(vb / nf).to_f32(),
+    )
+}
+
+/// Reinhard OkLab mean & std-dev shot color transfer blending `src` toward `ref_img` by `strength`.
+pub fn apply_color_match(
+    src: [u8],
+    w: u32,
+    h: u32,
+    ref_img: [u8],
+    ref_w: u32,
+    ref_h: u32,
+    strength: f32 = 0.85,
+) -> Vec<u8> {
+    let npix = w.to_u64() * h.to_u64()
+    let ref_npix = ref_w.to_u64() * ref_h.to_u64()
+    let out: Vec<u8> = Vec.filled(src.len(), 0)
+    for i in 0..src.len() { out[i] = src[i] }
+    if npix == 0 || ref_npix == 0 || src.len() < npix * 4 || ref_img.len() < ref_npix * 4 {
+        return out
+    }
+    let s = clamp_f32(strength, 0.0, 1.0)
+    if s <= 1e-5 {
+        return out
+    }
+    let (sml, sma, smb, ssl, ssa, ssb) = compute_oklab_stats(src, npix)
+    let (rml, rma, rmb, rsl, rsa, rsb) = compute_oklab_stats(ref_img, ref_npix)
+    let kl = if ssl < 1e-4 { 0.0 } else { clamp_f32(rsl / ssl, 0.25, 4.0) }
+    let ka = if ssa < 1e-4 { 0.0 } else { clamp_f32(rsa / ssa, 0.25, 4.0) }
+    let kb = if ssb < 1e-4 { 0.0 } else { clamp_f32(rsb / ssb, 0.25, 4.0) }
+    let inv255: f32 = 1.0 / 255.0
+    for i in 0..npix {
+        let pi = i * 4
+        let (l, a, b) = linear_rgb_to_oklab(
+            srgb_to_linear(src[pi].to_f32() * inv255),
+            srgb_to_linear(src[pi + 1].to_f32() * inv255),
+            srgb_to_linear(src[pi + 2].to_f32() * inv255),
+        )
+        let tl = (l - sml) * kl + rml
+        let ta = (a - sma) * ka + rma
+        let tb = (b - smb) * kb + rmb
+        let (lr, lg, lb) = oklab_to_linear_rgb(
+            lerp_f32(l, tl, s),
+            lerp_f32(a, ta, s),
+            lerp_f32(b, tb, s),
+        )
+        out[pi] = f32_to_u8(linear_to_srgb(clamp_f32(lr, 0.0, 1.0)))
+        out[pi + 1] = f32_to_u8(linear_to_srgb(clamp_f32(lg, 0.0, 1.0)))
+        out[pi + 2] = f32_to_u8(linear_to_srgb(clamp_f32(lb, 0.0, 1.0)))
+        out[pi + 3] = src[pi + 3]
+    }
+    out
 }
