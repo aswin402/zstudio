@@ -1227,8 +1227,8 @@ pub fn ensure_doc_caches(mut state: StudioState) {
     }
     if doc.comps.len() > 0 && !doc.comps[0].audio_tracks.is_empty() {
         let comp = doc.comps[0]
-        match try zstudio.ir.render_audio(doc, comp.name) {
-            .Ok(audio) => {
+        match zstudio.ir.inspect_audio_mix(doc, comp.name) {
+            .Some((audio, report)) => {
                 let peaks = zmedia.compute_waveform_peaks(audio, 160)
                 state.cached_waveform_peaks = peaks.buckets
                 let beat_frames: Vec<u64> = []
@@ -1265,10 +1265,12 @@ pub fn ensure_doc_caches(mut state: StudioState) {
                 state.cached_beat_frames = beat_frames
                 state.cached_audio_bpm = bpm_val
                 state.cached_audio_buf = .Some(clone_audio_buffer(audio))
+                state.cached_loudness = .Some(report)
             }
-            .Err(_) => {
+            .None => {
                 state.cached_waveform_peaks = []
                 state.cached_audio_buf = .None
+                state.cached_loudness = .None
                 state.cached_beat_frames = []
                 state.cached_audio_bpm = 0.0
             }
@@ -1276,10 +1278,70 @@ pub fn ensure_doc_caches(mut state: StudioState) {
     } else {
         state.cached_waveform_peaks = []
         state.cached_audio_buf = .None
+        state.cached_loudness = .None
         state.cached_beat_frames = []
         state.cached_audio_bpm = 0.0
     }
     state.cached_doc_rev = doc.revision
+}
+
+/// Canonical override key for audio track `idx` inside `comp`, matching `zstudio.ir`'s `CompAudio` matcher.
+pub fn resolve_audio_track_key(comp: zstudio.ir.Composition, idx: u64) -> str {
+    if idx < comp.audio_meta.len() && !comp.audio_meta[idx].name.is_empty() {
+        comp.audio_meta[idx].name.clone()
+    } else {
+        "track_${idx + 1}"
+    }
+}
+
+/// Read effective per-track mix parameters `(gain, pan, muted, soloed, has_override)` after non-destructive overrides.
+pub fn effective_audio_track_mix(doc: zstudio.ir.Document, comp: zstudio.ir.Composition, idx: u64) -> (f64, f64, bool, bool, bool) {
+    if idx >= comp.audio_tracks.len() {
+        return (1.0, 0.0, false, false, false)
+    }
+    let key = resolve_audio_track_key(comp, idx)
+    let gain: f64 = comp.audio_tracks[idx].gain.to_f64()
+    let pan: f64 = comp.audio_tracks[idx].pan.to_f64()
+    let muted = false
+    let soloed = false
+    let has_ov = false
+    let prefix = "comp(${comp.name}).audio(${key})."
+    let entries = doc.overrides.entries
+    if entries.get_view("${prefix}gain") is .Some(v) {
+        if v is .Number(num) {
+            gain = std.f64.clamp(num, 0.0, 4.0)
+            has_ov = true
+        }
+    }
+    if entries.get_view("${prefix}pan") is .Some(v) {
+        if v is .Number(num) {
+            pan = std.f64.clamp(num, -1.0, 1.0)
+            has_ov = true
+        }
+    }
+    if entries.get_view("${prefix}mute") is .Some(v) {
+        if v is .Bool(b) {
+            muted = b
+            has_ov = true
+        }
+    }
+    if entries.get_view("${prefix}solo") is .Some(v) {
+        if v is .Bool(b) {
+            soloed = b
+            has_ov = true
+        }
+    }
+    (gain, pan, muted, soloed, has_ov)
+}
+
+priv fn lookup_audio_override_bool(doc: zstudio.ir.Document, comp_name: str, track_key: str, prop: str) -> bool {
+    let path = "comp(${comp_name}).audio(${track_key}).${prop}"
+    if doc.overrides.entries.get_view(path) is .Some(v) {
+        if v is .Bool(b) {
+            return b
+        }
+    }
+    false
 }
 
 priv fn ensure_render_caches(mut state: StudioState) {
@@ -4044,6 +4106,80 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
             let lbl = scope_mode_label(state.scope_mode)
             state.toast_text = .Some("Scope: $lbl")
             state.status_text = "Scope -> $lbl"
+        }
+        .SetAudioTrackGain { track_key, gain } => {
+            if state.read_only {
+                return ()
+            }
+            let doc = state.session.doc_view()
+            if doc.comps.len() == 0 {
+                return ()
+            }
+            let comp_name = doc.comps[0].name.clone()
+            let g = if std.f64.is_finite(gain) { std.f64.clamp(gain, 0.0, 4.0) } else { 1.0 }
+            let path = "comp(${comp_name}).audio(${track_key}).gain"
+            let cmd = zstudio.ir.Command.SetOverride { path, value: .Number(g) }
+            if apply_override_cmds_batch(mut state, [cmd], false) {
+                refresh_lint(mut state)
+                state.status_text = "${track_key} gain -> ${format_fixed2(g)}"
+            }
+        }
+        .ToggleAudioTrackMute(track_key) => {
+            if state.read_only {
+                return ()
+            }
+            let doc = state.session.doc_view()
+            if doc.comps.len() == 0 {
+                return ()
+            }
+            let comp_name = doc.comps[0].name.clone()
+            let cur = lookup_audio_override_bool(doc, comp_name, track_key, "mute")
+            let next = !cur
+            let path = "comp(${comp_name}).audio(${track_key}).mute"
+            let cmd = zstudio.ir.Command.SetOverride { path, value: .Bool(next) }
+            if apply_override_cmds_batch(mut state, [cmd], false) {
+                refresh_lint(mut state)
+                state.status_text = if next { "${track_key} muted" } else { "${track_key} unmuted" }
+            }
+        }
+        .ToggleAudioTrackSolo(track_key) => {
+            if state.read_only {
+                return ()
+            }
+            let doc = state.session.doc_view()
+            if doc.comps.len() == 0 {
+                return ()
+            }
+            let comp_name = doc.comps[0].name.clone()
+            let cur = lookup_audio_override_bool(doc, comp_name, track_key, "solo")
+            let next = !cur
+            let path = "comp(${comp_name}).audio(${track_key}).solo"
+            let cmd = zstudio.ir.Command.SetOverride { path, value: .Bool(next) }
+            if apply_override_cmds_batch(mut state, [cmd], false) {
+                refresh_lint(mut state)
+                state.status_text = if next { "${track_key} soloed" } else { "${track_key} unsoloed" }
+            }
+        }
+        .ResetAudioTrackMix(track_key) => {
+            if state.read_only {
+                return ()
+            }
+            let doc = state.session.doc_view()
+            if doc.comps.len() == 0 {
+                return ()
+            }
+            let comp_name = doc.comps[0].name.clone()
+            let prefix = "comp(${comp_name}).audio(${track_key})."
+            let cmds: [zstudio.ir.Command] = [
+                zstudio.ir.Command.ClearOverride { path: "${prefix}gain" },
+                zstudio.ir.Command.ClearOverride { path: "${prefix}pan" },
+                zstudio.ir.Command.ClearOverride { path: "${prefix}mute" },
+                zstudio.ir.Command.ClearOverride { path: "${prefix}solo" },
+            ]
+            if apply_override_cmds_batch(mut state, cmds, false) {
+                refresh_lint(mut state)
+                state.status_text = "${track_key} mix reset"
+            }
         }
         .StepFrame(delta) => {
             state.playing = false
