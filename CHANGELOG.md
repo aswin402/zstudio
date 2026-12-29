@@ -6,6 +6,39 @@ The format follows user-facing release notes organized by capability, highlighti
 
 ---
 
+## [0.1.0] — 2026-12-29
+
+**Flagship Public Milestone Release: Polyphonic Music & Standard MIDI (`.mid`) Synthesizer, Volumetric God Rays in BVH Path Tracer, Procedural 3D Terrain / Surface Scatter / Watertight Voronoi Fracture, Multi-Track Broadcast Audio Mixer & Live LUFS Meter in `zstudio-ui`, GitHub Actions CI/CD, Standalone Community Crate Docs, Showcase Book & MCP Setup Guide** — **100% pure native Blood (`0.0.24`)** with zero external runtime binaries and `caps: []` across all 9 engine & community packages.
+
+### ✨ New Features
+
+#### Pure-Blood Polyphonic Music Synthesizer & Standard MIDI Sequencer (`pkg/zmedia/src/music.blood`, `zstudio.ir`, `zstudio.dsl`)
+- **7-Patch Polyphonic Stereo Synthesizer (`render_poly_notes`):** Clean-room pure-Blood stereo synthesis engine with 7 musical instruments — **`SubBass` (`sub`)**, **`SuperSaw` (`saw`)**, **`ElectricPiano` (`epiano`)**, **`WarmPad` (`pad`)**, **`Pluck` (`pluck`)**, **`BellFm` (`bell`)**, and **`Bass808` (`808`)** — featuring ADSR envelopes, 2-pole State-Variable Filters, polyphonic chord voicing, and stereo unison detune.
+- **Compact Musical Score DSL (`score(...)`):** Author complete multi-track soundtracks inline in `.zs` (`score("Am7:h Fmaj7:h Cmaj7:h", patch="pad", name="warm_pad", duck_by="lead_keys")`) with note names, accidentals, rests, dotted durations, named & bracket chords, velocity dynamics, BPM scaling, and full sidechain ducking + `-14 LUFS` mastering support.
+- **Standard MIDI File (`.mid`) Parser & Encoder (`midi(...)`, `parse_midi_smf`, `encode_midi_smf`):** Pure-Blood SMF Format 0 & 1 reader/writer supporting running status, VLQ delta ticks, tempo meta events (`0x51`), note-on/off pairing, and external asset loading in `zstudio eval`, `lint`, `audit`, `mcp`, and `zstudio-ui`.
+
+#### Volumetric God Rays, Procedural 3D Terrain, Poisson Surface Scatter & Watertight Voronoi Fracture (`pkg/zcad/src/{pathtrace,world}.blood`, `zstudio.ir`, `zstudio.dsl`)
+- **Volumetric Participating Media / God Rays (`fog(volumetric=true, anisotropy=0.74, steps=20)`):** Single-scattering stratified jittered ray-marching inside the 16-core SAH BVH Path Tracer with Henyey-Greenstein phase anisotropy and shadow-ray visibility across `Spot`, `RectArea`, `Point`, and `Directional` lights — carving razor-sharp crepuscular light shafts through sculpted geometry.
+- **Procedural Watertight 3D Terrain (`terrain(...)`):** Multi-octave value-noise `Fbm`, `Ridged`, and `Canyon` heightfield meshes closed with vertical skirts and flat bottom caps (`genus == 0`, strictly watertight `WT=ok`).
+- **Poisson-Disk Surface Scatter (`| scatter(...)`):** Area-weighted upward-face CDF sampling with minimum-distance Poisson-disk rejection, randomized scale/yaw, and `align="normal" | "up"` orientation so scattered crystals, foliage, or greebles accept independent PBR materials.
+- **Watertight 3D Voronoi Fracture (`| shatter(pieces=6, seed=7, gap=0.32) | group("shard")`):** Stratified 3D Voronoi cell half-space bisection generating strictly watertight `WT=ok` shards ready to feed directly into `physics(...)` rigid-body bursts, plus piped `group("prefix")` support.
+
+#### Broadcast Audio Mixer & Live BS.1770-4 LUFS Meter in Studio UI (`apps/zstudio-ui`, `zstudio.ir`)
+- **Multi-Track Audio Mixer Tab (`A` / `--mixer` / `--audio`):** Added a 5th Audio Mixer icon tab to the minimalist right Inspector featuring a live **Broadcast Loudness Meter** (ITU-R BS.1770-4 integrated **LUFS** bar with `-14` target tick + 4× oversampled **True Peak `dBTP`** bar with `-1.0` ceiling tick, clip counter, track count, detected BPM, and active Master Bus chips) and scrollable per-track strips with `M` (Mute), `S` (Solo), Gain fader (`0.00..2.00`), sidechain `← <duck_by>` badges, non-destructive `comp(<c>).audio(<name>).gain|pan|mute|solo` `.zs.overrides.json` persistence, single-step undo/redo, and live PulseAudio sync.
+- **Flagship Showcase 14 (`examples/volumetric-music-world/world.zs`):** Unites twin crossing cyan & amber volumetric god rays, sculpted cathedral crown portal, watertight procedural canyon terrain, 16 Poisson-scattered glowing quartz crystals, 6 Voronoi-shattered gold shards driven by deterministic 3D physics, a 4-track pure-Blood polyphonic synth score (`-14.27 LUFS`, `0` clips), frosted live FFT spectrum HUD, and Broadcast Audio Mixer UI (`lint errors=0 warnings=0`, `audit PASS`).
+
+#### Public Ecosystem Launch Kit (`CI/CD`, Community Crates, Showcase Book & MCP Guide)
+- **GitHub Actions CI & Release Workflows (`.github/workflows/{ci,release}.yml`):** Automated `blood check && blood lint && blood test` + flagship showcase smoke-lint CI on every push/PR, and tag-triggered (`v*`) Linux `x86_64` release packaging (`zstudio`, `zstudio-mcp`, `zstudio-ui` + `SHA256SUMS.txt`).
+- **6 Standalone Community Crate Quickstart Docs:** Updated [`pkg/zcad`](pkg/zcad/README.md), [`pkg/zvector`](pkg/zvector/README.md), [`pkg/zmedia`](pkg/zmedia/README.md), [`pkg/zfont`](pkg/zfont/README.md), [`pkg/zlayout`](pkg/zlayout/README.md), and [`pkg/zmotion`](pkg/zmotion/README.md) with `blood pkg add github:aswin402/zstudio@v0.1.0 --path pkg/<name>` install commands and verified Blood `0.0.24` quickstart snippets.
+- **Showcase Book & AI Agent MCP Setup Book:** Published [`docs/SHOWCASE.md`](docs/SHOWCASE.md) cataloging all **14 flagship showcases** (+ 4 compact tutorials) with rendered visuals and copy-paste commands, [`docs/MCP_SETUP.md`](docs/MCP_SETUP.md) with drop-in stdio configs for Claude Code, Cursor, Claude Desktop, and Antigravity, and refreshed [`skills/zstudio/SKILL.md`](skills/zstudio/SKILL.md).
+
+### 🐛 Bug Fixes & 🔧 Improvements
+
+- **Exact Chained Plane Bisection (`pkg/zcad/src/sdf.blood`):** Tightened `bisect` geometric tolerances (`snap_eps = 1e-6 * diag > weld_eps = 1e-7 * diag`) and stopped dropping collinear boundary-cap triangles between sequential cuts — guaranteeing 100% watertight shard retention across chained 3D Voronoi half-space fractures on beveled and translated solids.
+- Expanded the pure-Blood automated test suite from 270 to **285 passing tests** (`0 failed`, 0 warnings, 0 new lint advice) while preserving `core_spec().len() <= 2,400` (`2,310` chars) and `zstudio-mcp` schema `<= 4,400` chars.
+
+---
+
 ## [0.0.9] — 2026-12-29
 
 **Hierarchical 3D Rigging, Analytical 2-Bone Inverse Kinematics, Deterministic 3D Rigid-Body Drop/Bounce Physics & Interactive 2D Vector Pen / Cubic-Bezier Node Editor** — still **100% pure native Blood (`0.0.24`)** with zero external runtime binaries and `caps: []` across all 9 engine & community packages.

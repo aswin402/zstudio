@@ -1,18 +1,37 @@
 # zmedia
 
-Pure-Blood, zero-capability (`caps: []`) media codecs, container muxers, and audio DSP for ZStudio.
+Pure-Blood, zero-FFI (`caps: []`) image, video, caption, and audio codec suite — including a clean-room ITU-T H.264 CAVLC encoder & decoder, ISO `fLaC`/`dfLa` lossless MP4 audio, RFC 9043 FFV1 v3 MKV, polyphonic music synthesizer, Standard MIDI (`.mid`) sequencer, and ITU-R BS.1770-4 broadcast loudness DSP.
 
-## Formats & Algorithms
+## Install
 
-- **PNG** (`encode_png`, `decode_png`): 8-bit RGBA PNG encoder/decoder with None/Sub/Up/Average/Paeth filters, IEEE CRC-32 validation, and zlib via `std.compress.deflate`.
-- **APNG** (`encode_apng`): animated PNG with `acTL`, `fcTL`, `IDAT`, and `fdAT` chunks.
-- **GIF89a** (`encode_gif`): median-cut 256-color quantizer, Floyd-Steinberg dithering, variable-width LZW compression, Graphic Control Extension, and `NETSCAPE2.0` looping.
-- **OpenEXR** (`encode_exr`): linear half-float (`f16`) RGBA scanline writer with `None` and `Zip` (16-line zlib blocks with byte reorder + predictor) compression.
-- **WAV** (`encode_wav`, `decode_wav`): RIFF/WAVE reader/writer supporting `Pcm16`, `Pcm24`, and `Float32`.
-- **FLAC** (`encode_flac`, `decode_flac`): pure-Blood lossless `fLaC` encoder/decoder with `STREAMINFO`, UTF-8 frame numbers, verbatim/constant subframes, CRC-8 frame header checksum, and CRC-16 frame footer checksum.
-- **FFV1** (`encode_ffv1_frame`): pure-Blood RFC 9043 v3 intra-frame encoder with range coding, reversible color transform (YCbCr/RCT) for RGB+alpha planes, MED prediction, and IEEE CRC-32 trailer.
-- **Baseline JPEG** (`encode_jpeg`): RGB-to-YCbCr, 8x8 forward DCT, quality-scaled luminance/chrominance quantization, zigzag scan, Annex K Huffman coding, and `0xFF00` byte stuffing.
-- **ISOBMFF MJPEG-in-MP4** (`encode_mp4_mjpeg`): self-contained `ftyp` + `mdat` + `moov` muxer with `jpeg` video track and optional `sowt` 16-bit PCM audio track.
-- **Audio Mixer** (`mix_tracks`): deterministic stereo mixer with start offset, gain, constant-power pan, fade-in/fade-out, and linear resampling.
-- **Beat Detection** (`detect_beats`): Radix-2 Cooley-Tukey FFT, Hann-windowed spectral flux onset envelope, adaptive peak picking, and autocorrelation BPM estimation.
-- **Loudness & Clipping** (`measure_loudness`): ITU-R BS.1770-4 K-weighting two-stage biquad filter, 400 ms gated integrated LUFS, 4x oversampled true peak (dBTP), clipped sample count, and pop/click detection.
+```sh
+blood pkg add github:aswin402/zstudio@v0.1.0 --path pkg/zmedia
+```
+
+Zero runtime capabilities (`caps: []`), zero FFmpeg, zero C/C++ FFI.
+
+## Highlights
+
+- **Pure-Blood ITU-T H.264 (AVC) Encoder & Decoder (`h264.blood`, `h264_dec.blood`, `mp4.blood`):** Constrained Baseline CAVLC encoder with inter-frame P-slices (`gop_size=24`, diamond motion estimation, `P_Skip`, 16-core GOP-parallel) + full clean-room Baseline decoder (`I_16x16`, all 9 `I_4x4` modes, `I_PCM`, `P_Skip`, quarter-pel 6-tap FIR MC) + `avc1`/`avcC` MP4 muxer/demuxer and raw Annex-B `.h264`.
+- **Lossless Video & Still Image Codecs (`png.blood`, `jpeg.blood`, `apng.blood`, `gif.blood`, `exr.blood`, `ffv1.blood`, `mkv.blood`, `decode_video.blood`):** PNG/APNG, Baseline DCT JPEG (enc/dec), GIF89a (enc/dec), linear HDR OpenEXR (enc/dec), and bit-exact RFC 9043 FFV1 v3-in-MKV (enc/dec).
+- **Polyphonic Music Synthesizer & Standard MIDI Sequencer (`music.blood`):** 7 stereo patches (`SubBass`, `SuperSaw`, `ElectricPiano`, `WarmPad`, `Pluck`, `BellFm`, `Bass808`) with ADSR envelopes, 2-pole SVF filters, and stereo unison detune; compact score parser (`parse_score_notation`: chords, accidentals, dotted rhythms, rests, dynamics); and SMF Format 0/1 `.mid` parser & encoder (`parse_midi_smf`, `encode_midi_smf`).
+- **SFX, Lossless Audio & Broadcast Mastering DSP (`audio.blood`, `flac.blood`, `sfx.blood`, `channel_strip.blood`, `captions.blood`):** WAV (PCM16/24/Float32), RFC 9639 FLAC (`CONSTANT`/`VERBATIM`/`FIXED` + Rice, standalone `.flac` & ISO `fLaC`/`dfLa` MP4 audio), 9-voice SFX/drum synth, sidechain ducking, soft-knee compressor, 3-band EQ, reverb, brickwall limiter, Radix-2 FFT beat/spectrum analyzer, ITU-R BS.1770-4 LUFS & 4× True Peak (`dBTP`) metering, and `.srt`/`.vtt` captions + SMPTE timecode.
+
+## Quickstart (Blood `0.0.24`)
+
+```blood
+import zmedia
+
+pub fn synth_chord_wav() -> Vec<u8> fails { zmedia.Error } {
+    let notes = zmedia.parse_score_notation("Am7:h Fmaj7:h Cmaj7:h", 120.0)?
+    let buf = zmedia.render_poly_notes(notes.view_of(), .WarmPad, 48000, 0.55)
+    let _report = zmedia.measure_loudness(buf)
+    zmedia.encode_wav(buf, .Pcm16)?
+}
+```
+
+## Verification
+
+```sh
+blood check pkg/zmedia && blood lint pkg/zmedia && blood test pkg/zmedia
+```

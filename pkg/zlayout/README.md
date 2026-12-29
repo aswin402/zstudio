@@ -1,21 +1,44 @@
 # zlayout
 
-Pure-Blood Flexbox and CSS Grid layout engine for ZStudio. Zero external dependencies (`std` only, `caps: []`), zero C FFI, deterministic floating-point geometry.
+Pure-Blood, zero-FFI (`caps: []`) Flexbox and CSS Grid layout engine for ZStudio and standalone Blood applications. Zero external dependencies (`std` only) and deterministic floating-point geometry.
 
-## Features
+## Install
 
-- Arena-backed `Tree` using copyable `NodeId` handles
-- CSS Flexbox layout (`Row`, `RowReverse`, `Column`, `ColumnReverse`, wrapping, `flex_grow`, `flex_shrink`, `flex_basis`, `justify`, `align_items`, `align_self`, `gap_x`/`gap_y`)
-- CSS Grid layout (`Px`, `Percent`, `Fr`, `Auto` tracks, auto-placement, `grid_col_span`, `grid_row_span`, `gap_x`/`gap_y`)
-- Block layout (`Display.Block`) and hidden subtrees (`Display.None`)
-- `Position.Absolute` inset resolution out of sibling flow
-- Intrinsic leaf measurement via `Tree.compute_with`
-- Dirty-subtree tracking across mutations
-- Content extent and `overflow_x`/`overflow_y` detection (including zero-width viewports)
-- Strict input validation: non-finite values fail `Error.Kind.NonFiniteInput`, invalid handles fail `Error.Kind.InvalidNode`, and parent cycles fail `Error.Kind.CycleDetected`
+```sh
+blood pkg add github:aswin402/zstudio@v0.1.0 --path pkg/zlayout
+```
+
+Zero runtime capabilities (`caps: []`), zero C/C++ FFI.
+
+## Highlights
+
+- **Arena-Backed Tree:** Copyable `NodeId` handles with O(1) lookup and dirty-subtree tracking across incremental mutations.
+- **CSS Flexbox:** `Row`, `RowReverse`, `Column`, `ColumnReverse`, wrapping, `flex_grow`, `flex_shrink`, `flex_basis`, `justify`, `align_items`, `align_self`, and `gap_x`/`gap_y`.
+- **CSS Grid:** `Px`, `Percent`, `Fr`, and `Auto` tracks, auto-placement, `grid_col_span`, `grid_row_span`, and `gap_x`/`gap_y`.
+- **Block & Positioning:** `Display.Block`, hidden subtrees (`Display.None`), and `Position.Absolute` inset resolution out of sibling flow.
+- **Intrinsic Measurement & Overflow:** Custom leaf measurement via `Tree.compute_with`, exact content extent calculation, and `overflow_x`/`overflow_y` detection (used by ZStudio's static linter to catch clipped UI cards and text).
+- **Strict Validation:** Non-finite inputs fail `Error.Kind.NonFiniteInput`, invalid handles fail `Error.Kind.InvalidNode`, and parent cycles fail `Error.Kind.CycleDetected`.
+
+## Quickstart (Blood `0.0.24`)
+
+```blood
+import zlayout
+
+pub fn compute_row_boxes() -> (zlayout.Rect, zlayout.Rect) fails { zlayout.Error } {
+    let tree = zlayout.Tree.new()
+    let root_style = zlayout.Style.flex_row()
+    let root = tree.new_node(root_style)
+    let left = tree.new_node(zlayout.Style.fixed(120.0, 48.0))
+    let right = tree.new_node(zlayout.Style.fixed(200.0, 48.0))
+    tree.add_child(root, left)?
+    tree.add_child(root, right)?
+    tree.compute(root, 400.0, 100.0)?
+    (tree.layout(left)?, tree.layout(right)?)
+}
+```
 
 ## Verification
 
 ```sh
-blood test pkg/zlayout && blood check pkg/zlayout && blood lint pkg/zlayout
+blood check pkg/zlayout && blood lint pkg/zlayout && blood test pkg/zlayout
 ```
