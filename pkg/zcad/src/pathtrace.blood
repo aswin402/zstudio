@@ -1073,6 +1073,191 @@ priv fn pt_eval_bsdf_pdf(
     p_spec * pdf_spec + (1.0 - p_spec) * pdf_diff
 }
 
+/// Henyey-Greenstein phase function for single-scattering participating media.
+/// `cos_theta = dot(light_dir_from_p, view_ray_dir)`, `g in [-0.9, 0.9]`.
+priv fn pt_phase_hg(cos_theta: f32, g: f32) -> f32 {
+    let g2 = g * g
+    let denom = std.f32.max(1.0 + g2 - 2.0 * g * cos_theta, 1e-4)
+    (1.0 - g2) / (4.0 * std.f32.PI * denom * std.f32.sqrt(denom))
+}
+
+/// Stratified jittered single-scattering ray march along primary camera ray `(0 .. march_dist)`.
+priv fn pt_march_volumetric(
+    ctx: PtTraceCtx,
+    nodes: [PtBvhNode],
+    tri_geo: [f32],
+    tri_mat: [u32],
+    mat_snaps: [MatSnap],
+    lights: [SceneLight],
+    ray_ox: f32, ray_oy: f32, ray_oz: f32,
+    ray_dx: f32, ray_dy: f32, ray_dz: f32,
+    march_dist: f32,
+    mut rng: u64,
+) -> (f32, f32, f32) {
+    if lights.is_empty() || march_dist <= 1e-4 {
+        return (0.0, 0.0, 0.0)
+    }
+    let sigma_t = std.f32.max(ctx.fog.density, 0.0)
+    if sigma_t <= 1e-6 {
+        return (0.0, 0.0, 0.0)
+    }
+    let raw_steps = std.num.clamp(ctx.fog.vol_steps, 4u32, 48u32)
+    let steps = std.num.min(raw_steps, ctx.vol_steps_cap)
+    let dt = march_dist / steps.to_f32()
+    let g = std.f32.clamp(ctx.fog.anisotropy, -0.9, 0.9)
+
+    let fog_r = srgb_to_linear_f32(ctx.fog.color[0])
+    let fog_g = srgb_to_linear_f32(ctx.fog.color[1])
+    let fog_b = srgb_to_linear_f32(ctx.fog.color[2])
+    let fog_peak = std.f32.max(fog_r, std.f32.max(fog_g, fog_b))
+    let (tint_r, tint_g, tint_b): (f32, f32, f32) = if fog_peak > 1e-4 {
+        let inv_p = 1.0 / fog_peak
+        (
+            0.55 + 0.45 * fog_r * inv_p,
+            0.55 + 0.45 * fog_g * inv_p,
+            0.55 + 0.45 * fog_b * inv_p,
+        )
+    } else {
+        (1.0, 1.0, 1.0)
+    }
+
+    let acc_r: f32 = 0.0
+    let acc_g: f32 = 0.0
+    let acc_b: f32 = 0.0
+
+    for si in 0..steps {
+        let t_i = (si.to_f32() + pt_rand(mut rng)) * dt
+        let px = ray_ox + ray_dx * t_i
+        let py = ray_oy + ray_dy * t_i
+        let pz = ray_oz + ray_dz * t_i
+        let tr_view = std.f32.exp(-sigma_t * t_i)
+        let step_w = tr_view * sigma_t * dt
+
+        for li in 0..lights.len() {
+            let light = lights[li]
+            if light.intensity <= 0.0001 {
+                continue
+            }
+            match light.kind {
+                .Directional => {
+                    let ld_v = if v3_len_sq(light.direction) > 1e-12 {
+                        v3_norm(v3_neg(light.direction))
+                    } else {
+                        v3_norm(Vec3 { x: 0.78, y: -0.10, z: 0.62 })
+                    }
+                    let ldx = ld_v.x.to_f32(); let ldy = ld_v.y.to_f32(); let ldz = ld_v.z.to_f32()
+                    let (sr, sg, sb) = pt_intersect_shadow_bvh(
+                        nodes, tri_geo, tri_mat, mat_snaps,
+                        px, py, pz, ldx, ldy, ldz,
+                        ctx.eps, 1e20, ctx.has_section, ctx.section_z,
+                    )
+                    if sr > 0.001 || sg > 0.001 || sb > 0.001 {
+                        let cos_th = ldx * ray_dx + ldy * ray_dy + ldz * ray_dz
+                        let ph = pt_phase_hg(cos_th, g) * step_w * light.intensity
+                        acc_r += srgb_to_linear_f32(light.color[0]) * sr * ph
+                        acc_g += srgb_to_linear_f32(light.color[1]) * sg * ph
+                        acc_b += srgb_to_linear_f32(light.color[2]) * sb * ph
+                    }
+                }
+                .Point => {
+                    let tx = light.position.x.to_f32() - px
+                    let ty = light.position.y.to_f32() - py
+                    let tz = light.position.z.to_f32() - pz
+                    let dist = std.f32.sqrt(tx * tx + ty * ty + tz * tz)
+                    if dist <= 1e-4 { continue }
+                    let att = light_distance_atten(dist, light.range, ctx.rad * 1.4)
+                    if att <= 0.0001 { continue }
+                    let inv_d = 1.0 / dist
+                    let ldx = tx * inv_d; let ldy = ty * inv_d; let ldz = tz * inv_d
+                    let (sr, sg, sb) = pt_intersect_shadow_bvh(
+                        nodes, tri_geo, tri_mat, mat_snaps,
+                        px, py, pz, ldx, ldy, ldz,
+                        ctx.eps, dist - ctx.eps * 2.0, ctx.has_section, ctx.section_z,
+                    )
+                    if sr > 0.001 || sg > 0.001 || sb > 0.001 {
+                        let cos_th = ldx * ray_dx + ldy * ray_dy + ldz * ray_dz
+                        let ph = pt_phase_hg(cos_th, g) * step_w * light.intensity * att
+                        acc_r += srgb_to_linear_f32(light.color[0]) * sr * ph
+                        acc_g += srgb_to_linear_f32(light.color[1]) * sg * ph
+                        acc_b += srgb_to_linear_f32(light.color[2]) * sb * ph
+                    }
+                }
+                .Spot => {
+                    let tx = light.position.x.to_f32() - px
+                    let ty = light.position.y.to_f32() - py
+                    let tz = light.position.z.to_f32() - pz
+                    let dist = std.f32.sqrt(tx * tx + ty * ty + tz * tz)
+                    if dist <= 1e-4 { continue }
+                    let inv_d = 1.0 / dist
+                    let ldx = tx * inv_d; let ldy = ty * inv_d; let ldz = tz * inv_d
+                    let spot_ax = if v3_len_sq(light.direction) > 1e-12 {
+                        v3_norm(light.direction)
+                    } else {
+                        Vec3 { x: 0.0, y: 0.0, z: -1.0 }
+                    }
+                    let cos_cone = -ldx * spot_ax.x.to_f32() - ldy * spot_ax.y.to_f32() - ldz * spot_ax.z.to_f32()
+                    let outer_r = std.f32.clamp(light.spot_angle_deg, 1.0, 89.0) * (std.f32.PI / 180.0)
+                    let pen = std.f32.clamp(light.spot_penumbra, 0.01, 1.0)
+                    let inner_r = outer_r * (1.0 - pen * 0.9)
+                    let cos_out = std.f32.cos(outer_r)
+                    let cos_in = std.f32.cos(inner_r)
+                    let cone = smoothstep_f32(cos_out, std.f32.max(cos_in, cos_out + 1e-4), cos_cone)
+                    let att = light_distance_atten(dist, light.range, ctx.rad * 1.4) * cone
+                    if att <= 0.0001 { continue }
+                    let (sr, sg, sb) = pt_intersect_shadow_bvh(
+                        nodes, tri_geo, tri_mat, mat_snaps,
+                        px, py, pz, ldx, ldy, ldz,
+                        ctx.eps, dist - ctx.eps * 2.0, ctx.has_section, ctx.section_z,
+                    )
+                    if sr > 0.001 || sg > 0.001 || sb > 0.001 {
+                        let cos_th = ldx * ray_dx + ldy * ray_dy + ldz * ray_dz
+                        let ph = pt_phase_hg(cos_th, g) * step_w * light.intensity * att
+                        acc_r += srgb_to_linear_f32(light.color[0]) * sr * ph
+                        acc_g += srgb_to_linear_f32(light.color[1]) * sg * ph
+                        acc_b += srgb_to_linear_f32(light.color[2]) * sb * ph
+                    }
+                }
+                .RectArea => {
+                    let l_n = if v3_len_sq(light.direction) > 1e-12 {
+                        v3_norm(light.direction)
+                    } else {
+                        Vec3 { x: 0.0, y: 0.0, z: -1.0 }
+                    }
+                    let (l_right, l_up) = compute_rect_basis(l_n)
+                    let ru = (pt_rand(mut rng) - 0.5) * std.f32.max(light.width, 0.2)
+                    let rv = (pt_rand(mut rng) - 0.5) * std.f32.max(light.height, 0.2)
+                    let sx = light.position.x.to_f32() + l_right.x.to_f32() * ru + l_up.x.to_f32() * rv
+                    let sy = light.position.y.to_f32() + l_right.y.to_f32() * ru + l_up.y.to_f32() * rv
+                    let sz = light.position.z.to_f32() + l_right.z.to_f32() * ru + l_up.z.to_f32() * rv
+                    let tx = sx - px; let ty = sy - py; let tz = sz - pz
+                    let dist = std.f32.sqrt(tx * tx + ty * ty + tz * tz)
+                    if dist <= 1e-4 { continue }
+                    let inv_d = 1.0 / dist
+                    let ldx = tx * inv_d; let ldy = ty * inv_d; let ldz = tz * inv_d
+                    let emit_face = -(ldx * l_n.x.to_f32() + ldy * l_n.y.to_f32() + ldz * l_n.z.to_f32())
+                    if emit_face <= 0.0 { continue }
+                    let att = light_distance_atten(dist, light.range, ctx.rad * 1.4) * (0.30 + 0.70 * emit_face) * 1.35
+                    if att <= 0.0001 { continue }
+                    let (sr, sg, sb) = pt_intersect_shadow_bvh(
+                        nodes, tri_geo, tri_mat, mat_snaps,
+                        px, py, pz, ldx, ldy, ldz,
+                        ctx.eps, dist - ctx.eps * 2.0, ctx.has_section, ctx.section_z,
+                    )
+                    if sr > 0.001 || sg > 0.001 || sb > 0.001 {
+                        let cos_th = ldx * ray_dx + ldy * ray_dy + ldz * ray_dz
+                        let ph = pt_phase_hg(cos_th, g) * step_w * light.intensity * att
+                        acc_r += srgb_to_linear_f32(light.color[0]) * sr * ph
+                        acc_g += srgb_to_linear_f32(light.color[1]) * sg * ph
+                        acc_b += srgb_to_linear_f32(light.color[2]) * sb * ph
+                    }
+                }
+            }
+        }
+    }
+
+    (acc_r * tint_r, acc_g * tint_g, acc_b * tint_b)
+}
+
 // --- Core Single-Path Integrator ---
 
 priv struct PtTraceCtx {
@@ -1080,6 +1265,7 @@ priv struct PtTraceCtx {
     skip_bump: bool,
     transparent_bg: bool,
     floor_visible: bool,
+    vol_steps_cap: u32,
     rad: f32,
     eps: f32,
     env_rot_rad: f32,
@@ -1136,6 +1322,8 @@ priv fn pt_trace_sample(
     let aov_ar: f32 = 0.0; let aov_ag: f32 = 0.0; let aov_ab: f32 = 0.0
     let aov_nx: f32 = 0.0; let aov_ny: f32 = 0.0; let aov_nz: f32 = 0.0
     let aov_d: f32 = ctx.rad * 20.0
+    let primary_hit = false
+    let primary_hit_t: f32 = std.f32.max(ctx.rad * 4.5, 80.0)
 
     let prev_was_delta = true
     let prev_bsdf_pdf: f32 = 1.0
@@ -1334,6 +1522,8 @@ priv fn pt_trace_sample(
 
         // Capture primary-ray AOVs for edge-preserving À-Trous denoising
         if bounce == 0 {
+            primary_hit = true
+            primary_hit_t = hit.t
             if transmission > 0.25 {
                 aov_ar = 0.65 + 0.35 * base_r
                 aov_ag = 0.65 + 0.35 * base_g
@@ -1746,8 +1936,25 @@ priv fn pt_trace_sample(
         }
     }
 
-    // Distance atmospheric fog along primary ray
-    if ctx.fog.enabled && out_alpha > 0.01 {
+    // Volumetric participating-media single scattering (god rays) or distance atmospheric fog
+    if ctx.fog.enabled && ctx.fog.volumetric && ctx.fog.density > 0.0 {
+        let max_vol_dist = std.f32.max(ctx.rad * 4.5, 80.0)
+        let march_dist = std.f32.min(primary_hit_t, max_vol_dist)
+        if primary_hit {
+            let tr_end = std.f32.exp(-ctx.fog.density * primary_hit_t)
+            rad_r *= tr_end
+            rad_g *= tr_end
+            rad_b *= tr_end
+        }
+        let (vr, vg, vb) = pt_march_volumetric(
+            ctx, nodes, tri_geo, tri_mat, mat_snaps, lights,
+            ray_ox, ray_oy, ray_oz, ray_dx, ray_dy, ray_dz,
+            march_dist, mut rng,
+        )
+        rad_r += vr
+        rad_g += vg
+        rad_b += vb
+    } else if ctx.fog.enabled && out_alpha > 0.01 {
         let fog_r = srgb_to_linear_f32(ctx.fog.color[0])
         let fog_g = srgb_to_linear_f32(ctx.fog.color[1])
         let fog_b = srgb_to_linear_f32(ctx.fog.color[2])
@@ -1958,6 +2165,7 @@ priv fn pt_make_trace_ctx(
         skip_bump: cfg.fast_preview,
         transparent_bg: cfg.transparent_bg,
         floor_visible,
+        vol_steps_cap: if cfg.fast_preview { 6 } else { 48 },
         rad: pt_scene.rad,
         eps: std.f32.max(pt_scene.rad * 1e-4, 1e-4),
         env_rot_rad: env.rotation_rad,

@@ -1,0 +1,1108 @@
+namespace zmedia
+
+// Pure-Blood polyphonic music synthesizer, compact score notation parser,
+// and clean-room Standard MIDI File (SMF Format 0 & 1) parser and encoder.
+
+/// Polyphonic synthesizer instrument preset.
+@derive(Copy, Eq)
+pub enum SynthPatch {
+    SubBass,
+    SuperSaw,
+    ElectricPiano,
+    WarmPad,
+    Pluck,
+    BellFm,
+    Bass808,
+}
+
+/// Timed musical note event in seconds with normalized velocity (`0.0..=1.0`).
+@derive(Copy)
+pub struct NoteEvent {
+    pub midi_note: u8,
+    pub start_sec: f64,
+    pub dur_sec: f64,
+    pub velocity: f32 = 0.8,
+}
+
+/// Parse a `SynthPatch` name (case-insensitive).
+pub fn parse_synth_patch(name: str) -> Option<SynthPatch> {
+    let k = ascii_lower_trim(name)
+    if k == "sub" || k == "sub_bass" || k == "bass" {
+        .Some(.SubBass)
+    } else if k == "supersaw" || k == "saw" || k == "lead" {
+        .Some(.SuperSaw)
+    } else if k == "epiano" || k == "electric_piano" || k == "piano" || k == "rhodes" {
+        .Some(.ElectricPiano)
+    } else if k == "pad" || k == "warm_pad" {
+        .Some(.WarmPad)
+    } else if k == "pluck" || k == "arp" {
+        .Some(.Pluck)
+    } else if k == "bell" || k == "bell_fm" || k == "fm" {
+        .Some(.BellFm)
+    } else if k == "808" || k == "bass808" || k == "bass_808" {
+        .Some(.Bass808)
+    } else {
+        .None
+    }
+}
+
+/// Convert a MIDI note number (`0..=127`, A4 = 69) to frequency in Hz.
+pub fn midi_note_to_hz(midi_note: u8) -> f64 {
+    440.0 * std.f64.pow(2.0, (midi_note.to_f64() - 69.0) / 12.0)
+}
+
+// ============================================================================
+// Compact Musical Score Parser
+// ============================================================================
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+priv fn split_ws_tokens(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && is_ascii_ws(s.byte(i)) {
+            i += 1
+        }
+        let start = i
+        while i < n && !is_ascii_ws(s.byte(i)) {
+            i += 1
+        }
+        if i > start {
+            out.push(s[start..i].clone())
+        }
+    }
+    out
+}
+
+priv fn is_barline_token(tok: str) -> bool {
+    if tok.is_empty() {
+        return true
+    }
+    let has_pipe = false
+    for i in 0..tok.len() {
+        let b = tok.byte(i)
+        if b == 124 { // '|'
+            has_pipe = true
+        } else if b != 58 { // ':' (repeat bars |: / :|)
+            return false
+        }
+    }
+    has_pipe
+}
+
+priv fn note_letter_semitone(b: u8) -> Option<i32> {
+    let u = if b >= 97 && b <= 122 { b - 32 } else { b }
+    if u == 67 { .Some(0) }       // C
+    else if u == 68 { .Some(2) }  // D
+    else if u == 69 { .Some(4) }  // E
+    else if u == 70 { .Some(5) }  // F
+    else if u == 71 { .Some(7) }  // G
+    else if u == 65 { .Some(9) }  // A
+    else if u == 66 { .Some(11) } // B
+    else { .None }
+}
+
+priv fn parse_duration_beats(dur_str: str) -> f64 fails { Error } {
+    if dur_str.is_empty() {
+        fail make_error(.InvalidParameter, "empty duration specifier")
+    }
+    let dotted = dur_str.ends_with(".")
+    let core = if dotted {
+        dur_str[0..(dur_str.len() - 1)].clone()
+    } else {
+        dur_str.clone()
+    }
+    let k = ascii_lower_trim(core)
+    let base: f64 = if k == "w" { 4.0 }
+        else if k == "h" { 2.0 }
+        else if k == "q" { 1.0 }
+        else if k == "e" { 0.5 }
+        else if k == "s" { 0.25 }
+        else {
+            fail make_error(.InvalidParameter, "unknown duration code: $dur_str")
+        }
+    if dotted { base * 1.5 } else { base }
+}
+
+priv fn parse_midi_pitch(tok: str) -> u8 fails { Error } {
+    let t = tok.trim()
+    if t.len() < 2 {
+        fail make_error(.InvalidParameter, "malformed pitch token: $tok")
+    }
+    let .Some(semi_base) = note_letter_semitone(t.byte(0)) else {
+        fail make_error(.InvalidParameter, "invalid note letter: $tok")
+    }
+    let pos: u64 = 1
+    let semi = semi_base
+    let acc = t.byte(pos)
+    if acc == 35 { // '#'
+        semi += 1
+        pos += 1
+    } else if acc == 98 { // 'b'
+        semi -= 1
+        pos += 1
+    }
+    if pos >= t.len() {
+        fail make_error(.InvalidParameter, "missing octave in pitch token: $tok")
+    }
+    let oct_str = t[pos..t.len()].clone()
+    let oct = std.num.parse_i64(oct_str) catch {
+        std.Malformed => fail make_error(.InvalidParameter, "invalid octave in pitch token: $tok"),
+        std.Overflow => fail make_error(.InvalidParameter, "octave overflow in pitch token: $tok"),
+    }
+    let midi = (oct + 1) * 12 + semi.to_i64()
+    if midi < 0 || midi > 127 {
+        fail make_error(.InvalidParameter, "MIDI pitch out of range 0..127: $tok")
+    }
+    midi.to_u8()
+}
+
+priv fn chord_intervals(quality: str) -> Vec<i32> fails { Error } {
+    if quality == "" || quality == "maj" || quality == "M" {
+        [0, 4, 7]
+    } else if quality == "m" || quality == "min" {
+        [0, 3, 7]
+    } else if quality == "7" || quality == "dom7" {
+        [0, 4, 7, 10]
+    } else if quality == "maj7" || quality == "M7" {
+        [0, 4, 7, 11]
+    } else if quality == "m7" || quality == "min7" {
+        [0, 3, 7, 10]
+    } else if quality == "sus4" {
+        [0, 5, 7]
+    } else if quality == "sus2" {
+        [0, 2, 7]
+    } else if quality == "dim" {
+        [0, 3, 6]
+    } else if quality == "dim7" {
+        [0, 3, 6, 9]
+    } else if quality == "aug" {
+        [0, 4, 8]
+    } else if quality == "m7b5" {
+        [0, 3, 6, 10]
+    } else if quality == "add9" {
+        [0, 4, 7, 14]
+    } else if quality == "6" {
+        [0, 4, 7, 9]
+    } else if quality == "m6" {
+        [0, 3, 7, 9]
+    } else if quality == "9" {
+        [0, 4, 7, 10, 14]
+    } else if quality == "maj9" {
+        [0, 4, 7, 11, 14]
+    } else if quality == "m9" {
+        [0, 3, 7, 10, 14]
+    } else {
+        fail make_error(.InvalidParameter, "unknown chord quality: $quality")
+    }
+}
+
+priv fn parse_note_or_chord(body: str) -> Vec<u8> fails { Error } {
+    if body.is_empty() {
+        fail make_error(.InvalidParameter, "empty note token")
+    }
+    if body.starts_with("[") {
+        if !body.ends_with("]") || body.len() < 3 {
+            fail make_error(.InvalidParameter, "malformed bracket chord: $body")
+        }
+        let inner = body[1..(body.len() - 1)].clone()
+        let parts = inner.split(",")
+        let pitches: Vec<u8> = Vec.with_capacity(parts.len())
+        for part in parts {
+            let trimmed = part.trim()
+            if trimmed.is_empty() {
+                fail make_error(.InvalidParameter, "empty note inside bracket chord: $body")
+            }
+            pitches.push(parse_midi_pitch(trimmed)?)
+        }
+        if pitches.is_empty() {
+            fail make_error(.InvalidParameter, "empty bracket chord: $body")
+        }
+        return pitches
+    }
+
+    let .Some(semi_base) = note_letter_semitone(body.byte(0)) else {
+        fail make_error(.InvalidParameter, "invalid note token: $body")
+    }
+    let pos: u64 = 1
+    let semi = semi_base
+    if pos < body.len() {
+        let acc = body.byte(pos)
+        if acc == 35 { // '#'
+            semi += 1
+            pos += 1
+        } else if acc == 98 { // 'b'
+            semi -= 1
+            pos += 1
+        }
+    }
+    let tail = body[pos..body.len()].clone()
+
+    // Dominant 7th shorthand (e.g. G7:q) maps to chord at default octave 4.
+    if tail == "7" {
+        let root = 5 * 12 + semi
+        let ivs = chord_intervals("7")?
+        let out: Vec<u8> = Vec.with_capacity(ivs.len())
+        for iv in ivs {
+            let p = root + iv
+            if p < 0 || p > 127 {
+                fail make_error(.InvalidParameter, "chord pitch out of MIDI range: $body")
+            }
+            out.push(p.to_u8())
+        }
+        return out
+    }
+
+    // Parse optional leading octave integer (supports negative octave like C-1).
+    let oct_end: u64 = 0
+    if oct_end < tail.len() && tail.byte(oct_end) == 45 { // '-'
+        oct_end += 1
+    }
+    let digit_start = oct_end
+    while oct_end < tail.len() && is_ascii_digit(tail.byte(oct_end)) {
+        oct_end += 1
+    }
+    let has_oct = oct_end > digit_start
+    if oct_end > 0 && !has_oct {
+        fail make_error(.InvalidParameter, "malformed note token: $body")
+    }
+
+    if has_oct && oct_end == tail.len() {
+        let oct_str = tail[0..oct_end].clone()
+        let oct = std.num.parse_i64(oct_str) catch {
+            std.Malformed => fail make_error(.InvalidParameter, "invalid octave: $body"),
+            std.Overflow => fail make_error(.InvalidParameter, "octave overflow: $body"),
+        }
+        let midi = (oct + 1) * 12 + semi.to_i64()
+        if midi < 0 || midi > 127 {
+            fail make_error(.InvalidParameter, "MIDI pitch out of range 0..127: $body")
+        }
+        return [midi.to_u8()]
+    }
+
+    let oct_val: i64 = if has_oct {
+        let oct_str = tail[0..oct_end].clone()
+        std.num.parse_i64(oct_str) catch {
+            std.Malformed => fail make_error(.InvalidParameter, "invalid octave in chord: $body"),
+            std.Overflow => fail make_error(.InvalidParameter, "octave overflow in chord: $body"),
+        }
+    } else {
+        4
+    }
+    let quality = tail[oct_end..tail.len()].clone()
+    let ivs = chord_intervals(quality)?
+    let root = (oct_val + 1) * 12 + semi.to_i64()
+    let out: Vec<u8> = Vec.with_capacity(ivs.len())
+    for iv in ivs {
+        let p = root + iv.to_i64()
+        if p < 0 || p > 127 {
+            fail make_error(.InvalidParameter, "chord pitch out of MIDI range: $body")
+        }
+        out.push(p.to_u8())
+    }
+    out
+}
+
+/// Parse compact whitespace-separated musical score notation into timed `NoteEvent`s.
+/// Supports single notes (`C4`, `F#3`, `Bb4`), rests (`R:q`, `_:e`), bracket chords
+/// (`[C4,E4,G4]:h`), named chord shorthands (`Cmaj:h`, `Am:q`, `Fm7:h`, `G7:q`, `A3m:h`),
+/// durations (`w`/`h`/`q`/`e`/`s` with optional `.` dotted modifier), and `@vel` velocity.
+pub fn parse_score_notation(score: str, bpm: f64) -> Vec<NoteEvent> fails { Error } {
+    if !(bpm > 0.0) || !(bpm == bpm) || bpm > 10000.0 {
+        fail make_error(.InvalidParameter, "bpm must be finite and in (0, 10000]")
+    }
+    let beat_sec = 60.0 / bpm
+    let tokens = split_ws_tokens(score)
+    let events: Vec<NoteEvent> = []
+    let cursor_beats: f64 = 0.0
+
+    for tok in tokens {
+        if is_barline_token(tok) {
+            continue
+        }
+
+        // Split optional @velocity suffix.
+        let vel: f32 = 0.8
+        let main_part = tok.clone()
+        let at_idx = tok.find("@") catch { NotFound => tok.len() }
+        if at_idx < tok.len() {
+            let vel_str = tok[(at_idx + 1)..tok.len()].clone()
+            let parsed_v = std.num.parse_f64(vel_str) catch {
+                std.Malformed => fail make_error(.InvalidParameter, "invalid velocity in token: $tok"),
+            }
+            if !(parsed_v == parsed_v) {
+                fail make_error(.InvalidParameter, "NaN velocity in token: $tok")
+            }
+            vel = std.f32.clamp(parsed_v.to_f32(), 0.05, 1.0)
+            main_part = tok[0..at_idx].clone()
+        }
+
+        // Split optional :duration suffix.
+        let dur_beats: f64 = 1.0
+        let body = main_part.clone()
+        let colon_idx = main_part.find(":") catch { NotFound => main_part.len() }
+        if colon_idx < main_part.len() {
+            let dur_str = main_part[(colon_idx + 1)..main_part.len()].clone()
+            dur_beats = parse_duration_beats(dur_str)?
+            body = main_part[0..colon_idx].clone()
+        }
+
+        if body == "R" || body == "r" || body == "_" {
+            cursor_beats += dur_beats
+            continue
+        }
+
+        let pitches = parse_note_or_chord(body)?
+        let start_sec = cursor_beats * beat_sec
+        let dur_sec = dur_beats * beat_sec
+        for p in pitches {
+            events.push(NoteEvent { midi_note: p, start_sec, dur_sec, velocity: vel })
+        }
+        cursor_beats += dur_beats
+    }
+
+    events
+}
+
+// ============================================================================
+// Clean-Room Standard MIDI File (SMF Format 0 & 1) Parser & Encoder
+// ============================================================================
+
+priv fn read_vlq(data: [u8], mut pos: u64, end: u64) -> u64 fails { Error } {
+    let val: u64 = 0
+    for count in 0..4u64 {
+        if pos >= end {
+            fail make_error(.Truncated, "truncated MIDI VLQ")
+        }
+        let b = data[pos]
+        pos += 1
+        val = (val << 7) | (b & 0x7F).to_u64()
+        if (b & 0x80) == 0 {
+            return val
+        }
+        if count == 3 {
+            fail make_error(.BadHeader, "MIDI VLQ exceeds 4 bytes")
+        }
+    }
+    fail make_error(.BadHeader, "MIDI VLQ exceeds 4 bytes")
+}
+
+priv fn write_vlq(mut out: std.bytes.Writer, value: u64) {
+    let v = value & 0x0FFFFFFF
+    let buf: [u8; 4] = [0, 0, 0, 0]
+    let len: u64 = 1
+    buf[0] = (v & 0x7F).to_u8()
+    let rem = v >> 7
+    while rem > 0 && len < 4 {
+        buf[len] = ((rem & 0x7F).to_u8()) | 0x80
+        rem = rem >> 7
+        len += 1
+    }
+    for i in 0..len {
+        out.push_u8(buf[len - 1 - i])
+    }
+}
+
+priv fn smf_u16_be(data: [u8], pos: u64) -> u16 {
+    (data[pos].to_u16() << 8) | data[pos + 1].to_u16()
+}
+
+priv fn smf_u32_be(data: [u8], pos: u64) -> u32 {
+    (data[pos].to_u32() << 24)
+        | (data[pos + 1].to_u32() << 16)
+        | (data[pos + 2].to_u32() << 8)
+        | data[pos + 3].to_u32()
+}
+
+@derive(Copy)
+priv struct MidiTempoEvent {
+    tick: u64,
+    us_per_qn: u32,
+}
+
+@derive(Copy)
+priv struct ActiveMidiNote {
+    channel: u8,
+    note: u8,
+    start_tick: u64,
+    velocity: f32,
+}
+
+@derive(Copy)
+priv struct RawMidiNote {
+    midi_note: u8,
+    start_tick: u64,
+    end_tick: u64,
+    velocity: f32,
+}
+
+@derive(Copy)
+priv struct EncodedMidiEvent {
+    tick: u64,
+    is_on: u8,
+    pitch: u8,
+    vel: u8,
+}
+
+priv fn cmp_u64_ord(a: u64, b: u64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn cmp_f64_ord(a: f64, b: f64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn close_active_note(
+    mut active: Vec<ActiveMidiNote>,
+    mut raw_notes: Vec<RawMidiNote>,
+    channel: u8,
+    note: u8,
+    end_tick: u64,
+) {
+    let found_idx: u64 = active.len()
+    for i in 0..active.len() {
+        if active[i].channel == channel && active[i].note == note {
+            found_idx = i
+            break
+        }
+    }
+    if found_idx < active.len() {
+        let an = active[found_idx]
+        if end_tick > an.start_tick {
+            raw_notes.push(RawMidiNote {
+                midi_note: an.note,
+                start_tick: an.start_tick,
+                end_tick,
+                velocity: an.velocity,
+            })
+        }
+        // Preserve FIFO order for overlapping same-pitch notes.
+        let keep: Vec<ActiveMidiNote> = Vec.with_capacity(active.len() - 1)
+        for i in 0..active.len() {
+            if i != found_idx {
+                keep.push(active[i])
+            }
+        }
+        active = keep
+    }
+}
+
+priv fn tick_to_seconds(tick: u64, tpq: u64, tempos: [MidiTempoEvent]) -> f64 {
+    let prev_tick: u64 = 0
+    let cur_us: f64 = 500000.0
+    let sec: f64 = 0.0
+    let inv_tpq = 1.0 / tpq.to_f64()
+
+    for te in tempos {
+        if te.tick > tick {
+            break
+        }
+        if te.tick > prev_tick {
+            sec += (te.tick - prev_tick).to_f64() * inv_tpq * (cur_us * 1e-6)
+            prev_tick = te.tick
+        }
+        cur_us = te.us_per_qn.to_f64()
+    }
+    if tick > prev_tick {
+        sec += (tick - prev_tick).to_f64() * inv_tpq * (cur_us * 1e-6)
+    }
+    sec
+}
+
+/// Parse a Standard MIDI File (SMF Format 0 or 1) into timed `NoteEvent`s using its tempo map.
+pub fn parse_midi_smf(data: [u8]) -> Vec<NoteEvent> fails { Error } {
+    if data.len() < 14 {
+        fail make_error(.Truncated, "MIDI file shorter than 14-byte MThd header")
+    }
+    if data[0] != 0x4D || data[1] != 0x54 || data[2] != 0x68 || data[3] != 0x64 {
+        fail make_error(.BadHeader, "missing MThd signature")
+    }
+    let header_len = smf_u32_be(data, 4).to_u64()
+    if header_len < 6 || 8 + header_len > data.len() {
+        fail make_error(.BadHeader, "invalid MThd header length")
+    }
+    let format = smf_u16_be(data, 8)
+    if format > 1 {
+        fail make_error(.UnsupportedFormat, "only SMF format 0 and 1 are supported")
+    }
+    let ntrks = smf_u16_be(data, 10).to_u64()
+    let division = smf_u16_be(data, 12)
+    if (division & 0x8000) != 0 {
+        fail make_error(.UnsupportedFormat, "SMPTE MIDI timecode division is not supported")
+    }
+    let tpq = division.to_u64()
+    if tpq == 0 {
+        fail make_error(.BadHeader, "MIDI ticks-per-quarter-note must be > 0")
+    }
+
+    let pos: u64 = 8 + header_len
+    let tempos: Vec<MidiTempoEvent> = []
+    let raw_notes: Vec<RawMidiNote> = []
+
+    for _ in 0..ntrks {
+        if pos + 8 > data.len() {
+            fail make_error(.Truncated, "truncated MIDI MTrk chunk header")
+        }
+        if data[pos] != 0x4D || data[pos + 1] != 0x54 || data[pos + 2] != 0x72 || data[pos + 3] != 0x6B {
+            fail make_error(.BadHeader, "missing MTrk signature")
+        }
+        let trk_len = smf_u32_be(data, pos + 4).to_u64()
+        let p = pos + 8
+        let trk_end = p + trk_len
+        if trk_end > data.len() {
+            fail make_error(.Truncated, "truncated MIDI MTrk payload")
+        }
+
+        let tick: u64 = 0
+        let running_status: u8 = 0
+        let active: Vec<ActiveMidiNote> = []
+
+        while p < trk_end {
+            let delta = read_vlq(data, mut p, trk_end)?
+            tick += delta
+            if p >= trk_end {
+                fail make_error(.Truncated, "truncated MIDI event status")
+            }
+            let b = data[p]
+            let status: u8 = 0
+            if (b & 0x80) != 0 {
+                status = b
+                p += 1
+                if b < 0xF0 {
+                    running_status = b
+                } else {
+                    running_status = 0
+                }
+            } else {
+                if running_status == 0 {
+                    fail make_error(.BadHeader, "MIDI data byte without running status")
+                }
+                status = running_status
+            }
+
+            if status == 0xFF {
+                if p >= trk_end {
+                    fail make_error(.Truncated, "truncated MIDI meta event type")
+                }
+                let meta_type = data[p]
+                p += 1
+                let meta_len = read_vlq(data, mut p, trk_end)?
+                if p + meta_len > trk_end {
+                    fail make_error(.Truncated, "truncated MIDI meta event payload")
+                }
+                if meta_type == 0x51 && meta_len == 3 {
+                    let us = (data[p].to_u32() << 16)
+                        | (data[p + 1].to_u32() << 8)
+                        | data[p + 2].to_u32()
+                    if us > 0 {
+                        tempos.push(MidiTempoEvent { tick, us_per_qn: us })
+                    }
+                }
+                p += meta_len
+                if meta_type == 0x2F {
+                    break
+                }
+            } else if status == 0xF0 || status == 0xF7 {
+                let sysex_len = read_vlq(data, mut p, trk_end)?
+                if p + sysex_len > trk_end {
+                    fail make_error(.Truncated, "truncated MIDI sysex payload")
+                }
+                p += sysex_len
+            } else if status >= 0xF0 {
+                if status == 0xF2 {
+                    if p + 2 > trk_end { fail make_error(.Truncated, "truncated MIDI system event") }
+                    p += 2
+                } else if status == 0xF1 || status == 0xF3 {
+                    if p + 1 > trk_end { fail make_error(.Truncated, "truncated MIDI system event") }
+                    p += 1
+                }
+            } else {
+                let msg = status & 0xF0
+                let ch = status & 0x0F
+                if msg == 0xC0 || msg == 0xD0 {
+                    if p + 1 > trk_end {
+                        fail make_error(.Truncated, "truncated MIDI 1-byte channel event")
+                    }
+                    p += 1
+                } else {
+                    if p + 2 > trk_end {
+                        fail make_error(.Truncated, "truncated MIDI 2-byte channel event")
+                    }
+                    let d1 = data[p] & 0x7F
+                    let d2 = data[p + 1] & 0x7F
+                    p += 2
+                    if msg == 0x90 {
+                        if d2 > 0 {
+                            let vel = std.f32.clamp(d2.to_f32() / 127.0, 0.0, 1.0)
+                            active.push(ActiveMidiNote { channel: ch, note: d1, start_tick: tick, velocity: vel })
+                        } else {
+                            close_active_note(mut active, mut raw_notes, ch, d1, tick)
+                        }
+                    } else if msg == 0x80 {
+                        close_active_note(mut active, mut raw_notes, ch, d1, tick)
+                    }
+                }
+            }
+        }
+
+        // Close any lingering notes at track end.
+        for an in active {
+            if tick > an.start_tick {
+                raw_notes.push(RawMidiNote {
+                    midi_note: an.note,
+                    start_tick: an.start_tick,
+                    end_tick: tick,
+                    velocity: an.velocity,
+                })
+            }
+        }
+        pos = trk_end
+    }
+
+    tempos.sort_by { a, b => cmp_u64_ord(a.tick, b.tick) }
+
+    let events: Vec<NoteEvent> = Vec.with_capacity(raw_notes.len())
+    for rn in raw_notes {
+        let start_sec = tick_to_seconds(rn.start_tick, tpq, tempos)
+        let end_sec = tick_to_seconds(rn.end_tick, tpq, tempos)
+        events.push(NoteEvent {
+            midi_note: rn.midi_note,
+            start_sec,
+            dur_sec: std.f64.max(end_sec - start_sec, 0.0),
+            velocity: rn.velocity,
+        })
+    }
+
+    events.sort_by { a, b =>
+        let c = cmp_f64_ord(a.start_sec, b.start_sec)
+        if c == .Equal {
+            cmp_u64_ord(a.midi_note.to_u64(), b.midi_note.to_u64())
+        } else {
+            c
+        }
+    }
+    events
+}
+
+/// Encode `NoteEvent`s into a valid Standard MIDI File (SMF Format 0) at `bpm`.
+pub fn encode_midi_smf(notes: [NoteEvent], bpm: f64) -> Vec<u8> fails { Error } {
+    if !(bpm > 0.0) || !(bpm == bpm) || bpm > 10000.0 {
+        fail make_error(.InvalidParameter, "bpm must be finite and in (0, 10000]")
+    }
+    let tpq: u16 = 480
+    let us_per_qn = std.num.clamp(std.f64.round(60000000.0 / bpm).to_u64(), 1, 0xFFFFFF).to_u32()
+    let ticks_per_sec = tpq.to_f64() * (bpm / 60.0)
+
+    let midi_events: Vec<EncodedMidiEvent> = Vec.with_capacity(notes.len() * 2)
+    for n in notes {
+        if !(n.start_sec == n.start_sec) || !(n.dur_sec == n.dur_sec) {
+            continue
+        }
+        let s_sec = std.f64.max(0.0, n.start_sec)
+        let e_sec = s_sec + std.f64.max(0.0, n.dur_sec)
+        let s_tick = std.f64.round(s_sec * ticks_per_sec).to_u64()
+        let e_tick = std.f64.round(e_sec * ticks_per_sec).to_u64()
+        if e_tick <= s_tick {
+            e_tick = s_tick + 1
+        }
+        let pitch = n.midi_note & 0x7F
+        let vel = std.num.clamp(std.f64.round(std.f32.clamp(n.velocity, 0.0, 1.0).to_f64() * 127.0).to_u64(), 1, 127).to_u8()
+        midi_events.push(EncodedMidiEvent { tick: s_tick, is_on: 1, pitch, vel })
+        midi_events.push(EncodedMidiEvent { tick: e_tick, is_on: 0, pitch, vel: 0 })
+    }
+
+    // Emit Note Off before Note On at identical ticks so re-triggered notes stay clean.
+    midi_events.sort_by { a, b =>
+        let ct = cmp_u64_ord(a.tick, b.tick)
+        if ct != .Equal {
+            ct
+        } else if a.is_on != b.is_on {
+            if a.is_on < b.is_on { .Less } else { .Greater }
+        } else {
+            cmp_u64_ord(a.pitch.to_u64(), b.pitch.to_u64())
+        }
+    }
+
+    let trk = std.bytes.Writer.with_capacity(16 + midi_events.len() * 5)
+    // Tempo meta event at tick 0.
+    trk.push_u8(0)
+    trk.push_u8(0xFF)
+    trk.push_u8(0x51)
+    trk.push_u8(0x03)
+    trk.push_u8(((us_per_qn >> 16) & 0xFF).to_u8())
+    trk.push_u8(((us_per_qn >> 8) & 0xFF).to_u8())
+    trk.push_u8((us_per_qn & 0xFF).to_u8())
+
+    let prev_tick: u64 = 0
+    for ev in midi_events {
+        let delta = ev.tick - prev_tick
+        prev_tick = ev.tick
+        write_vlq(mut trk, delta)
+        if ev.is_on != 0 {
+            trk.push_u8(0x90)
+        } else {
+            trk.push_u8(0x80)
+        }
+        trk.push_u8(ev.pitch)
+        trk.push_u8(ev.vel)
+    }
+
+    // End of Track meta event.
+    trk.push_u8(0)
+    trk.push_u8(0xFF)
+    trk.push_u8(0x2F)
+    trk.push_u8(0x00)
+
+    let out = std.bytes.Writer.with_capacity(22 + trk.len())
+    out.push_bytes(b"MThd")
+    out.push_u32_be(6)
+    out.push_u16_be(0)
+    out.push_u16_be(1)
+    out.push_u16_be(tpq)
+    out.push_bytes(b"MTrk")
+    out.push_u32_be(trk.len().to_u32())
+    out.push_bytes(trk.view_of())
+    out.into_vec()
+}
+
+// ============================================================================
+// Stereo Polyphonic Instrument Synthesizer
+// ============================================================================
+
+@derive(Copy)
+priv struct AdsrSpec {
+    attack: f64,
+    decay: f64,
+    sustain: f64,
+    release: f64,
+}
+
+priv fn patch_adsr(patch: SynthPatch) -> AdsrSpec {
+    match patch {
+        .SubBass => AdsrSpec { attack: 0.008, decay: 0.12, sustain: 0.85, release: 0.08 },
+        .SuperSaw => AdsrSpec { attack: 0.015, decay: 0.18, sustain: 0.72, release: 0.22 },
+        .ElectricPiano => AdsrSpec { attack: 0.004, decay: 0.45, sustain: 0.35, release: 0.28 },
+        .WarmPad => AdsrSpec { attack: 0.22, decay: 0.35, sustain: 0.80, release: 0.55 },
+        .Pluck => AdsrSpec { attack: 0.002, decay: 0.22, sustain: 0.08, release: 0.16 },
+        .BellFm => AdsrSpec { attack: 0.002, decay: 0.85, sustain: 0.12, release: 0.65 },
+        .Bass808 => AdsrSpec { attack: 0.003, decay: 0.30, sustain: 0.65, release: 0.18 },
+    }
+}
+
+priv fn adsr_level_hold(t: f64, spec: AdsrSpec) -> f64 {
+    if t < 0.0 {
+        0.0
+    } else if t < spec.attack {
+        t / std.f64.max(spec.attack, 1e-4)
+    } else if t < spec.attack + spec.decay {
+        let u = (t - spec.attack) / std.f64.max(spec.decay, 1e-4)
+        1.0 + (spec.sustain - 1.0) * u
+    } else {
+        spec.sustain
+    }
+}
+
+priv fn adsr_value(t: f64, note_dur: f64, spec: AdsrSpec) -> f64 {
+    if t < 0.0 {
+        0.0
+    } else if t < note_dur {
+        adsr_level_hold(t, spec)
+    } else {
+        let rel_t = t - note_dur
+        if rel_t >= spec.release {
+            0.0
+        } else {
+            let start_lvl = adsr_level_hold(note_dur, spec)
+            let u = rel_t / std.f64.max(spec.release, 1e-4)
+            start_lvl * (1.0 - u)
+        }
+    }
+}
+
+priv fn frac_phase(p: f64) -> f64 {
+    p - std.f64.floor(p)
+}
+
+priv fn saw_osc(phase_turns: f64) -> f64 {
+    2.0 * frac_phase(phase_turns) - 1.0
+}
+
+priv fn tri_osc(phase_turns: f64) -> f64 {
+    let f = frac_phase(phase_turns)
+    if f < 0.5 { 4.0 * f - 1.0 } else { 3.0 - 4.0 * f }
+}
+
+priv fn square_osc(phase_turns: f64) -> f64 {
+    if frac_phase(phase_turns) < 0.5 { 1.0 } else { -1.0 }
+}
+
+@derive(Copy)
+priv struct VoiceSpan {
+    t: f64,
+    delta: i32,
+}
+
+priv fn peak_polyphony(notes: [NoteEvent], release_sec: f64) -> u64 {
+    if notes.is_empty() {
+        return 1
+    }
+    let spans: Vec<VoiceSpan> = Vec.with_capacity(notes.len() * 2)
+    for n in notes {
+        if n.dur_sec > 0.0 && n.start_sec == n.start_sec && n.dur_sec == n.dur_sec {
+            let s = std.f64.max(0.0, n.start_sec)
+            let e = s + n.dur_sec + release_sec
+            spans.push(VoiceSpan { t: s, delta: 1 })
+            spans.push(VoiceSpan { t: e, delta: -1 })
+        }
+    }
+    spans.sort_by { a, b =>
+        let c = cmp_f64_ord(a.t, b.t)
+        if c != .Equal {
+            c
+        } else if a.delta < b.delta {
+            .Less
+        } else if a.delta > b.delta {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    let cur: i32 = 0
+    let peak: i32 = 1
+    for sp in spans {
+        cur += sp.delta
+        if cur > peak {
+            peak = cur
+        }
+    }
+    peak.to_u64()
+}
+
+/// Synthesize timed `NoteEvent`s into a stereo (`channels = 2`) `AudioBuffer`
+/// using the selected `SynthPatch`, smooth ADSR envelopes, and soft polyphonic scaling.
+pub fn render_poly_notes(
+    notes: [NoteEvent],
+    patch: SynthPatch,
+    sample_rate: u32,
+    total_sec: f64,
+    gain: f32,
+) -> AudioBuffer fails { Error } {
+    if sample_rate == 0 {
+        fail make_error(.InvalidParameter, "sample_rate must be > 0")
+    }
+    if !(total_sec > 0.0) || !(total_sec == total_sec) || total_sec > 600.0 {
+        fail make_error(.InvalidParameter, "total_sec must be finite and in (0, 600]")
+    }
+
+    let sr = sample_rate.to_f64()
+    let frames = std.num.max(std.f64.round(total_sec * sr).to_u64(), 1)
+    let mix_l: Vec<f64> = Vec.filled(frames, 0.0)
+    let mix_r: Vec<f64> = Vec.filled(frames, 0.0)
+
+    let spec = patch_adsr(patch)
+    let max_poly = peak_polyphony(notes, spec.release)
+    let poly_scale = 1.0 / std.f64.sqrt(std.f64.clamp(max_poly.to_f64(), 1.0, 12.0))
+    let master_gain = std.f64.clamp(gain.to_f64(), 0.0, 4.0) * poly_scale
+
+    for ni in 0..notes.len() {
+        let note = notes[ni]
+        if !(note.start_sec == note.start_sec) || !(note.dur_sec == note.dur_sec) || note.dur_sec <= 0.0 {
+            continue
+        }
+        let start_s = std.f64.max(0.0, note.start_sec)
+        let end_s = start_s + note.dur_sec + spec.release
+        let start_f = std.f64.floor(start_s * sr).to_u64()
+        if start_f >= frames {
+            continue
+        }
+        let end_f = std.num.min(std.f64.ceil(end_s * sr).to_u64(), frames)
+        if end_f <= start_f {
+            continue
+        }
+
+        let freq = std.f64.clamp(midi_note_to_hz(note.midi_note), 16.0, sr * 0.42)
+        let vel = std.f64.clamp(note.velocity.to_f64(), 0.0, 1.0)
+        let voice_amp = vel * master_gain
+        let seed_phase = (ni.to_f64() * 0.173) - std.f64.floor(ni.to_f64() * 0.173)
+        let n_len = end_f - start_f
+
+        match patch {
+            .SubBass => {
+                let ph: f64 = seed_phase
+                let lp = make_biquad(.LowPass, std.f64.clamp(freq * 4.5, 160.0, 900.0), 0.75, sample_rate)
+                for k in 0..n_len {
+                    let t = k.to_f64() / sr
+                    ph += freq / sr
+                    let raw = std.f64.sin(std.f64.TAU * ph) * 0.85
+                        + std.f64.sin(std.f64.TAU * ph * 2.0) * 0.22
+                    let filt = biquad_step(mut lp, raw)
+                    let sat = tanh_f64(filt * 1.45)
+                    let env = adsr_value(t, note.dur_sec, spec)
+                    let v = sat * env * voice_amp * 0.9
+                    let idx = start_f + k
+                    mix_l[idx] += v
+                    mix_r[idx] += v
+                }
+            }
+            .SuperSaw => {
+                // 5-voice detuned stereo sawtooth unison spread across L/R.
+                let detunes: [f64; 5] = [0.98966, 0.99482, 1.0, 1.00521, 1.01045]
+                let pan_l: [f64; 5] = [0.95, 0.84, 0.707, 0.54, 0.30]
+                let pan_r: [f64; 5] = [0.30, 0.54, 0.707, 0.84, 0.95]
+                let phases: [f64; 5] = [
+                    seed_phase,
+                    frac_phase(seed_phase + 0.19),
+                    frac_phase(seed_phase + 0.37),
+                    frac_phase(seed_phase + 0.59),
+                    frac_phase(seed_phase + 0.81),
+                ]
+                let c_hi = std.f64.clamp(freq * 9.0, 600.0, sr * 0.42)
+                let c_lo = std.f64.clamp(freq * 3.0, 320.0, sr * 0.35)
+                let lp_l = make_biquad(.LowPass, c_hi, 1.1, sample_rate)
+                let lp_r = make_biquad(.LowPass, c_hi, 1.1, sample_rate)
+                for k in 0..n_len {
+                    let t = k.to_f64() / sr
+                    if k % 32 == 0 {
+                        let fc = c_lo + (c_hi - c_lo) * std.f64.exp(-t * 4.2)
+                        biquad_update_coeffs(mut lp_l, .LowPass, fc, 1.1, sample_rate)
+                        biquad_update_coeffs(mut lp_r, .LowPass, fc, 1.1, sample_rate)
+                    }
+                    let sum_l: f64 = 0.0
+                    let sum_r: f64 = 0.0
+                    for vi in 0..5u64 {
+                        phases[vi] += (freq * detunes[vi]) / sr
+                        let sv = saw_osc(phases[vi]) * 0.24
+                        sum_l += sv * pan_l[vi]
+                        sum_r += sv * pan_r[vi]
+                    }
+                    let env = adsr_value(t, note.dur_sec, spec)
+                    let idx = start_f + k
+                    mix_l[idx] += biquad_step(mut lp_l, sum_l) * env * voice_amp * 0.85
+                    mix_r[idx] += biquad_step(mut lp_r, sum_r) * env * voice_amp * 0.85
+                }
+            }
+            .ElectricPiano => {
+                // Rhodes-style FM bell tine attack + warm fundamental body + stereo tremolo.
+                let ph: f64 = seed_phase
+                let trem_ph: f64 = seed_phase * std.f64.TAU
+                for k in 0..n_len {
+                    let t = k.to_f64() / sr
+                    ph += freq / sr
+                    trem_ph += std.f64.TAU * 4.4 / sr
+                    let tine_idx = (1.6 + vel * 1.4) * std.f64.exp(-t * 14.0)
+                    let tine_mod = std.f64.sin(std.f64.TAU * ph * 14.0) * tine_idx * 0.35
+                    let body_mod = std.f64.sin(std.f64.TAU * ph * 2.0) * (0.45 * std.f64.exp(-t * 3.8))
+                    let sig = std.f64.sin(std.f64.TAU * ph + tine_mod + body_mod) * 0.78
+                        + std.f64.sin(std.f64.TAU * ph * 2.0) * 0.16 * std.f64.exp(-t * 2.8)
+                    let env = adsr_value(t, note.dur_sec, spec)
+                    let tr_l = 0.86 + 0.14 * std.f64.sin(trem_ph)
+                    let tr_r = 0.86 + 0.14 * std.f64.sin(trem_ph + 1.2)
+                    let idx = start_f + k
+                    mix_l[idx] += sig * env * tr_l * voice_amp * 0.95
+                    mix_r[idx] += sig * env * tr_r * voice_amp * 0.95
+                }
+            }
+            .WarmPad => {
+                let p_l1: f64 = seed_phase
+                let p_l2: f64 = frac_phase(seed_phase + 0.31)
+                let p_r1: f64 = frac_phase(seed_phase + 0.53)
+                let p_r2: f64 = frac_phase(seed_phase + 0.79)
+                let fc = std.f64.clamp(freq * 3.4, 380.0, 2400.0)
+                let lp_l = make_biquad(.LowPass, fc, 0.75, sample_rate)
+                let lp_r = make_biquad(.LowPass, fc * 1.03, 0.75, sample_rate)
+                for k in 0..n_len {
+                    let t = k.to_f64() / sr
+                    p_l1 += (freq * 0.9965) / sr
+                    p_l2 += (freq * 1.0028) / sr
+                    p_r1 += (freq * 1.0035) / sr
+                    p_r2 += (freq * 0.9972) / sr
+                    let raw_l = saw_osc(p_l1) * 0.30 + tri_osc(p_l2) * 0.42
+                    let raw_r = saw_osc(p_r1) * 0.30 + tri_osc(p_r2) * 0.42
+                    let env = adsr_value(t, note.dur_sec, spec)
+                    let idx = start_f + k
+                    mix_l[idx] += biquad_step(mut lp_l, raw_l) * env * voice_amp * 0.8
+                    mix_r[idx] += biquad_step(mut lp_r, raw_r) * env * voice_amp * 0.8
+                }
+            }
+            .Pluck => {
+                let p_l: f64 = seed_phase
+                let p_r: f64 = frac_phase(seed_phase + 0.25)
+                let c_hi = std.f64.clamp(freq * 10.0, 800.0, sr * 0.42)
+                let c_lo = std.f64.clamp(freq * 1.2, 180.0, sr * 0.25)
+                let lp_l = make_biquad(.LowPass, c_hi, 1.4, sample_rate)
+                let lp_r = make_biquad(.LowPass, c_hi, 1.4, sample_rate)
+                for k in 0..n_len {
+                    let t = k.to_f64() / sr
+                    if k % 16 == 0 {
+                        let fc = c_lo + (c_hi - c_lo) * std.f64.exp(-t * 11.5)
+                        biquad_update_coeffs(mut lp_l, .LowPass, fc, 1.4, sample_rate)
+                        biquad_update_coeffs(mut lp_r, .LowPass, fc * 1.02, 1.4, sample_rate)
+                    }
+                    p_l += (freq * 0.999) / sr
+                    p_r += (freq * 1.001) / sr
+                    let raw_l = saw_osc(p_l) * 0.55 + square_osc(p_l) * 0.30
+                    let raw_r = saw_osc(p_r) * 0.55 + square_osc(p_r) * 0.30
+                    let env = adsr_value(t, note.dur_sec, spec)
+                    let idx = start_f + k
+                    mix_l[idx] += biquad_step(mut lp_l, raw_l) * env * voice_amp * 0.72
+                    mix_r[idx] += biquad_step(mut lp_r, raw_r) * env * voice_amp * 0.72
+                }
+            }
+            .BellFm => {
+                // Crisp 2-operator inharmonic FM chime (mod_ratio = 3.5).
+                let ph_l: f64 = seed_phase
+                let ph_r: f64 = seed_phase
+                for k in 0..n_len {
+                    let t = k.to_f64() / sr
+                    ph_l += freq / sr
+                    ph_r += (freq * 1.0016) / sr
+                    let mod_idx = (3.0 + vel * 1.8) * std.f64.exp(-t * 3.8)
+                    let mod_l = std.f64.sin(std.f64.TAU * ph_l * 3.5) * mod_idx
+                    let mod_r = std.f64.sin(std.f64.TAU * ph_r * 3.5 + 0.18) * mod_idx
+                    let sig_l = std.f64.sin(std.f64.TAU * ph_l + mod_l) * 0.72
+                        + std.f64.sin(std.f64.TAU * ph_l * 3.5) * 0.14 * std.f64.exp(-t * 5.2)
+                    let sig_r = std.f64.sin(std.f64.TAU * ph_r + mod_r) * 0.72
+                        + std.f64.sin(std.f64.TAU * ph_r * 3.5 + 0.25) * 0.14 * std.f64.exp(-t * 5.2)
+                    let env = adsr_value(t, note.dur_sec, spec)
+                    let idx = start_f + k
+                    mix_l[idx] += sig_l * env * voice_amp * 0.85
+                    mix_r[idx] += sig_r * env * voice_amp * 0.85
+                }
+            }
+            .Bass808 => {
+                // Punchy downward pitch-envelope sine + soft harmonic overdrive saturation.
+                let ph: f64 = 0.0
+                for k in 0..n_len {
+                    let t = k.to_f64() / sr
+                    let pitch_f = freq * (1.0 + 2.4 * std.f64.exp(-t * 34.0))
+                    ph += std.f64.clamp(pitch_f, 16.0, sr * 0.42) / sr
+                    let raw = std.f64.sin(std.f64.TAU * ph) * 0.92
+                        + std.f64.sin(std.f64.TAU * ph * 2.0) * 0.18 * std.f64.exp(-t * 8.0)
+                    let sat = tanh_f64(raw * 1.95)
+                    let env = adsr_value(t, note.dur_sec, spec)
+                    let v = sat * env * voice_amp * 0.92
+                    let idx = start_f + k
+                    mix_l[idx] += v
+                    mix_r[idx] += v
+                }
+            }
+        }
+    }
+
+    let samples: Vec<f32> = Vec.with_capacity(frames * 2)
+    for i in 0..frames {
+        let sl = sanitize_f64(tanh_f64(mix_l[i] * 0.95) * 0.96)
+        let sr_v = sanitize_f64(tanh_f64(mix_r[i] * 0.95) * 0.96)
+        samples.push(sl.to_f32())
+        samples.push(sr_v.to_f32())
+    }
+    AudioBuffer { sample_rate, channels: 2, samples }
+}
