@@ -1794,3 +1794,135 @@ test "dsl rig ik physics_world and physics builtins with ik anim and expr normal
     }
     assert diff.diff_pixels > 10
 }
+
+test "dsl volumetric fog kwargs and spec docs" {
+    assert core_spec().len() <= 2400
+    assert topic_spec("3d")?.contains("terrain(")
+    assert topic_spec("3d")?.contains("scatter(")
+    assert topic_spec("3d")?.contains("shatter(")
+    assert topic_spec("shaders")?.contains("volumetric=false")
+    assert topic_spec("audio")?.contains("score(")
+    assert topic_spec("audio")?.contains("midi(")
+
+    let src = """
+    fog(color="#112233", density=0.03, near=4, far=90, volumetric=true, anisotropy=0.7, steps=12)
+    hero = box(6, 6, 6)
+    """
+    let cmds = compile_to_commands_with_assets(
+        src,
+        std.OrderedMap.new(),
+        std.OrderedMap.new(),
+        120.0,
+        [],
+        "mm",
+        [],
+        std.OrderedMap.new(),
+    )?
+    let sess = zstudio.ir.TxSession.new(empty_test_doc())
+    let _ = sess.apply_batch(cmds.view_of(), false)?
+    let fog = sess.doc_view().solids.fog
+    assert fog.enabled && fog.volumetric
+    assert std.f32.abs(fog.density - 0.03) < 1e-4
+    assert std.f32.abs(fog.anisotropy - 0.7) < 1e-4
+    assert fog.vol_steps == 12
+}
+
+test "dsl score and midi builtins with collect_load_paths and audio mixer" {
+    let midi_notes = zmedia.parse_score_notation("C4:q E4:q G4:h", 120.0) catch {
+        zmedia.Error { detail, .. } => fail make_error(.EvalError, 1, 1, detail)
+    }
+    let midi_bytes = zmedia.encode_midi_smf(midi_notes.view_of(), 120.0) catch {
+        zmedia.Error { detail, .. } => fail make_error(.EvalError, 1, 1, detail)
+    }
+    let assets: std.OrderedMap<str, Vec<u8>> = std.OrderedMap.new()
+    assets.insert("melody.mid", midi_bytes)
+
+    let src = """
+    comp "music" 96x72 @24fps 2.5s {
+      bg("#0b0f1a")
+      score("Cmaj7:h Am7:h", patch="pad", gain=0.4)
+      midi("melody.mid", patch="epiano", name="keys", at=0.2s, gain=0.5)
+    }
+    """
+    let paths = collect_load_paths(src)
+    assert paths.len() == 1
+    assert paths[0] == "melody.mid"
+
+    let cmds = compile_to_commands_with_assets(
+        src,
+        std.OrderedMap.new(),
+        std.OrderedMap.new(),
+        120.0,
+        [],
+        "mm",
+        [],
+        assets,
+    )?
+    let sess = zstudio.ir.TxSession.new(empty_test_doc())
+    let _ = sess.apply_batch(cmds.view_of(), false)?
+    let comp = sess.doc_view().comps[0]
+    assert comp.audio_tracks.len() == 2
+    assert comp.audio_meta.len() == 2
+    assert comp.audio_meta[0].name == "score_0"
+    assert comp.audio_meta[1].name == "keys"
+
+    let .Some((mix_buf, report)) = zstudio.ir.inspect_audio_mix(sess.doc_view(), "music") else {
+        fail make_error(.EvalError, 1, 1, "expected music mix report")
+    }
+    assert mix_buf.channels == 2 && mix_buf.samples.len() > 0
+    assert report.true_peak_dbtp > -40.0
+
+    // Muting both tracks zeroes peak amplitude.
+    let _ = sess.apply(.SetOverride { path: "comp(music).audio(score_0).mute", value: .Bool(true) }, false)?
+    let _ = sess.apply(.SetOverride { path: "comp(music).audio(keys).mute", value: .Bool(true) }, false)?
+    let .Some((silent_buf, silent_rep)) = zstudio.ir.inspect_audio_mix(sess.doc_view(), "music") else {
+        fail make_error(.EvalError, 1, 1, "expected silent mix report")
+    }
+    let max_abs: f32 = 0.0
+    for si in 0..silent_buf.samples.len() {
+        let a = std.f32.abs(silent_buf.samples[si])
+        if a > max_abs {
+            max_abs = a
+        }
+    }
+    assert max_abs < 1e-5
+    assert silent_rep.true_peak_dbtp < -90.0
+}
+
+test "dsl terrain scatter and shatter group watertight solids" {
+    let src = """
+    ground = terrain(w=30, d=30, h=6, res=16, scale=0.09, octaves=4, kind="ridged", seed=3)
+    trees = ground | scatter(cone(1.2, 0.0, 3.0, 8), count=10, min_dist=3.0, scale_min=0.8, scale_max=1.2, align="up", seed=5)
+    group("shard", box(8, 8, 8) | shatter(6, seed=7, gap=0.06))
+    """
+    let cmds = compile_to_commands_with_assets(
+        src,
+        std.OrderedMap.new(),
+        std.OrderedMap.new(),
+        120.0,
+        [],
+        "mm",
+        [],
+        std.OrderedMap.new(),
+    )?
+    let sess = zstudio.ir.TxSession.new(empty_test_doc())
+    let _ = sess.apply_batch(cmds.view_of(), false)?
+    let parts = sess.doc_view().solids.parts
+    let found_ground = false
+    let found_trees = false
+    let shard_count: u64 = 0
+    for i in 0..parts.len() {
+        let pname = parts[i].0
+        let rep = zcad.verify_manifold(parts[i].1)
+        assert rep.watertight && rep.volume > 0.0
+        if pname == "ground" {
+            found_ground = true
+        } else if pname == "trees" {
+            found_trees = true
+        } else if pname.starts_with("shard_") {
+            shard_count += 1
+        }
+    }
+    assert found_ground && found_trees
+    assert shard_count >= 2 && shard_count <= 6
+}

@@ -2444,13 +2444,20 @@ priv fn call_builtin(mut env: Env, name: str, args: [EvalArg], pipe_in: Option<V
         let density = opt_num(args, 1, "density", 0.012, line, col, name)?.to_f32()
         let near = opt_num(args, 2, "near", 0.0, line, col, name)?.to_f32()
         let far = opt_num(args, 3, "far", 0.0, line, col, name)?.to_f32()
+        let volumetric = opt_bool(args, 4, "volumetric", false, line, col, name)?
+        let anisotropy = std.f32.clamp(opt_num(args, 5, "anisotropy", 0.62, line, col, name)?.to_f32(), -0.95, 0.95)
+        let steps_raw = opt_num(args, 6, "steps", 16.0, line, col, name)?
+        let vol_steps = std.num.clamp(std.f64.round(steps_raw).to_u64(), 1, 64).to_u32()
         let enabled = density > 0.0 || far > near
         env.commands.push(.SetFog(zcad.SceneFog {
             enabled,
+            volumetric,
             color: color_rgb,
             density,
             near,
             far,
+            anisotropy,
+            vol_steps,
         }))
         return .Null
     }
@@ -3093,6 +3100,29 @@ priv fn call_builtin(mut env: Env, name: str, args: [EvalArg], pipe_in: Option<V
         }
         return apply_prim_placement(s, args, line, col, name)?
     }
+    if name == "terrain" {
+        let w = opt_num(args, 0, "w", 40.0, line, col, name)?
+        let d = opt_num(args, 1, "d", 40.0, line, col, name)?
+        let h = opt_num(args, 2, "h", 8.0, line, col, name)?
+        let res_default = opt_num(args, 3, "res", 32.0, line, col, name)?
+        let rx_f = opt_num(args, 99, "res_x", res_default, line, col, name)?
+        let ry_f = opt_num(args, 99, "res_y", res_default, line, col, name)?
+        let res_x = std.num.clamp(std.f64.round(rx_f).to_u64(), 2, 256).to_u32()
+        let res_y = std.num.clamp(std.f64.round(ry_f).to_u64(), 2, 256).to_u32()
+        let noise_scale = opt_num(args, 99, "scale", 0.08, line, col, name)?
+        let oct_f = opt_num(args, 99, "octaves", 4.0, line, col, name)?
+        let octaves = std.num.clamp(std.f64.round(oct_f).to_u64(), 1, 8).to_u32()
+        let kind_s = opt_str(args, 99, "kind", "fbm", line, col, name)?
+        let .Some(kind) = zcad.parse_terrain_kind(kind_s) else {
+            fail make_error(.EvalError, line, col, "unknown terrain kind '$kind_s'; expected fbm, ridged, or canyon")
+        }
+        let seed_f = opt_num(args, 99, "seed", 1.0, line, col, name)?
+        let seed = std.f64.max(0.0, std.f64.round(seed_f)).to_u64()
+        let s = zcad.terrain(w, d, h, res_x, res_y, noise_scale, octaves, kind, seed) catch {
+            zcad.Error { detail, .. } => fail make_error(.EvalError, line, col, detail),
+        }
+        return apply_prim_placement(s, args, line, col, name)?
+    }
     if name == "load" {
         let path_str = opt_str(args, 0, "path", "", line, col, name)?
         if path_str.is_empty() {
@@ -3140,20 +3170,26 @@ priv fn call_builtin(mut env: Env, name: str, args: [EvalArg], pipe_in: Option<V
     }
     if name == "group" {
         let prefix = opt_str(args, 0, "prefix", "group", line, col, name)?
-        let .Some(val) = get_arg(args, 1, "items") else {
-            fail make_error(.EvalError, line, col, "group missing solid or list argument")
+        let val = match pipe_in {
+            .Some(pv) => pv,
+            .None => match get_arg(args, 1, "items") {
+                .Some(v) => v,
+                .None => fail make_error(.EvalError, line, col, "group missing solid or list argument"),
+            },
         }
         match val {
             .Solid(s) => {
-                env.commands.push(.UpsertSolid { name: "${prefix}/0", solid: clone_solid(s) })
+                env.commands.push(.UpsertSolid { name: "${prefix}_0", solid: clone_solid(s) })
                 return .Solid(clone_solid(s))
             }
             .List(xs) => {
+                let out_list: Vec<Value> = Vec.with_capacity(xs.len())
                 for i in 0..xs.len() {
                     let s = value_to_solid_auto(xs[i], line, col, name)?
-                    env.commands.push(.UpsertSolid { name: "${prefix}/$i", solid: s })
+                    env.commands.push(.UpsertSolid { name: "${prefix}_$i", solid: clone_solid(s) })
+                    out_list.push(.Solid(s))
                 }
-                return .Solid(value_to_solid_auto(val, line, col, name)?)
+                return .List(out_list)
             }
             _ => fail make_error(.TypeMismatch, line, col, "group expects a solid or list of solids"),
         }
@@ -3616,6 +3652,52 @@ priv fn call_builtin(mut env: Env, name: str, args: [EvalArg], pipe_in: Option<V
             zcad.Error { detail, .. } => fail make_error(.EvalError, line, col, detail),
         }
         return .Solid(out)
+    }
+    if name == "scatter" {
+        let base = match base_solid_opt {
+            .Some(s) => s,
+            .None => value_to_solid_auto(get_pos(args, 0) ?? .Null, line, col, name)?,
+        }
+        let off: u64 = if has_pipe { 0 } else { 1 }
+        let .Some(prop_v) = get_arg(args, off, "prop") else {
+            fail make_error(.EvalError, line, col, "scatter requires a prop solid argument")
+        }
+        let prop = value_to_solid_auto(prop_v, line, col, name)?
+        let count_f = opt_num(args, off + 1, "count", 24.0, line, col, name)?
+        let count = std.num.max(std.f64.round(count_f).to_u64(), 1).to_u32()
+        let min_dist = opt_num(args, 99, "min_dist", 2.0, line, col, name)?
+        let scale_min = opt_num(args, 99, "scale_min", 0.7, line, col, name)?
+        let scale_max = opt_num(args, 99, "scale_max", 1.3, line, col, name)?
+        let align_s = opt_str(args, 99, "align", "normal", line, col, name)?
+        let .Some(align) = zcad.parse_scatter_align(align_s) else {
+            fail make_error(.EvalError, line, col, "unknown scatter align '$align_s'; expected normal or up")
+        }
+        let seed_f = opt_num(args, 99, "seed", 1.0, line, col, name)?
+        let seed = std.f64.max(0.0, std.f64.round(seed_f)).to_u64()
+        let out = zcad.scatter_on_surface(base, prop, count, min_dist, scale_min, scale_max, seed, align) catch {
+            zcad.Error { detail, .. } => fail make_error(.EvalError, line, col, detail),
+        }
+        return .Solid(out)
+    }
+    if name == "shatter" {
+        let base = match base_solid_opt {
+            .Some(s) => s,
+            .None => value_to_solid_auto(get_pos(args, 0) ?? .Null, line, col, name)?,
+        }
+        let off: u64 = if has_pipe { 0 } else { 1 }
+        let pieces_f = opt_num(args, off, "pieces", 8.0, line, col, name)?
+        let pieces = std.num.clamp(std.f64.round(pieces_f).to_u64(), 2, 32).to_u32()
+        let seed_f = opt_num(args, 99, "seed", 1.0, line, col, name)?
+        let seed = std.f64.max(0.0, std.f64.round(seed_f)).to_u64()
+        let gap = opt_num(args, 99, "gap", 0.05, line, col, name)?
+        let shards = zcad.shatter_voronoi(base, pieces, seed, gap) catch {
+            zcad.Error { detail, .. } => fail make_error(.EvalError, line, col, detail),
+        }
+        let out_list: Vec<Value> = Vec.with_capacity(shards.len())
+        for si in 0..shards.len() {
+            out_list.push(.Solid(clone_solid(shards[si])))
+        }
+        return .List(out_list)
     }
     if name == "mat" {
         let base = match base_solid_opt {
@@ -5356,6 +5438,124 @@ priv fn eval_layer_call_inner(
             fade_out_sec,
         }
         fill_tone_duck_meta(mut pt, evaled.view_of(), line, col, name)?
+        pending_tones.push(pt)
+        return true
+    }
+
+    if name == "score" {
+        let notation = opt_str(evaled.view_of(), 0, "score", "", line, col, name)?
+        if notation.trim().is_empty() {
+            fail make_error(.EvalError, line, col, "score requires a non-empty notation string")
+        }
+        let patch_s = opt_str(evaled.view_of(), 99, "patch", "epiano", line, col, name)?
+        let .Some(patch) = zmedia.parse_synth_patch(patch_s) else {
+            fail make_error(.EvalError, line, col, "unknown synth patch '$patch_s'; expected sub, supersaw, epiano, pad, pluck, bell, or 808")
+        }
+        let bpm = opt_num(evaled.view_of(), 99, "bpm", env.bpm, line, col, name)?
+        let notes = zmedia.parse_score_notation(notation, bpm) catch {
+            zmedia.Error { detail, .. } => fail make_error(.EvalError, line, col, "score parse failed: $detail"),
+        }
+        let fps_f = comp.fps.to_f64()
+        let rel_at_sec: f64 = match find_kw(evaled.view_of(), "at") {
+            .Some(v) => parse_duration_arg(v, fps_f, line, col, "score at")?,
+            .None => 0.0,
+        }
+        let gain = opt_num(evaled.view_of(), 99, "gain", 0.45, line, col, name)?.to_f32()
+        let pan = std.f32.clamp(opt_num(evaled.view_of(), 99, "pan", 0.0, line, col, name)?.to_f32(), -1.0, 1.0)
+        let fade_in_sec: f64 = match find_kw(evaled.view_of(), "fade_in") {
+            .Some(v) => std.f64.max(0.0, parse_duration_arg(v, fps_f, line, col, "score fade_in")?),
+            .None => 0.0,
+        }
+        let fade_out_sec: f64 = match find_kw(evaled.view_of(), "fade_out") {
+            .Some(v) => std.f64.max(0.0, parse_duration_arg(v, fps_f, line, col, "score fade_out")?),
+            .None => 0.05,
+        }
+        let max_end: f64 = 0.0
+        for ni in 0..notes.len() {
+            let e = std.f64.max(0.0, notes[ni].start_sec) + std.f64.max(0.0, notes[ni].dur_sec)
+            if e > max_end {
+                max_end = e
+            }
+        }
+        let comp_dur_sec = zmotion.Tick { value: comp.duration_ticks }.to_seconds()
+        let remaining = std.f64.max(0.25, comp_dur_sec - std.f64.max(0.0, rel_at_sec))
+        let total_sec = std.f64.clamp(std.f64.min(max_end + 0.65, remaining + 0.65), 0.1, 600.0)
+        let buf = zmedia.render_poly_notes(notes.view_of(), patch, 48000, total_sec, 1.0) catch {
+            zmedia.Error { detail, .. } => fail make_error(.EvalError, line, col, "score synthesis failed: $detail"),
+        }
+        let pt = PendingTone {
+            seq_name: seq_tag,
+            rel_at_sec,
+            buffer: buf,
+            gain,
+            pan,
+            fade_in_sec,
+            fade_out_sec,
+        }
+        fill_tone_duck_meta(mut pt, evaled.view_of(), line, col, name)?
+        if pt.track_name.is_empty() {
+            pt.track_name = "score_${pending_tones.len()}"
+        }
+        pending_tones.push(pt)
+        return true
+    }
+
+    if name == "midi" {
+        let path_str = opt_str(evaled.view_of(), 0, "path", "", line, col, name)?
+        if path_str.is_empty() {
+            fail make_error(.EvalError, line, col, "midi requires a .mid file path")
+        }
+        let .Some(bytes_v) = env.assets.get_view(path_str) else {
+            fail make_error(.EvalError, line, col, "midi asset '$path_str' not loaded")
+        }
+        let patch_s = opt_str(evaled.view_of(), 99, "patch", "epiano", line, col, name)?
+        let .Some(patch) = zmedia.parse_synth_patch(patch_s) else {
+            fail make_error(.EvalError, line, col, "unknown synth patch '$patch_s'; expected sub, supersaw, epiano, pad, pluck, bell, or 808")
+        }
+        let notes = zmedia.parse_midi_smf(bytes_v.view_of()) catch {
+            zmedia.Error { detail, .. } => fail make_error(.EvalError, line, col, "midi decode failed: $detail"),
+        }
+        let fps_f = comp.fps.to_f64()
+        let rel_at_sec: f64 = match find_kw(evaled.view_of(), "at") {
+            .Some(v) => parse_duration_arg(v, fps_f, line, col, "midi at")?,
+            .None => 0.0,
+        }
+        let gain = opt_num(evaled.view_of(), 99, "gain", 0.45, line, col, name)?.to_f32()
+        let pan = std.f32.clamp(opt_num(evaled.view_of(), 99, "pan", 0.0, line, col, name)?.to_f32(), -1.0, 1.0)
+        let fade_in_sec: f64 = match find_kw(evaled.view_of(), "fade_in") {
+            .Some(v) => std.f64.max(0.0, parse_duration_arg(v, fps_f, line, col, "midi fade_in")?),
+            .None => 0.0,
+        }
+        let fade_out_sec: f64 = match find_kw(evaled.view_of(), "fade_out") {
+            .Some(v) => std.f64.max(0.0, parse_duration_arg(v, fps_f, line, col, "midi fade_out")?),
+            .None => 0.05,
+        }
+        let max_end: f64 = 0.0
+        for ni in 0..notes.len() {
+            let e = std.f64.max(0.0, notes[ni].start_sec) + std.f64.max(0.0, notes[ni].dur_sec)
+            if e > max_end {
+                max_end = e
+            }
+        }
+        let comp_dur_sec = zmotion.Tick { value: comp.duration_ticks }.to_seconds()
+        let remaining = std.f64.max(0.25, comp_dur_sec - std.f64.max(0.0, rel_at_sec))
+        let total_sec = std.f64.clamp(std.f64.min(max_end + 0.65, remaining + 0.65), 0.1, 600.0)
+        let buf = zmedia.render_poly_notes(notes.view_of(), patch, 48000, total_sec, 1.0) catch {
+            zmedia.Error { detail, .. } => fail make_error(.EvalError, line, col, "midi synthesis failed: $detail"),
+        }
+        let pt = PendingTone {
+            seq_name: seq_tag,
+            rel_at_sec,
+            buffer: buf,
+            gain,
+            pan,
+            fade_in_sec,
+            fade_out_sec,
+        }
+        fill_tone_duck_meta(mut pt, evaled.view_of(), line, col, name)?
+        if pt.track_name.is_empty() {
+            pt.track_name = "midi_${pending_tones.len()}"
+        }
         pending_tones.push(pt)
         return true
     }
@@ -7137,7 +7337,7 @@ pub fn collect_load_paths(source: str) -> Vec<str> {
     }
     for i in 0..prog.exprs.len() {
         if prog.exprs[i].kind is .Call { name, args } && args.len() >= 1 {
-            if name == "import" || name == "load" || name == "image" || name == "svg" || name == "trace" || name == "svg_trace" || name == "audio" || name == "video" {
+            if name == "import" || name == "load" || name == "image" || name == "svg" || name == "trace" || name == "svg_trace" || name == "audio" || name == "midi" || name == "video" {
                 let first_is_path = match args[0].name {
                     .None => true,
                     .Some(kw) => kw == "path",

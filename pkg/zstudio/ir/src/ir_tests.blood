@@ -3086,3 +3086,174 @@ test "path_d override updates rendered vector path and validates svg syntax" {
     )
     assert bad is .Err(_)
 }
+
+test "volumetric fog json roundtrip preserves non-defaults and omits defaults" {
+    let default_doc = Document {
+        brand: empty_brand(),
+        params: std.OrderedMap.new(),
+        solids: zcad.Scene3D {
+            units: "mm",
+            parts: [],
+            materials: [],
+            fog: zcad.SceneFog {},
+        },
+        comps: [],
+        overrides: OverridePatch.new(),
+        revision: 0,
+    }
+    let default_sess = TxSession.new(default_doc)
+    let default_json = default_sess.export_journal_json()
+    assert !default_json.contains("\"volumetric\"")
+    assert !default_json.contains("\"vol_steps\"")
+    let default_restored = TxSession.import_journal_json(default_json)?
+    assert !default_restored.doc_view().solids.fog.volumetric
+    assert std.f32.abs(default_restored.doc_view().solids.fog.anisotropy - 0.62) < 1e-4
+    assert default_restored.doc_view().solids.fog.vol_steps == 16
+
+    let vol_doc = Document {
+        brand: empty_brand(),
+        params: std.OrderedMap.new(),
+        solids: zcad.Scene3D {
+            units: "mm",
+            parts: [],
+            materials: [],
+            fog: zcad.SceneFog {
+                enabled: true,
+                volumetric: true,
+                color: [0.1, 0.2, 0.3],
+                density: 0.04,
+                near: 5.0,
+                far: 80.0,
+                anisotropy: 0.72,
+                vol_steps: 12,
+            },
+        },
+        comps: [],
+        overrides: OverridePatch.new(),
+        revision: 0,
+    }
+    let vol_cloned = clone_document(vol_doc)
+    assert vol_cloned.solids.fog.volumetric
+    assert std.f32.abs(vol_cloned.solids.fog.anisotropy - 0.72) < 1e-4
+    assert vol_cloned.solids.fog.vol_steps == 12
+    let vol_sess = TxSession.new(vol_cloned)
+    let vol_json = vol_sess.export_journal_json()
+    assert vol_json.contains("\"volumetric\":true")
+    assert vol_json.contains("\"vol_steps\":12")
+    let vol_restored = TxSession.import_journal_json(vol_json)?
+    let rf = vol_restored.doc_view().solids.fog
+    assert rf.enabled && rf.volumetric
+    assert std.f32.abs(rf.density - 0.04) < 1e-5
+    assert std.f32.abs(rf.anisotropy - 0.72) < 1e-4
+    assert rf.vol_steps == 12
+}
+
+priv fn make_const_stereo(sample_rate: u32, frames: u64, val: f32) -> zmedia.AudioBuffer {
+    let samples: Vec<f32> = Vec.filled(frames * 2, val)
+    zmedia.AudioBuffer { sample_rate, channels: 2, samples }
+}
+
+priv fn audio_rms_lr(buf: zmedia.AudioBuffer) -> (f64, f64) {
+    let frames = buf.samples.len() / 2
+    if frames == 0 {
+        return (0.0, 0.0)
+    }
+    let sum_l: f64 = 0.0
+    let sum_r: f64 = 0.0
+    for i in 0..frames {
+        let l = buf.samples[i * 2].to_f64()
+        let r = buf.samples[i * 2 + 1].to_f64()
+        sum_l += l * l
+        sum_r += r * r
+    }
+    (std.f64.sqrt(sum_l / frames.to_f64()), std.f64.sqrt(sum_r / frames.to_f64()))
+}
+
+test "audio mixer overrides mute solo gain pan and inspect_audio_mix" {
+    let sr: u32 = 48000
+    let frames: u64 = 24000
+    let comp = Composition {
+        name: "mix",
+        width: 64,
+        height: 48,
+        fps: zmotion.FrameRate.fps_24(),
+        duration_ticks: zmotion.Tick.from_seconds(0.5).value,
+        background: zvector.Color.rgb(0.0, 0.0, 0.0),
+        sequences: [],
+        layers: [],
+        audio_tracks: [
+            zmedia.AudioTrack { start_sample: 0, gain: 0.5, pan: 0.0, fade_in_samples: 0, fade_out_samples: 0, buffer: make_const_stereo(sr, frames, 0.2) },
+            zmedia.AudioTrack { start_sample: 0, gain: 0.5, pan: 0.0, fade_in_samples: 0, fade_out_samples: 0, buffer: make_const_stereo(sr, frames, 0.4) },
+        ],
+        audio_meta: [
+            AudioTrackMeta { name: "pad" },
+            AudioTrackMeta { name: "lead" },
+        ],
+    }
+    let doc = Document {
+        brand: empty_brand(),
+        params: std.OrderedMap.new(),
+        solids: zcad.Scene3D { units: "mm", parts: [], materials: [] },
+        comps: [comp],
+        overrides: OverridePatch.new(),
+        revision: 0,
+    }
+
+    assert inspect_audio_mix(doc, "missing").is_none()
+    let .Some((base_buf, base_rep)) = inspect_audio_mix(doc, "mix") else {
+        fail make_error(.EvalFailed, "expected mix loudness report")
+    }
+    assert base_buf.channels == 2 && base_buf.samples.len() == frames * 2
+    assert std.f64.is_finite(base_rep.true_peak_dbtp)
+    let base_rms = audio_rms_lr(base_buf)
+    assert base_rms.0 > 0.19 && base_rms.1 > 0.19
+
+    // Gain scaling via named track override.
+    let _ = apply_command(mut doc, .SetOverride { path: "comp(mix).audio(pad).mute", value: .Bool(true) })?
+    let _ = apply_command(mut doc, .SetOverride { path: "comp(mix).audio(lead).gain", value: .Number(1.0) })?
+    let muted_findings = lint_document(doc)
+    for fi in 0..muted_findings.len() {
+        assert muted_findings[fi].code != "STALE_OVERRIDE_PATH"
+    }
+    let muted_lead = render_audio(doc, "mix")?
+    let lead_rms = audio_rms_lr(muted_lead)
+    assert lead_rms.0 > 0.25
+
+    // Halving lead gain scales energy down by ~2x.
+    let _ = apply_command(mut doc, .SetOverride { path: "comp(mix).audio(lead).gain", value: .Number(0.5) })?
+    let half_lead = render_audio(doc, "mix")?
+    let half_rms = audio_rms_lr(half_lead)
+    assert half_rms.0 < lead_rms.0 * 0.6 && half_rms.0 > lead_rms.0 * 0.4
+
+    // Pan hard right silences/attenuates left relative to right.
+    let _ = apply_command(mut doc, .SetOverride { path: "comp(mix).audio(lead).pan", value: .Number(1.0) })?
+    let panned = render_audio(doc, "mix")?
+    let pan_rms = audio_rms_lr(panned)
+    assert pan_rms.1 > pan_rms.0 * 2.0
+
+    // Fallback index label "track_1" matches track 0; solo isolates it while explicit mute still silences.
+    let _ = apply_command(mut doc, .SetOverride { path: "comp(mix).audio(pad).mute", value: .Bool(false) })?
+    let _ = apply_command(mut doc, .SetOverride { path: "comp(mix).audio(track_1).solo", value: .Bool(true) })?
+    let _ = apply_command(mut doc, .SetOverride { path: "comp(mix).audio(track_1).gain", value: .Number(0.5) })?
+    let soloed = render_audio(doc, "mix")?
+    let solo_rms = audio_rms_lr(soloed)
+    assert std.f64.abs(solo_rms.0 - (0.1 * 0.70710678)) < 0.015
+
+    // Explicit mute overrides solo.
+    let _ = apply_command(mut doc, .SetOverride { path: "comp(mix).audio(0).mute", value: .Bool(true) })?
+    let silent = render_audio(doc, "mix")?
+    let silent_rms = audio_rms_lr(silent)
+    assert silent_rms.0 < 1e-5 && silent_rms.1 < 1e-5
+    let _ = apply_command(mut doc, .ClearOverride { path: "comp(mix).audio(0).mute" })?
+
+    // Unknown track triggers STALE_OVERRIDE in lint.
+    let _ = apply_command(mut doc, .SetOverride { path: "comp(mix).audio(nonexistent).mute", value: .Bool(true) })?
+    let stale_findings = lint_document(doc)
+    let saw_stale = false
+    for fi in 0..stale_findings.len() {
+        if stale_findings[fi].code == "STALE_OVERRIDE_PATH" {
+            saw_stale = true
+        }
+    }
+    assert saw_stale
+}
