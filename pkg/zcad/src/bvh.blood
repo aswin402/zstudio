@@ -281,7 +281,35 @@ pub fn ray_aabb_intersect(
     if t1 >= t0 { t0 } else { 1e30 }
 }
 
+/// FMA-friendly ray-AABB slab test indexing `nodes[idx]` directly (no 32-byte node copy)
+/// using precomputed `neg_o_inv = -o * inv_d`. Returns near hit distance `t0`, or `1e30` on miss.
+priv fn ray_aabb_inv_intersect(
+    nodes: [BvhNode],
+    idx: u64,
+    inv_dx: f32, inv_dy: f32, inv_dz: f32,
+    neg_ox_inv: f32, neg_oy_inv: f32, neg_oz_inv: f32,
+    t_min: f32, t_max: f32,
+) -> f32 {
+    let tx0 = nodes[idx].min_x * inv_dx + neg_ox_inv
+    let tx1 = nodes[idx].max_x * inv_dx + neg_ox_inv
+    let t0 = std.f32.max(t_min, std.f32.min(tx0, tx1))
+    let t1 = std.f32.min(t_max, std.f32.max(tx0, tx1))
+
+    let ty0 = nodes[idx].min_y * inv_dy + neg_oy_inv
+    let ty1 = nodes[idx].max_y * inv_dy + neg_oy_inv
+    t0 = std.f32.max(t0, std.f32.min(ty0, ty1))
+    t1 = std.f32.min(t1, std.f32.max(ty0, ty1))
+
+    let tz0 = nodes[idx].min_z * inv_dz + neg_oz_inv
+    let tz1 = nodes[idx].max_z * inv_dz + neg_oz_inv
+    t0 = std.f32.max(t0, std.f32.min(tz0, tz1))
+    t1 = std.f32.min(t1, std.f32.max(tz0, tz1))
+
+    if t1 >= t0 { t0 } else { 1e30 }
+}
+
 /// Möller–Trumbore ray-triangle intersection against packed 9-float `(v0, e1, e2)` layout.
+/// Defers `1.0 / det` until after sign-aware `(u, v, t)` bounds checks.
 /// Returns `(hit, t, u, v, det)`.
 pub fn ray_tri_intersect(
     tri_geo: [f32],
@@ -298,31 +326,50 @@ pub fn ray_tri_intersect(
     let py = dz * e2x - dx * e2z
     let pz = dx * e2y - dy * e2x
     let det = e1x * px + e1y * py + e1z * pz
-    if std.f32.abs(det) < 1e-10 {
-        return (false, 0.0, 0.0, 0.0, 0.0)
-    }
-    let inv_det = 1.0 / det
-    let tx = ox - v0x; let ty = oy - v0y; let tz = oz - v0z
-    let u = (tx * px + ty * py + tz * pz) * inv_det
-    if u < 0.0 || u > 1.0 {
-        return (false, 0.0, 0.0, 0.0, 0.0)
-    }
-    let qx = ty * e1z - tz * e1y
-    let qy = tz * e1x - tx * e1z
-    let qz = tx * e1y - ty * e1x
-    let v = (dx * qx + dy * qy + dz * qz) * inv_det
-    if v < 0.0 || u + v > 1.0 {
-        return (false, 0.0, 0.0, 0.0, 0.0)
-    }
-    let t = (e2x * qx + e2y * qy + e2z * qz) * inv_det
-    if t > t_min && t < t_max {
-        (true, t, u, v, det)
+    if det > 1e-10 {
+        let tx = ox - v0x; let ty = oy - v0y; let tz = oz - v0z
+        let u_raw = tx * px + ty * py + tz * pz
+        if u_raw < 0.0 || u_raw > det {
+            return (false, 0.0, 0.0, 0.0, 0.0)
+        }
+        let qx = ty * e1z - tz * e1y
+        let qy = tz * e1x - tx * e1z
+        let qz = tx * e1y - ty * e1x
+        let v_raw = dx * qx + dy * qy + dz * qz
+        if v_raw < 0.0 || u_raw + v_raw > det {
+            return (false, 0.0, 0.0, 0.0, 0.0)
+        }
+        let t_raw = e2x * qx + e2y * qy + e2z * qz
+        if t_raw <= t_min * det || t_raw >= t_max * det {
+            return (false, 0.0, 0.0, 0.0, 0.0)
+        }
+        let inv_det = 1.0 / det
+        (true, t_raw * inv_det, u_raw * inv_det, v_raw * inv_det, det)
+    } else if det < -1e-10 {
+        let tx = ox - v0x; let ty = oy - v0y; let tz = oz - v0z
+        let u_raw = tx * px + ty * py + tz * pz
+        if u_raw > 0.0 || u_raw < det {
+            return (false, 0.0, 0.0, 0.0, 0.0)
+        }
+        let qx = ty * e1z - tz * e1y
+        let qy = tz * e1x - tx * e1z
+        let qz = tx * e1y - ty * e1x
+        let v_raw = dx * qx + dy * qy + dz * qz
+        if v_raw > 0.0 || u_raw + v_raw < det {
+            return (false, 0.0, 0.0, 0.0, 0.0)
+        }
+        let t_raw = e2x * qx + e2y * qy + e2z * qz
+        if t_raw >= t_min * det || t_raw <= t_max * det {
+            return (false, 0.0, 0.0, 0.0, 0.0)
+        }
+        let inv_det = 1.0 / det
+        (true, t_raw * inv_det, u_raw * inv_det, v_raw * inv_det, det)
     } else {
         (false, 0.0, 0.0, 0.0, 0.0)
     }
 }
 
-/// Overflow-safe stack closest-hit BVH traversal.
+/// Overflow-safe stack closest-hit BVH traversal with parallel `stack_t` far-child pruning.
 /// Returns `(found, t, u, v, tri_idx)`.
 priv fn bvh_ray_closest_hit(
     nodes: [BvhNode],
@@ -344,23 +391,38 @@ priv fn bvh_ray_closest_hit(
     let inv_dx = bvh_safe_inv(dx)
     let inv_dy = bvh_safe_inv(dy)
     let inv_dz = bvh_safe_inv(dz)
-    if ray_aabb_intersect(nodes[0], ox, oy, oz, inv_dx, inv_dy, inv_dz, t_min, best_t) >= 1e29 {
+    let neg_ox_inv = -ox * inv_dx
+    let neg_oy_inv = -oy * inv_dy
+    let neg_oz_inv = -oz * inv_dz
+    let root_t = ray_aabb_inv_intersect(nodes, 0, inv_dx, inv_dy, inv_dz, neg_ox_inv, neg_oy_inv, neg_oz_inv, t_min, best_t)
+    if root_t >= 1e29 {
         return (false, best_t, 0.0, 0.0, 0)
     }
     let stack: [u32; 64] = [0; 64]
+    let stack_t: [f32; 64] = [root_t; 64]
     let sp: u64 = 1
     let overflow: Vec<u32> = []
+    let overflow_t: Vec<f32> = []
     while sp > 0 || !overflow.is_empty() {
-        let node_idx = if !overflow.is_empty() {
-            overflow.pop() catch { NotFound => break }
+        let node_idx: u32 = 0
+        let node_t: f32 = 0.0
+        if !overflow.is_empty() {
+            node_idx = overflow.pop() catch { NotFound => break }
+            node_t = overflow_t.pop() catch { NotFound => 0.0 }
         } else {
             sp -= 1
-            stack[sp]
+            node_idx = stack[sp]
+            node_t = stack_t[sp]
         }
-        let node = nodes[node_idx.to_u64()]
-        if node.count > 0 {
-            let first = node.left_or_first.to_u64()
-            let end = first + node.count.to_u64()
+        if node_t >= best_t {
+            continue
+        }
+        let ni = node_idx.to_u64()
+        let cnt = nodes[ni].count
+        let lof = nodes[ni].left_or_first
+        if cnt > 0 {
+            let first = lof.to_u64()
+            let end = first + cnt.to_u64()
             for ti in first..end {
                 let (hit, t, u, v, _det) = ray_tri_intersect(tri_geo, ti, ox, oy, oz, dx, dy, dz, t_min, best_t)
                 if hit {
@@ -375,10 +437,77 @@ priv fn bvh_ray_closest_hit(
                 }
             }
         } else {
-            let li = node.left_or_first
-            let ri = li + 1
-            let ld = ray_aabb_intersect(nodes[li.to_u64()], ox, oy, oz, inv_dx, inv_dy, inv_dz, t_min, best_t)
-            let rd = ray_aabb_intersect(nodes[ri.to_u64()], ox, oy, oz, inv_dx, inv_dy, inv_dz, t_min, best_t)
+            let li = lof
+            let ri = lof + 1
+            let ld = ray_aabb_inv_intersect(nodes, li.to_u64(), inv_dx, inv_dy, inv_dz, neg_ox_inv, neg_oy_inv, neg_oz_inv, t_min, best_t)
+            let rd = ray_aabb_inv_intersect(nodes, ri.to_u64(), inv_dx, inv_dy, inv_dz, neg_ox_inv, neg_oy_inv, neg_oz_inv, t_min, best_t)
+            let hl = ld < best_t
+            let hr = rd < best_t
+            if hl && hr {
+                if ld < rd {
+                    if sp < 64 { stack[sp] = ri; stack_t[sp] = rd; sp += 1 } else { overflow.push(ri); overflow_t.push(rd) }
+                    if sp < 64 { stack[sp] = li; stack_t[sp] = ld; sp += 1 } else { overflow.push(li); overflow_t.push(ld) }
+                } else {
+                    if sp < 64 { stack[sp] = li; stack_t[sp] = ld; sp += 1 } else { overflow.push(li); overflow_t.push(ld) }
+                    if sp < 64 { stack[sp] = ri; stack_t[sp] = rd; sp += 1 } else { overflow.push(ri); overflow_t.push(rd) }
+                }
+            } else if hl {
+                if sp < 64 { stack[sp] = li; stack_t[sp] = ld; sp += 1 } else { overflow.push(li); overflow_t.push(ld) }
+            } else if hr {
+                if sp < 64 { stack[sp] = ri; stack_t[sp] = rd; sp += 1 } else { overflow.push(ri); overflow_t.push(rd) }
+            }
+        }
+    }
+    (found, best_t, best_u, best_v, best_ti)
+}
+
+/// Overflow-safe stack any-hit occlusion BVH traversal with FMA-friendly AABB slab tests.
+priv fn bvh_ray_any_hit(
+    nodes: [BvhNode],
+    tri_geo: [f32],
+    ox: f32, oy: f32, oz: f32,
+    dx: f32, dy: f32, dz: f32,
+    t_min: f32, t_max: f32,
+) -> bool {
+    if nodes.is_empty() {
+        return false
+    }
+    let inv_dx = bvh_safe_inv(dx)
+    let inv_dy = bvh_safe_inv(dy)
+    let inv_dz = bvh_safe_inv(dz)
+    let neg_ox_inv = -ox * inv_dx
+    let neg_oy_inv = -oy * inv_dy
+    let neg_oz_inv = -oz * inv_dz
+    if ray_aabb_inv_intersect(nodes, 0, inv_dx, inv_dy, inv_dz, neg_ox_inv, neg_oy_inv, neg_oz_inv, t_min, t_max) >= 1e29 {
+        return false
+    }
+    let stack: [u32; 64] = [0; 64]
+    let sp: u64 = 1
+    let overflow: Vec<u32> = []
+    while sp > 0 || !overflow.is_empty() {
+        let node_idx = if !overflow.is_empty() {
+            overflow.pop() catch { NotFound => break }
+        } else {
+            sp -= 1
+            stack[sp]
+        }
+        let ni = node_idx.to_u64()
+        let cnt = nodes[ni].count
+        let lof = nodes[ni].left_or_first
+        if cnt > 0 {
+            let first = lof.to_u64()
+            let end = first + cnt.to_u64()
+            for ti in first..end {
+                let (hit, _t, _u, _v, _det) = ray_tri_intersect(tri_geo, ti, ox, oy, oz, dx, dy, dz, t_min, t_max)
+                if hit {
+                    return true
+                }
+            }
+        } else {
+            let li = lof
+            let ri = lof + 1
+            let ld = ray_aabb_inv_intersect(nodes, li.to_u64(), inv_dx, inv_dy, inv_dz, neg_ox_inv, neg_oy_inv, neg_oz_inv, t_min, t_max)
+            let rd = ray_aabb_inv_intersect(nodes, ri.to_u64(), inv_dx, inv_dy, inv_dz, neg_ox_inv, neg_oy_inv, neg_oz_inv, t_min, t_max)
             let hl = ld < 1e29
             let hr = rd < 1e29
             if hl && hr {
@@ -393,57 +522,6 @@ priv fn bvh_ray_closest_hit(
                 if sp < 64 { stack[sp] = li; sp += 1 } else { overflow.push(li) }
             } else if hr {
                 if sp < 64 { stack[sp] = ri; sp += 1 } else { overflow.push(ri) }
-            }
-        }
-    }
-    (found, best_t, best_u, best_v, best_ti)
-}
-
-/// Overflow-safe stack any-hit occlusion BVH traversal.
-priv fn bvh_ray_any_hit(
-    nodes: [BvhNode],
-    tri_geo: [f32],
-    ox: f32, oy: f32, oz: f32,
-    dx: f32, dy: f32, dz: f32,
-    t_min: f32, t_max: f32,
-) -> bool {
-    if nodes.is_empty() {
-        return false
-    }
-    let inv_dx = bvh_safe_inv(dx)
-    let inv_dy = bvh_safe_inv(dy)
-    let inv_dz = bvh_safe_inv(dz)
-    if ray_aabb_intersect(nodes[0], ox, oy, oz, inv_dx, inv_dy, inv_dz, t_min, t_max) >= 1e29 {
-        return false
-    }
-    let stack: [u32; 64] = [0; 64]
-    let sp: u64 = 1
-    let overflow: Vec<u32> = []
-    while sp > 0 || !overflow.is_empty() {
-        let node_idx = if !overflow.is_empty() {
-            overflow.pop() catch { NotFound => break }
-        } else {
-            sp -= 1
-            stack[sp]
-        }
-        let node = nodes[node_idx.to_u64()]
-        if node.count > 0 {
-            let first = node.left_or_first.to_u64()
-            let end = first + node.count.to_u64()
-            for ti in first..end {
-                let (hit, _t, _u, _v, _det) = ray_tri_intersect(tri_geo, ti, ox, oy, oz, dx, dy, dz, t_min, t_max)
-                if hit {
-                    return true
-                }
-            }
-        } else {
-            let li = node.left_or_first
-            let ri = li + 1
-            if ray_aabb_intersect(nodes[ri.to_u64()], ox, oy, oz, inv_dx, inv_dy, inv_dz, t_min, t_max) < 1e29 {
-                if sp < 64 { stack[sp] = ri; sp += 1 } else { overflow.push(ri) }
-            }
-            if ray_aabb_intersect(nodes[li.to_u64()], ox, oy, oz, inv_dx, inv_dy, inv_dz, t_min, t_max) < 1e29 {
-                if sp < 64 { stack[sp] = li; sp += 1 } else { overflow.push(li) }
             }
         }
     }

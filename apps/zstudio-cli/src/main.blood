@@ -37,6 +37,7 @@ priv fn usage_text() -> str {
       zstudio lint <file.zs> [--strict] [--json]
       zstudio diff <a.png|jpg> <b.png|jpg> [--heatmap out.png] [--threshold 0.98] [--json]
       zstudio audit <file.zs> [--at sec] [--strict] [--json]
+      zstudio bench <file.zs> [--comp name] [--at t | --frames a..b] [--mode shaded|clay|wireframe|section|pathtrace] [--samples N] [--bounces N] [--no-denoise] [--width px] [--height px] [--size WxH] [--json]
       zstudio new <commercial|cad|poster|reel|visualizer> <dir>
       zstudio tx <checkpoint|rollback|undo|redo|reset> [tag] [--journal path]
       zstudio spec [--topic 2d|3d|motion|shaders|recipes|audio | --gbnf]
@@ -364,6 +365,27 @@ priv fn resolve_3d_dims(view: zcad.ViewPreset, width_opt: Option<u32>, height_op
 // 3. else doc.comps[0] if present -> 2D comp
 // 4. else doc.solids if present -> 3D
 // 5. else fail cleanly.
+priv fn doc_uses_stage3d(doc: zstudio.ir.Document) -> bool {
+    for ci in 0..doc.comps.len() {
+        for li in 0..doc.comps[ci].layers.len() {
+            if doc.comps[ci].layers[li].kind is .Stage3D { .. } {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn build_doc_cached_env(doc: zstudio.ir.Document) -> Option<zcad.EnvMap> {
+    if doc.solids.parts.is_empty() || !doc_uses_stage3d(doc) {
+        return .None
+    }
+    match doc.solids.custom_env {
+        .Some(ce) => .Some(zcad.clone_env_map(ce)),
+        .None => .Some(zcad.build_preset_env(doc.solids.env_preset, doc.solids.env_intensity, doc.solids.env_rotation_deg)),
+    }
+}
+
 priv fn render_single_rgba(
     doc: zstudio.ir.Document,
     comp_opt: Option<str>,
@@ -390,6 +412,7 @@ priv fn render_single_rgba(
         include_svg: false,
         render_mode_override: if render_cfg.mode != .Shaded { .Some(render_cfg.mode) } else { .None },
         section_z_override: render_cfg.section_z,
+        cached_env: build_doc_cached_env(doc),
         pt_samples: render_cfg.pt_samples,
         pt_bounces: render_cfg.pt_bounces,
         pt_denoise: render_cfg.pt_denoise,
@@ -506,6 +529,7 @@ priv fn render_pdf_bytes(
         include_pdf: true,
         render_mode_override: if render_cfg.mode != .Shaded { .Some(render_cfg.mode) } else { .None },
         section_z_override: render_cfg.section_z,
+        cached_env: build_doc_cached_env(doc),
         pt_samples: render_cfg.pt_samples,
         pt_bounces: render_cfg.pt_bounces,
         pt_denoise: render_cfg.pt_denoise,
@@ -548,62 +572,6 @@ priv fn render_pdf_bytes(
         }
     }
     fail cli_err("document has no compositions or 3D solids to export as PDF")
-}
-
-priv struct FrameJob {
-    doc_json: str,
-    comp_name: str,
-    frame: u64,
-    fps_num: u32,
-    fps_den: u32,
-    render_mode: zcad.RenderMode,
-    section_z: Option<f64>,
-    pt_samples: u32,
-    pt_bounces: u32,
-    pt_denoise: bool,
-    channel_inspect: zcad.ChannelInspectMode,
-}
-
-priv struct FrameOut {
-    ok: bool,
-    width: u32,
-    height: u32,
-    pixels: Vec<u8>,
-    err: str,
-}
-
-priv fn render_one_frame_job(job: FrameJob) -> FrameOut {
-    let sess = zstudio.ir.TxSession.import_journal_json(job.doc_json) catch {
-        zstudio.ir.Error { detail, .. } => {
-            return FrameOut { ok: false, width: 0, height: 0, pixels: [], err: detail }
-        }
-    }
-    let fr = zmotion.FrameRate.new(job.fps_num, job.fps_den) catch {
-        zmotion.Error { detail, .. } => {
-            return FrameOut { ok: false, width: 0, height: 0, pixels: [], err: detail }
-        }
-    }
-    let tick = zmotion.Tick.from_frame(job.frame, fr)
-    let fopts = zstudio.ir.FrameRenderOptions {
-        render_mode_override: if job.render_mode != .Shaded { .Some(job.render_mode) } else { .None },
-        section_z_override: job.section_z,
-        pt_samples: job.pt_samples,
-        pt_bounces: job.pt_bounces,
-        pt_denoise: job.pt_denoise,
-        channel_inspect: job.channel_inspect,
-    }
-    let res = zstudio.ir.render_frame_with(sess.doc_view(), job.comp_name, tick, fopts) catch {
-        zstudio.ir.Error { detail, .. } => {
-            return FrameOut { ok: false, width: 0, height: 0, pixels: [], err: detail }
-        }
-    }
-    FrameOut {
-        ok: true,
-        width: res.rgba.width,
-        height: res.rgba.height,
-        pixels: res.rgba.pixels,
-        err: "",
-    }
 }
 
 const DEFAULT_MAX_SEQUENCE_FRAMES: u64 = 3600
@@ -658,67 +626,40 @@ priv fn render_frames_seq(
     }
     let count = end_f - start_f
     let frames: Vec<zmedia.ImageRgba> = Vec.with_capacity(count)
-    let use_custom_cfg = render_cfg.mode != .Shaded || render_cfg.section_z.is_some() || render_cfg.pt_samples != 32 || render_cfg.pt_bounces != 4 || !render_cfg.pt_denoise || !(render_cfg.channel_inspect is .Final)
-    if count <= 1 && !use_custom_cfg {
-        let seq = zstudio.ir.render_sequence(doc, cname, start_f, end_f) catch {
-            zstudio.ir.Error { detail, .. } => fail cli_err("sequence render failed: $detail"),
-        }
-        frames = seq
-    } else if count <= 1 {
+    let seq_audio_opt: Option<zmedia.AudioBuffer> = .None
+    if count > 0 {
         let fopts = zstudio.ir.FrameRenderOptions {
             render_mode_override: if render_cfg.mode != .Shaded { .Some(render_cfg.mode) } else { .None },
             section_z_override: render_cfg.section_z,
+            cached_env: build_doc_cached_env(doc),
             pt_samples: render_cfg.pt_samples,
             pt_bounces: render_cfg.pt_bounces,
             pt_denoise: render_cfg.pt_denoise,
             channel_inspect: render_cfg.channel_inspect,
         }
+        // Precompute mixed audio & beat detection once for the entire sequence, then render
+        // frames sequentially so each frame owns all CPU cores & L3 cache without nested contention.
+        let seq_audio = zstudio.ir.prepare_sequence_audio(doc, cname)
+        let frame_cache = zstudio.ir.SequenceFrameCache.new()
+        seq_audio_opt = seq_audio.mixed_audio()
         for f in start_f..end_f {
             let tick = zmotion.Tick.from_frame(f, fps)
-            let res = zstudio.ir.render_frame_parallel(doc, cname, tick, fopts) catch {
+            let res = zstudio.ir.render_frame_parallel_with_cache(doc, cname, tick, fopts, seq_audio, mut frame_cache) catch {
                 zstudio.ir.Error { detail, .. } => fail cli_err("frame render failed: $detail"),
             }
             frames.push(res.rgba)
         }
-    } else {
-        let doc_json = active_doc_json(session)?
-        let jobs: Vec<FrameJob> = Vec.with_capacity(count)
-        for f in start_f..end_f {
-            jobs.push(FrameJob {
-                doc_json: doc_json.clone(),
-                comp_name: cname.clone(),
-                frame: f,
-                fps_num: fps.num,
-                fps_den: fps.den,
-                render_mode: render_cfg.mode,
-                section_z: render_cfg.section_z,
-                pt_samples: render_cfg.pt_samples,
-                pt_bounces: render_cfg.pt_bounces,
-                pt_denoise: render_cfg.pt_denoise,
-                channel_inspect: render_cfg.channel_inspect,
-            })
-        }
-        let outs = std.tasks.par_map_dynamic(jobs.view_of(), 1, { job => render_one_frame_job(job) })
-        for i in 0..outs.len() {
-            if !outs[i].ok {
-                fail cli_err("frame render failed: ${outs[i].err}")
-            }
-            let px: Vec<u8> = Vec.with_capacity(outs[i].pixels.len())
-            for pi in 0..outs[i].pixels.len() {
-                px.push(outs[i].pixels[pi])
-            }
-            frames.push(zmedia.ImageRgba {
-                width: outs[i].width,
-                height: outs[i].height,
-                pixels: px,
-            })
-        }
     }
     let audio_opt: Option<zmedia.AudioBuffer> = if doc.comps[ci].audio_tracks.len() > 0 {
-        let ab = zstudio.ir.render_audio(doc, cname) catch {
-            zstudio.ir.Error { detail, .. } => fail cli_err("audio render failed: $detail"),
+        match seq_audio_opt {
+            .Some(ab) => .Some(ab),
+            .None => {
+                let ab = zstudio.ir.render_audio(doc, cname) catch {
+                    zstudio.ir.Error { detail, .. } => fail cli_err("audio render failed: $detail"),
+                }
+                .Some(ab)
+            }
         }
-        .Some(ab)
     } else {
         .None
     }
@@ -814,7 +755,7 @@ priv fn export_output(
     }
     if lower.ends_with(".png") {
         let img = render_single_rgba(doc, comp_opt, at_opt, view_opt, part_opt, render_cfg, width_opt, height_opt)?
-        let bytes = zmedia.encode_png(img) catch {
+        let bytes = zmedia.encode_png_parallel(img) catch {
             zmedia.Error { detail, .. } => fail cli_err("PNG encode failed: $detail"),
         }
         write_file_atomic(out_path, bytes.view_of())?
@@ -1068,7 +1009,7 @@ priv fn load_source_and_prepare_session(
     use_journal: bool,
     sets: [str],
     strict: bool,
-) -> (zstudio.ir.TxSession, zstudio.ir.CommandDelta) needs { std.sys.Fs } fails { CliError } {
+) -> (zstudio.ir.TxSession, zstudio.ir.CommandDelta) needs { std.sys.Fs, std.tasks.Tasks } fails { CliError } {
     let source = match file_opt {
         .Some(path) => std.sys.Fs.read_text(path) catch {
             std.sys.IoError { .. } => fail cli_err("failed to read '$path'"),
@@ -1138,18 +1079,20 @@ priv fn load_source_and_prepare_session(
 
     let assets = load_script_assets(source, file_opt)?
 
-    let dsl_cmds = zstudio.dsl.compile_to_commands_with_assets(
-        source,
-        eff_params,
-        locked_params,
-        eff_bpm,
-        doc_v.solids.materials.view_of(),
-        doc_v.solids.units,
-        doc_v.solids.parts.view_of(),
-        assets,
-    ) catch {
-        zstudio.dsl.Error { line, col, message, .. } => {
-            fail cli_err("DSL error at $line:$col: $message")
+    let dsl_cmds = provide { zstudio.dsl.TexOps.Parallel } {
+        zstudio.dsl.compile_to_commands_with_assets_parallel(
+            source,
+            eff_params,
+            locked_params,
+            eff_bpm,
+            doc_v.solids.materials.view_of(),
+            doc_v.solids.units,
+            doc_v.solids.parts.view_of(),
+            assets,
+        ) catch {
+            zstudio.dsl.Error { line, col, message, .. } => {
+                fail cli_err("DSL error at $line:$col: $message")
+            }
         }
     }
     let rev_cmds: Vec<zstudio.ir.Command> = Vec.with_capacity(dsl_cmds.len())
@@ -1523,7 +1466,7 @@ priv fn contact_kind_tag(k: zcad.ContactKind) -> str {
     }
 }
 
-priv fn cmd_inspect(args: [str], stdin_text: str) -> CliOutput needs { std.sys.Fs } {
+priv fn cmd_inspect(args: [str], stdin_text: str) -> CliOutput needs { std.sys.Fs, std.tasks.Tasks } {
     let as_json = false
     let journal_path = default_journal_path()
     let explicit_journal = false
@@ -1863,7 +1806,7 @@ priv fn eval_source_into_session_assets(
     mut session: zstudio.ir.TxSession,
     source: str,
     file_opt: Option<str>,
-) -> () needs { std.sys.Fs } fails { CliError } {
+) -> () needs { std.sys.Fs, std.tasks.Tasks } fails { CliError } {
     let doc_v = session.doc_view()
     let eff_params: std.OrderedMap<str, zstudio.ir.ParamValue> = std.OrderedMap.new()
     let locked_params: std.OrderedMap<str, zstudio.ir.ParamValue> = std.OrderedMap.new()
@@ -1885,18 +1828,20 @@ priv fn eval_source_into_session_assets(
         }
     }
     let assets = load_script_assets(source, file_opt)?
-    let dsl_cmds = zstudio.dsl.compile_to_commands_with_assets(
-        source,
-        eff_params,
-        locked_params,
-        zstudio.ir.resolve_effective_brand(doc_v).bpm,
-        doc_v.solids.materials.view_of(),
-        doc_v.solids.units,
-        doc_v.solids.parts.view_of(),
-        assets,
-    ) catch {
-        zstudio.dsl.Error { line, col, message, .. } => {
-            fail cli_err("DSL error at $line:$col: $message")
+    let dsl_cmds = provide { zstudio.dsl.TexOps.Parallel } {
+        zstudio.dsl.compile_to_commands_with_assets_parallel(
+            source,
+            eff_params,
+            locked_params,
+            zstudio.ir.resolve_effective_brand(doc_v).bpm,
+            doc_v.solids.materials.view_of(),
+            doc_v.solids.units,
+            doc_v.solids.parts.view_of(),
+            assets,
+        ) catch {
+            zstudio.dsl.Error { line, col, message, .. } => {
+                fail cli_err("DSL error at $line:$col: $message")
+            }
         }
     }
     let _ = session.apply_batch(dsl_cmds.view_of(), false) catch {
@@ -1904,7 +1849,7 @@ priv fn eval_source_into_session_assets(
     }
 }
 
-priv fn cmd_lint(args: [str], stdin_text: str) -> CliOutput needs { std.sys.Fs } {
+priv fn cmd_lint(args: [str], stdin_text: str) -> CliOutput needs { std.sys.Fs, std.tasks.Tasks } {
     let strict = false
     let as_json = false
     let file_opt: Option<str> = .None
@@ -2540,7 +2485,180 @@ priv fn cmd_studio(args: [str]) -> CliOutput {
     }
 }
 
-priv fn run_cli(args: [str], stdin_text: str) -> CliOutput needs { std.sys.Fs, std.tasks.Tasks } {
+priv fn cmd_bench(args: [str]) -> CliOutput needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } {
+    let as_json = false
+    let file_opt: Option<str> = .None
+    let comp_opt: Option<str> = .None
+    let at_opt: Option<str> = .None
+    let frames_opt: Option<str> = .None
+    let width_opt: Option<u32> = .None
+    let height_opt: Option<u32> = .None
+    let render_cfg = zcad.RenderConfig {}
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--json" {
+            as_json = true
+        } else if a == "--comp" {
+            i += 1
+            if i >= args.len() { return err_out("missing value for --comp") }
+            comp_opt = .Some(args[i].clone())
+        } else if a == "--at" {
+            i += 1
+            if i >= args.len() { return err_out("missing value for --at") }
+            at_opt = .Some(args[i].clone())
+        } else if a == "--frames" {
+            i += 1
+            if i >= args.len() { return err_out("missing value for --frames") }
+            frames_opt = .Some(args[i].clone())
+        } else if a == "--mode" {
+            i += 1
+            if i >= args.len() { return err_out("missing value for --mode") }
+            let m = parse_render_mode(args[i]) catch {
+                CliError { detail } => return err_out(detail),
+            }
+            render_cfg.mode = m
+        } else if a == "--samples" {
+            i += 1
+            if i >= args.len() { return err_out("missing value for --samples") }
+            let v = parse_pos_u32_flag(args[i], "--samples") catch {
+                CliError { detail } => return err_out(detail),
+            }
+            render_cfg.pt_samples = v
+        } else if a == "--bounces" {
+            i += 1
+            if i >= args.len() { return err_out("missing value for --bounces") }
+            let v = parse_pos_u32_flag(args[i], "--bounces") catch {
+                CliError { detail } => return err_out(detail),
+            }
+            render_cfg.pt_bounces = v
+        } else if a == "--no-denoise" {
+            render_cfg.pt_denoise = false
+        } else if a == "--width" {
+            i += 1
+            if i >= args.len() { return err_out("missing value for --width") }
+            let wv = parse_dim_u32(args[i], "--width") catch {
+                CliError { detail } => return err_out(detail),
+            }
+            width_opt = .Some(wv)
+        } else if a == "--height" {
+            i += 1
+            if i >= args.len() { return err_out("missing value for --height") }
+            let hv = parse_dim_u32(args[i], "--height") catch {
+                CliError { detail } => return err_out(detail),
+            }
+            height_opt = .Some(hv)
+        } else if a == "--size" {
+            i += 1
+            if i >= args.len() { return err_out("missing value for --size") }
+            let (wv, hv) = parse_size_wh(args[i]) catch {
+                CliError { detail } => return err_out(detail),
+            }
+            width_opt = .Some(wv)
+            height_opt = .Some(hv)
+        } else if a.starts_with("--") {
+            return err_out("unknown flag '$a'")
+        } else if file_opt.is_some() {
+            return err_out("unexpected argument '$a'")
+        } else {
+            file_opt = .Some(a.clone())
+        }
+        i += 1
+    }
+    let .Some(file_path) = file_opt else {
+        return err_out("bench requires a <file.zs> path")
+    }
+
+    let t0 = std.sys.Clock.now()
+    let (session, _delta) = load_source_and_prepare_session(
+        .Some(file_path.clone()),
+        "",
+        default_journal_path(),
+        false,
+        [],
+        false,
+    ) catch {
+        CliError { detail } => return err_out(detail),
+    }
+    let t1 = std.sys.Clock.now()
+
+    let doc = session.doc_view()
+    let solids = doc.solids.parts.len()
+    let comps = doc.comps.len()
+    let render_ns: u64 = 0
+    let encode_ns: u64 = 0
+    let out_bytes: u64 = 0
+    let frame_count: u64 = 1
+    let encode_fmt = "png"
+
+    if frames_opt.is_some() {
+        let (frames, fps, audio_opt) = render_frames_seq(session, comp_opt, frames_opt, render_cfg) catch {
+            CliError { detail } => return err_out(detail),
+        }
+        let t2 = std.sys.Clock.now()
+        render_ns = if t2 >= t1 { t2 - t1 } else { 0 }
+        frame_count = frames.len()
+        encode_fmt = "mp4"
+        let opts = zmedia.Mp4Options {
+            fps_num: fps.num,
+            fps_den: fps.den,
+            jpeg_quality: 88,
+            qp: 24,
+            codec: .H264,
+            audio_codec: .Flac,
+        }
+        let bytes = zmedia.encode_mp4_h264_parallel(frames.view_of(), audio_opt, opts) catch {
+            zmedia.Error { detail, .. } => return err_out("MP4 encode failed: $detail"),
+        }
+        let t3 = std.sys.Clock.now()
+        encode_ns = if t3 >= t2 { t3 - t2 } else { 0 }
+        out_bytes = bytes.len()
+    } else {
+        let img = render_single_rgba(doc, comp_opt, at_opt, .None, .None, render_cfg, width_opt, height_opt) catch {
+            CliError { detail } => return err_out(detail),
+        }
+        let t2 = std.sys.Clock.now()
+        render_ns = if t2 >= t1 { t2 - t1 } else { 0 }
+        let bytes = zmedia.encode_png_parallel(img) catch {
+            zmedia.Error { detail, .. } => return err_out("PNG encode failed: $detail"),
+        }
+        let t3 = std.sys.Clock.now()
+        encode_ns = if t3 >= t2 { t3 - t2 } else { 0 }
+        out_bytes = bytes.len()
+    }
+
+    let t_end = std.sys.Clock.now()
+    let dsl_eval_ns = if t1 >= t0 { t1 - t0 } else { 0 }
+    let total_ns = if t_end >= t0 { t_end - t0 } else { 0 }
+    let dsl_eval_ms = dsl_eval_ns.to_f64() / 1000000.0
+    let render_ms = render_ns.to_f64() / 1000000.0
+    let encode_ms = encode_ns.to_f64() / 1000000.0
+    let total_ms = total_ns.to_f64() / 1000000.0
+
+    if as_json {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("file", file_path)
+        w.field_str("format", encode_fmt)
+        w.field_u64("frames", frame_count)
+        w.field_u64("solids", solids)
+        w.field_u64("comps", comps)
+        w.field_u64("out_bytes", out_bytes)
+        w.key("dsl_eval_ms")
+        w.f64(dsl_eval_ms)
+        w.key("render_ms")
+        w.f64(render_ms)
+        w.key("encode_ms")
+        w.f64(encode_ms)
+        w.key("total_ms")
+        w.f64(total_ms)
+        w.end_object()
+        return ok_out("${w.finish()}\n")
+    }
+    ok_out("bench $file_path ($encode_fmt, $frame_count frames, $solids solids, $comps comps, $out_bytes bytes)\n  dsl_eval_ms: $dsl_eval_ms\n  render_ms:   $render_ms\n  encode_ms:   $encode_ms\n  total_ms:    $total_ms\n")
+}
+
+priv fn run_cli(args: [str], stdin_text: str) -> CliOutput needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } {
     if args.is_empty() {
         return ok_out(usage_text())
     }
@@ -2566,6 +2684,9 @@ priv fn run_cli(args: [str], stdin_text: str) -> CliOutput needs { std.sys.Fs, s
     }
     if sub == "audit" {
         return cmd_audit(rest, stdin_text)
+    }
+    if sub == "bench" {
+        return cmd_bench(rest)
     }
     if sub == "new" {
         return cmd_new(rest)

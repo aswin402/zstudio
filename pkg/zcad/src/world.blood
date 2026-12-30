@@ -483,13 +483,12 @@ pub fn scatter_on_surface(
 
 // --- Watertight 3D Voronoi Fracture ---
 
-/// Fracture `solid` into `2..=32` strictly watertight 3D Voronoi cell shards separated by `gap`.
-pub fn shatter_voronoi(
+priv fn voronoi_sites(
     solid: PolySolid,
     pieces: u32,
     seed: u64,
     gap: f64,
-) -> Vec<PolySolid> fails { Error } {
+) -> (Vec<Vec3>, f64) fails { Error } {
     if solid.fa.len() == 0 {
         fail make_error(.DegenerateGeometry, "shatter_voronoi requires a non-empty solid")
     }
@@ -555,36 +554,108 @@ pub fn shatter_voronoi(
         })
     }
 
-    let shards: Vec<PolySolid> = []
-    let half_gap = gap * 0.5
-    for i in 0..n_pieces {
-        let cur = solid.clone()
-        let alive = for j in 0..n_pieces {
-            if i == j {
-                continue
-            }
-            let diff = v3_sub(sites[j], sites[i])
-            let dist = v3_len(diff)
-            if dist <= 1e-9 {
-                continue
-            }
-            let n = v3_scale(diff, 1.0 / dist)
-            let mid = v3_sub(v3_scale(v3_add(sites[i], sites[j]), 0.5), v3_scale(n, half_gap))
-            let offset = v3_dot(n, mid)
-            let clipped = bisect(cur, n, offset) catch {
-                Error { kind: _, detail: _ } => break false
-            }
-            cur = clipped
-        } else {
-            true
+    (sites, gap * 0.5)
+}
+
+priv fn voronoi_clip_cell(
+    solid: PolySolid,
+    sites: [Vec3],
+    idx: u64,
+    half_gap: f64,
+) -> Option<PolySolid> {
+    let cur = solid.clone()
+    let n_pieces = sites.len()
+    let alive = for j in 0..n_pieces {
+        if idx == j {
+            continue
         }
-        if alive && cur.fa.len() >= 4 {
-            let rep = verify_manifold(cur)
-            if rep.watertight && rep.volume > 1e-9 {
-                shards.push(cur)
-            }
+        let diff = v3_sub(sites[j], sites[idx])
+        let dist = v3_len(diff)
+        if dist <= 1e-9 {
+            continue
+        }
+        let n = v3_scale(diff, 1.0 / dist)
+        let mid = v3_sub(v3_scale(v3_add(sites[idx], sites[j]), 0.5), v3_scale(n, half_gap))
+        let offset = v3_dot(n, mid)
+        let clipped = bisect(cur, n, offset) catch {
+            Error { kind: _, detail: _ } => break false
+        }
+        if clipped.fa.len() < 4 {
+            break false
+        }
+        cur = clipped
+    } else {
+        true
+    }
+    if alive && cur.fa.len() >= 4 {
+        let rep = verify_manifold(cur)
+        if rep.watertight && rep.volume > 1e-9 {
+            return .Some(cur)
         }
     }
+    .None
+}
 
+priv fn par_voronoi_cells(
+    solid: PolySolid,
+    sites: [Vec3],
+    half_gap: f64,
+    mut slots: Vec<Option<PolySolid>>,
+) needs { std.tasks.Tasks } {
+    let n = slots.len()
+    std.tasks.par_for_chunks_mut(mut slots.items.slice_mut(0, n), 1, { ci, mut chunk =>
+        chunk[0] = voronoi_clip_cell(solid, sites, ci, half_gap)
+    })
+}
+
+/// Fracture `solid` into `2..=32` strictly watertight 3D Voronoi cell shards separated by `gap`.
+pub fn shatter_voronoi(
+    solid: PolySolid,
+    pieces: u32,
+    seed: u64,
+    gap: f64,
+) -> Vec<PolySolid> fails { Error } {
+    let (sites, half_gap) = voronoi_sites(solid, pieces, seed, gap)?
+    let sites_v = sites.view_of()
+    let shards: Vec<PolySolid> = []
+    for i in 0..sites_v.len() {
+        if voronoi_clip_cell(solid, sites_v, i, half_gap) is .Some(s) {
+            shards.push(s)
+        }
+    }
+    shards
+}
+
+/// Parallel watertight 3D Voronoi fracture computing cells concurrently while preserving exact `0..pieces` order.
+pub fn shatter_voronoi_parallel(
+    solid: PolySolid,
+    pieces: u32,
+    seed: u64,
+    gap: f64,
+) -> Vec<PolySolid> needs { std.tasks.Tasks } fails { Error } {
+    let (sites, half_gap) = voronoi_sites(solid, pieces, seed, gap)?
+    let sites_v = sites.view_of()
+    let n_pieces = sites_v.len()
+    if std.tasks.Tasks.width() <= 1 || n_pieces <= 2 {
+        let shards: Vec<PolySolid> = []
+        for i in 0..n_pieces {
+            if voronoi_clip_cell(solid, sites_v, i, half_gap) is .Some(s) {
+                shards.push(s)
+            }
+        }
+        return shards
+    }
+    let slots: Vec<Option<PolySolid>> = Vec.with_capacity(n_pieces)
+    for _ in 0..n_pieces {
+        slots.push(.None)
+    }
+    par_voronoi_cells(solid, sites_v, half_gap, mut slots)
+    let shards: Vec<PolySolid> = []
+    for i in 0..n_pieces {
+        let taken = std.mem.replace(mut slots[i], .None)
+        if taken is .Some(s) {
+            shards.push(s)
+        }
+    }
     shards
 }

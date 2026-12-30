@@ -83,7 +83,7 @@ comp "poster_2d" 1280x720 @24fps 2s {
   )
 
   text("2D IMAGE + VECTOR LAB", name="card_kicker", size=13, x=112, y=126, w=480, h=22, color="#7dd3fc", z=7)
-  text("ZSTUDIO V0.3.1", name="card_title", size=44, x=112, y=160, w=500, h=56, color="#f8fafc", z=7)
+  text("ZSTUDIO V0.4.0", name="card_title", size=44, x=112, y=160, w=500, h=56, color="#f8fafc", z=7)
   text("Mesh Gradients  |  Pathfinder Booleans  |  Curved Text", name="card_l1", size=14, x=112, y=238, w=510, h=24, color="#cbd5e1", z=7)
   text("27 ISO Blend Modes  |  SDF Bevel  |  MLS Puppet Warp", name="card_l2", size=14, x=112, y=274, w=510, h=24, color="#cbd5e1", z=7)
   text("RGB Curves  |  Levels  |  PatchMatch  |  Guided Matting", name="card_l3", size=14, x=112, y=310, w=510, h=24, color="#cbd5e1", z=7)

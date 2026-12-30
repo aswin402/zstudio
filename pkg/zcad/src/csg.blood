@@ -871,9 +871,64 @@ priv fn classify_sub_tri(
     }
 }
 
-// Resolve T-junction vertices along any remaining open edges.
+priv fn spatial_cell_coord(v: f64, inv_cell: f64) -> i64 {
+    std.f64.clamp(std.f64.floor(v * inv_cell), -1048575.0, 1048575.0).to_i64()
+}
+
+priv fn spatial_cell_key(gx: i64, gy: i64, gz: i64) -> i64 {
+    let ux: i64 = (gx + 1048576) & 2097151
+    let uy: i64 = (gy + 1048576) & 2097151
+    let uz: i64 = (gz + 1048576) & 2097151
+    ux * 4398046511104 + uy * 2097152 + uz
+}
+
+// Resolve T-junction vertices along any remaining open edges using a 3D spatial-grid hash.
 priv fn resolve_tjunctions(mut s: PolySolid, tol: f64) {
+    let nv = s.vx.len()
+    if nv == 0 {
+        return
+    }
     let tol_sq = tol * tol
+
+    // Build 3D spatial grid once (vertex positions do not change across passes).
+    let min_sx = s.vx[0]
+    let max_sx = s.vx[0]
+    let min_sy = s.vy[0]
+    let max_sy = s.vy[0]
+    let min_sz = s.vz[0]
+    let max_sz = s.vz[0]
+    for vi in 1..nv {
+        let px = s.vx[vi]
+        let py = s.vy[vi]
+        let pz = s.vz[vi]
+        if px < min_sx { min_sx = px }
+        if px > max_sx { max_sx = px }
+        if py < min_sy { min_sy = py }
+        if py > max_sy { max_sy = py }
+        if pz < min_sz { min_sz = pz }
+        if pz > max_sz { max_sz = pz }
+    }
+    let dx_b = max_sx - min_sx
+    let dy_b = max_sy - min_sy
+    let dz_b = max_sz - min_sz
+    let bbox_diag = std.f64.sqrt(dx_b * dx_b + dy_b * dy_b + dz_b * dz_b)
+    let cell_size = std.f64.max(tol * 32.0, bbox_diag / 24.0)
+    let use_grid = cell_size > 1e-12 && std.f64.is_finite(cell_size)
+    let inv_cell = if use_grid { 1.0 / cell_size } else { 0.0 }
+    let grid: Map<i64, Vec<u32>> = Map.new()
+    if use_grid {
+        for vi in 0..nv {
+            let key = spatial_cell_key(
+                spatial_cell_coord(s.vx[vi], inv_cell),
+                spatial_cell_coord(s.vy[vi], inv_cell),
+                spatial_cell_coord(s.vz[vi], inv_cell),
+            )
+            let bucket: Vec<u32> = grid.remove(key) ?? []
+            bucket.push(vi.to_u32())
+            grid.insert(key, bucket)
+        }
+    }
+
     for _pass in 0..32u32 {
         let dir_counts: Map<u64, u32> = Map.new()
         for fi in 0..s.fa.len() {
@@ -912,24 +967,69 @@ priv fn resolve_tjunctions(mut s: PolySolid, tol: f64) {
             let best_t = 2.0
             let best_v: u32 = 0
             let found = false
-            for vi in 0..s.vx.len() {
-                let v = vi.to_u32()
-                if v == u || v == w {
-                    continue
+            let did_grid = false
+            if use_grid {
+                let gx0 = spatial_cell_coord(min_x, inv_cell)
+                let gx1 = spatial_cell_coord(max_x, inv_cell)
+                let gy0 = spatial_cell_coord(min_y, inv_cell)
+                let gy1 = spatial_cell_coord(max_y, inv_cell)
+                let gz0 = spatial_cell_coord(min_z, inv_cell)
+                let gz1 = spatial_cell_coord(max_z, inv_cell)
+                let sx_c = gx1 - gx0 + 1
+                let sy_c = gy1 - gy0 + 1
+                let sz_c = gz1 - gz0 + 1
+                if sx_c <= 256 && sy_c <= 256 && sz_c <= 256 && sx_c * sy_c * sz_c <= 256 {
+                    did_grid = true
+                    for gx in gx0..=gx1 {
+                        for gy in gy0..=gy1 {
+                            for gz in gz0..=gz1 {
+                                let key = spatial_cell_key(gx, gy, gz)
+                                let .Some(bucket) = grid.get_view(key) else { continue }
+                                for bi in 0..bucket.len() {
+                                    let v = bucket[bi]
+                                    if v == u || v == w {
+                                        continue
+                                    }
+                                    let pv = solid_v(s, v)
+                                    if pv.x < min_x || pv.x > max_x || pv.y < min_y || pv.y > max_y || pv.z < min_z || pv.z > max_z {
+                                        continue
+                                    }
+                                    let t = v3_dot(v3_sub(pv, pu), d) / len_sq
+                                    if t <= 1e-6 || t >= 1.0 - 1e-6 {
+                                        continue
+                                    }
+                                    let proj = v3_add(pu, v3_scale(d, t))
+                                    if v3_dist_sq(pv, proj) <= tol_sq && t < best_t {
+                                        best_t = t
+                                        best_v = v
+                                        found = true
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
-                let pv = solid_v(s, v)
-                if pv.x < min_x || pv.x > max_x || pv.y < min_y || pv.y > max_y || pv.z < min_z || pv.z > max_z {
-                    continue
-                }
-                let t = v3_dot(v3_sub(pv, pu), d) / len_sq
-                if t <= 1e-6 || t >= 1.0 - 1e-6 {
-                    continue
-                }
-                let proj = v3_add(pu, v3_scale(d, t))
-                if v3_dist_sq(pv, proj) <= tol_sq && t < best_t {
-                    best_t = t
-                    best_v = v
-                    found = true
+            }
+            if !did_grid {
+                for vi in 0..nv {
+                    let v = vi.to_u32()
+                    if v == u || v == w {
+                        continue
+                    }
+                    let pv = solid_v(s, v)
+                    if pv.x < min_x || pv.x > max_x || pv.y < min_y || pv.y > max_y || pv.z < min_z || pv.z > max_z {
+                        continue
+                    }
+                    let t = v3_dot(v3_sub(pv, pu), d) / len_sq
+                    if t <= 1e-6 || t >= 1.0 - 1e-6 {
+                        continue
+                    }
+                    let proj = v3_add(pu, v3_scale(d, t))
+                    if v3_dist_sq(pv, proj) <= tol_sq && t < best_t {
+                        best_t = t
+                        best_v = v
+                        found = true
+                    }
                 }
             }
             if found {

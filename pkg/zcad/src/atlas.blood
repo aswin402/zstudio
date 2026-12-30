@@ -19,6 +19,270 @@ priv struct UvChart {
     place_x: f64,
     place_y: f64,
     rotated: bool,
+    has_custom_uv: bool,
+    face_uvs: Vec<[(f64, f64); 3]>,
+}
+
+/// Precomputed local 2D Cauchy-Riemann coefficients for one LSCM triangle.
+priv struct LscmTri {
+    i0: u64,
+    i1: u64,
+    i2: u64,
+    a0: f64,
+    a1: f64,
+    a2: f64,
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    inv_d: f64,
+    area: f64,
+}
+
+/// Evaluate total area-normalized LSCM Cauchy-Riemann conformal energy and count flipped UV triangles.
+priv fn lscm_eval_energy_and_flips(
+    tris: [LscmTri],
+    us: [f64],
+    vs: [f64],
+) -> (f64, u32) {
+    let energy: f64 = 0.0
+    let total_area: f64 = 0.0
+    let flips: u32 = 0
+    for ti in 0..tris.len() {
+        let u0 = us[tris[ti].i0]; let u1 = us[tris[ti].i1]; let u2 = us[tris[ti].i2]
+        let v0 = vs[tris[ti].i0]; let v1 = vs[tris[ti].i1]; let v2 = vs[tris[ti].i2]
+        let r1 = (tris[ti].a0 * u0 + tris[ti].a1 * u1 + tris[ti].a2 * u2) - (tris[ti].b0 * v0 + tris[ti].b1 * v1 + tris[ti].b2 * v2)
+        let r2 = (tris[ti].b0 * u0 + tris[ti].b1 * u1 + tris[ti].b2 * u2) + (tris[ti].a0 * v0 + tris[ti].a1 * v1 + tris[ti].a2 * v2)
+        energy += 0.5 * tris[ti].inv_d * (r1 * r1 + r2 * r2)
+        total_area += tris[ti].area
+        let area2 = (u1 - u0) * (v2 - v0) - (u2 - u0) * (v1 - v0)
+        if area2 <= 1e-14 {
+            flips += 1
+        }
+    }
+    let norm_e = if total_area > 1e-12 { energy / total_area } else { energy }
+    (norm_e, flips)
+}
+
+/// Lévy et al. (SIGGRAPH 2002) Least Squares Conformal Maps (LSCM) chart flattener.
+/// Pins the 2 farthest vertices in the chart to `(0, 0)` and `(dist, 0)`, warm-starts from
+/// the similarity-aligned planar projection, and runs Gauss-Seidel relaxation minimizing the
+/// Cauchy-Riemann conformal energy.
+/// Returns `(face_uvs, planar_energy, lscm_energy, flipped_count)`.
+pub fn lscm_flatten_chart(
+    s: PolySolid,
+    faces: [u64],
+    u_axis: Vec3,
+    v_axis: Vec3,
+    iterations: u32 = 36,
+) -> (Vec<[(f64, f64); 3]>, f64, f64, u32) {
+    let nf_c = faces.len()
+    let empty_uvs: Vec<[(f64, f64); 3]> = []
+    if nf_c < 3 {
+        return (empty_uvs, 0.0, 0.0, 0)
+    }
+    let vmap: Map<u32, u64> = Map.new()
+    let local_pos: Vec<Vec3> = []
+    for i in 0..nf_c {
+        let fi = faces[i]
+        let vs_f: [u32; 3] = [s.fa[fi], s.fb[fi], s.fc[fi]]
+        for k in 0..3u64 {
+            let vi = vs_f[k]
+            if !vmap.contains(vi) {
+                let li = local_pos.len()
+                vmap.insert(vi, li)
+                local_pos.push(solid_v(s, vi))
+            }
+        }
+    }
+    let nv_c = local_pos.len()
+    if nv_c < 4 {
+        return (empty_uvs, 0.0, 0.0, 0)
+    }
+
+    // Pick 2 farthest vertices as fixed LSCM pins (exact O(V^2) for <= 128 verts, 2-pass O(V) above).
+    let pin_a: u64 = 0
+    let pin_b: u64 = 1
+    let max_d2: f64 = -1.0
+    if nv_c <= 128 {
+        for i in 0..nv_c {
+            let pi = local_pos[i]
+            for j in (i + 1)..nv_c {
+                let d2 = v3_len_sq(v3_sub(pi, local_pos[j]))
+                if d2 > max_d2 {
+                    max_d2 = d2
+                    pin_a = i
+                    pin_b = j
+                }
+            }
+        }
+    } else {
+        let d_far: f64 = -1.0
+        for j in 0..nv_c {
+            let d2 = v3_len_sq(v3_sub(local_pos[0], local_pos[j]))
+            if d2 > d_far {
+                d_far = d2
+                pin_a = j
+            }
+        }
+        for j in 0..nv_c {
+            let d2 = v3_len_sq(v3_sub(local_pos[pin_a], local_pos[j]))
+            if d2 > max_d2 {
+                max_d2 = d2
+                pin_b = j
+            }
+        }
+    }
+    if max_d2 <= 1e-18 || pin_a == pin_b {
+        return (empty_uvs, 0.0, 0.0, 0)
+    }
+    let pin_dist = std.f64.sqrt(max_d2)
+
+    // Precompute local orthonormal triangle frames and Cauchy-Riemann gradient coefficients.
+    let tris: Vec<LscmTri> = Vec.with_capacity(nf_c)
+    let v_tris: Vec<Vec<(u64, u32)>> = Vec.filled(nv_c, [])
+    for i in 0..nf_c {
+        let fi = faces[i]
+        let i0 = vmap.lookup(s.fa[fi]) ?? 0
+        let i1 = vmap.lookup(s.fb[fi]) ?? 0
+        let i2 = vmap.lookup(s.fc[fi]) ?? 0
+        let p0 = local_pos[i0]
+        let p1 = local_pos[i1]
+        let p2 = local_pos[i2]
+        let e1 = v3_sub(p1, p0)
+        let e2 = v3_sub(p2, p0)
+        let l1 = v3_len(e1)
+        let cr = v3_cross(e1, e2)
+        let d = v3_len(cr)
+        if l1 <= 1e-12 || d <= 1e-12 {
+            continue
+        }
+        let x_hat = v3_scale(e1, 1.0 / l1)
+        let n_t = v3_scale(cr, 1.0 / d)
+        let y_hat = v3_cross(n_t, x_hat)
+        let x1 = l1
+        let x2 = v3_dot(e2, x_hat)
+        let y2 = v3_dot(e2, y_hat)
+        let det = x1 * y2
+        if det <= 1e-12 {
+            continue
+        }
+        let ti = tris.len()
+        tris.push(LscmTri {
+            i0, i1, i2,
+            a0: -y2, a1: y2, a2: 0.0,
+            b0: x2 - x1, b1: -x2, b2: x1,
+            inv_d: 1.0 / det,
+            area: 0.5 * det,
+        })
+        let l0 = std.mem.take(mut v_tris[i0]); l0.push((ti, 0)); v_tris[i0] = l0
+        let l1_v = std.mem.take(mut v_tris[i1]); l1_v.push((ti, 1)); v_tris[i1] = l1_v
+        let l2_v = std.mem.take(mut v_tris[i2]); l2_v.push((ti, 2)); v_tris[i2] = l2_v
+    }
+    if tris.len() < 3 {
+        return (empty_uvs, 0.0, 0.0, 0)
+    }
+
+    // Raw planar projection for baseline conformal energy measurement.
+    let plan_u: Vec<f64> = Vec.with_capacity(nv_c)
+    let plan_v: Vec<f64> = Vec.with_capacity(nv_c)
+    for i in 0..nv_c {
+        plan_u.push(v3_dot(local_pos[i], u_axis))
+        plan_v.push(v3_dot(local_pos[i], v_axis))
+    }
+    let (planar_energy, _plan_flips) = lscm_eval_energy_and_flips(tris.view_of(), plan_u.view_of(), plan_v.view_of())
+
+    // Warm-start LSCM by similarity-transforming planar coords so pin_a -> (0,0), pin_b -> (pin_dist,0).
+    let us: Vec<f64> = Vec.filled(nv_c, 0.0)
+    let vs: Vec<f64> = Vec.filled(nv_c, 0.0)
+    let du_pin = plan_u[pin_b] - plan_u[pin_a]
+    let dv_pin = plan_v[pin_b] - plan_v[pin_a]
+    let pin_2d_sq = du_pin * du_pin + dv_pin * dv_pin
+    if pin_2d_sq > 1e-12 {
+        let inv_2d = pin_dist / pin_2d_sq
+        let sc = du_pin * inv_2d
+        let ss = -dv_pin * inv_2d
+        for i in 0..nv_c {
+            let rx = plan_u[i] - plan_u[pin_a]
+            let ry = plan_v[i] - plan_v[pin_a]
+            us[i] = rx * sc - ry * ss
+            vs[i] = rx * ss + ry * sc
+        }
+    } else {
+        for i in 0..nv_c {
+            us[i] = plan_u[i] - plan_u[pin_a]
+            vs[i] = plan_v[i] - plan_v[pin_a]
+        }
+    }
+    us[pin_a] = 0.0; vs[pin_a] = 0.0
+    us[pin_b] = pin_dist; vs[pin_b] = 0.0
+
+    // Precompute exact scalar diagonal Hessian block per vertex (identical for u and v).
+    let h_diag: Vec<f64> = Vec.filled(nv_c, 0.0)
+    for vi in 0..nv_c {
+        let inc = v_tris[vi].view_of()
+        let h_sum: f64 = 0.0
+        for j in 0..inc.len() {
+            let (ti, corner) = inc[j]
+            let ak = if corner == 0 { tris[ti].a0 } else if corner == 1 { tris[ti].a1 } else { tris[ti].a2 }
+            let bk = if corner == 0 { tris[ti].b0 } else if corner == 1 { tris[ti].b1 } else { tris[ti].b2 }
+            h_sum += (ak * ak + bk * bk) * tris[ti].inv_d
+        }
+        h_diag[vi] = h_sum
+    }
+
+    // Sparse Gauss-Seidel relaxation minimizing exact LSCM Cauchy-Riemann conformal energy.
+    let tris_v = tris.view_of()
+    let omega: f64 = 1.15
+    for iter in 0..iterations {
+        let max_delta: f64 = 0.0
+        for vi in 0..nv_c {
+            if vi == pin_a || vi == pin_b {
+                continue
+            }
+            let h_i = h_diag[vi]
+            if h_i <= 1e-18 {
+                continue
+            }
+            let inc = v_tris[vi].view_of()
+            let gu: f64 = 0.0
+            let gv: f64 = 0.0
+            for j in 0..inc.len() {
+                let (ti, corner) = inc[j]
+                let u0 = us[tris_v[ti].i0]; let u1 = us[tris_v[ti].i1]; let u2 = us[tris_v[ti].i2]
+                let v0 = vs[tris_v[ti].i0]; let v1 = vs[tris_v[ti].i1]; let v2 = vs[tris_v[ti].i2]
+                let r1 = (tris_v[ti].a0 * u0 + tris_v[ti].a1 * u1 + tris_v[ti].a2 * u2) - (tris_v[ti].b0 * v0 + tris_v[ti].b1 * v1 + tris_v[ti].b2 * v2)
+                let r2 = (tris_v[ti].b0 * u0 + tris_v[ti].b1 * u1 + tris_v[ti].b2 * u2) + (tris_v[ti].a0 * v0 + tris_v[ti].a1 * v1 + tris_v[ti].a2 * v2)
+                let ak = if corner == 0 { tris_v[ti].a0 } else if corner == 1 { tris_v[ti].a1 } else { tris_v[ti].a2 }
+                let bk = if corner == 0 { tris_v[ti].b0 } else if corner == 1 { tris_v[ti].b1 } else { tris_v[ti].b2 }
+                gu += (ak * r1 + bk * r2) * tris_v[ti].inv_d
+                gv += (-bk * r1 + ak * r2) * tris_v[ti].inv_d
+            }
+            let nu = us[vi] - omega * (gu / h_i)
+            let nv_new = vs[vi] - omega * (gv / h_i)
+            if std.f64.is_finite(nu) && std.f64.is_finite(nv_new) {
+                let du = std.f64.abs(nu - us[vi])
+                let dv = std.f64.abs(nv_new - vs[vi])
+                if du > max_delta { max_delta = du }
+                if dv > max_delta { max_delta = dv }
+                us[vi] = nu
+                vs[vi] = nv_new
+            }
+        }
+        if iter >= 6 && max_delta < 1e-5 {
+            break
+        }
+    }
+
+    let (lscm_energy, flips) = lscm_eval_energy_and_flips(tris_v, us.view_of(), vs.view_of())
+    let out_uvs: Vec<[(f64, f64); 3]> = Vec.with_capacity(nf_c)
+    for i in 0..nf_c {
+        let fi = faces[i]
+        let i0 = vmap.lookup(s.fa[fi]) ?? 0
+        let i1 = vmap.lookup(s.fb[fi]) ?? 0
+        let i2 = vmap.lookup(s.fc[fi]) ?? 0
+        out_uvs.push([(us[i0], vs[i0]), (us[i1], vs[i1]), (us[i2], vs[i2])])
+    }
+    (out_uvs, planar_energy, lscm_energy, flips)
 }
 
 /// Internal horizontal skyline segment `(x, y, w)` for bin packing.
@@ -43,7 +307,7 @@ priv fn build_face_adjacency(s: PolySolid) -> Vec<Vec<u64>> {
         }
         for i in 0..m {
             let fi = fs[i]
-            let list = adj[fi].clone()
+            let list = std.mem.take(mut adj[fi])
             for j in 0..m {
                 if i == j {
                     continue
@@ -275,21 +539,49 @@ pub fn unwrap_atlas(
             mean_n = seed_n
         }
         let (u_axis, v_axis) = chart_tangent_basis(mean_n)
+        let min_dot: f64 = 1.0
+        for i in 0..faces.len() {
+            let nd = v3_dot(normals[faces[i]], mean_n)
+            if nd < min_dot { min_dot = nd }
+        }
+        let use_lscm = false
+        let lscm_uvs: Vec<[(f64, f64); 3]> = []
+        if faces.len() >= 3 && min_dot < 0.96 {
+            let (cand_uvs, e_plan, e_lscm, flips) = lscm_flatten_chart(out, faces.view_of(), u_axis, v_axis, 36)
+            if cand_uvs.len() == faces.len() && flips == 0 && e_lscm < e_plan - 1e-6 {
+                use_lscm = true
+                lscm_uvs = cand_uvs
+            }
+        }
         let min_u = std.f64.INFINITY
         let min_v = std.f64.INFINITY
         let max_u = std.f64.NEG_INFINITY
         let max_v = std.f64.NEG_INFINITY
-        for i in 0..faces.len() {
-            let fi = faces[i]
-            let vs: [u32; 3] = [out.fa[fi], out.fb[fi], out.fc[fi]]
-            for k in 0..3u64 {
-                let p = solid_v(out, vs[k])
-                let pu = v3_dot(p, u_axis)
-                let pv = v3_dot(p, v_axis)
-                if pu < min_u { min_u = pu }
-                if pu > max_u { max_u = pu }
-                if pv < min_v { min_v = pv }
-                if pv > max_v { max_v = pv }
+        if use_lscm {
+            for i in 0..lscm_uvs.len() {
+                let tri_uv = lscm_uvs[i]
+                for k in 0..3u64 {
+                    let pu = tri_uv[k].0
+                    let pv = tri_uv[k].1
+                    if pu < min_u { min_u = pu }
+                    if pu > max_u { max_u = pu }
+                    if pv < min_v { min_v = pv }
+                    if pv > max_v { max_v = pv }
+                }
+            }
+        } else {
+            for i in 0..faces.len() {
+                let fi = faces[i]
+                let vs: [u32; 3] = [out.fa[fi], out.fb[fi], out.fc[fi]]
+                for k in 0..3u64 {
+                    let p = solid_v(out, vs[k])
+                    let pu = v3_dot(p, u_axis)
+                    let pv = v3_dot(p, v_axis)
+                    if pu < min_u { min_u = pu }
+                    if pu > max_u { max_u = pu }
+                    if pv < min_v { min_v = pv }
+                    if pv > max_v { max_v = pv }
+                }
             }
         }
         let raw_w = std.f64.max(max_u - min_u, 1e-5)
@@ -305,6 +597,8 @@ pub fn unwrap_atlas(
             place_x: 0.0,
             place_y: 0.0,
             rotated: false,
+            has_custom_uv: use_lscm,
+            face_uvs: lscm_uvs,
         })
     }
 
@@ -365,15 +659,25 @@ pub fn unwrap_atlas(
         let ch = charts[ci]
         for j in 0..ch.faces.len() {
             let fi = ch.faces[j]
-            let pa = solid_v(out, out.fa[fi])
-            let pb = solid_v(out, out.fb[fi])
-            let pc = solid_v(out, out.fc[fi])
-            let dua = v3_dot(pa, ch.u_axis) - ch.min_u
-            let dva = v3_dot(pa, ch.v_axis) - ch.min_v
-            let dub = v3_dot(pb, ch.u_axis) - ch.min_u
-            let dvb = v3_dot(pb, ch.v_axis) - ch.min_v
-            let duc = v3_dot(pc, ch.u_axis) - ch.min_u
-            let dvc = v3_dot(pc, ch.v_axis) - ch.min_v
+            let dua: f64 = 0.0; let dva: f64 = 0.0
+            let dub: f64 = 0.0; let dvb: f64 = 0.0
+            let duc: f64 = 0.0; let dvc: f64 = 0.0
+            if ch.has_custom_uv {
+                let tuv = ch.face_uvs[j]
+                dua = tuv[0].0 - ch.min_u; dva = tuv[0].1 - ch.min_v
+                dub = tuv[1].0 - ch.min_u; dvb = tuv[1].1 - ch.min_v
+                duc = tuv[2].0 - ch.min_u; dvc = tuv[2].1 - ch.min_v
+            } else {
+                let pa = solid_v(out, out.fa[fi])
+                let pb = solid_v(out, out.fb[fi])
+                let pc = solid_v(out, out.fc[fi])
+                dua = v3_dot(pa, ch.u_axis) - ch.min_u
+                dva = v3_dot(pa, ch.v_axis) - ch.min_v
+                dub = v3_dot(pb, ch.u_axis) - ch.min_u
+                dvb = v3_dot(pb, ch.v_axis) - ch.min_v
+                duc = v3_dot(pc, ch.u_axis) - ch.min_u
+                dvc = v3_dot(pc, ch.v_axis) - ch.min_v
+            }
             if ch.rotated {
                 fuv_a[fi] = ((ch.place_x + dva * lo).to_f32(), (ch.place_y + dua * lo).to_f32())
                 fuv_b[fi] = ((ch.place_x + dvb * lo).to_f32(), (ch.place_y + dub * lo).to_f32())

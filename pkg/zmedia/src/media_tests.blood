@@ -2576,3 +2576,428 @@ test "wave4 h264 in-loop deblocking multi-slice accumulation and p-skip" {
     let right_mid = ms_frames[0].pixels[(8 * 32 + 28) * 4].to_i32()
     assert right_mid >= left_mid + 10
 }
+
+// ============================================================================
+// Cycle 1 SOTA Codec & Audio DSP Regression Tests
+// ============================================================================
+
+priv fn make_textured_luma_64x64() -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(64 * 64)
+    for y in 0..64u64 {
+        for x in 0..64u64 {
+            // Smooth broad Gaussian blob centered near (30, 26) + mild non-periodic detail
+            // so HEX gradient descent converges uniquely from (0, 0) to true displacement.
+            let dx = x.to_f64() - 30.0
+            let dy = y.to_f64() - 26.0
+            let blob = 140.0 * std.f64.exp(-(dx * dx + dy * dy) / 140.0)
+            let detail = 18.0 * std.f64.sin(x.to_f64() * 0.43 + y.to_f64() * 0.17)
+                + 14.0 * std.f64.cos(y.to_f64() * 0.51 - x.to_f64() * 0.13)
+            let px = std.num.clamp(std.f64.round(45.0 + blob + detail).to_i32(), 16, 235)
+            out.push(px.to_u8())
+        }
+    }
+    out
+}
+
+priv fn make_fast_moving_box_frame(width: u32, height: u32, frame_idx: u32) -> ImageRgba {
+    let pixels: Vec<u8> = Vec.with_capacity(width.to_u64() * height.to_u64() * 4)
+    let bx = 16 + frame_idx * 12
+    let by = 24 + frame_idx * 2
+    for y in 0..height {
+        for x in 0..width {
+            let r: u8 = 40
+            let g: u8 = 60
+            let b: u8 = 90
+            if x >= bx && x < bx + 32 && y >= by && y < by + 32 {
+                let lx = x - bx
+                let ly = y - by
+                r = (180 + ((lx * 3 + ly) % 70)).to_u8()
+                g = (90 + ((ly * 5 + lx * 2) % 100)).to_u8()
+                b = (40 + (((lx ^ ly) * 7) % 120)).to_u8()
+            }
+            pixels.push(r)
+            pixels.push(g)
+            pixels.push(b)
+            pixels.push(255)
+        }
+    }
+    ImageRgba { width, height, pixels }
+}
+
+test "cycle1 h264 hex me large displacement half-pel and rdo" {
+    // 1. QP-adaptive Lagrange multiplier and exact se(v) bit counts
+    assert h264_lambda_motion(12) == 1
+    assert h264_lambda_motion(18) == 2
+    assert h264_lambda_motion(24) == 3
+    assert h264_lambda_motion(30) == 7
+    assert h264_se_bits(0) == 1
+    assert h264_se_bits(1) == 3
+    assert h264_se_bits(-1) == 3
+    assert h264_se_bits(2) == 5
+    assert h264_se_bits(-2) == 5
+
+    let ref_y = make_textured_luma_64x64()
+    let zero_mv = H264Mv { mvx: 0, mvy: 0, is_intra: false, avail: false }
+    let lam = h264_lambda_motion(24)
+
+    // 2. Large integer displacement (+12, +6) exceeds legacy +-8px grid
+    let src_large: Vec<u8> = Vec.with_capacity(64 * 64)
+    for y in 0..64u64 {
+        for x in 0..64u64 {
+            src_large.push(h264_ref_luma_px(ref_y, 64, 64, x.to_i64() + 12, y.to_i64() + 6).to_u8())
+        }
+    }
+    let (mvx_l, mvy_l, cost_l) = h264_search_mv_16x16(
+        src_large,
+        ref_y,
+        64,
+        64,
+        1,
+        1,
+        0,
+        0,
+        zero_mv,
+        zero_mv,
+        zero_mv,
+        lam,
+    )
+    assert mvx_l == 12 * 4
+    assert mvy_l == 6 * 4
+    assert cost_l < 150
+
+    // 3. Fractional half-pel displacement (+5.5, -2.5) = (+22, -10) qpel via exact 6-tap FIR
+    let src_hp: Vec<u8> = Vec.with_capacity(64 * 64)
+    for y in 0..64u64 {
+        for x in 0..64u64 {
+            src_hp.push(h264_sample_luma_qpel(ref_y, 64, 64, x.to_i64(), y.to_i64(), 22, -10))
+        }
+    }
+    let (mvx_h, mvy_h, cost_h) = h264_search_mv_16x16(
+        src_hp,
+        ref_y,
+        64,
+        64,
+        1,
+        1,
+        0,
+        0,
+        zero_mv,
+        zero_mv,
+        zero_mv,
+        lam,
+    )
+    assert mvx_h == 22
+    assert mvy_h == -10
+    assert (mvx_h & 3) == 2 && (mvy_h & 3) == 2
+    assert cost_h < 150
+
+    // 4. End-to-end GOP roundtrip on 12px/frame moving textured box
+    let frames: Vec<ImageRgba> = [
+        make_fast_moving_box_frame(128, 96, 0),
+        make_fast_moving_box_frame(128, 96, 1),
+        make_fast_moving_box_frame(128, 96, 2),
+        make_fast_moving_box_frame(128, 96, 3),
+    ]
+    let s_idr = encode_h264_stream(frames, H264Config { qp: 24, fps_num: 24, fps_den: 1, gop_size: 1 })?
+    let s_gop = encode_h264_stream(frames, H264Config { qp: 24, fps_num: 24, fps_den: 1, gop_size: 24 })?
+    assert s_gop.frames[0][0] == 0x65
+    assert s_gop.frames[1][0] == 0x41
+
+    let idr_bytes: u64 = 0
+    for f in s_idr.frames { idr_bytes += f.len() }
+    let gop_bytes: u64 = 0
+    for f in s_gop.frames { gop_bytes += f.len() }
+    assert gop_bytes * 2 < idr_bytes
+
+    let annexb = encode_h264_annexb(frames, H264Config { qp: 24, fps_num: 24, fps_den: 1, gop_size: 24 })?
+    let decoded = decode_h264_annexb(annexb)?
+    assert decoded.len() == 4
+    for i in 0..4u64 {
+        assert image_psnr_rgb(frames[i], decoded[i]) > 34.0
+    }
+}
+
+test "cycle1 music polyblep oscillators and zdf svf" {
+    // 1. Exact 2nd-order PolyBLEP residual boundary & continuity checks
+    assert poly_blep(0.5, 0.01) == 0.0
+    assert std.f64.abs(poly_blep(0.0, 0.01) - (-1.0)) < 1e-12
+    assert std.f64.abs(poly_blep(0.01, 0.01)) < 1e-12
+    assert std.f64.abs(poly_blep(0.99, 0.01)) < 1e-12
+    assert poly_blep(0.99999, 0.01) > 0.99
+
+    // Sawtooth wrap at t=0/1 and square transition at t=0.5 are continuous (no 2.0 jump)
+    let dt = 0.05
+    assert std.f64.abs(saw_osc(0.0001, dt) - saw_osc(0.9999, dt)) < 0.05
+    assert std.f64.abs(square_osc(0.0001, dt) - square_osc(0.9999, dt)) < 0.05
+    assert std.f64.abs(square_osc(0.4999, dt) - square_osc(0.5001, dt)) < 0.05
+    for k in 0..200u64 {
+        let p = k.to_f64() / 200.0
+        let sv = saw_osc(p, dt)
+        let sq = square_osc(p, dt)
+        assert sv >= -1.05 && sv <= 1.05
+        assert sq >= -1.05 && sq <= 1.05
+    }
+
+    // 2. Zavalishin TPT ZDF 12dB/oct SVF DC unity and Butterworth -3dB cutoff response
+    let sr = 48000.0
+    let svf_dc = zdf_svf_new()
+    let dc_lp: f64 = 0.0
+    let dc_bp: f64 = 0.0
+    let dc_hp: f64 = 0.0
+    for _ in 0..2000u64 {
+        let (lp, bp, hp) = zdf_svf_tick(mut svf_dc, 1.0, 1000.0, 0.7071067811865476, sr)
+        dc_lp = lp
+        dc_bp = bp
+        dc_hp = hp
+    }
+    assert std.f64.abs(dc_lp - 1.0) < 1e-4
+    assert std.f64.abs(dc_bp) < 1e-4
+    assert std.f64.abs(dc_hp) < 1e-4
+
+    // Cutoff at 1 kHz, Q = 1/sqrt(2) -> LP and HP gain ~= 0.7071 (-3 dB)
+    let svf_bw = zdf_svf_new()
+    let lp_sq: f64 = 0.0
+    let hp_sq: f64 = 0.0
+    let n_acc: u64 = 0
+    for i in 0..4800u64 {
+        let x = std.f64.sin(std.f64.TAU * 1000.0 * i.to_f64() / sr)
+        let (lp, _, hp) = zdf_svf_tick(mut svf_bw, x, 1000.0, 0.7071067811865476, sr)
+        if i >= 2400 {
+            lp_sq += lp * lp
+            hp_sq += hp * hp
+            n_acc += 1
+        }
+    }
+    let lp_gain = std.f64.sqrt((2.0 * lp_sq) / n_acc.to_f64())
+    let hp_gain = std.f64.sqrt((2.0 * hp_sq) / n_acc.to_f64())
+    assert std.f64.abs(lp_gain - 0.7071067811865476) < 0.03
+    assert std.f64.abs(hp_gain - 0.7071067811865476) < 0.03
+
+    // Resonant stability at Q=4.0 -> LP gain at cutoff ~= 4.0
+    let svf_res = zdf_svf_new()
+    let res_pk: f64 = 0.0
+    for i in 0..4800u64 {
+        let x = std.f64.sin(std.f64.TAU * 1000.0 * i.to_f64() / sr)
+        let (lp, _, _) = zdf_svf_tick(mut svf_res, x, 1000.0, 4.0, sr)
+        if i >= 2400 {
+            let a = std.f64.abs(lp)
+            if a > res_pk { res_pk = a }
+        }
+    }
+    assert res_pk > 3.5 && res_pk < 4.2
+
+    // High-cutoff high-Q stability check
+    let svf_hi = zdf_svf_new()
+    for i in 0..1000u64 {
+        let x = std.f64.sin(std.f64.TAU * 8000.0 * i.to_f64() / sr)
+        let (lp, bp, hp) = zdf_svf_tick(mut svf_hi, x, 20000.0, 10.0, sr)
+        assert lp == lp && bp == bp && hp == hp
+        assert std.f64.abs(lp) < 50.0
+    }
+}
+
+test "cycle1 loudness bs1770-4 annex2 48-tap true peak" {
+    // 1. Unity DC gain per phase: constant 0.5 measures exact -6.0206 dBTP
+    let dc_samples: Vec<f32> = Vec.filled(4800, 0.5)
+    let dc_buf = AudioBuffer { sample_rate: 48000, channels: 1, samples: dc_samples }
+    let dc_rep = measure_loudness(dc_buf)?
+    assert std.f64.abs(dc_rep.true_peak_dbtp - (-6.0205999)) < 0.01
+
+    // 2. Inter-sample peak: [0.7071, +0.7071, -0.7071, -0.7071] has sample peak -3.01 dBFS
+    // and reconstructed true peak ~+3.01 dB above sample peak (~0.0 to +0.35 dBTP)
+    let isp_samples: Vec<f32> = Vec.with_capacity(400)
+    let v_isp: f32 = 0.70710678
+    for _ in 0..100u64 {
+        isp_samples.push(v_isp)
+        isp_samples.push(v_isp)
+        isp_samples.push(-v_isp)
+        isp_samples.push(-v_isp)
+    }
+    let isp_buf = AudioBuffer { sample_rate: 48000, channels: 1, samples: isp_samples }
+    let isp_rep = measure_loudness(isp_buf)?
+    // True peak exceeds sample peak (-3.01 dBFS) by ~+3.0 to +3.3 dB
+    assert isp_rep.true_peak_dbtp > -0.1 && isp_rep.true_peak_dbtp < 0.4
+
+    // 3. Full-scale alternating [+1.0, +1.0, -1.0, -1.0] hits ~+3.01 dBTP (+3.29 dBTP DC-normalized)
+    let fs_samples: Vec<f32> = Vec.with_capacity(400)
+    for _ in 0..100u64 {
+        fs_samples.push(1.0)
+        fs_samples.push(1.0)
+        fs_samples.push(-1.0)
+        fs_samples.push(-1.0)
+    }
+    let fs_buf = AudioBuffer { sample_rate: 48000, channels: 1, samples: fs_samples }
+    let fs_rep = measure_loudness(fs_buf)?
+    assert fs_rep.true_peak_dbtp >= 2.95 && fs_rep.true_peak_dbtp <= 3.40
+
+    // 4. Short buffer (< 12 frames) handles boundary clamping cleanly
+    let short_buf = AudioBuffer { sample_rate: 48000, channels: 1, samples: [0.5, 0.5, -0.5, -0.5] }
+    let short_rep = measure_loudness(short_buf)?
+    assert short_rep.true_peak_dbtp == short_rep.true_peak_dbtp
+    assert short_rep.true_peak_dbtp > -6.5
+}
+
+test "cycle3 fast png encoder bit-exact roundtrip" {
+    // 1. Odd and small dimensions (exercises peeled x < 4 lead & row 0 None/Sub path)
+    let dims: [(u32, u32); 4] = [(1, 1), (3, 5), (37, 19), (64, 48)]
+    for di in 0..4u64 {
+        let (w, h) = dims[di]
+        let grad = make_gradient_rgba(w, h)
+        let enc = encode_png(grad)?
+        let dec = decode_png(enc)?
+        assert dec.width == w && dec.height == h
+        assert dec.pixels.len() == grad.pixels.len()
+        for i in 0..grad.pixels.len() {
+            assert dec.pixels[i] == grad.pixels[i]
+        }
+    }
+
+    // 2. Solid opaque and fully transparent images
+    let solid = make_solid_rgba(40, 24, 18, 128, 240, 255)
+    let dec_s = decode_png(encode_png(solid)?)?
+    for i in 0..solid.pixels.len() {
+        assert dec_s.pixels[i] == solid.pixels[i]
+    }
+    let transp = make_solid_rgba(32, 24, 0, 0, 0, 0)
+    let dec_t = decode_png(encode_png(transp)?)?
+    for i in 0..transp.pixels.len() {
+        assert dec_t.pixels[i] == transp.pixels[i]
+    }
+
+    // 3. High-contrast checkerboard with alpha variation (exercises Sub vs Paeth choice)
+    let cw: u32 = 33
+    let ch: u32 = 27
+    let cpx: Vec<u8> = Vec.with_capacity(cw.to_u64() * ch.to_u64() * 4)
+    for y in 0..ch {
+        for x in 0..cw {
+            let odd = ((x + y) & 1) != 0
+            cpx.push(if odd { 250 } else { 10 })
+            cpx.push(if odd { 30 } else { 220 })
+            cpx.push((((x * 7 + y * 13) * 3) & 255).to_u8())
+            cpx.push(if (x & 2) != 0 { 255 } else { 112 })
+        }
+    }
+    let chk = ImageRgba { width: cw, height: ch, pixels: cpx }
+    let dec_c = decode_png(encode_png(chk)?)?
+    assert dec_c.pixels.len() == chk.pixels.len()
+    for i in 0..chk.pixels.len() {
+        assert dec_c.pixels[i] == chk.pixels[i]
+    }
+}
+
+test "cycle4: single-GOP parallel H.264 ME produces valid Annex-B/MP4 matching scalar PSNR" {
+    let frames: Vec<ImageRgba> = Vec.with_capacity(8)
+    for fi in 0..8u32 {
+        frames.push(make_fast_moving_box_frame(128, 96, fi))
+    }
+    let cfg = H264Config { qp: 24, fps_num: 24, fps_den: 1, gop_size: 24 }
+    let s_scalar = encode_h264_stream(frames, cfg)?
+    let s_par = provide { std.tasks.PoolTasks } {
+        encode_h264_stream_parallel(frames, cfg)?
+    }
+    assert s_par.frames.len() == 8
+    assert s_par.frames[0][0] == 0x65
+    for fi in 1..8u64 {
+        assert s_par.frames[fi][0] == 0x41
+    }
+
+    let w_sc = std.bytes.Writer.new()
+    push_annexb_nal(mut w_sc, s_scalar.sps)
+    push_annexb_nal(mut w_sc, s_scalar.pps)
+    for nal in s_scalar.frames {
+        push_annexb_nal(mut w_sc, nal)
+    }
+    let dec_sc = decode_h264_annexb(w_sc.into_vec())?
+
+    let w_pa = std.bytes.Writer.new()
+    push_annexb_nal(mut w_pa, s_par.sps)
+    push_annexb_nal(mut w_pa, s_par.pps)
+    for nal in s_par.frames {
+        push_annexb_nal(mut w_pa, nal)
+    }
+    let dec_pa = decode_h264_annexb(w_pa.into_vec())?
+
+    assert dec_sc.len() == 8
+    assert dec_pa.len() == 8
+    for fi in 0..8u64 {
+        assert dec_pa[fi].width == 128 && dec_pa[fi].height == 96
+        let psnr_sc = image_psnr_rgb(frames[fi], dec_sc[fi])
+        let psnr_pa = image_psnr_rgb(frames[fi], dec_pa[fi])
+        assert psnr_pa > 34.0
+        assert psnr_pa + 1.5 >= psnr_sc
+    }
+
+    // Verify single-GOP parallel MP4 mux roundtrip
+    let mp4_par = provide { std.tasks.PoolTasks } {
+        encode_mp4_h264_parallel(
+            frames,
+            .None,
+            Mp4Options { fps_num: 24, fps_den: 1, qp: 24, jpeg_quality: 90, audio_codec: .Pcm16 },
+        )?
+    }
+    assert mp4_par.len() > 128
+}
+
+test "cycle4: block-rate ZDF SVF coefficients match sample-rate SVF within audio tolerance" {
+    let sr = 48000.0
+    let inv_sr = 1.0 / sr
+    let n_samp: u64 = 4800
+    let svf_ref = zdf_svf_new()
+    let svf_blk = zdf_svf_new()
+    let fc_hi = 4000.0
+    let fc_lo = 400.0
+    let fc_span = fc_hi - fc_lo
+    let fc_env: f64 = 1.0
+    let fc_mul = std.f64.exp(-4.2 * inv_sr)
+    let prev_fc: f64 = -1.0
+    let c_blk = zdf_svf_coeffs(fc_hi, 1.1, sr)
+    let ph: f64 = 0.0
+    let dt = 220.0 * inv_sr
+    let sq_err: f64 = 0.0
+    let max_err: f64 = 0.0
+
+    for k in 0..n_samp {
+        ph += dt
+        let x = saw_osc(ph, dt)
+        let fc = fc_lo + fc_span * fc_env
+        fc_env *= fc_mul
+        if (k & 15) == 0 && (prev_fc < 0.0 || std.f64.abs(fc - prev_fc) > 0.5) {
+            c_blk = zdf_svf_coeffs(fc, 1.1, sr)
+            prev_fc = fc
+        }
+        let (lp_ref, _, _) = zdf_svf_tick(mut svf_ref, x, fc, 1.1, sr)
+        let (lp_blk, _, _) = zdf_svf_tick_coeffs(mut svf_blk, x, c_blk)
+        let diff = std.f64.abs(lp_ref - lp_blk)
+        sq_err += diff * diff
+        if diff > max_err {
+            max_err = diff
+        }
+    }
+    let rmse = std.f64.sqrt(sq_err / n_samp.to_f64())
+    assert rmse < 0.015
+    assert max_err < 0.06
+
+    // Ensure score rendering across all patches stays finite, bounded, and non-silent
+    let notes = parse_score_notation("C4:q E4:q G4:q", 120.0)?
+    let patches: [SynthPatch; 7] = [
+        .SubBass,
+        .SuperSaw,
+        .ElectricPiano,
+        .WarmPad,
+        .Pluck,
+        .BellFm,
+        .Bass808,
+    ]
+    for pi in 0..7u64 {
+        let buf = render_poly_notes(notes, patches[pi], 48000, 1.6, 0.7)?
+        assert buf.channels == 2
+        let peak: f32 = 0.0
+        for si in 0..buf.samples.len() {
+            let v = buf.samples[si]
+            assert v == v && v >= -1.05 && v <= 1.05
+            let av = std.f32.abs(v)
+            if av > peak { peak = av }
+        }
+        assert peak > 0.05
+    }
+}

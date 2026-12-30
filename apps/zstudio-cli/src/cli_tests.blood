@@ -517,28 +517,32 @@ test "cli session isolation excludes stale journal when use_journal is false" {
         let clean_src = "part = cyl(4, 8, 16)\n"
         std.sys.Fs.write_atomic(zs_path, std.bytes.of_str(clean_src).view_of())?
 
-        let (iso_sess, _d1) = load_source_and_prepare_session(
-            .Some(zs_path.clone()),
-            "",
-            journal_path,
-            false,
-            [],
-            false,
-        ) catch {
-            CliError { .. } => { assert false; return () }
+        let (iso_sess, _d1) = provide { std.tasks.PoolTasks } {
+            load_source_and_prepare_session(
+                .Some(zs_path.clone()),
+                "",
+                journal_path,
+                false,
+                [],
+                false,
+            ) catch {
+                CliError { .. } => { assert false; return () }
+            }
         }
         assert iso_sess.doc_view().solids.parts.len() == 1
         assert iso_sess.doc_view().solids.parts[0].0 == "part"
 
-        let (shared_sess, _d2) = load_source_and_prepare_session(
-            .Some(zs_path),
-            "",
-            journal_path,
-            true,
-            [],
-            false,
-        ) catch {
-            CliError { .. } => { assert false; return () }
+        let (shared_sess, _d2) = provide { std.tasks.PoolTasks } {
+            load_source_and_prepare_session(
+                .Some(zs_path),
+                "",
+                journal_path,
+                true,
+                [],
+                false,
+            ) catch {
+                CliError { .. } => { assert false; return () }
+            }
         }
         assert shared_sess.doc_view().solids.parts.len() == 2
         assert shared_sess.doc_view().solids.parts[0].0 == "ghost"
@@ -997,3 +1001,113 @@ comp "long_c" 64x64 @60fps 65s {
         }
     }
 }
+
+test "cli bench returns valid JSON timings and parallel multi-frame export matches single-frame PBR render" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let td = std.r#test.TempDir.with_prefix("zstudio_cli_bench_")?
+            defer td.close_quiet()
+            let zs_path = std.path.join(td.path(), "bench_scene.zs")
+            let src = """
+units("mm")
+part = box(10, 10, 4) | bevel(vertical, 0.3) | mat("brushed_steel", color=[0.7, 0.72, 0.76], metallic=0.9, roughness=0.3)
+comp "main" 96x64 @24fps 1s {
+  bg("#101820")
+  stage3d("part", view="iso")
+}
+"""
+            std.sys.Fs.write_atomic(zs_path, std.bytes.of_str(src).view_of())?
+
+            // 1) zstudio bench --json (single frame PNG)
+            let r_png = run_cli(["bench", zs_path.clone(), "--at", "0.25", "--json"], "")
+            assert r_png.exit_code == 0
+            let c = std.json.Cursor.new(std.bytes.of_str(r_png.stdout).view_of())
+            assert c.field("solids")?.as_u64()? == 1
+            assert c.field("comps")?.as_u64()? == 1
+            assert c.field("frames")?.as_u64()? == 1
+            assert c.field("out_bytes")?.as_u64()? > 0
+            assert c.field("total_ms")?.as_f64()? > 0.0
+            assert c.field("dsl_eval_ms")?.as_f64()? >= 0.0
+            assert c.field("render_ms")?.as_f64()? >= 0.0
+            assert c.field("encode_ms")?.as_f64()? >= 0.0
+            assert r_png.stdout.contains("\"format\":\"png\"")
+
+            // 2) zstudio bench --frames 0..2 --json (multi-frame MP4)
+            let r_mp4 = run_cli(["bench", zs_path.clone(), "--frames", "0..2", "--json"], "")
+            assert r_mp4.exit_code == 0
+            let cm = std.json.Cursor.new(std.bytes.of_str(r_mp4.stdout).view_of())
+            assert cm.field("frames")?.as_u64()? == 2
+            assert cm.field("out_bytes")?.as_u64()? > 0
+            assert cm.field("total_ms")?.as_f64()? > 0.0
+            assert r_mp4.stdout.contains("\"format\":\"mp4\"")
+
+            // 3) Parallel in-memory render_frames_seq matches single-frame render_frame pixel-for-pixel
+            let (sess, _d) = load_source_and_prepare_session(.Some(zs_path), "", std.path.join(td.path(), "tx.journal"), false, [], false) catch {
+                CliError { .. } => { assert false; return () }
+            }
+            let (frames, fps, _audio) = render_frames_seq(sess, .Some("main"), .Some("0..4"), zcad.RenderConfig {}) catch {
+                CliError { .. } => { assert false; return () }
+            }
+            assert frames.len() == 4
+            for f in 0u64..4u64 {
+                let ref_res = zstudio.ir.render_frame(sess.doc_view(), "main", zmotion.Tick.from_frame(f, fps), false) catch {
+                    zstudio.ir.Error { .. } => { assert false; return () }
+                }
+                assert frames[f].width == ref_res.rgba.width
+                assert frames[f].height == ref_res.rgba.height
+                assert frames[f].pixels.len() == ref_res.rgba.pixels.len()
+                for pi in 0..ref_res.rgba.pixels.len() {
+                    assert frames[f].pixels[pi] == ref_res.rgba.pixels[pi]
+                }
+            }
+        }
+    }
+}
+
+test "cli render_frames_seq matches parallel audio-reactive multicam frames" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let td = std.r#test.TempDir.with_prefix("zstudio_cli_seq_audio_")?
+            defer td.close_quiet()
+            let zs_path = std.path.join(td.path(), "multicam_audio.zs")
+            let src = """
+units("mm")
+part = box(8, 8, 4) | mat("matte", color=[0.4, 0.7, 0.9], metallic=0.1, roughness=0.6)
+comp "cam_a" 64x48 @24fps 1s {
+  bg("#102030")
+  stage3d("part", view="iso")
+}
+comp "cam_b" 64x48 @24fps 1s {
+  bg("#301818")
+  stage3d("part", view="front")
+}
+comp "main" 64x48 @24fps 1s {
+  bg("#0b1018")
+  score("A2:h F2:h", patch="808", name="bass_808", at=0.0s, gain=0.58)
+  multicam(["cam_a", "cam_b"], cuts=[[0s, 0], [0.09s, 1]], name="pip", x=4, y=4, w=56, h=40, z=2)
+  audio_bars(name="eq", x=4, y=32, w=56, h=12, bands=8, gap=1, z=4)
+}
+"""
+            std.sys.Fs.write_atomic(zs_path, std.bytes.of_str(src).view_of())?
+            let (sess, _d) = load_source_and_prepare_session(.Some(zs_path), "", std.path.join(td.path(), "tx.journal"), false, [], false) catch {
+                CliError { .. } => { assert false; return () }
+            }
+            let (frames, fps, audio_opt) = render_frames_seq(sess, .Some("main"), .Some("0..4"), zcad.RenderConfig {}) catch {
+                CliError { .. } => { assert false; return () }
+            }
+            assert frames.len() == 4
+            assert audio_opt.is_some()
+            for f in 0u64..4u64 {
+                let ref_res = zstudio.ir.render_frame_parallel(sess.doc_view(), "main", zmotion.Tick.from_frame(f, fps), zstudio.ir.FrameRenderOptions {}) catch {
+                    zstudio.ir.Error { .. } => { assert false; return () }
+                }
+                assert frames[f].pixels.len() == ref_res.rgba.pixels.len()
+                for pi in 0..ref_res.rgba.pixels.len() {
+                    assert frames[f].pixels[pi] == ref_res.rgba.pixels[pi]
+                }
+            }
+        }
+    }
+}
+
+

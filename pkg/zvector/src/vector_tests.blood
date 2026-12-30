@@ -2388,8 +2388,9 @@ test "retouch poisson clone patchmatch inpaint selections guided refine puppet w
     let cloned = poisson_seamless_clone(dst.view_of(), src.view_of(), mask.view_of(), w, h, 0, 0, 80)
     // Boundary-adjacent cloned pixel adapts close to dst (200), not dark src (80).
     assert cloned[(12 * wu + 12) * 4] > 170
-    // Inner bump remains brighter than surrounding cloned patch pixel.
-    assert cloned[(16 * wu + 16) * 4] > cloned[(13 * wu + 13) * 4] + 30
+    // Inner bump remains brighter than surrounding cloned patch pixel in linear light.
+    // (140/255 -> 0.2623, 80/255 -> 0.0802, dst 200/255 -> 0.5776; 0.5776 + 0.1821 = 0.7597 -> ~226 sRGB, delta +26.)
+    assert cloned[(16 * wu + 16) * 4] > cloned[(13 * wu + 13) * 4] + 20
 
     // 2. PatchMatch inpainting replaces a black hole with surrounding warm color.
     let hole_img: Vec<u8> = Vec.filled(npix * 4, 255)
@@ -2873,4 +2874,744 @@ test "wave4 color covariance guided filter isoluminant edge and multi-subpath po
         }
     }
     assert move_count == 2
+}
+
+priv fn point_to_seg_dist_vt(px: f32, py: f32, x0: f32, y0: f32, x1: f32, y1: f32) -> f32 {
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let len2 = dx * dx + dy * dy
+    if len2 <= 1e-12 {
+        let ex = px - x0
+        let ey = py - y0
+        return std.f32.sqrt(ex * ex + ey * ey)
+    }
+    let t = clamp_f32(((px - x0) * dx + (py - y0) * dy) / len2, 0.0, 1.0)
+    let ex = px - (x0 + t * dx)
+    let ey = py - (y0 + t * dy)
+    std.f32.sqrt(ex * ex + ey * ey)
+}
+
+test "cycle1 multigrid poisson pyramid patchmatch and wang bezier flattening" {
+    // 1. Multigrid V-Cycle linear-light Poisson converges to residual < 1.0/255 on a 64x64 interior hole in 6 V-cycles.
+    let gw: u64 = 66
+    let gh: u64 = 66
+    let g_npix = gw * gh
+    let inside: Vec<u8> = Vec.filled(g_npix, 0)
+    let red: Vec<u64> = []
+    let black: Vec<u64> = []
+    let rhs_r: Vec<f32> = Vec.filled(g_npix, 0.0)
+    let rhs_g: Vec<f32> = Vec.filled(g_npix, 0.0)
+    let rhs_b: Vec<f32> = Vec.filled(g_npix, 0.0)
+    let ur: Vec<f32> = Vec.filled(g_npix, srgb_to_linear(220.0 / 255.0))
+    let ug: Vec<f32> = Vec.filled(g_npix, srgb_to_linear(180.0 / 255.0))
+    let ub: Vec<f32> = Vec.filled(g_npix, srgb_to_linear(150.0 / 255.0))
+    let sr: Vec<f32> = Vec.filled(g_npix, srgb_to_linear(40.0 / 255.0))
+    let sg: Vec<f32> = Vec.filled(g_npix, srgb_to_linear(50.0 / 255.0))
+    let sb: Vec<f32> = Vec.filled(g_npix, srgb_to_linear(60.0 / 255.0))
+
+    for y in 0..gh {
+        for x in 0..gw {
+            let p = y * gw + x
+            if x >= 1 && x <= 64 && y >= 1 && y <= 64 {
+                inside[p] = 1
+                if (x + y) % 2 == 0 {
+                    red.push(p)
+                } else {
+                    black.push(p)
+                }
+                // Deliberately cold initial guess far from boundary.
+                ur[p] = 0.05
+                ug[p] = 0.05
+                ub[p] = 0.05
+                if x >= 24 && x <= 40 && y >= 24 && y <= 40 {
+                    sr[p] = srgb_to_linear(200.0 / 255.0)
+                    sg[p] = srgb_to_linear(120.0 / 255.0)
+                    sb[p] = srgb_to_linear(80.0 / 255.0)
+                }
+            }
+        }
+    }
+    for y in 1..65u64 {
+        for x in 1..65u64 {
+            let p = y * gw + x
+            rhs_r[p] = 4.0 * sr[p] - sr[p - 1] - sr[p + 1] - sr[p - gw] - sr[p + gw]
+            rhs_g[p] = 4.0 * sg[p] - sg[p - 1] - sg[p + 1] - sg[p - gw] - sg[p + gw]
+            rhs_b[p] = 4.0 * sb[p] - sb[p - 1] - sb[p + 1] - sb[p - gw] - sb[p + gw]
+        }
+    }
+    poisson_solve_vcycles(
+        gw, gh, inside.view_of(), red.view_of(), black.view_of(),
+        rhs_r.view_of(), rhs_g.view_of(), rhs_b.view_of(),
+        mut ur, mut ug, mut ub,
+        6,
+    )
+    let res_r: Vec<f32> = Vec.filled(g_npix, 0.0)
+    let res_g: Vec<f32> = Vec.filled(g_npix, 0.0)
+    let res_b: Vec<f32> = Vec.filled(g_npix, 0.0)
+    let mr0 = poisson_compute_residuals(
+        gw, gh, red.view_of(), rhs_r.view_of(), rhs_g.view_of(), rhs_b.view_of(),
+        ur.view_of(), ug.view_of(), ub.view_of(),
+        mut res_r, mut res_g, mut res_b,
+    )
+    let mr1 = poisson_compute_residuals(
+        gw, gh, black.view_of(), rhs_r.view_of(), rhs_g.view_of(), rhs_b.view_of(),
+        ur.view_of(), ug.view_of(), ub.view_of(),
+        mut res_r, mut res_g, mut res_b,
+    )
+    let max_res = if mr0 > mr1 { mr0 } else { mr1 }
+    assert max_res < (1.0 / 255.0)
+
+    // Verify full-API poisson_seamless_clone on a large 64x64 mask inside 80x80 eliminates boundary halo.
+    let pw: u32 = 80
+    let ph: u32 = 80
+    let pwu = pw.to_u64()
+    let p_npix = pwu * ph.to_u64()
+    let p_dst: Vec<u8> = Vec.filled(p_npix * 4, 255)
+    let p_src: Vec<u8> = Vec.filled(p_npix * 4, 255)
+    let p_mask: Vec<u8> = Vec.filled(p_npix, 0)
+    for y in 0..ph {
+        for x in 0..pw {
+            let i = y.to_u64() * pwu + x.to_u64()
+            let pi = i * 4
+            p_dst[pi] = 200; p_dst[pi + 1] = 190; p_dst[pi + 2] = 180; p_dst[pi + 3] = 255
+            p_src[pi] = 30; p_src[pi + 1] = 30; p_src[pi + 2] = 30; p_src[pi + 3] = 255
+            if x >= 8 && x < 72 && y >= 8 && y < 72 {
+                p_mask[i] = 255
+            }
+        }
+    }
+    let p_out = poisson_seamless_clone(p_dst.view_of(), p_src.view_of(), p_mask.view_of(), pw, ph, 0, 0, 48)
+    let center_idx = (40u64 * pwu + 40) * 4
+    // Zero-gradient dark src cloned onto bright dst must match dst everywhere, even at the center!
+    assert abs_diff_u8(p_out[center_idx], 200) <= 2
+    assert abs_diff_u8(p_out[center_idx + 1], 190) <= 2
+    assert abs_diff_u8(p_out[center_idx + 2], 180) <= 2
+
+    // 2. Multi-Scale Pyramid PatchMatch bridges a 16px-wide hole across a bold striped bar cleanly.
+    let iw: u32 = 64
+    let ih: u32 = 64
+    let iwu = iw.to_u64()
+    let i_npix = iwu * ih.to_u64()
+    let bar_img: Vec<u8> = Vec.filled(i_npix * 4, 255)
+    let bar_mask: Vec<u8> = Vec.filled(i_npix, 0)
+    for y in 0..ih {
+        for x in 0..iw {
+            let i = y.to_u64() * iwu + x.to_u64()
+            let pi = i * 4
+            let in_hole = x >= 24 && x < 40 && y >= 20 && y < 44
+            if in_hole {
+                bar_mask[i] = 255
+                bar_img[pi] = 0; bar_img[pi + 1] = 0; bar_img[pi + 2] = 0; bar_img[pi + 3] = 255
+            } else if y >= 26 && y < 38 {
+                bar_img[pi] = 235; bar_img[pi + 1] = 55; bar_img[pi + 2] = 45; bar_img[pi + 3] = 255
+            } else {
+                bar_img[pi] = 25; bar_img[pi + 1] = 30; bar_img[pi + 2] = 40; bar_img[pi + 3] = 255
+            }
+        }
+    }
+    let bar_out = inpaint_patchmatch(bar_img.view_of(), bar_mask.view_of(), iw, ih, 3, 4, 7)
+    let bar_r_sum: u64 = 0
+    let bar_g_sum: u64 = 0
+    let bar_cnt: u64 = 0
+    let bg_r_sum: u64 = 0
+    let bg_cnt: u64 = 0
+    for y in 28u64..36u64 {
+        for x in 24u64..40u64 {
+            let pi = (y * iwu + x) * 4
+            bar_r_sum += bar_out[pi].to_u64()
+            bar_g_sum += bar_out[pi + 1].to_u64()
+            bar_cnt += 1
+        }
+    }
+    for x in 24u64..40u64 {
+        let pi_top = (21u64 * iwu + x) * 4
+        let pi_bot = (42u64 * iwu + x) * 4
+        bg_r_sum += bar_out[pi_top].to_u64() + bar_out[pi_bot].to_u64()
+        bg_cnt += 2
+    }
+    let avg_bar_r = bar_r_sum.to_f32() / bar_cnt.to_f32()
+    let avg_bar_g = bar_g_sum.to_f32() / bar_cnt.to_f32()
+    let avg_bg_r = bg_r_sum.to_f32() / bg_cnt.to_f32()
+    assert avg_bar_r > 220.0
+    assert avg_bar_g < 70.0
+    assert avg_bg_r < 40.0
+
+    // 3. Wang's formula (1984) adaptive Bezier flattening in zvector.
+    let q_small: Vec<EdgeSeg> = []
+    let q_large: Vec<EdgeSeg> = []
+    flatten_quad_edges(0.0, 0.0, 6.0, 12.0, 12.0, 0.0, 0.25, mut q_small)
+    flatten_quad_edges(0.0, 0.0, 120.0, 240.0, 240.0, 0.0, 0.25, mut q_large)
+    assert q_small.len() < q_large.len()
+    assert q_small.len() * 2 <= q_large.len()
+
+    let c_small: Vec<EdgeSeg> = []
+    let c_large: Vec<EdgeSeg> = []
+    let cs = CubicSeg { p0x: 0.0, p0y: 0.0, p1x: 4.0, p1y: 12.0, p2x: 8.0, p2y: 12.0, p3x: 12.0, p3y: 0.0 }
+    let cl = CubicSeg { p0x: 0.0, p0y: 0.0, p1x: 80.0, p1y: 240.0, p2x: 160.0, p2y: 240.0, p3x: 240.0, p3y: 0.0 }
+    flatten_cubic_edges(cs, 0.25, 0, mut c_small)
+    flatten_cubic_edges(cl, 0.25, 0, mut c_large)
+    assert c_small.len() < c_large.len()
+    assert c_small.len() * 2 <= c_large.len()
+
+    // Verify every segment midpoint for both 240px quad and cubic curves lies within < 0.25px of true curve.
+    let qn = q_large.len().to_f32()
+    for i in 0..q_large.len() {
+        let tm = (i.to_f32() + 0.5) / qn
+        let mt = 1.0 - tm
+        let bx = mt * mt * 0.0 + 2.0 * mt * tm * 120.0 + tm * tm * 240.0
+        let by = mt * mt * 0.0 + 2.0 * mt * tm * 240.0 + tm * tm * 0.0
+        let e = q_large[i]
+        let mx = 0.5 * (e.x0 + e.x1)
+        let my = 0.5 * (e.y0 + e.y1)
+        let d_mid = hypot_f32(bx - mx, by - my)
+        let d_seg = point_to_seg_dist_vt(bx, by, e.x0, e.y0, e.x1, e.y1)
+        assert d_mid < 0.25
+        assert d_seg < 0.25
+    }
+    let cn = c_large.len().to_f32()
+    for i in 0..c_large.len() {
+        let tm = (i.to_f32() + 0.5) / cn
+        let mt = 1.0 - tm
+        let mt2 = mt * mt
+        let t2 = tm * tm
+        let bx = mt2 * mt * cl.p0x + 3.0 * mt2 * tm * cl.p1x + 3.0 * mt * t2 * cl.p2x + t2 * tm * cl.p3x
+        let by = mt2 * mt * cl.p0y + 3.0 * mt2 * tm * cl.p1y + 3.0 * mt * t2 * cl.p2y + t2 * tm * cl.p3y
+        let e = c_large[i]
+        let mx = 0.5 * (e.x0 + e.x1)
+        let my = 0.5 * (e.y0 + e.y1)
+        let d_mid = hypot_f32(bx - mx, by - my)
+        let d_seg = point_to_seg_dist_vt(bx, by, e.x0, e.y0, e.x1, e.y1)
+        assert d_mid < 0.25
+        assert d_seg < 0.25
+    }
+}
+
+priv fn make_transparent_fbuf(width: u32, height: u32) -> FloatBuf {
+    let n = width.to_u64() * height.to_u64() * 4
+    FloatBuf { width, height, data: Vec.filled(n, 0.0) }
+}
+
+priv fn blur_ref_unskipped(src: FloatBuf, sigma_in: f32) -> FloatBuf {
+    let sigma = clamp_f32(sigma_in, 0.0, 20.0)
+    let r = max_f32(1.0, std.f32.ceil(sigma * 3.0)).to_i32()
+    let weights: Vec<f32> = Vec.with_capacity((r * 2 + 1).to_u64())
+    let sum: f32 = 0.0
+    let inv2s2 = 1.0 / (2.0 * sigma * sigma)
+    for k in -r..=r {
+        let kf = k.to_f32()
+        let v = std.f32.exp(-(kf * kf) * inv2s2)
+        weights.push(v)
+        sum += v
+    }
+    for i in 0..weights.len() {
+        weights[i] = weights[i] / sum
+    }
+    let w = src.width.to_i32()
+    let h = src.height.to_i32()
+    let row_stride = src.width.to_u64() * 4
+    let tmp = make_transparent_fbuf(src.width, src.height)
+    for y in 0..h {
+        let row = y.to_u64() * row_stride
+        for x in 0..w {
+            let ar: f32 = 0.0
+            let ag: f32 = 0.0
+            let ab: f32 = 0.0
+            let aa: f32 = 0.0
+            for k in -r..=r {
+                let sx = if x + k < 0 { 0 } else if x + k >= w { w - 1 } else { x + k }
+                let idx = row + sx.to_u64() * 4
+                let wt = weights[(k + r).to_u64()]
+                let pa = src.data[idx + 3]
+                ar += src.data[idx] * pa * wt
+                ag += src.data[idx + 1] * pa * wt
+                ab += src.data[idx + 2] * pa * wt
+                aa += pa * wt
+            }
+            let oidx = row + x.to_u64() * 4
+            if aa > 1e-6 {
+                tmp.data[oidx] = ar / aa
+                tmp.data[oidx + 1] = ag / aa
+                tmp.data[oidx + 2] = ab / aa
+                tmp.data[oidx + 3] = aa
+            }
+        }
+    }
+    let out = make_transparent_fbuf(src.width, src.height)
+    for y in 0..h {
+        let row = y.to_u64() * row_stride
+        for x in 0..w {
+            let ar: f32 = 0.0
+            let ag: f32 = 0.0
+            let ab: f32 = 0.0
+            let aa: f32 = 0.0
+            let x4 = x.to_u64() * 4
+            for k in -r..=r {
+                let sy = if y + k < 0 { 0 } else if y + k >= h { h - 1 } else { y + k }
+                let idx = sy.to_u64() * row_stride + x4
+                let wt = weights[(k + r).to_u64()]
+                let pa = tmp.data[idx + 3]
+                ar += tmp.data[idx] * pa * wt
+                ag += tmp.data[idx + 1] * pa * wt
+                ab += tmp.data[idx + 2] * pa * wt
+                aa += pa * wt
+            }
+            let oidx = row + x4
+            if aa > 1e-6 {
+                out.data[oidx] = ar / aa
+                out.data[oidx + 1] = ag / aa
+                out.data[oidx + 2] = ab / aa
+                out.data[oidx + 3] = aa
+            }
+        }
+    }
+    out
+}
+
+test "cycle2 roi puppet warp liquify fast copy and sparse blur bit parity" {
+    // 1. Puppet warp ROI + 4x4 coarse grid on a small ribbon inside a large transparent canvas.
+    let pw: u32 = 256
+    let ph: u32 = 160
+    let pwu = pw.to_u64()
+    let phu = ph.to_u64()
+    let p_total = pwu * phu * 4
+    let ribbon: Vec<u8> = Vec.filled(p_total, 0)
+    for y in 72u64..88u64 {
+        for x in 64u64..192u64 {
+            let pi = (y * pwu + x) * 4
+            ribbon[pi] = 240
+            ribbon[pi + 1] = 120
+            ribbon[pi + 2] = 60
+            ribbon[pi + 3] = 255
+        }
+    }
+    let ribbon_pins: Vec<PuppetPin> = [
+        PuppetPin { src_x: 64.0, src_y: 80.0, dst_x: 64.0, dst_y: 80.0 },
+        PuppetPin { src_x: 191.0, src_y: 80.0, dst_x: 191.0, dst_y: 80.0 },
+        PuppetPin { src_x: 128.0, src_y: 80.0, dst_x: 128.0, dst_y: 94.0 },
+    ]
+    let roi = compute_puppet_roi(ribbon.view_of(), pw, ph, ribbon_pins.view_of())
+    assert !roi.empty && roi.use_grid
+    assert roi.dx0 > 0 && roi.dy0 > 0 && roi.dx1 + 1 < pwu && roi.dy1 + 1 < phu
+
+    let pup_seq = apply_puppet_warp(ribbon.view_of(), pw, ph, ribbon_pins.view_of(), 1.5)
+    // Center of warped ribbon moved down ~14px to y=94, original top at (128, 72) is now empty.
+    assert pup_seq[(94u64 * pwu + 128) * 4 + 3] > 200
+    assert pup_seq[(94u64 * pwu + 128) * 4] > 200
+    assert pup_seq[(72u64 * pwu + 128) * 4 + 3] == 0
+    // Far outside ROI stays strictly transparent.
+    assert pup_seq[(4u64 * pwu + 4) * 4 + 3] == 0
+    assert pup_seq[((phu - 4) * pwu + (pwu - 4)) * 4 + 3] == 0
+
+    // Empty transparent buffer fast-returns zeroed buffer.
+    let empty_buf: Vec<u8> = Vec.filled(64u64 * 64 * 4, 0)
+    let empty_pins: Vec<PuppetPin> = [
+        PuppetPin { src_x: 10.0, src_y: 10.0, dst_x: 40.0, dst_y: 30.0 },
+    ]
+    let empty_out = apply_puppet_warp(empty_buf.view_of(), 64, 64, empty_pins.view_of(), 1.5)
+    assert empty_out.len() == empty_buf.len()
+    for i in 0..empty_out.len() {
+        assert empty_out[i] == 0
+    }
+
+    // Large pin displacement keeps warped dot visible and matches parallel bit-for-bit.
+    let big_pins: Vec<PuppetPin> = [
+        PuppetPin { src_x: 128.0, src_y: 80.0, dst_x: 180.0, dst_y: 120.0 },
+        PuppetPin { src_x: 64.0, src_y: 80.0, dst_x: 64.0, dst_y: 80.0 },
+    ]
+    let big_seq = apply_puppet_warp(ribbon.view_of(), pw, ph, big_pins.view_of(), 1.5)
+    assert big_seq[(120u64 * pwu + 180) * 4 + 3] > 200
+
+    // 2. Liquify preserves pixels outside stroke union bbox bit-for-bit while warping inside.
+    let lw: u32 = 160
+    let lh: u32 = 128
+    let lwu = lw.to_u64()
+    let lhu = lh.to_u64()
+    let src_pat: Vec<u8> = Vec.filled(lwu * lhu * 4, 255)
+    for y in 0..lhu {
+        for x in 0..lwu {
+            let pi = (y * lwu + x) * 4
+            src_pat[pi] = ((x * 7 + y * 3) % 256).to_u8()
+            src_pat[pi + 1] = ((x * 5 + y * 11) % 256).to_u8()
+            src_pat[pi + 2] = ((x * 13 + y * 2) % 256).to_u8()
+            src_pat[pi + 3] = 255
+        }
+    }
+    let l_strokes: Vec<LiquifyStroke> = [
+        LiquifyStroke { kind: .Push, x: 80.0, y: 64.0, dx: 10.0, dy: -4.0, radius: 18.0, strength: 1.0 },
+    ]
+    let l_roi = compute_liquify_roi(lw, lh, l_strokes.view_of())
+    assert !l_roi.empty
+    let liq_seq = apply_liquify(src_pat.view_of(), lw, lh, l_strokes.view_of())
+    let changed_inside = false
+    for y in 0..lhu {
+        for x in 0..lwu {
+            let pi = (y * lwu + x) * 4
+            let outside = x < l_roi.lx0 || x > l_roi.lx1 || y < l_roi.ly0 || y > l_roi.ly1
+            if outside {
+                assert liq_seq[pi] == src_pat[pi]
+                assert liq_seq[pi + 1] == src_pat[pi + 1]
+                assert liq_seq[pi + 2] == src_pat[pi + 2]
+                assert liq_seq[pi + 3] == src_pat[pi + 3]
+            } else if liq_seq[pi] != src_pat[pi] || liq_seq[pi + 1] != src_pat[pi + 1] {
+                changed_inside = true
+            }
+        }
+    }
+    assert changed_inside
+
+    // Zero-radius strokes leave buffer bit-identical.
+    let noop_strokes: Vec<LiquifyStroke> = [
+        LiquifyStroke { kind: .Push, x: 80.0, y: 64.0, dx: 5.0, dy: 5.0, radius: 0.0, strength: 1.0 },
+    ]
+    let noop_liq = apply_liquify(src_pat.view_of(), lw, lh, noop_strokes.view_of())
+    for i in 0..src_pat.len() {
+        assert noop_liq[i] == src_pat[i]
+    }
+
+    provide { std.tasks.PoolTasks } {
+        let pup_par = apply_puppet_warp_parallel(ribbon.view_of(), pw, ph, ribbon_pins.view_of(), 1.5)
+        let big_par = apply_puppet_warp_parallel(ribbon.view_of(), pw, ph, big_pins.view_of(), 1.5)
+        let liq_par = apply_liquify_parallel(src_pat.view_of(), lw, lh, l_strokes.view_of())
+        assert pup_par.len() == pup_seq.len()
+        assert big_par.len() == big_seq.len()
+        assert liq_par.len() == liq_seq.len()
+        for i in 0..pup_seq.len() {
+            assert pup_par[i] == pup_seq[i]
+            assert big_par[i] == big_seq[i]
+        }
+        for i in 0..liq_seq.len() {
+            assert liq_par[i] == liq_seq[i]
+        }
+    }
+
+    // 3. Sparse Gaussian blur alpha-empty row/column skip is bit-identical to unskipped reference.
+    let bw: u32 = 96
+    let bh: u32 = 80
+    let bwu = bw.to_u64()
+    let sparse_a = make_transparent_fbuf(bw, bh)
+    // Centered sparse patch.
+    for y in 34u64..46u64 {
+        for x in 38u64..58u64 {
+            let idx = (y * bwu + x) * 4
+            sparse_a.data[idx] = 0.9
+            sparse_a.data[idx + 1] = 0.4
+            sparse_a.data[idx + 2] = 0.2
+            sparse_a.data[idx + 3] = 0.85
+        }
+    }
+    let ref_a = blur_ref_unskipped(sparse_a, 12.0)
+    let opt_a = apply_gaussian_blur(move sparse_a, 12.0)
+    assert opt_a.data.len() == ref_a.data.len()
+    for i in 0..ref_a.data.len() {
+        assert opt_a.data[i] == ref_a.data[i]
+    }
+
+    // Border-touching sparse dots (top-left and bottom-right corners).
+    let sparse_b = make_transparent_fbuf(bw, bh)
+    let tl_idx: u64 = 0
+    sparse_b.data[tl_idx] = 1.0; sparse_b.data[tl_idx + 1] = 0.2; sparse_b.data[tl_idx + 2] = 0.1; sparse_b.data[tl_idx + 3] = 1.0
+    let br_idx = ((bh.to_u64() - 1) * bwu + (bw.to_u64() - 1)) * 4
+    sparse_b.data[br_idx] = 0.1; sparse_b.data[br_idx + 1] = 0.8; sparse_b.data[br_idx + 2] = 1.0; sparse_b.data[br_idx + 3] = 0.7
+    let ref_b_exact = blur_ref_unskipped(sparse_b, 3.5)
+    let sparse_b2 = make_transparent_fbuf(bw, bh)
+    sparse_b2.data[tl_idx] = 1.0; sparse_b2.data[tl_idx + 1] = 0.2; sparse_b2.data[tl_idx + 2] = 0.1; sparse_b2.data[tl_idx + 3] = 1.0
+    sparse_b2.data[br_idx] = 0.1; sparse_b2.data[br_idx + 1] = 0.8; sparse_b2.data[br_idx + 2] = 1.0; sparse_b2.data[br_idx + 3] = 0.7
+    let opt_b = apply_gaussian_blur(move sparse_b, 3.5)
+    for i in 0..ref_b_exact.data.len() {
+        assert opt_b.data[i] == ref_b_exact.data[i]
+    }
+    provide { std.tasks.PoolTasks } {
+        let opt_b_par = apply_gaussian_blur_parallel(move sparse_b2, 3.5)
+        assert opt_b_par.data.len() == ref_b_exact.data.len()
+        for i in 0..ref_b_exact.data.len() {
+            assert opt_b_par.data[i] == ref_b_exact.data[i]
+        }
+    }
+
+    // Completely empty transparent buffer produces all zeros.
+    let sparse_empty = make_transparent_fbuf(bw, bh)
+    let opt_empty = apply_gaussian_blur(move sparse_empty, 18.0)
+    for i in 0..opt_empty.data.len() {
+        assert opt_empty.data[i] == 0.0
+    }
+}
+
+test "cycle3 3pass box blur, roi effects, fused grade lut, smart sharpen parallel, color match alpha skip" {
+    // 1. Wells/Kovesi 3-pass sliding box blur accuracy on sigma=6.0 impulse.
+    let bw: u32 = 64
+    let bh: u32 = 64
+    let bwu = bw.to_u64()
+    let bhu = bh.to_u64()
+    let impulse: Vec<f32> = Vec.filled(bwu * bhu, 0.0)
+    impulse[32 * bwu + 32] = 1.0
+    let ref_imp = blur_plane_separable(impulse.view_of(), bw, bh, 6.0)
+    let box_imp: Vec<f32> = []
+    provide { std.tasks.PoolTasks } {
+        box_imp = box_blur_3pass_plane_parallel(impulse.view_of(), bw, bh, 6.0)
+    }
+    let sum_ref: f32 = 0.0
+    let sum_box: f32 = 0.0
+    let max_err: f32 = 0.0
+    for i in 0..ref_imp.len() {
+        sum_ref += ref_imp[i]
+        sum_box += box_imp[i]
+        let e = abs_f32_t(box_imp[i] - ref_imp[i])
+        if e > max_err { max_err = e }
+    }
+    // Total energy conservation & smooth peak match.
+    assert abs_f32_t(sum_box - sum_ref) < 0.02
+    assert max_err < 0.0025
+    // Monotonic falloff outward from impulse center along +x.
+    for x in 32u64..44u64 {
+        assert box_imp[32 * bwu + x] >= box_imp[32 * bwu + x + 1]
+    }
+
+    // 2. ROI-cropped parallel BevelEmboss, InnerShadow, OuterGlow match scalar & leave distant pixels transparent.
+    let cw: u32 = 96
+    let ch: u32 = 80
+    let fx_c = Canvas2D.new(cw, ch, Color.transparent())?
+    let sid = fx_c.add_shape(VectorPath.rounded_rect(34.0, 26.0, 28.0, 28.0, 6.0, 6.0), .Some(.Solid(Color.rgb(0.25, 0.55, 0.9))), .None)
+    fx_c.add_effect(sid, .BevelEmboss {
+        style: BevelEmbossStyle {
+            depth: 4.0, size: 5.0, angle_deg: 135.0, altitude_deg: 35.0,
+            highlight_color: Color.white(), highlight_opacity: 0.7,
+            shadow_color: Color.black(), shadow_opacity: 0.6,
+        },
+    })?
+    fx_c.add_effect(sid, .InnerShadow {
+        style: InnerShadowStyle { offset_x: 2.0, offset_y: 2.0, blur: 4.0, color: Color.rgba(0.0, 0.0, 0.0, 0.5) },
+    })?
+    fx_c.add_effect(sid, .OuterGlow { color: Color.rgba(0.2, 0.9, 1.0, 0.9), radius: 10.0, intensity: 1.2 })?
+    let fx_seq = render_rgba(fx_c)?
+    let fx_par = zmedia.ImageRgba { width: 1, height: 1, pixels: [0, 0, 0, 0] }
+    provide { std.tasks.PoolTasks } {
+        fx_par = render_rgba_parallel(fx_c)?
+    }
+    assert px_rgba(fx_par, 2, 2).3 == 0
+    assert px_rgba(fx_par, 48, 40).3 == 255
+    // Outer glow halo visible just outside shape right edge (x=64, y=40).
+    assert px_rgba(fx_par, 64, 40).3 > 10
+    let max_fx_diff: u8 = 0
+    for pi in 0..(fx_seq.width.to_u64() * fx_seq.height.to_u64()) {
+        let idx = pi * 4
+        let sa = fx_seq.pixels[idx + 3]
+        let pa = fx_par.pixels[idx + 3]
+        let da = abs_diff_u8(sa, pa)
+        if da > max_fx_diff { max_fx_diff = da }
+        if sa == 0 && pa == 0 { continue }
+        for ch in 0..3u64 {
+            // Compare premultiplied RGB so invisible 1/255 alpha fringes don't skew straight RGB diff.
+            let sr = (fx_seq.pixels[idx + ch].to_u32() * sa.to_u32() / 255).to_u8()
+            let pr = (fx_par.pixels[idx + ch].to_u32() * pa.to_u32() / 255).to_u8()
+            let d = abs_diff_u8(sr, pr)
+            if d > max_fx_diff { max_fx_diff = d }
+        }
+    }
+    assert max_fx_diff <= 14
+
+    // 3. Fused levels + curve_points + curve_r/g/b + OkLab saturation shortcut matches scalar grade.
+    let gw: u32 = 48
+    let gh: u32 = 40
+    let gpx: Vec<u8> = Vec.with_capacity(gw.to_u64() * gh.to_u64() * 4)
+    for y in 0..gh {
+        for x in 0..gw {
+            gpx.push(((x * 255) / (gw - 1)).to_u8())
+            gpx.push(((y * 255) / (gh - 1)).to_u8())
+            gpx.push((((x + y) * 127) / (gw + gh - 2)).to_u8())
+            gpx.push(255)
+        }
+    }
+    let gimg = zmedia.ImageRgba { width: gw, height: gh, pixels: gpx }
+    let grade = ColorGrade {
+        saturation: 0.35,
+        levels_black: 0.05,
+        levels_white: 0.95,
+        levels_gamma: 1.15,
+        curve_points: [(0.0, 0.02), (0.5, 0.56), (1.0, 0.98)],
+        curve_r: [(0.0, 0.0), (0.5, 0.55), (1.0, 1.0)],
+        curve_b: [(0.0, 0.0), (0.5, 0.44), (1.0, 1.0)],
+    }
+    let g_seq = apply_color_grade(gimg, grade, 7)
+    let g_par = zmedia.ImageRgba { width: 1, height: 1, pixels: [0, 0, 0, 0] }
+    provide { std.tasks.PoolTasks } {
+        g_par = apply_color_grade_parallel(gimg, grade, 7)
+    }
+    for i in 0..g_seq.pixels.len() {
+        assert abs_diff_u8(g_seq.pixels[i], g_par.pixels[i]) <= 2
+    }
+
+    // 4. apply_smart_sharpen_parallel matches scalar on sparse transparent plate & preserves alpha==0 pixels.
+    let sw: u32 = 48
+    let sh: u32 = 48
+    let spx: Vec<u8> = Vec.filled(sw.to_u64() * sh.to_u64() * 4, 0)
+    for y in 16u32..32u32 {
+        for x in 16u32..32u32 {
+            let idx = (y.to_u64() * sw.to_u64() + x.to_u64()) * 4
+            let v: u8 = if x < 23 { 60 } else if x == 23 { 100 } else if x == 24 { 150 } else { 210 }
+            spx[idx] = v; spx[idx + 1] = v; spx[idx + 2] = v; spx[idx + 3] = 255
+        }
+    }
+    let sh_seq = apply_smart_sharpen(spx.view_of(), sw, sh, 1.2, 1.2, 0.01, 2)
+    let sh_par: Vec<u8> = []
+    provide { std.tasks.PoolTasks } {
+        sh_par = apply_smart_sharpen_parallel(spx.view_of(), sw, sh, 1.2, 1.2, 0.01, 2)
+    }
+    for i in 0..sh_seq.len() {
+        assert abs_diff_u8(sh_seq[i], sh_par[i]) <= 1
+    }
+    assert sh_par[0] == 0 && sh_par[3] == 0
+
+    // 5. apply_color_match skips alpha==0 pixels (preserves sentinel RGB bytes).
+    let cm_src: Vec<u8> = Vec.filled(16 * 16 * 4, 0)
+    let cm_ref: Vec<u8> = Vec.filled(16 * 16 * 4, 0)
+    // Sentinel transparent pixel at (0, 0)
+    cm_src[0] = 17; cm_src[1] = 23; cm_src[2] = 31; cm_src[3] = 0
+    for i in 1u64..(16 * 16) {
+        cm_src[i * 4] = 40; cm_src[i * 4 + 1] = 60; cm_src[i * 4 + 2] = 120; cm_src[i * 4 + 3] = 255
+    }
+    for i in 0u64..(16 * 16) {
+        cm_ref[i * 4] = 210; cm_ref[i * 4 + 1] = 140; cm_ref[i * 4 + 2] = 70; cm_ref[i * 4 + 3] = 255
+    }
+    let cm_out = apply_color_match(cm_src.view_of(), 16, 16, cm_ref.view_of(), 16, 16, 1.0)
+    assert cm_out[0] == 17 && cm_out[1] == 23 && cm_out[2] == 31 && cm_out[3] == 0
+    assert cm_out[4] > 180
+
+    // 6. Axis-aligned MeshGradient hoisted scanline Catmull-Rom matches scalar render_rgba.
+    let mc = Canvas2D.new(64, 48, Color.transparent())?
+    let mcolors: Vec<Color> = [
+        Color.rgb(1.0, 0.1, 0.2), Color.rgb(0.1, 0.9, 0.3), Color.rgb(0.2, 0.3, 1.0),
+        Color.rgb(0.9, 0.8, 0.1), Color.rgb(0.8, 0.2, 0.9), Color.rgb(0.1, 0.8, 0.9),
+    ]
+    let _ms = mc.add_shape(
+        VectorPath.rect(0.0, 0.0, 64.0, 48.0),
+        .Some(.MeshGradient { rows: 2, cols: 3, x: 0.0, y: 0.0, w: 64.0, h: 48.0, colors: mcolors }),
+        .None,
+    )
+    let m_seq = render_rgba(mc)?
+    let m_par = zmedia.ImageRgba { width: 1, height: 1, pixels: [0, 0, 0, 0] }
+    provide { std.tasks.PoolTasks } {
+        m_par = render_rgba_parallel(mc)?
+    }
+    for i in 0..m_seq.pixels.len() {
+        assert abs_diff_u8(m_seq.pixels[i], m_par.pixels[i]) <= 1
+    }
+
+    // 7. Bounds-clipped blit_raster_into_parallel matches scalar render_rgba bit-exact.
+    let plate_px: Vec<u8> = Vec.filled(8 * 8 * 4, 255)
+    for i in 0u64..(8 * 8) {
+        plate_px[i * 4] = 220; plate_px[i * 4 + 1] = 80; plate_px[i * 4 + 2] = 40; plate_px[i * 4 + 3] = 255
+    }
+    let plate = zmedia.ImageRgba { width: 8, height: 8, pixels: plate_px }
+    let bc = Canvas2D.new(64, 48, Color.rgba(0.0, 0.0, 0.0, 1.0))?
+    let _bid = bc.add_raster(plate, 12.0, 10.0, 16.0, 12.0)
+    let b_seq = render_rgba(bc)?
+    let b_par = zmedia.ImageRgba { width: 1, height: 1, pixels: [0, 0, 0, 0] }
+    provide { std.tasks.PoolTasks } {
+        b_par = render_rgba_parallel(bc)?
+    }
+    for i in 0..b_seq.pixels.len() {
+        assert b_par.pixels[i] == b_seq.pixels[i]
+    }
+}
+
+test "cycle4 tight-band coverage, direct rect fill, and clipped composite match scalar parity" {
+    // 1. Solid (integer + fractional), LinearGradient, MeshGradient axis-aligned rects,
+    //    rotated shape, sparse overlaid group (clipped composite), and text.
+    let c = Canvas2D.new(128, 96, Color.rgba(0.05, 0.07, 0.12, 1.0))?
+    let mcolors: Vec<Color> = [
+        Color.rgb(0.95, 0.15, 0.25), Color.rgb(0.15, 0.85, 0.35), Color.rgb(0.20, 0.30, 0.95),
+        Color.rgb(0.90, 0.75, 0.10), Color.rgb(0.85, 0.20, 0.90), Color.rgb(0.10, 0.85, 0.90),
+    ]
+    let _bg = c.add_shape(
+        VectorPath.rect(0.0, 0.0, 128.0, 96.0),
+        .Some(.MeshGradient { rows: 2, cols: 3, x: 0.0, y: 0.0, w: 128.0, h: 96.0, colors: mcolors }),
+        .None,
+    )
+    let _solid_int = c.add_shape(
+        VectorPath.rect(8.0, 8.0, 40.0, 32.0),
+        .Some(.Solid(Color.rgb(0.9, 0.3, 0.1))),
+        .None,
+    )
+    let _solid_frac = c.add_shape(
+        VectorPath.rect(54.3, 12.6, 28.4, 24.8),
+        .Some(.Solid(Color.rgba(0.2, 0.9, 0.5, 0.75))),
+        .None,
+    )
+    let lg_stops: Vec<(f32, Color)> = [
+        (0.0, Color.rgb(1.0, 0.8, 0.1)),
+        (1.0, Color.rgb(0.1, 0.2, 0.9)),
+    ]
+    let _lin = c.add_shape(
+        VectorPath.rect(12.0, 52.0, 56.0, 32.0),
+        .Some(.LinearGradient { x0: 12.0, y0: 52.0, x1: 68.0, y1: 84.0, stops: lg_stops }),
+        .None,
+    )
+    let rot_xf = Transform2D.translate(92.0, 48.0).mul(Transform2D.rotate(0.45)).mul(Transform2D.translate(-16.0, -14.0))
+    let _rot = c.add_shape_styled(
+        "rot_box",
+        VectorPath.rect(0.0, 0.0, 32.0, 28.0),
+        .Some(.Solid(Color.rgba(0.95, 0.95, 0.2, 0.85))),
+        .NonZero,
+        .None,
+        rot_xf,
+        0.9,
+        .Normal,
+    )
+    let _txt = c.add_text("Z4", 20.0, 30.0, 20.0, Color.rgb(1.0, 1.0, 1.0), .Left)
+
+    let seq = render_rgba(c)?
+    let par = zmedia.ImageRgba { width: 1, height: 1, pixels: [0, 0, 0, 0] }
+    provide { std.tasks.PoolTasks } {
+        par = render_rgba_parallel(c)?
+    }
+    assert par.width == seq.width && par.height == seq.height
+    for i in 0..seq.pixels.len() {
+        assert abs_diff_u8(seq.pixels[i], par.pixels[i]) <= 1
+    }
+
+    // 2. AlphaMatte zeroes alpha strictly outside the tight active band.
+    let am = Canvas2D.new(96, 64, Color.transparent())?
+    let _base = am.add_shape(VectorPath.rect(0.0, 0.0, 96.0, 64.0), .Some(.Solid(Color.rgb(0.2, 0.6, 1.0))), .None)
+    let _matte = am.add_shape_styled(
+        "band_matte",
+        VectorPath.rect(20.0, 18.0, 40.0, 24.0),
+        .Some(.Solid(Color.rgba(1.0, 1.0, 1.0, 0.6))),
+        .NonZero,
+        .None,
+        Transform2D.identity(),
+        1.0,
+        .AlphaMatte,
+    )
+    let am_seq = render_rgba(am)?
+    let am_par = zmedia.ImageRgba { width: 1, height: 1, pixels: [0, 0, 0, 0] }
+    provide { std.tasks.PoolTasks } {
+        am_par = render_rgba_parallel(am)?
+    }
+    for i in 0..am_seq.pixels.len() {
+        assert abs_diff_u8(am_seq.pixels[i], am_par.pixels[i]) <= 1
+    }
+    let (_, _, _, top_a) = px_rgba(am_par, 30, 4)
+    let (_, _, _, bot_a) = px_rgba(am_par, 30, 58)
+    let (_, _, _, mid_a) = px_rgba(am_par, 35, 30)
+    assert top_a == 0 && bot_a == 0 && mid_a > 140
+
+    // 3. Empty/off-screen AlphaMatte zeroes entire buffer.
+    let am_off = Canvas2D.new(64, 48, Color.transparent())?
+    let _base2 = am_off.add_shape(VectorPath.rect(0.0, 0.0, 64.0, 48.0), .Some(.Solid(Color.rgb(1.0, 0.2, 0.2))), .None)
+    let _off_matte = am_off.add_shape_styled(
+        "off_matte",
+        VectorPath.rect(200.0, 200.0, 16.0, 16.0),
+        .Some(.Solid(Color.rgb(1.0, 1.0, 1.0))),
+        .NonZero,
+        .None,
+        Transform2D.identity(),
+        1.0,
+        .AlphaMatte,
+    )
+    let off_par = zmedia.ImageRgba { width: 1, height: 1, pixels: [0, 0, 0, 0] }
+    provide { std.tasks.PoolTasks } {
+        off_par = render_rgba_parallel(am_off)?
+    }
+    let (_, _, _, oa) = px_rgba(off_par, 32, 24)
+    assert oa == 0
 }

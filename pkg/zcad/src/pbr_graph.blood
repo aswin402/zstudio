@@ -213,13 +213,12 @@ pub fn sample_pbr_albedo(t: PbrTextureSet, u: f32, v: f32) -> [f32; 3] {
     let p10 = (iy0 * wu + ix1) * 4
     let p01 = (iy1 * wu + ix0) * 4
     let p11 = (iy1 * wu + ix1) * 4
-    let inv = 1.0 / 255.0
     let out: [f32; 3] = [0.0; 3]
     for ch in 0..3u64 {
-        let c00 = srgb_to_linear_f32(t.albedo[p00 + ch].to_f32() * inv)
-        let c10 = srgb_to_linear_f32(t.albedo[p10 + ch].to_f32() * inv)
-        let c01 = srgb_to_linear_f32(t.albedo[p01 + ch].to_f32() * inv)
-        let c11 = srgb_to_linear_f32(t.albedo[p11 + ch].to_f32() * inv)
+        let c00 = srgb8_to_linear_f32(t.albedo[p00 + ch])
+        let c10 = srgb8_to_linear_f32(t.albedo[p10 + ch])
+        let c01 = srgb8_to_linear_f32(t.albedo[p01 + ch])
+        let c11 = srgb8_to_linear_f32(t.albedo[p11 + ch])
         let top = c00 + (c10 - c00) * tx
         let bot = c01 + (c11 - c01) * tx
         out[ch] = top + (bot - top) * ty
@@ -486,6 +485,81 @@ pub fn tex_perlin(
     TexPlane { w, h, data }
 }
 
+/// Multi-core parallel seamless periodic multi-octave Perlin noise via `std.tasks`.
+pub fn tex_perlin_parallel(
+    w: u32,
+    h: u32,
+    freq: u32,
+    octaves: u32,
+    persistence: f32,
+    seed: u64,
+) -> TexPlane needs { std.tasks.Tasks } {
+    let wu = w.to_u64()
+    let n = wu * h.to_u64()
+    if n < 4096 || std.tasks.Tasks.width() <= 1 || h < 8 {
+        return tex_perlin(w, h, freq, octaves, persistence, seed)
+    }
+    let data: Vec<f32> = Vec.filled(n, 0.0)
+    let base_freq = if freq < 1 { 1u32 } else { freq }
+    let oct_n = if octaves < 1 { 1u32 } else { octaves }
+    let pers = std.f32.clamp(persistence, 0.05, 0.95)
+    let inv_w = if w > 0 { 1.0 / w.to_f32() } else { 0.0 }
+    let inv_h = if h > 0 { 1.0 / h.to_f32() } else { 0.0 }
+    let workers = std.num.max(std.tasks.Tasks.width(), 1)
+    let rows_per_chunk = std.num.max((h.to_u64() + workers * 2 - 1) / (workers * 2), 1)
+    let chunk_len = rows_per_chunk * wu
+
+    std.tasks.par_for_chunks_mut(mut data.items.slice_mut(0, n), chunk_len, { ci, mut chunk =>
+        let y0 = (ci * rows_per_chunk).to_u32()
+        let nrows = (chunk.len() / wu).to_u32()
+        for ly in 0..nrows {
+            let y = y0 + ly
+            let v = y.to_f32() * inv_h
+            let crow = ly.to_u64() * wu
+            for x in 0..w {
+                let u = x.to_f32() * inv_w
+                let sum: f32 = 0.0
+                let amp: f32 = 1.0
+                let amp_sum: f32 = 0.0
+                let period_u = base_freq
+                for oct in 0..oct_n {
+                    let p = period_u.to_i64()
+                    let pf = period_u.to_f32()
+                    let px = u * pf
+                    let py = v * pf
+                    let ix0 = std.f32.floor(px).to_i64()
+                    let iy0 = std.f32.floor(py).to_i64()
+                    let fx = px - std.f32.floor(px)
+                    let fy = py - std.f32.floor(py)
+                    let wx0 = wrap_mod_i64(ix0, p)
+                    let wy0 = wrap_mod_i64(iy0, p)
+                    let wx1 = wrap_mod_i64(ix0 + 1, p)
+                    let wy1 = wrap_mod_i64(iy0 + 1, p)
+                    let oseed = pbr_hash_u64(seed + oct.to_u64() * 0x9E37)
+
+                    let n00 = perlin_grad2(pbr_hash2(wx0, wy0, oseed), fx, fy)
+                    let n10 = perlin_grad2(pbr_hash2(wx1, wy0, oseed), fx - 1.0, fy)
+                    let n01 = perlin_grad2(pbr_hash2(wx0, wy1, oseed), fx, fy - 1.0)
+                    let n11 = perlin_grad2(pbr_hash2(wx1, wy1, oseed), fx - 1.0, fy - 1.0)
+
+                    let sx = perlin_fade(fx)
+                    let sy = perlin_fade(fy)
+                    let top = n00 + (n10 - n00) * sx
+                    let bot = n01 + (n11 - n01) * sx
+                    let val = top + (bot - top) * sy
+                    sum += val * amp
+                    amp_sum += amp
+                    amp *= pers
+                    period_u = if period_u < 16384 { period_u * 2 } else { period_u }
+                }
+                let norm = if amp_sum > 1e-6 { sum / amp_sum } else { 0.0 }
+                chunk[crow + x.to_u64()] = std.f32.clamp(norm * 0.5 + 0.5, 0.0, 1.0)
+            }
+        }
+    })
+    TexPlane { w, h, data }
+}
+
 /// Seamless periodic Worley cellular noise (`mode: 0=F1, 1=F2-F1 edge cracks, 2=cell ID`).
 pub fn tex_worley(
     w: u32,
@@ -541,6 +615,76 @@ pub fn tex_worley(
             data.push(val)
         }
     }
+    TexPlane { w, h, data }
+}
+
+/// Multi-core parallel seamless periodic Worley cellular noise via `std.tasks`.
+pub fn tex_worley_parallel(
+    w: u32,
+    h: u32,
+    cells: u32,
+    jitter: f32,
+    mode: u32,
+    seed: u64,
+) -> TexPlane needs { std.tasks.Tasks } {
+    let wu = w.to_u64()
+    let n = wu * h.to_u64()
+    if n < 4096 || std.tasks.Tasks.width() <= 1 || h < 8 {
+        return tex_worley(w, h, cells, jitter, mode, seed)
+    }
+    let data: Vec<f32> = Vec.filled(n, 0.0)
+    let c_cnt = if cells < 1 { 1u32 } else { cells }
+    let ci_p = c_cnt.to_i64()
+    let cf = c_cnt.to_f32()
+    let jit = std.f32.clamp(jitter, 0.0, 1.0)
+    let inv_w = if w > 0 { 1.0 / w.to_f32() } else { 0.0 }
+    let inv_h = if h > 0 { 1.0 / h.to_f32() } else { 0.0 }
+    let workers = std.num.max(std.tasks.Tasks.width(), 1)
+    let rows_per_chunk = std.num.max((h.to_u64() + workers * 2 - 1) / (workers * 2), 1)
+    let chunk_len = rows_per_chunk * wu
+
+    std.tasks.par_for_chunks_mut(mut data.items.slice_mut(0, n), chunk_len, { ci, mut chunk =>
+        let y0 = (ci * rows_per_chunk).to_u32()
+        let nrows = (chunk.len() / wu).to_u32()
+        for ly in 0..nrows {
+            let y = y0 + ly
+            let py = y.to_f32() * inv_h * cf
+            let iy = std.f32.floor(py).to_i64()
+            let crow = ly.to_u64() * wu
+            for x in 0..w {
+                let px = x.to_f32() * inv_w * cf
+                let ix = std.f32.floor(px).to_i64()
+                let d1: f32 = 1e9
+                let d2: f32 = 1e9
+                let best_id: f32 = 0.0
+                for dy in -1i64..=1i64 {
+                    let ny = iy + dy
+                    let wy = wrap_mod_i64(ny, ci_p)
+                    for dx in -1i64..=1i64 {
+                        let nx = ix + dx
+                        let wx = wrap_mod_i64(nx, ci_p)
+                        let ox = 0.5 + (pbr_rand2(wx, wy, seed) - 0.5) * jit
+                        let oy = 0.5 + (pbr_rand2(wx, wy, seed + 0xA511E9B3) - 0.5) * jit
+                        let fx = nx.to_f32() + ox - px
+                        let fy = ny.to_f32() + oy - py
+                        let dist = std.f32.sqrt(fx * fx + fy * fy)
+                        if dist < d1 {
+                            d2 = d1
+                            d1 = dist
+                            best_id = pbr_rand2(wx, wy, seed + 0x63D83595)
+                        } else if dist < d2 {
+                            d2 = dist
+                        }
+                    }
+                }
+                chunk[crow + x.to_u64()] = match mode {
+                    0 => std.f32.clamp(d1, 0.0, 1.0),
+                    1 => std.f32.clamp(d2 - d1, 0.0, 1.0),
+                    _ => best_id,
+                }
+            }
+        }
+    })
     TexPlane { w, h, data }
 }
 
@@ -1193,6 +1337,69 @@ pub fn height_to_ao(height: TexPlane, radius: u32, strength: f32) -> Vec<u8> {
     out
 }
 
+/// Multi-core parallel horizon-based ambient occlusion derived from a periodic heightmap.
+pub fn height_to_ao_parallel(
+    height: TexPlane,
+    radius: u32,
+    strength: f32,
+) -> Vec<u8> needs { std.tasks.Tasks } {
+    let w = height.w
+    let h = height.h
+    let wu = w.to_u64()
+    let n = wu * h.to_u64()
+    if n < 4096 || std.tasks.Tasks.width() <= 1 || h < 8 {
+        return height_to_ao(height, radius, strength)
+    }
+    let out: Vec<u8> = Vec.filled(n, 255)
+    let rad = if radius < 1 { 1i64 } else { radius.to_i64() }
+    let dir_x: [i64; 8] = [1, 1, 0, -1, -1, -1, 0, 1]
+    let dir_y: [i64; 8] = [0, 1, 1, 1, 0, -1, -1, -1]
+    let dir_step: [f32; 8] = [1.0, 1.4142135, 1.0, 1.4142135, 1.0, 1.4142135, 1.0, 1.4142135]
+    let h_scale = strength * 12.0
+    let hd_v = height.data.view_of()
+    let workers = std.num.max(std.tasks.Tasks.width(), 1)
+    let rows_per_chunk = std.num.max((h.to_u64() + workers * 2 - 1) / (workers * 2), 1)
+    let chunk_len = rows_per_chunk * wu
+
+    std.tasks.par_for_chunks_mut(mut out.items.slice_mut(0, n), chunk_len, { ci, mut chunk =>
+        let y0 = (ci * rows_per_chunk).to_u32()
+        let nrows = (chunk.len() / wu).to_u32()
+        for ly in 0..nrows {
+            let y = y0 + ly
+            let yi = y.to_i64()
+            let row_off = y.to_u64() * wu
+            let crow = ly.to_u64() * wu
+            for x in 0..w {
+                let xi = x.to_i64()
+                let h0 = hd_v[row_off + x.to_u64()]
+                let occ: f32 = 0.0
+                for d in 0..8u64 {
+                    let max_sin: f32 = 0.0
+                    let dx = dir_x[d]
+                    let dy = dir_y[d]
+                    let step_len = dir_step[d]
+                    for r in 1i64..=rad {
+                        let sx = wrap_idx(xi + dx * r, w)
+                        let sy = wrap_idx(yi + dy * r, h)
+                        let dh = (hd_v[sy * wu + sx] - h0) * h_scale
+                        if dh > 0.0 {
+                            let dist = step_len * r.to_f32()
+                            let s = dh / std.f32.sqrt(dh * dh + dist * dist)
+                            if s > max_sin {
+                                max_sin = s
+                            }
+                        }
+                    }
+                    occ += max_sin
+                }
+                let ao = std.f32.clamp(1.0 - occ * (1.0 / 8.0), 0.0, 1.0)
+                chunk[crow + x.to_u64()] = pbr_f32_to_u8(ao)
+            }
+        }
+    })
+    out
+}
+
 /// Periodic discrete Laplacian curvature map (`128 = flat`, `>128 = convex`, `<128 = concave`).
 pub fn height_to_curvature(height: TexPlane, strength: f32) -> Vec<u8> {
     let w = height.w
@@ -1284,15 +1491,15 @@ pub fn height_blend_pbr(
             [1.0f32, 1.0, 1.0]
         } else if same_b {
             [
-                srgb_to_linear_f32(b.albedo[p].to_f32() * inv),
-                srgb_to_linear_f32(b.albedo[p + 1].to_f32() * inv),
-                srgb_to_linear_f32(b.albedo[p + 2].to_f32() * inv),
+                srgb8_to_linear_f32(b.albedo[p]),
+                srgb8_to_linear_f32(b.albedo[p + 1]),
+                srgb8_to_linear_f32(b.albedo[p + 2]),
             ]
         } else {
             sample_pbr_albedo(b, u, v)
         }
         for ch in 0..3u64 {
-            let la = if has_alb_a { srgb_to_linear_f32(a.albedo[p + ch].to_f32() * inv) } else { 1.0 }
+            let la = if has_alb_a { srgb8_to_linear_f32(a.albedo[p + ch]) } else { 1.0 }
             alb.push(pbr_f32_to_u8(linear_to_srgb_f32(la * it + b_alb[ch] * t)))
         }
         alb.push(255)
@@ -1337,12 +1544,12 @@ pub fn height_blend_pbr(
 
         if has_em_a || has_em_b {
             let eb_t = if has_em_b && !same_b { sample_pbr_emissive(b, u, v) } else { (0.0f32, 0.0f32, 0.0f32) }
-            let ea0: f32 = if has_em_a { srgb_to_linear_f32(a.emissive[p].to_f32() * inv) } else { 0.0 }
-            let ea1: f32 = if has_em_a { srgb_to_linear_f32(a.emissive[p + 1].to_f32() * inv) } else { 0.0 }
-            let ea2: f32 = if has_em_a { srgb_to_linear_f32(a.emissive[p + 2].to_f32() * inv) } else { 0.0 }
-            let eb0: f32 = if !has_em_b { 0.0 } else if same_b { srgb_to_linear_f32(b.emissive[p].to_f32() * inv) } else { eb_t.0 }
-            let eb1: f32 = if !has_em_b { 0.0 } else if same_b { srgb_to_linear_f32(b.emissive[p + 1].to_f32() * inv) } else { eb_t.1 }
-            let eb2: f32 = if !has_em_b { 0.0 } else if same_b { srgb_to_linear_f32(b.emissive[p + 2].to_f32() * inv) } else { eb_t.2 }
+            let ea0: f32 = if has_em_a { srgb8_to_linear_f32(a.emissive[p]) } else { 0.0 }
+            let ea1: f32 = if has_em_a { srgb8_to_linear_f32(a.emissive[p + 1]) } else { 0.0 }
+            let ea2: f32 = if has_em_a { srgb8_to_linear_f32(a.emissive[p + 2]) } else { 0.0 }
+            let eb0: f32 = if !has_em_b { 0.0 } else if same_b { srgb8_to_linear_f32(b.emissive[p]) } else { eb_t.0 }
+            let eb1: f32 = if !has_em_b { 0.0 } else if same_b { srgb8_to_linear_f32(b.emissive[p + 1]) } else { eb_t.1 }
+            let eb2: f32 = if !has_em_b { 0.0 } else if same_b { srgb8_to_linear_f32(b.emissive[p + 2]) } else { eb_t.2 }
             em.push(pbr_f32_to_u8(linear_to_srgb_f32(ea0 * it + eb0 * t)))
             em.push(pbr_f32_to_u8(linear_to_srgb_f32(ea1 * it + eb1 * t)))
             em.push(pbr_f32_to_u8(linear_to_srgb_f32(ea2 * it + eb2 * t)))
@@ -1548,6 +1755,342 @@ pub fn synth_pbr_material(
                 (1.0, [34, 68, 108]),
             ]
             synth_from_height_maps(h_map, stops, rgh, met, 3.0, ao_rad, 0.65)
+        }
+        _ => fail make_error(.InvalidParameter, "unknown PBR preset: ${preset}"),
+    }
+}
+
+/// Multi-core parallel height-blending of two `PbrTextureSet` materials via `std.tasks`.
+pub fn height_blend_pbr_parallel(
+    a: PbrTextureSet,
+    b: PbrTextureSet,
+    contrast: f32,
+    height_offset: f32,
+) -> PbrTextureSet needs { std.tasks.Tasks } {
+    let w = a.width
+    let h = a.height
+    let wu = w.to_u64()
+    let n = wu * h.to_u64()
+    if n < 4096 || std.tasks.Tasks.width() <= 1 || h < 8 {
+        return height_blend_pbr(a, b, contrast, height_offset)
+    }
+    let b_n = b.width.to_u64() * b.height.to_u64()
+    let has_alb_a = a.albedo.len() >= n * 4
+    let has_alb_b = b.albedo.len() >= b_n * 4 && b_n > 0
+    let has_nrm_a = a.normal.len() >= n * 4
+    let has_nrm_b = b.normal.len() >= b_n * 4 && b_n > 0
+    let has_rgh_a = a.roughness.len() >= n
+    let has_rgh_b = b.roughness.len() >= b_n && b_n > 0
+    let has_met_a = a.metallic.len() >= n
+    let has_met_b = b.metallic.len() >= b_n && b_n > 0
+    let has_ao_a = a.ao.len() >= n
+    let has_ao_b = b.ao.len() >= b_n && b_n > 0
+    let has_hgt_a = a.height_map.len() >= n
+    let has_hgt_b = b.height_map.len() >= b_n && b_n > 0
+    let has_em_a = a.emissive.len() >= n * 4
+    let has_em_b = b.emissive.len() >= b_n * 4 && b_n > 0
+    let has_em_out = has_em_a || has_em_b
+    let inv = 1.0 / 255.0
+    let c_band = std.f32.max(contrast, 0.002)
+    let same_b = a.width == b.width && a.height == b.height
+    let inv_w = if w > 0 { 1.0 / w.to_f32() } else { 0.0 }
+    let inv_h = if h > 0 { 1.0 / h.to_f32() } else { 0.0 }
+
+    // Pack 16 bytes/texel: [alb(4), nrm(4), rgh(1), met(1), ao(1), hgt(1), em(4)].
+    let packed: Vec<u8> = Vec.filled(n * 16, 0)
+    let workers = std.num.max(std.tasks.Tasks.width(), 1)
+    let rows_per_chunk = std.num.max((h.to_u64() + workers * 2 - 1) / (workers * 2), 1)
+    let chunk_len = rows_per_chunk * wu * 16
+
+    std.tasks.par_for_chunks_mut(mut packed.items.slice_mut(0, n * 16), chunk_len, { ci, mut chunk =>
+        let y0 = (ci * rows_per_chunk).to_u32()
+        let nrows = (chunk.len() / (wu * 16)).to_u32()
+        for ly in 0..nrows {
+            let y = y0 + ly
+            let v = y.to_f32() * inv_h
+            let grow = y.to_u64() * wu
+            let crow = ly.to_u64() * wu * 16
+            for x in 0..w {
+                let i = grow + x.to_u64()
+                let p = i * 4
+                let oi = crow + x.to_u64() * 16
+                let u = x.to_f32() * inv_w
+                let ha = (if has_hgt_a { a.height_map[i].to_f32() * inv } else { 0.5 }) + height_offset
+                let hb = if !has_hgt_b {
+                    0.5
+                } else if same_b {
+                    b.height_map[i].to_f32() * inv
+                } else {
+                    sample_pbr_scalar(b.height_map.view_of(), b.width, b.height, u, v)
+                }
+                let ma = std.f32.max(ha, hb) - c_band
+                let wa = std.f32.max(ha - ma, 0.0)
+                let wb = std.f32.max(hb - ma, 0.0)
+                let t = if wa + wb > 1e-6 { wb / (wa + wb) } else { 0.5 }
+                let it = 1.0 - t
+
+                let b_alb = if !has_alb_b {
+                    [1.0f32, 1.0, 1.0]
+                } else if same_b {
+                    [
+                        srgb8_to_linear_f32(b.albedo[p]),
+                        srgb8_to_linear_f32(b.albedo[p + 1]),
+                        srgb8_to_linear_f32(b.albedo[p + 2]),
+                    ]
+                } else {
+                    sample_pbr_albedo(b, u, v)
+                }
+                for ch in 0..3u64 {
+                    let la = if has_alb_a { srgb8_to_linear_f32(a.albedo[p + ch]) } else { 1.0 }
+                    chunk[oi + ch] = pbr_f32_to_u8(linear_to_srgb_f32(la * it + b_alb[ch] * t))
+                }
+                chunk[oi + 3] = 255
+
+                let na_x: f32 = if has_nrm_a { a.normal[p].to_f32() * (2.0 / 255.0) - 1.0 } else { 0.0 }
+                let na_y: f32 = if has_nrm_a { a.normal[p + 1].to_f32() * (2.0 / 255.0) - 1.0 } else { 0.0 }
+                let na_z: f32 = if has_nrm_a { a.normal[p + 2].to_f32() * (2.0 / 255.0) - 1.0 } else { 1.0 }
+                let nb = if !has_nrm_b {
+                    Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+                } else if same_b {
+                    Vec3 {
+                        x: (b.normal[p].to_f32() * (2.0 / 255.0) - 1.0).to_f64(),
+                        y: (b.normal[p + 1].to_f32() * (2.0 / 255.0) - 1.0).to_f64(),
+                        z: (b.normal[p + 2].to_f32() * (2.0 / 255.0) - 1.0).to_f64(),
+                    }
+                } else {
+                    sample_pbr_normal(b, u, v)
+                }
+                let mx = na_x * it + nb.x.to_f32() * t
+                let my = na_y * it + nb.y.to_f32() * t
+                let mz = na_z * it + nb.z.to_f32() * t
+                let ml = std.f32.max(std.f32.sqrt(mx * mx + my * my + mz * mz), 1e-6)
+                chunk[oi + 4] = pbr_f32_to_u8(mx / ml * 0.5 + 0.5)
+                chunk[oi + 5] = pbr_f32_to_u8(my / ml * 0.5 + 0.5)
+                chunk[oi + 6] = pbr_f32_to_u8(mz / ml * 0.5 + 0.5)
+                chunk[oi + 7] = 255
+
+                let ra: f32 = if has_rgh_a { a.roughness[i].to_f32() * inv } else { 0.5 }
+                let rb: f32 = if !has_rgh_b { 0.5 } else if same_b { b.roughness[i].to_f32() * inv } else { sample_pbr_scalar(b.roughness.view_of(), b.width, b.height, u, v) }
+                chunk[oi + 8] = pbr_f32_to_u8(ra * it + rb * t)
+
+                let ma_v: f32 = if has_met_a { a.metallic[i].to_f32() * inv } else { 0.0 }
+                let mb_v: f32 = if !has_met_b { 0.0 } else if same_b { b.metallic[i].to_f32() * inv } else { sample_pbr_scalar(b.metallic.view_of(), b.width, b.height, u, v) }
+                chunk[oi + 9] = pbr_f32_to_u8(ma_v * it + mb_v * t)
+
+                let aoa: f32 = if has_ao_a { a.ao[i].to_f32() * inv } else { 1.0 }
+                let aob: f32 = if !has_ao_b { 1.0 } else if same_b { b.ao[i].to_f32() * inv } else { sample_pbr_scalar(b.ao.view_of(), b.width, b.height, u, v) }
+                chunk[oi + 10] = pbr_f32_to_u8(aoa * it + aob * t)
+                chunk[oi + 11] = pbr_f32_to_u8(std.f32.max(ha, hb))
+
+                if has_em_out {
+                    let eb_t = if has_em_b && !same_b { sample_pbr_emissive(b, u, v) } else { (0.0f32, 0.0f32, 0.0f32) }
+                    let ea0: f32 = if has_em_a { srgb8_to_linear_f32(a.emissive[p]) } else { 0.0 }
+                    let ea1: f32 = if has_em_a { srgb8_to_linear_f32(a.emissive[p + 1]) } else { 0.0 }
+                    let ea2: f32 = if has_em_a { srgb8_to_linear_f32(a.emissive[p + 2]) } else { 0.0 }
+                    let eb0: f32 = if !has_em_b { 0.0 } else if same_b { srgb8_to_linear_f32(b.emissive[p]) } else { eb_t.0 }
+                    let eb1: f32 = if !has_em_b { 0.0 } else if same_b { srgb8_to_linear_f32(b.emissive[p + 1]) } else { eb_t.1 }
+                    let eb2: f32 = if !has_em_b { 0.0 } else if same_b { srgb8_to_linear_f32(b.emissive[p + 2]) } else { eb_t.2 }
+                    chunk[oi + 12] = pbr_f32_to_u8(linear_to_srgb_f32(ea0 * it + eb0 * t))
+                    chunk[oi + 13] = pbr_f32_to_u8(linear_to_srgb_f32(ea1 * it + eb1 * t))
+                    chunk[oi + 14] = pbr_f32_to_u8(linear_to_srgb_f32(ea2 * it + eb2 * t))
+                    chunk[oi + 15] = 255
+                }
+            }
+        }
+    })
+
+    let alb: Vec<u8> = Vec.with_capacity(n * 4)
+    let nrm: Vec<u8> = Vec.with_capacity(n * 4)
+    let rgh: Vec<u8> = Vec.with_capacity(n)
+    let met: Vec<u8> = Vec.with_capacity(n)
+    let ao: Vec<u8> = Vec.with_capacity(n)
+    let hgt: Vec<u8> = Vec.with_capacity(n)
+    let em: Vec<u8> = if has_em_out { Vec.with_capacity(n * 4) } else { [] }
+    for i in 0..n {
+        let oi = i * 16
+        alb.push(packed[oi]); alb.push(packed[oi + 1]); alb.push(packed[oi + 2]); alb.push(packed[oi + 3])
+        nrm.push(packed[oi + 4]); nrm.push(packed[oi + 5]); nrm.push(packed[oi + 6]); nrm.push(packed[oi + 7])
+        rgh.push(packed[oi + 8])
+        met.push(packed[oi + 9])
+        ao.push(packed[oi + 10])
+        hgt.push(packed[oi + 11])
+        if has_em_out {
+            em.push(packed[oi + 12]); em.push(packed[oi + 13]); em.push(packed[oi + 14]); em.push(packed[oi + 15])
+        }
+    }
+    PbrTextureSet { width: w, height: h, albedo: alb, normal: nrm, roughness: rgh, metallic: met, ao, height_map: hgt, emissive: em }
+}
+
+priv fn synth_from_height_maps_parallel(
+    h_plane: TexPlane,
+    alb_stops: [(f32, [u8; 3])],
+    rgh_plane: TexPlane,
+    met_plane: TexPlane,
+    normal_strength: f32,
+    ao_radius: u32,
+    ao_strength: f32,
+) -> PbrTextureSet needs { std.tasks.Tasks } {
+    let albedo = tex_gradient_map(h_plane, alb_stops)
+    let normal = height_to_normal(h_plane, normal_strength)
+    let ao = height_to_ao_parallel(h_plane, ao_radius, ao_strength)
+    PbrTextureSet {
+        width: h_plane.w,
+        height: h_plane.h,
+        albedo,
+        normal,
+        roughness: tex_to_r8(rgh_plane),
+        metallic: tex_to_r8(met_plane),
+        ao,
+        height_map: tex_to_r8(h_plane),
+        emissive: [],
+    }
+}
+
+/// Multi-core parallel MaterialCraft procedural PBR preset synthesizer via `std.tasks`.
+pub fn synth_pbr_material_parallel(
+    preset: str,
+    size: u32,
+    scale: u32,
+    seed: u64,
+) -> PbrTextureSet needs { std.tasks.Tasks } fails { Error } {
+    if size < 4 {
+        fail make_error(.InvalidParameter, "synth_pbr_material size must be >= 4")
+    }
+    if size < 64 || std.tasks.Tasks.width() <= 1 {
+        return synth_pbr_material(preset, size, scale, seed)?
+    }
+    let sc = if scale < 1 { 1u32 } else { scale }
+    let w = size
+    let h = size
+    let ao_rad = std.f32.clamp(size.to_f32() * 0.04, 2.0, 8.0).to_u32()
+
+    match preset {
+        "brushed_titanium" => {
+            let base = tex_perlin_parallel(w, h, sc * 2, 3, 0.5, seed)
+            let streak = tex_directional_warp(base, tex_perlin_parallel(w, h, sc * 4, 2, 0.5, seed + 17), 0.0, 0.22)
+            let scratches = tex_scratches(w, h, sc * 18, 0.28, 0.004, seed + 91)
+            let h_map = tex_blend(streak, scratches, 0.35, 1)
+            let rgh = tex_levels(h_map, 0.0, 1.0, 1.0, 0.18, 0.42)
+            let met = TexPlane { w, h, data: Vec.filled(w.to_u64() * h.to_u64(), 0.96) }
+            let stops: [(f32, [u8; 3]); 3] = [
+                (0.0, [146, 152, 160]),
+                (0.5, [186, 191, 198]),
+                (1.0, [218, 222, 228]),
+            ]
+            synth_from_height_maps_parallel(h_map, stops, rgh, met, 2.2, ao_rad, 0.6)
+        }
+        "forged_carbon" => {
+            let flake_a = tex_tile_splatter(w, h, sc * 28, 0.05, 0.14, seed)
+            let flake_b = tex_worley_parallel(w, h, sc * 6, 0.9, 2, seed + 33)
+            let h_map = tex_blend(flake_a, flake_b, 0.45, 5)
+            let h_sharp = tex_levels(h_map, 0.15, 0.9, 0.85, 0.1, 0.95)
+            let rgh = tex_levels(tex_invert(h_sharp), 0.0, 1.0, 1.0, 0.12, 0.46)
+            let met = tex_levels(h_sharp, 0.0, 1.0, 1.0, 0.08, 0.32)
+            let stops: [(f32, [u8; 3]); 4] = [
+                (0.0, [14, 15, 18]),
+                (0.4, [28, 30, 36]),
+                (0.75, [54, 58, 66]),
+                (1.0, [88, 92, 102]),
+            ]
+            synth_from_height_maps_parallel(h_sharp, stops, rgh, met, 2.8, ao_rad, 0.85)
+        }
+        "weathered_brick" => {
+            let raw = tex_brick(w, h, sc * 2, sc * 4, 0.07, 0.06, 0.5, seed)
+            let noise = tex_perlin_parallel(w, h, sc * 3, 4, 0.55, seed + 41)
+            let chipped = tex_slope_blur(raw, noise, 0.018, 4, 1)
+            let mask = tex_levels(chipped, 0.25, 1.0, 0.35, 0.0, 1.0)
+            let island = tex_flood_fill_random(mask, 0.5, seed + 77)
+            let h_map = tex_blend(chipped, island, 0.22, 1)
+            let h_tex = tex_blend(h_map, noise, 0.18, 5)
+            let rgh = tex_levels(tex_invert(h_tex), 0.0, 1.0, 1.0, 0.62, 0.94)
+            let met = TexPlane { w, h, data: Vec.filled(w.to_u64() * h.to_u64(), 0.0) }
+            let stops: [(f32, [u8; 3]); 4] = [
+                (0.0, [120, 114, 106]),
+                (0.22, [138, 64, 48]),
+                (0.65, [168, 78, 56]),
+                (1.0, [188, 106, 78]),
+            ]
+            synth_from_height_maps_parallel(h_tex, stops, rgh, met, 4.5, ao_rad, 1.0)
+        }
+        "hex_armor" => {
+            let hex = tex_hex_tile(w, h, sc * 2, 0.06, 0.10)
+            let grain = tex_perlin_parallel(w, h, sc * 6, 3, 0.5, seed + 12)
+            let h_map = tex_blend(hex, grain, 0.10, 5)
+            let rgh = tex_levels(tex_invert(hex), 0.0, 1.0, 1.0, 0.22, 0.72)
+            let met = tex_levels(hex, 0.1, 1.0, 0.5, 0.15, 0.92)
+            let stops: [(f32, [u8; 3]); 3] = [
+                (0.0, [32, 36, 44]),
+                (0.25, [62, 70, 82]),
+                (1.0, [118, 126, 138]),
+            ]
+            synth_from_height_maps_parallel(h_map, stops, rgh, met, 4.8, ao_rad, 1.0)
+        }
+        "mossy_stone" => {
+            let wor = tex_worley_parallel(w, h, sc * 3, 0.85, 1, seed)
+            let n_stone = tex_perlin_parallel(w, h, sc * 4, 4, 0.55, seed + 5)
+            let stone_raw = tex_blend(wor, n_stone, 0.35, 5)
+            let stone_h = tex_slope_blur(stone_raw, n_stone, 0.015, 3, 1)
+            let stone_r = tex_levels(tex_invert(stone_h), 0.0, 1.0, 1.0, 0.58, 0.92)
+            let zero_m = TexPlane { w, h, data: Vec.filled(w.to_u64() * h.to_u64(), 0.0) }
+            let stone_stops: [(f32, [u8; 3]); 3] = [
+                (0.0, [74, 72, 68]),
+                (0.5, [118, 114, 108]),
+                (1.0, [162, 158, 150]),
+            ]
+            let stone = synth_from_height_maps_parallel(stone_h, stone_stops, stone_r, zero_m, 4.2, ao_rad, 0.95)
+
+            let moss_h = tex_perlin_parallel(w, h, sc * 6, 4, 0.6, seed + 199)
+            let moss_r = tex_levels(moss_h, 0.0, 1.0, 1.0, 0.78, 0.98)
+            let moss_zero_m = TexPlane { w, h, data: Vec.filled(w.to_u64() * h.to_u64(), 0.0) }
+            let moss_stops: [(f32, [u8; 3]); 3] = [
+                (0.0, [34, 58, 24]),
+                (0.5, [62, 98, 38]),
+                (1.0, [96, 132, 52]),
+            ]
+            let moss = synth_from_height_maps_parallel(moss_h, moss_stops, moss_r, moss_zero_m, 2.6, ao_rad, 0.7)
+            height_blend_pbr_parallel(stone, moss, 0.14, 0.04)
+        }
+        "woven_kevlar" => {
+            let weave = tex_weave(w, h, sc * 6, sc * 6, 0.75)
+            let micro = tex_perlin_parallel(w, h, sc * 8, 2, 0.45, seed + 29)
+            let h_map = tex_blend(weave, micro, 0.08, 5)
+            let rgh = tex_levels(tex_invert(weave), 0.0, 1.0, 1.0, 0.42, 0.82)
+            let met = TexPlane { w, h, data: Vec.filled(w.to_u64() * h.to_u64(), 0.05) }
+            let stops: [(f32, [u8; 3]); 3] = [
+                (0.0, [78, 62, 20]),
+                (0.5, [158, 126, 36]),
+                (1.0, [208, 174, 62]),
+            ]
+            synth_from_height_maps_parallel(h_map, stops, rgh, met, 3.6, ao_rad, 0.85)
+        }
+        "hammered_copper" => {
+            let dimples = tex_worley_parallel(w, h, sc * 4, 0.85, 0, seed)
+            let warp = tex_perlin_parallel(w, h, sc * 2, 3, 0.5, seed + 53)
+            let warped = tex_warp(dimples, warp, tex_perlin_parallel(w, h, sc * 2, 3, 0.5, seed + 61), 0.03)
+            let h_map = tex_invert(warped)
+            let rgh = tex_levels(warped, 0.0, 1.0, 1.0, 0.16, 0.44)
+            let met = TexPlane { w, h, data: Vec.filled(w.to_u64() * h.to_u64(), 0.98) }
+            let stops: [(f32, [u8; 3]); 3] = [
+                (0.0, [142, 74, 48]),
+                (0.5, [198, 118, 82]),
+                (1.0, [232, 162, 124]),
+            ]
+            synth_from_height_maps_parallel(h_map, stops, rgh, met, 3.2, ao_rad, 0.7)
+        }
+        "scratched_paint" => {
+            let paint_mask_n = tex_perlin_parallel(w, h, sc * 3, 4, 0.58, seed + 7)
+            let scratches = tex_scratches(w, h, sc * 14, 0.25, 0.008, seed + 88)
+            let worn = tex_blend(paint_mask_n, scratches, 0.7, 3)
+            let chip = tex_levels(worn, 0.56, 1.0, 0.68, 0.0, 1.0)
+            let h_map = tex_invert(chip)
+            let rgh = tex_levels(chip, 0.0, 1.0, 1.0, 0.42, 0.22)
+            let met = tex_levels(chip, 0.0, 1.0, 1.0, 0.0, 0.92)
+            let stops: [(f32, [u8; 3]); 3] = [
+                (0.0, [186, 190, 196]),
+                (0.45, [52, 92, 134]),
+                (1.0, [34, 68, 108]),
+            ]
+            synth_from_height_maps_parallel(h_map, stops, rgh, met, 3.0, ao_rad, 0.65)
         }
         _ => fail make_error(.InvalidParameter, "unknown PBR preset: ${preset}"),
     }

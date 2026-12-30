@@ -339,25 +339,43 @@ fn sample_pmrem_bilinear_uv(u: f32, v: f32, dims: vec2<f32>) -> vec3<f32> {
     return mix(mix(c00, c10, tx), mix(c01, c11, tx), ty);
 }
 
-fn sample_pmrem_equirect(dir: vec3<f32>, rot_rad: f32, roughness: f32) -> vec3<f32> {
-    let d = normalize(dir);
-    let cs = cos(rot_rad);
-    let sn = sin(rot_rad);
+fn sample_pmrem_uv_dir(d: vec3<f32>, cs: f32, sn: f32, dims: vec2<f32>) -> vec3<f32> {
     let rx = d.x * cs - d.y * sn;
     let ry = d.x * sn + d.y * cs;
     let u = fract(atan2(ry, rx) / TAU + 0.5);
     let v = clamp(acos(clamp(d.z, -1.0, 1.0)) / PI, 0.0, 1.0);
+    return sample_pmrem_bilinear_uv(u, v, dims);
+}
+
+fn sample_pmrem_equirect(dir: vec3<f32>, rot_rad: f32, roughness: f32) -> vec3<f32> {
+    let d = normalize(dir);
+    let cs = cos(rot_rad);
+    let sn = sin(rot_rad);
     let dims = vec2<f32>(textureDimensions(pmrem_tex));
-    var acc = sample_pmrem_bilinear_uv(u, v, dims);
+    var acc = sample_pmrem_uv_dir(d, cs, sn, dims);
     if (roughness > 0.06) {
         let r2 = roughness * roughness;
-        let du = r2 * 0.08;
-        let dv = r2 * 0.06;
-        let s1 = sample_pmrem_bilinear_uv(u + du, v, dims);
-        let s2 = sample_pmrem_bilinear_uv(u - du, v, dims);
-        let s3 = sample_pmrem_bilinear_uv(u, clamp(v + dv, 0.0, 1.0), dims);
-        let s4 = sample_pmrem_bilinear_uv(u, clamp(v - dv, 0.0, 1.0), dims);
-        acc = acc * 0.36 + (s1 + s2 + s3 + s4) * 0.16;
+        let frame = compute_tangent_frame(d, 0.0);
+        let t = frame[0];
+        let b = frame[1];
+        let spread = r2 * 0.62;
+        var cone_acc = vec3<f32>(0.0);
+        var w_sum: f32 = 0.0;
+        let golden: f32 = 2.399963229728653;
+        for (var i: u32 = 0u; i < 8u; i = i + 1u) {
+            let fi = (f32(i) + 0.5) / 8.0;
+            let rad = sqrt(fi) * spread;
+            let phi = f32(i) * golden;
+            let cos_t = sqrt(max(1.0 - rad * rad, 0.0));
+            let sin_t = rad;
+            let sd = normalize(d * cos_t + (t * cos(phi) + b * sin(phi)) * sin_t);
+            let w = max(cos_t, 0.1);
+            cone_acc += sample_pmrem_uv_dir(sd, cs, sn, dims) * w;
+            w_sum += w;
+        }
+        let cone_avg = cone_acc / max(w_sum, 0.0001);
+        let blend = smoothstep(0.06, 0.35, roughness);
+        acc = mix(acc, cone_avg, blend * 0.85);
     }
     return acc * max(u_cam.camera_pos_env_intensity.w, 0.0);
 }
@@ -388,6 +406,18 @@ fn eval_sheen(ndoth: f32, ndotv: f32, ndotl: f32, sheen_rough: f32) -> f32 {
     let d_charlie = (2.0 + inv_r) * pow(sin2h, inv_r * 0.5) / (2.0 * PI);
     let vis = 1.0 / max(4.0 * (ndotl + ndotv - ndotl * ndotv), 0.05);
     return min(d_charlie * vis, 8.0);
+}
+
+fn eval_sheen_dir_albedo(ndotv: f32, sheen_rough: f32) -> f32 {
+    let r = clamp(sheen_rough, 0.07, 1.0);
+    let x = clamp(1.0 - clamp(ndotv, 0.0, 1.0), 0.0, 1.0);
+    return clamp(mix(0.18, 0.68, x * x) * (0.55 + 0.45 * r), 0.05, 0.95);
+}
+
+fn v_smith_ggx_correlated(ndotv: f32, ndotl: f32, a2: f32) -> f32 {
+    let gv = ndotl * sqrt(ndotv * ndotv * (1.0 - a2) + a2);
+    let gl = ndotv * sqrt(ndotl * ndotl * (1.0 - a2) + a2);
+    return 0.5 / max(gv + gl, 0.00001);
 }
 
 fn eval_range_atten(dist: f32, range: f32) -> f32 {
@@ -448,9 +478,7 @@ fn eval_physical_brdf(
         let a2 = alpha * alpha;
         let denom = ndoth * ndoth * (a2 - 1.0) + 1.0;
         let ndf = a2 / max(PI * denom * denom, 0.000001);
-        let k = ((r + 1.0) * (r + 1.0)) * 0.125;
-        let g = (ndotv / (ndotv * (1.0 - k) + k)) * (ndotl / (ndotl * (1.0 - k) + k));
-        spec_scale = (ndf * g) / max(4.0 * ndotv * ndotl, 0.00001);
+        spec_scale = ndf * v_smith_ggx_correlated(ndotv, ndotl, a2);
     }
 
     let f0 = mix(vec3<f32>(0.04), albedo, metallic);
@@ -459,11 +487,18 @@ fn eval_physical_brdf(
         let iri = eval_iridescence(vdoth, iri_ior, iri_thick);
         f = mix(f, iri, clamp(iridescence, 0.0, 1.0));
     }
+    let brdf_o = env_brdf_approx(r, ndotv);
+    let e_o = clamp(brdf_o.x + brdf_o.y, 0.05, 1.0);
+    let ms_scale = vec3<f32>(1.0) + f0 * (1.0 / e_o - 1.0);
     let kd = (vec3<f32>(1.0) - f) * (1.0 - metallic);
-    var col = kd * albedo * INV_PI + f * spec_scale;
+    var col = kd * albedo * INV_PI + f * ms_scale * spec_scale;
 
     if (sheen > 0.001) {
-        col += sheen_color * (eval_sheen(ndoth, ndotv, ndotl, sheen_roughness) * clamp(sheen, 0.0, 1.0));
+        let sh = clamp(sheen, 0.0, 1.0);
+        let sheen_max = max(sheen_color.r, max(sheen_color.g, sheen_color.b));
+        let e_sheen = eval_sheen_dir_albedo(ndotv, sheen_roughness);
+        col = col * clamp(1.0 - sh * sheen_max * e_sheen, 0.0, 1.0)
+            + sheen_color * (eval_sheen(ndoth, ndotv, ndotl, sheen_roughness) * sh);
     }
     if (clearcoat > 0.001) {
         let ccr = clamp(cc_rough, 0.03, 1.0);
@@ -471,10 +506,8 @@ fn eval_physical_brdf(
         let cca2 = cca * cca;
         let cd = ndoth * ndoth * (cca2 - 1.0) + 1.0;
         let cndf = cca2 / max(PI * cd * cd, 0.000001);
-        let ck = ((ccr + 1.0) * (ccr + 1.0)) * 0.125;
-        let cg = (ndotv / (ndotv * (1.0 - ck) + ck)) * (ndotl / (ndotl * (1.0 - ck) + ck));
         let fc = 0.04 + 0.96 * pow(1.0 - vdoth, 5.0);
-        let coat_spec = fc * (cndf * cg) / max(4.0 * ndotv * ndotl, 0.00001);
+        let coat_spec = fc * cndf * v_smith_ggx_correlated(ndotv, ndotl, cca2);
         let cc = clamp(clearcoat, 0.0, 1.0);
         col = col * (1.0 - cc * fc) + vec3<f32>(coat_spec * cc);
     }
@@ -555,11 +588,13 @@ fn eval_rect_area_karis(
         let a2 = alpha * alpha;
         let d_den = ndoth * ndoth * (a2 - 1.0) + 1.0;
         let ndf = a2 / max(PI * d_den * d_den, 0.000001);
-        let k = ((r + 1.0) * (r + 1.0)) * 0.125;
-        let g = (ndotv / (ndotv * (1.0 - k) + k)) * (ndotl_spec / (ndotl_spec * (1.0 - k) + k));
+        let vis = v_smith_ggx_correlated(ndotv, ndotl_spec, a2);
+        let brdf_o = env_brdf_approx(r, ndotv);
+        let e_o = clamp(brdf_o.x + brdf_o.y, 0.05, 1.0);
+        let ms_scale = vec3<f32>(1.0) + f0 * (1.0 / e_o - 1.0);
         let f = f0 + (vec3<f32>(1.0) - f0) * pow(1.0 - vdoth, 5.0);
         let spec_rad = l_col * (intensity * clamp(area / (4.0 * PI * dist_spec * dist_spec), 0.0, 16.0) * facing_spec * ndotl_spec * range_spec);
-        spec = f * ((ndf * g) / max(4.0 * ndotv * ndotl_spec, 0.00001) * spec_norm) * spec_rad;
+        spec = f * ms_scale * (ndf * vis * spec_norm) * spec_rad;
     }
     return diff + spec;
 }
@@ -567,6 +602,10 @@ fn eval_rect_area_karis(
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let n_geom = normalize(in.world_normal);
+    // Tokuyoshi & Kaplanyan (2021) geometric + procedural specular AA in uniform control flow
+    let dndu_g = dpdx(n_geom);
+    let dndv_g = dpdy(n_geom);
+    let geom_normal_var = clamp(0.25 * (dot(dndu_g, dndu_g) + dot(dndv_g, dndv_g)), 0.0, 0.18);
     let v = normalize(u_cam.camera_pos_env_intensity.xyz - in.world_pos);
     let mat_count = max(u32(u_cam.fog_range_counts.z), 1u);
     let mat = u_materials[min(in.mat_idx, mat_count - 1u)];
@@ -574,7 +613,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let metallic = clamp(mat.pbr_coat.x, 0.0, 1.0);
     let base_rough = clamp(mat.pbr_coat.y, 0.04, 1.0);
     let clearcoat = clamp(mat.pbr_coat.z, 0.0, 1.0);
-    let cc_rough = clamp(mat.pbr_coat.w, 0.03, 1.0);
+    let base_cc_rough = clamp(mat.pbr_coat.w, 0.03, 1.0);
     let anisotropy = clamp(mat.phys_tex.x, -0.95, 0.95);
     let iridescence = clamp(mat.phys_tex.y, 0.0, 1.0);
     let sheen = clamp(mat.phys_tex.z, 0.0, 1.0);
@@ -585,8 +624,15 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     let tm = eval_triplanar_texture(tex_kind, in.world_pos, n_geom, mat.tex_iri.x, tex_strength);
     let albedo = base_lin * tm.albedo_mul;
-    let rough = clamp(base_rough + tm.rough_delta, 0.04, 1.0);
     let n = tm.normal;
+    let dndu = dpdx(n);
+    let dndv = dpdy(n);
+    let normal_var = clamp(0.25 * (dot(dndu, dndu) + dot(dndv, dndv)), 0.0, 0.18);
+    let rough_raw = clamp(base_rough + tm.rough_delta, 0.04, 1.0);
+    let rough_aa = sqrt(clamp(rough_raw * rough_raw + min(2.0 * normal_var, 0.18), 0.0016, 1.0));
+    let cc_rough_aa = sqrt(clamp(base_cc_rough * base_cc_rough + min(2.0 * geom_normal_var, 0.18), 0.0009, 1.0));
+    let rough = rough_aa;
+    let cc_rough = cc_rough_aa;
     let aniso_rot = mat.tex_iri.y + tm.aniso_rot_delta;
 
     let light_count = u32(u_cam.fog_range_counts.w);
@@ -620,17 +666,63 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         }
     }
 
-    // PMREM IBL via Karis EnvBRDFApprox (env_diff is already cosine-hemisphere normalized, matching zcad CPU)
+    // Multi-layer PMREM IBL with Turquin / Fdez-Agüera multi-scattering GGX,
+    // McAuley anisotropic bent reflection, Lagarde horizon specular occlusion,
+    // iridescence, sheen, and clearcoat (env_diff is already cosine-hemisphere normalized).
     let ndotv = max(dot(n, v), 0.0001);
-    let refl = reflect(-v, n);
+    var refl = reflect(-v, n);
+    if (abs(anisotropy) > 0.01) {
+        let fr_a = compute_tangent_frame(n, aniso_rot);
+        let aniso_dir = select(fr_a[0], fr_a[1], anisotropy < 0.0);
+        let aniso_tan_raw = cross(aniso_dir, v);
+        if (dot(aniso_tan_raw, aniso_tan_raw) > 0.0001) {
+            let bent_n = normalize(cross(normalize(aniso_tan_raw), aniso_dir));
+            let aniso_w = abs(anisotropy) * clamp(1.0 - rough * 0.5, 0.2, 1.0);
+            refl = reflect(-v, normalize(mix(n, bent_n, aniso_w)));
+        }
+    }
     let env_spec = sample_pmrem_equirect(refl, u_cam.env_params.x, rough);
     let env_diff = sample_pmrem_equirect(n, u_cam.env_params.x, 1.0);
     let brdf = env_brdf_approx(rough, ndotv);
-    let f0 = mix(vec3<f32>(0.04), albedo, metallic);
-    let spec_ibl = env_spec * (f0 * brdf.x + vec3<f32>(brdf.y));
-    let fres = f0 + (max(vec3<f32>(1.0 - rough), f0) - f0) * pow(1.0 - ndotv, 5.0);
-    let diff_ibl = (vec3<f32>(1.0) - fres) * (1.0 - metallic) * albedo * env_diff;
-    lin += spec_ibl + diff_ibl + mat.emissive_kind.rgb;
+    let f0_base = mix(vec3<f32>(0.04), albedo, metallic);
+    var f0 = f0_base;
+    if (iridescence > 0.001) {
+        let iri_ibl = eval_iridescence(ndotv, mat.tex_iri.z, mat.tex_iri.w);
+        f0 = mix(f0_base, iri_ibl, iridescence);
+    }
+    let fss_ess = f0 * brdf.x + vec3<f32>(brdf.y);
+    let ess = clamp(brdf.x + brdf.y, 0.0, 1.0);
+    let ems = 1.0 - ess;
+    let f_avg = f0 + (vec3<f32>(1.0) - f0) / 21.0;
+    let fms_ems = (f_avg * ess / max(vec3<f32>(1.0) - f_avg * ems, vec3<f32>(0.01))) * ems;
+    let horiz = clamp(1.0 + dot(refl, n_geom), 0.0, 1.0);
+    var spec_ibl = env_spec * fss_ess + env_diff * fms_ems;
+    spec_ibl *= horiz * horiz;
+    let kD = clamp(vec3<f32>(1.0) - fss_ess - fms_ems, vec3<f32>(0.0), vec3<f32>(1.0)) * (1.0 - metallic);
+    let diff_base = albedo * env_diff;
+    let diff_ibl = kD * diff_base;
+    var ibl_col = spec_ibl + diff_ibl;
+
+    if (sheen > 0.001) {
+        let sh = clamp(sheen, 0.0, 1.0);
+        let sheen_max = max(sheen_color.r, max(sheen_color.g, sheen_color.b));
+        let e_sheen = eval_sheen_dir_albedo(ndotv, sheen_rough);
+        let env_sheen = sample_pmrem_equirect(n, u_cam.env_params.x, clamp(sheen_rough, 0.25, 1.0));
+        ibl_col = ibl_col * clamp(1.0 - sh * sheen_max * e_sheen, 0.0, 1.0)
+            + env_sheen * sheen_color * (sh * e_sheen);
+    }
+    if (clearcoat > 0.001) {
+        let cc = clamp(clearcoat, 0.0, 1.0);
+        let ndotv_g = max(dot(n_geom, v), 0.0001);
+        let refl_cc = reflect(-v, n_geom);
+        let env_cc = sample_pmrem_equirect(refl_cc, u_cam.env_params.x, cc_rough);
+        let brdf_cc = env_brdf_approx(cc_rough, ndotv_g);
+        let fc = 0.04 + 0.96 * pow(1.0 - ndotv_g, 5.0);
+        let horiz_cc = clamp(1.0 + dot(refl_cc, n_geom), 0.0, 1.0);
+        let cc_ibl = env_cc * (0.04 * brdf_cc.x + brdf_cc.y) * (horiz_cc * horiz_cc);
+        ibl_col = ibl_col * (1.0 - cc * fc) + cc_ibl * cc;
+    }
+    lin += ibl_col + mat.emissive_kind.rgb;
 
     // Atmospheric distance fog (fog color already linearized on CPU)
     let fog_density = u_cam.fog_color_density.w;
@@ -687,8 +779,22 @@ fn linear_depth(ndc_z: f32) -> f32 {
     return (near * far) / max(far - ndc_z * (far - near), 0.0001);
 }
 
+fn ign_noise(p: vec2<f32>) -> f32 {
+    return fract(52.9829189 * fract(dot(p, vec2<f32>(0.06711056, 0.00583715))));
+}
+
+fn gtao_multi_bounce(ao: f32, albedo: vec3<f32>) -> vec3<f32> {
+    let a =  2.0404 * albedo - vec3<f32>(0.3324);
+    let b = -4.7951 * albedo + vec3<f32>(0.6417);
+    let c =  2.7552 * albedo + vec3<f32>(0.6903);
+    let x = clamp(ao, 0.0, 1.0);
+    return max(vec3<f32>(x), ((x * a + b) * x + c) * x);
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    let pi: f32 = 3.14159265359;
+    let half_pi: f32 = 1.57079632679;
     let dims = vec2<f32>(textureDimensions(depth_tex));
     let max_c = vec2<i32>(dims) - vec2<i32>(1, 1);
     let c = clamp(vec2<i32>(in.uv * dims), vec2<i32>(0, 0), max_c);
@@ -700,33 +806,79 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let n0 = normalize(textureLoad(normal_tex, c, 0).rgb * 2.0 - vec3<f32>(1.0));
     let rad_px = max(u_gtao.radius_strength.x, 4.0);
     let strength = clamp(u_gtao.radius_strength.y, 0.0, 1.0);
-    var occ: f32 = 0.0;
-    let dirs = 6u;
-    for (var di: u32 = 0u; di < dirs; di = di + 1u) {
-        let ang = (f32(di) / f32(dirs)) * 6.28318530718;
+    let tan_half_fov = select(0.41421356, u_gtao.proj_params.z, u_gtao.proj_params.z > 0.01);
+    let px_to_world = (2.0 * d0 * tan_half_fov) / max(dims.y, 1.0);
+    let world_rad = max(rad_px * px_to_world, 0.05);
+    let view_vec = -normalize(u_gtao.view_fwd.xyz);
+    let jitter_ang = ign_noise(vec2<f32>(c)) * pi;
+    let jitter_step = ign_noise(vec2<f32>(c) + vec2<f32>(17.0, 59.0));
+
+    let slices = 4u;
+    let steps = 4u;
+    var vis_sum: f32 = 0.0;
+    var w_sum: f32 = 0.0;
+    for (var di: u32 = 0u; di < slices; di = di + 1u) {
+        let ang = jitter_ang + (f32(di) / f32(slices)) * pi;
         let dir = vec2<f32>(cos(ang), sin(ang));
-        var h_max: f32 = 0.0;
-        for (var si: u32 = 1u; si <= 3u; si = si + 1u) {
-            let t = f32(si) / 3.0;
-            let sc = clamp(c + vec2<i32>(dir * (rad_px * t)), vec2<i32>(0, 0), max_c);
-            let zs = textureLoad(depth_tex, sc, 0).r;
-            if (zs < 1.0) {
-                let ds = linear_depth(zs);
-                let dz = d0 - ds;
-                let dist_w = clamp(1.0 - abs(dz) / max(d0 * 0.25, 0.5), 0.0, 1.0);
-                let horiz = clamp(dz / max(t * rad_px * 0.06, 0.001), 0.0, 1.0);
-                h_max = max(h_max, horiz * dist_w);
-            }
-        }
         let horizon_ws = normalize(
             u_gtao.view_right.xyz * dir.x
             + u_gtao.view_up.xyz * dir.y
-            + u_gtao.view_fwd.xyz * 0.25
         );
-        occ += h_max * (0.65 + 0.35 * max(dot(n0, horizon_ws), 0.0));
+        let slice_n = normalize(cross(horizon_ws, view_vec));
+        let proj_n = n0 - slice_n * dot(n0, slice_n);
+        let proj_n_len = max(length(proj_n), 0.0001);
+        let cos_n = clamp(dot(proj_n / proj_n_len, view_vec), -1.0, 1.0);
+        let sign_n = select(-1.0, 1.0, dot(proj_n, horizon_ws) >= 0.0);
+        let n_angle = sign_n * acos(cos_n);
+
+        var c1_max: f32 = -1.0;
+        var c2_max: f32 = -1.0;
+        for (var si: u32 = 0u; si < steps; si = si + 1u) {
+            let t = clamp((f32(si) + 0.35 + 0.65 * jitter_step) / f32(steps), 0.08, 1.0);
+            let step_px = dir * (rad_px * t);
+            let lat_w = length(step_px) * px_to_world;
+
+            // Negative slice direction -> h1
+            let sc1 = clamp(c - vec2<i32>(step_px), vec2<i32>(0, 0), max_c);
+            let zs1 = textureLoad(depth_tex, sc1, 0).r;
+            if (zs1 < 1.0) {
+                let ds1 = linear_depth(zs1);
+                let dz1 = d0 - ds1;
+                let dv1 = -horizon_ws * lat_w + view_vec * dz1;
+                let len1 = max(length(dv1), 0.0001);
+                let ch1 = dot(dv1 / len1, view_vec);
+                let fw1 = clamp(1.0 - (len1 * len1) / max(world_rad * world_rad, 0.0001), 0.0, 1.0);
+                c1_max = max(c1_max, mix(-1.0, ch1, fw1));
+            }
+
+            // Positive slice direction -> h2
+            let sc2 = clamp(c + vec2<i32>(step_px), vec2<i32>(0, 0), max_c);
+            let zs2 = textureLoad(depth_tex, sc2, 0).r;
+            if (zs2 < 1.0) {
+                let ds2 = linear_depth(zs2);
+                let dz2 = d0 - ds2;
+                let dv2 = horizon_ws * lat_w + view_vec * dz2;
+                let len2 = max(length(dv2), 0.0001);
+                let ch2 = dot(dv2 / len2, view_vec);
+                let fw2 = clamp(1.0 - (len2 * len2) / max(world_rad * world_rad, 0.0001), 0.0, 1.0);
+                c2_max = max(c2_max, mix(-1.0, ch2, fw2));
+            }
+        }
+
+        let h1 = n_angle + max(-acos(clamp(c1_max, -1.0, 1.0)) - n_angle, -half_pi);
+        let h2 = n_angle + min(acos(clamp(c2_max, -1.0, 1.0)) - n_angle, half_pi);
+        let sin_n = sin(n_angle);
+        let cos_n_ang = cos(n_angle);
+        let i1 = 0.25 * (-cos(2.0 * h1 - n_angle) + cos_n_ang + 2.0 * h1 * sin_n);
+        let i2 = 0.25 * (-cos(2.0 * h2 - n_angle) + cos_n_ang + 2.0 * h2 * sin_n);
+        let norm_hemi = max(cos_n_ang + n_angle * sin_n, 1.0);
+        vis_sum += proj_n_len * ((i1 + i2) / norm_hemi);
+        w_sum += proj_n_len;
     }
-    let ao = clamp(1.0 - (occ / f32(dirs)) * strength, 0.0, 1.0);
-    return vec4<f32>(ao, ao, ao, 1.0);
+    let raw_ao = clamp(vis_sum / max(w_sum, 0.0001), 0.0, 1.0);
+    let ao_shaped = clamp(mix(1.0, raw_ao, strength), 0.0, 1.0);
+    let ao_mb = gtao_multi_bounce(ao_shaped, vec3<f32>(0.45));
+    return vec4<f32>(clamp(ao_mb, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
 }
 """
 
@@ -734,7 +886,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 /// + 4x4 Bayer ordered micro-dither pass.
 pub const BLOOM_AGX_POST_WGSL: str = """
 struct PostUniforms {
-    // x: exposure, y: bloom_strength, z: bloom_threshold, w: hdr_reinhard_encoded (0 = linear HDR tex, 1 = Reinhard RGBA8)
+    // x: exposure, y: bloom_strength, z: bloom_threshold,
+    // w: encoded mode (0 = linear+AgX, 1 = Reinhard+AgX, 2 = linear+AgX Punchy, 3 = Reinhard+AgX Punchy, 4 = linear+ACES, 5 = Reinhard+ACES)
     params: vec4<f32>,
 }
 
@@ -765,11 +918,22 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
 }
 
 fn decode_hdr(c: vec3<f32>) -> vec3<f32> {
-    if (u_post.params.w > 0.5) {
+    let mode = u32(max(u_post.params.w, 0.0) + 0.5);
+    if ((mode & 1u) == 1u) {
         let clamped = clamp(c, vec3<f32>(0.0), vec3<f32>(0.9999));
         return clamped / max(vec3<f32>(1.0) - clamped, vec3<f32>(0.0001));
     }
     return max(c, vec3<f32>(0.0));
+}
+
+fn karis_weight(c: vec3<f32>) -> f32 {
+    let luma = dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+    return 1.0 / (1.0 + max(luma, 0.0));
+}
+
+fn bloom_tap(coord: vec2<i32>, max_c: vec2<i32>, threshold: f32) -> vec3<f32> {
+    let cc = clamp(coord, vec2<i32>(0, 0), max_c);
+    return soft_knee_bloom(decode_hdr(textureLoad(src_tex, cc, 0).rgb), threshold);
 }
 
 fn soft_knee_bloom(c: vec3<f32>, threshold: f32) -> vec3<f32> {
@@ -793,7 +957,13 @@ fn agx_default_contrast_approx(x: vec3<f32>) -> vec3<f32> {
         - vec3<f32>(0.00232);
 }
 
-fn agx_tonemap(linear_srgb: vec3<f32>) -> vec3<f32> {
+fn agx_punchy_look(val: vec3<f32>) -> vec3<f32> {
+    let c = pow(max(val, vec3<f32>(0.000001)), vec3<f32>(1.35));
+    let luma = dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+    return clamp(vec3<f32>(luma) + 1.4 * (c - vec3<f32>(luma)), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn agx_tonemap_with_look(linear_srgb: vec3<f32>, punchy: bool) -> vec3<f32> {
     let c = max(linear_srgb, vec3<f32>(0.0));
     // LINEAR_SRGB_TO_LINEAR_REC2020 (column-major)
     let to_rec2020 = mat3x3<f32>(
@@ -827,9 +997,33 @@ fn agx_tonemap(linear_srgb: vec3<f32>) -> vec3<f32> {
     val = log2(val);
     val = clamp((val - vec3<f32>(min_ev)) / (max_ev - min_ev), vec3<f32>(0.0), vec3<f32>(1.0));
     val = agx_default_contrast_approx(val);
+    if (punchy) {
+        val = agx_punchy_look(val);
+    }
     val = agx_outset * val;
-    val = pow(max(val, vec3<f32>(0.0)), vec3<f32>(2.2));
+    val = pow(max(val, vec3<f32>(0.000001)), vec3<f32>(2.2));
     return clamp(to_srgb * val, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn agx_tonemap(linear_srgb: vec3<f32>) -> vec3<f32> {
+    return agx_tonemap_with_look(linear_srgb, false);
+}
+
+fn aces_tonemap(x: vec3<f32>) -> vec3<f32> {
+    let c = max(x, vec3<f32>(0.0));
+    let a: f32 = 2.51;
+    let b: f32 = 0.03;
+    let d: f32 = 2.43;
+    let e: f32 = 0.59;
+    let f: f32 = 0.14;
+    return clamp((c * (a * c + vec3<f32>(b))) / max(c * (d * c + vec3<f32>(e)) + vec3<f32>(f), vec3<f32>(0.0001)), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn linear_to_srgb_exact(c: vec3<f32>) -> vec3<f32> {
+    let x = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+    let lo = x * 12.92;
+    let hi = 1.055 * pow(max(x, vec3<f32>(0.000001)), vec3<f32>(1.0 / 2.4)) - vec3<f32>(0.055);
+    return select(hi, lo, x <= vec3<f32>(0.0031308));
 }
 
 fn bayer4x4(p: vec2<u32>) -> f32 {
@@ -852,24 +1046,58 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let exposure = max(u_post.params.x, 0.001);
     let bloom_strength = max(u_post.params.y, 0.0);
     let bloom_threshold = max(u_post.params.z, 0.001);
+    let look_mode = u32(max(u_post.params.w, 0.0) + 0.5) >> 1u;
 
-    // Dual-radius HDR soft-knee bloom gather
-    var bloom = vec3<f32>(0.0);
+    // Karis (2013) luma-weighted 13-tap box+diamond firefly-free HDR soft-knee bloom
     let r1 = 2;
-    let r2 = 5;
-    bloom += soft_knee_bloom(decode_hdr(textureLoad(src_tex, clamp(c + vec2<i32>(r1, 0), vec2<i32>(0, 0), max_c), 0).rgb), bloom_threshold);
-    bloom += soft_knee_bloom(decode_hdr(textureLoad(src_tex, clamp(c + vec2<i32>(-r1, 0), vec2<i32>(0, 0), max_c), 0).rgb), bloom_threshold);
-    bloom += soft_knee_bloom(decode_hdr(textureLoad(src_tex, clamp(c + vec2<i32>(0, r1), vec2<i32>(0, 0), max_c), 0).rgb), bloom_threshold);
-    bloom += soft_knee_bloom(decode_hdr(textureLoad(src_tex, clamp(c + vec2<i32>(0, -r1), vec2<i32>(0, 0), max_c), 0).rgb), bloom_threshold);
-    bloom += soft_knee_bloom(decode_hdr(textureLoad(src_tex, clamp(c + vec2<i32>(r2, r2), vec2<i32>(0, 0), max_c), 0).rgb), bloom_threshold) * 0.5;
-    bloom += soft_knee_bloom(decode_hdr(textureLoad(src_tex, clamp(c + vec2<i32>(-r2, r2), vec2<i32>(0, 0), max_c), 0).rgb), bloom_threshold) * 0.5;
-    bloom += soft_knee_bloom(decode_hdr(textureLoad(src_tex, clamp(c + vec2<i32>(r2, -r2), vec2<i32>(0, 0), max_c), 0).rgb), bloom_threshold) * 0.5;
-    bloom += soft_knee_bloom(decode_hdr(textureLoad(src_tex, clamp(c + vec2<i32>(-r2, -r2), vec2<i32>(0, 0), max_c), 0).rgb), bloom_threshold) * 0.5;
-    let hdr = (base_hdr + bloom * (bloom_strength / 6.0)) * exposure;
+    let r2 = 4;
+    let s00 = bloom_tap(c, max_c, bloom_threshold);
+    let s11 = bloom_tap(c + vec2<i32>( r1,  r1), max_c, bloom_threshold);
+    let s12 = bloom_tap(c + vec2<i32>(-r1,  r1), max_c, bloom_threshold);
+    let s13 = bloom_tap(c + vec2<i32>( r1, -r1), max_c, bloom_threshold);
+    let s14 = bloom_tap(c + vec2<i32>(-r1, -r1), max_c, bloom_threshold);
+    let s21 = bloom_tap(c + vec2<i32>( r2,   0), max_c, bloom_threshold);
+    let s22 = bloom_tap(c + vec2<i32>(-r2,   0), max_c, bloom_threshold);
+    let s23 = bloom_tap(c + vec2<i32>(  0,  r2), max_c, bloom_threshold);
+    let s24 = bloom_tap(c + vec2<i32>(  0, -r2), max_c, bloom_threshold);
+    let s31 = bloom_tap(c + vec2<i32>( r2,  r2), max_c, bloom_threshold);
+    let s32 = bloom_tap(c + vec2<i32>(-r2,  r2), max_c, bloom_threshold);
+    let s33 = bloom_tap(c + vec2<i32>( r2, -r2), max_c, bloom_threshold);
+    let s34 = bloom_tap(c + vec2<i32>(-r2, -r2), max_c, bloom_threshold);
+    let w00 = 0.125 * karis_weight(s00);
+    let w11 = 0.125 * karis_weight(s11);
+    let w12 = 0.125 * karis_weight(s12);
+    let w13 = 0.125 * karis_weight(s13);
+    let w14 = 0.125 * karis_weight(s14);
+    let w21 = 0.0625 * karis_weight(s21);
+    let w22 = 0.0625 * karis_weight(s22);
+    let w23 = 0.0625 * karis_weight(s23);
+    let w24 = 0.0625 * karis_weight(s24);
+    let w31 = 0.03125 * karis_weight(s31);
+    let w32 = 0.03125 * karis_weight(s32);
+    let w33 = 0.03125 * karis_weight(s33);
+    let w34 = 0.03125 * karis_weight(s34);
+    let bloom_w_sum = w00 + w11 + w12 + w13 + w14 + w21 + w22 + w23 + w24 + w31 + w32 + w33 + w34;
+    let bloom = (
+        s00 * w00
+        + s11 * w11 + s12 * w12 + s13 * w13 + s14 * w14
+        + s21 * w21 + s22 * w22 + s23 * w23 + s24 * w24
+        + s31 * w31 + s32 * w32 + s33 * w33 + s34 * w34
+    ) / max(bloom_w_sum, 0.0001);
+    let hdr = (base_hdr + bloom * bloom_strength) * exposure;
 
-    let mapped = agx_tonemap(hdr);
-    let srgb = pow(mapped, vec3<f32>(1.0 / 2.2));
-    let dither = (bayer4x4(vec2<u32>(c)) - 0.5) * (0.8 / 255.0);
+    var mapped: vec3<f32>;
+    if (look_mode == 1u) {
+        mapped = agx_tonemap_with_look(hdr, true);
+    } else if (look_mode == 2u) {
+        mapped = aces_tonemap(hdr);
+    } else {
+        mapped = agx_tonemap(hdr);
+    }
+    let srgb = linear_to_srgb_exact(mapped);
+    let t = bayer4x4(vec2<u32>(c)) - 0.5;
+    let tri = sign(t) * (1.0 - sqrt(max(1.0 - 2.0 * abs(t), 0.0)));
+    let dither = tri * (0.8 / 255.0);
     return vec4<f32>(clamp(srgb + vec3<f32>(dither), vec3<f32>(0.0), vec3<f32>(1.0)), base_px.a);
 }
 """

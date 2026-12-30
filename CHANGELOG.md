@@ -6,6 +6,53 @@ The format follows user-facing release notes organized by capability, highlighti
 
 ---
 
+## [0.4.0] — 2026-12-31
+
+**SOTA Rendering, Geometry, Codec, Audio & 1.85×–8.48× Studio-Wide Performance Leap** — 4 measured research-and-benchmark cycles grounding every subsystem of ZStudio in SIGGRAPH, JCGT, EGSR, HPG, and IEEE algorithms (`407/407` passing tests, `0` warnings, `0` external runtime binaries, `caps: []` across all 9 `pkg/` libraries).
+
+### ✨ New Features & Research-Backed SOTA Algorithms
+
+- **Next-Gen Path Tracing & Denoising (`pkg/zcad/src/{pathtrace,bvh,material}.blood`):**
+  - **Burley (2020 JCGT) Practical Hash-Based Owen-Scrambled Sobol QMC** (`lk_hash` + `sobol_owen_1d/2d`) paired with **Blender Cycles-style Welford Variance Adaptive Sampling** (`pix_spp`, `pix_luma_mean`, `pix_luma_m2`, `pix_converged`).
+  - **Tokuyoshi & Eto (2023/2024) Bounded VNDF GGX Sampling** (`pt_sample_ggx_bounded_vndf`, `pt_pdf_ggx_bounded_vndf`), cutting grazing/rough reflection rejections from `~40.9%` down to `~2.8%` with unbiased MIS.
+  - **Kulla & Conty (SIGGRAPH 2017) / Turquin (2019 JCGT) Multi-Scattering GGX** (`9×9` exact Smith-GGX directional albedo LUT passing the White Furnace Test on rough metals).
+  - **Kulla & Fajardo (EGSR 2012) Equi-Angular Volumetric Importance Sampling** with analytical spotlight cone culling, stratified multi-light stepping (eliminating stochastic color speckle), and **Haines & Greenberg (1986) Last-Occluder Shadow Caching** (`pt_intersect_shadow_bvh_occ`, bit-exact).
+  - **Schied et al. (HPG 2017) SVGF Variance-Guided À-Trous Wavelet Denoiser**: uses per-pixel Welford luminance variance, a parallel 3×3 Gaussian variance pre-filter, variance-scaled luminance edge-stopping, and per-pass variance propagation — delivering visibly sharper copper/metal speculars and crisp shadow edges alongside smooth volumetric haze.
+- **SOTA 3D Geometry, UV Parameterization, Baking & Rasterization (`pkg/zcad/src/{atlas,bake,ops,csg,world,raster3d,pbr_graph,smart_mat}.blood`):**
+  - **Lévy et al. (SIGGRAPH 2002) LSCM Conformal UV Parameterization** (with flip/distortion verification & early convergence), **Meyer et al. (2003) Discrete Cotangent Laplace-Beltrami Mean Curvature**, and **Taubin (SIGGRAPH 1995) `λ|μ` Volume-Preserving Mesh Smoothing** (`smooth_mesh` / `taubin_smooth` exposed in `.zs` DSL).
+  - **Pineda (SIGGRAPH 1988) Incremental Edge-Function Rasterization**, **front-to-back early-Z depth sorting**, **parallel row-band shadow map rasterization**, **Jimenez et al. (2016) Multi-Bounce AO**, **Lagarde & de Rousiers Horizon Specular Occlusion**, and parallel 5-tap Dual-Kawase bloom & glass mip pyramids.
+  - **Single-Pass Multi-Source BFS UV Dilation (`UvDilationMap`)**, distance-only thickness rays, **3D Spatial-Grid Hash CSG `resolve_tjunctions`** (`O(E·V) → O(E)`), zero-clone `build_face_adjacency`, and **`shatter_voronoi_parallel`**.
+- **SOTA Real-Time Vulkan WGSL Shaders (`pkg/zstudio/gpu/src/shaders.blood`):**
+  - Upgraded `MESH_PHYSICAL_PMREM_WGSL`, `GTAO_POST_WGSL`, and `BLOOM_AGX_POST_WGSL` (100% ABI-compatible) with **Tokuyoshi & Kaplanyan (2021) Specular AA** (`dpdx`/`dpdy`), **Kulla-Conty / Fdez-Agüera Multi-Scattering GGX + Heitz Height-Correlated Smith-GGX**, full multi-layer IBL (clearcoat, iridescence, sheen, horizon occlusion, McAuley anisotropic bent reflection, spherical Fibonacci PMREM), exact **Jimenez (2016) Horizon-Based GTAO + Multi-Bounce AO**, exact IEC 61966-2-1 sRGB OETF, **Karis 13-tap firefly-free bloom**, **AgX Punchy / ACES** look selection, and triangular Bayer dithering.
+- **2D Vector, PhotoCraft Retouching & Fast Codecs (`pkg/zvector`, `pkg/zfont`, `pkg/zmedia`):**
+  - **Wang's Formula (1984)** analytical adaptive Bézier flattening (`zfont` + `zvector`), **4-level Multigrid V-Cycle Linear-Light Poisson Blending**, **3-level Coarse-to-Fine Pyramid PatchMatch**, **$O(1)$ 3-pass Wells/Kovesi Sliding-Window Box Blur** (`sigma >= 4.0`), tight alpha-ROI + parallel `BevelEmboss` / `InnerShadow` / `OuterGlow` / `InnerGlow` / `apply_smart_sharpen_parallel`, 4×4 coarse MLS puppet warp grid, and tight vertical-band sparse 2D coverage + zero-coverage direct axis-aligned rect fill.
+  - **x264-Style Hexagon + Small Diamond + 6-Tap Wiener Half-Pel Motion Estimation** with QP-adaptive `λ(QP)` RDO + **16-core parallel single-GOP P-frame ME & RGBA→BT.709 YUV420** (`encode_h264_gop_parallel`).
+  - **Välimäki & Huovilainen (IEEE SPM 2007) 2nd-Order PolyBLEP Anti-Aliased Oscillators**, **Zavalishin TPT Zero-Delay-Feedback 12 dB/oct State-Variable Filter** (with block-rate coefficient updates & multiplicative exponential envelope recurrences), and **ITU-R BS.1770-4 Annex 2 Exact 48-Tap 4× Polyphase True-Peak FIR**.
+  - **Parallel Fast PNG Encoder (`encode_png_parallel`)** with peeled-edge Sub/Paeth row filtering and level-1 fast deflate (`104 ms → 9.8 ms` for 1080p PNG).
+- **Native Per-Stage Profiler & Zero-Cap Parallel DSL (`apps/zstudio-cli`, `pkg/zstudio/dsl`, `pkg/zstudio/ir`):**
+  - Added **`zstudio bench <file.zs> [--json]`** reporting `dsl_eval_ms`, `render_ms`, `encode_ms`, `total_ms`, and `out_bytes`.
+  - Added `O(num_params)` zero-AST-clone DSL macro dispatch, capability-free `pub service TexOps` (`TexOps.Scalar` / `TexOps.Parallel`) driving 16-core parallel `bake`/`smart_mat`/`pbr_mat` from CLI, **`SequenceAudioCache`** + **`SequenceFrameCache`** (caching static precomps and static PhotoCraft plates bit-exact across sequence frames), per-frame `color_match` plate caching, and grouped single-pass `audio_bars` glow.
+
+### 🔧 Measured Performance Improvements (`v0.3.1` → `v0.4.0`)
+
+| Benchmark (`examples/all-features-demo/`) | `v0.3.1` | `v0.4.0` | Speedup |
+|---|---:|---:|---:|
+| **2D Poster (`poster_2d.zs`, 1080p PNG)** | `1,293.1 ms` | **`152.5 ms`** | **`8.48×` faster (`-88.2%`)** |
+| **3D+2D Studio Shaded (`master_studio.zs`, 1080p PNG)** | `5,848.0 ms` | **`830.7 ms`** | **`7.04×` faster (`-85.8%`)** |
+| **12-Frame Full Studio Video (`master_studio.zs`, H.264+FLAC MP4)** | `32,815.3 ms` | **`3,975.3 ms`** | **`8.25×` faster (`-87.9%`, `-1.7%` smaller)** |
+| **Volumetric 16-spp Path Trace (`master_studio.zs`, 1080p PNG)** | `30,234.4 ms` | **`6,545.9 ms`** | **`4.62×` faster (`-78.3%`)** |
+| **Raw 16-spp Volumetric Path Trace (640p, no denoise)** | `5,689.9 ms` | **`2,501.7 ms`** | **`2.27×` faster (`-56.0%`)** |
+| **CAD Export (GLB + Analytic STEP + SVG Blueprint)** | `1,753.0 ms` | **`869.1 ms`** | **`2.02×` faster (`-50.4%`)** |
+| **Polyphonic Music + STFT Master + FLAC** | `1,567.0 ms` | **`846.5 ms`** | **`1.85×` faster (`-46.0%`)** |
+
+### 🐛 Bug Fixes & Quality Hardening
+
+- Eliminated hidden duplicate `hero3d` 3D renders caused by `color_match="hero3d"`, prevented diagnostic `channel_inspect` precomps (`cam_ao`/`cam_curv`) from inheriting 16-spp pathtrace mode or building unused EnvMaps/shadow maps, eliminated nested 192-task thread-pool oversubscription in `render_frames_seq`, and removed redundant sequence audio remixing and 36× per-sequence PMREM rebuilds.
+- Fixed `slice_mut(start, end)` exclusive-end ROI indexing across parallel 2D/PhotoCraft effects, aligned scalar/parallel Dual-Kawase bloom and Jimenez multi-bounce AO for bit-parity, and eliminated `alpha == 0` fringe RGB pollution in `OuterGlow`.
+- Expanded the pure-Blood automated test suite from `370` to **`407 / 407` passing tests** (`+37` new SOTA algorithm & parity tests) and bumped all 12 workspace manifests and MCP protocol version to `0.4.0`.
+
+---
+
 ## [0.3.1] — 2026-12-30
 
 **Full-Engine Hardening, Algorithmic Upgrades, Security Audit & All-Features Comparison Suite** — 4-wave quality, performance, and deduplication release across all 12 workspace packages (`370/370` passing tests, `-62%` dead code eliminated, `0` warnings, `0` external runtime binaries).

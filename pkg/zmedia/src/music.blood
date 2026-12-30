@@ -832,8 +832,25 @@ priv fn frac_phase(p: f64) -> f64 {
     p - std.f64.floor(p)
 }
 
-priv fn saw_osc(phase_turns: f64) -> f64 {
-    2.0 * frac_phase(phase_turns) - 1.0
+// Välimäki & Huovilainen (IEEE SPM 2007) 2nd-order PolyBLEP polynomial residual.
+priv fn poly_blep(t: f64, dt: f64) -> f64 {
+    if dt <= 0.0 {
+        return 0.0
+    }
+    if t < dt {
+        let u = t / dt
+        u + u - u * u - 1.0
+    } else if t > 1.0 - dt {
+        let u = (t - 1.0) / dt
+        u * u + u + u + 1.0
+    } else {
+        0.0
+    }
+}
+
+priv fn saw_osc(phase_turns: f64, dt: f64) -> f64 {
+    let t = frac_phase(phase_turns)
+    (2.0 * t - 1.0) - poly_blep(t, dt)
 }
 
 priv fn tri_osc(phase_turns: f64) -> f64 {
@@ -841,8 +858,56 @@ priv fn tri_osc(phase_turns: f64) -> f64 {
     if f < 0.5 { 4.0 * f - 1.0 } else { 3.0 - 4.0 * f }
 }
 
-priv fn square_osc(phase_turns: f64) -> f64 {
-    if frac_phase(phase_turns) < 0.5 { 1.0 } else { -1.0 }
+priv fn square_osc(phase_turns: f64, dt: f64) -> f64 {
+    let t = frac_phase(phase_turns)
+    let naive = if t < 0.5 { 1.0 } else { -1.0 }
+    naive + poly_blep(t, dt) - poly_blep(frac_phase(t + 0.5), dt)
+}
+
+// Vadim Zavalishin TPT Zero-Delay Feedback (ZDF) 12 dB/oct State-Variable Filter.
+@derive(Copy)
+priv struct ZdfSvfState {
+    ic1eq: f64,
+    ic2eq: f64,
+}
+
+@derive(Copy)
+priv struct ZdfSvfCoeffs {
+    k: f64,
+    a1: f64,
+    a2: f64,
+    a3: f64,
+}
+
+priv fn zdf_svf_new() -> ZdfSvfState {
+    ZdfSvfState { ic1eq: 0.0, ic2eq: 0.0 }
+}
+
+priv fn zdf_svf_coeffs(cutoff_hz: f64, q: f64, sr: f64) -> ZdfSvfCoeffs {
+    let fc = std.f64.clamp(cutoff_hz, 16.0, sr * 0.45)
+    let g = std.f64.tan(std.f64.PI * fc / sr)
+    let k = 1.0 / std.f64.max(q, 0.5)
+    let a1 = 1.0 / (1.0 + g * (g + k))
+    let a2 = g * a1
+    let a3 = g * a2
+    ZdfSvfCoeffs { k, a1, a2, a3 }
+}
+
+priv fn zdf_svf_tick_coeffs(mut st: ZdfSvfState, v0: f64, c: ZdfSvfCoeffs) -> (f64, f64, f64) {
+    let v3 = v0 - st.ic2eq
+    let v1 = c.a1 * st.ic1eq + c.a2 * v3
+    let v2 = st.ic2eq + c.a2 * st.ic1eq + c.a3 * v3
+    st.ic1eq = 2.0 * v1 - st.ic1eq
+    st.ic2eq = 2.0 * v2 - st.ic2eq
+    let lp = v2
+    let bp = v1
+    let hp = v0 - c.k * v1 - v2
+    (lp, bp, hp)
+}
+
+priv fn zdf_svf_tick(mut st: ZdfSvfState, v0: f64, cutoff_hz: f64, q: f64, sr: f64) -> (f64, f64, f64) {
+    let c = zdf_svf_coeffs(cutoff_hz, q, sr)
+    zdf_svf_tick_coeffs(mut st, v0, c)
 }
 
 @derive(Copy)
@@ -904,6 +969,8 @@ pub fn render_poly_notes(
     }
 
     let sr = sample_rate.to_f64()
+    let inv_sr = 1.0 / sr
+    let max_freq = sr * 0.42
     let frames = std.num.max(std.f64.round(total_sec * sr).to_u64(), 1)
     let mix_l: Vec<f64> = Vec.filled(frames, 0.0)
     let mix_r: Vec<f64> = Vec.filled(frames, 0.0)
@@ -929,7 +996,7 @@ pub fn render_poly_notes(
             continue
         }
 
-        let freq = std.f64.clamp(midi_note_to_hz(note.midi_note), 16.0, sr * 0.42)
+        let freq = std.f64.clamp(midi_note_to_hz(note.midi_note), 16.0, max_freq)
         let vel = std.f64.clamp(note.velocity.to_f64(), 0.0, 1.0)
         let voice_amp = vel * master_gain
         let seed_phase = (ni.to_f64() * 0.173) - std.f64.floor(ni.to_f64() * 0.173)
@@ -938,26 +1005,38 @@ pub fn render_poly_notes(
         match patch {
             .SubBass => {
                 let ph: f64 = seed_phase
-                let lp = make_biquad(.LowPass, std.f64.clamp(freq * 4.5, 160.0, 900.0), 0.75, sample_rate)
+                let dph = freq * inv_sr
+                let fc = std.f64.clamp(freq * 4.5, 160.0, 900.0)
+                let svf = zdf_svf_new()
+                let svf_c = zdf_svf_coeffs(fc, 0.75, sr)
+                let amp_base = voice_amp * 0.9
                 for k in 0..n_len {
-                    let t = k.to_f64() / sr
-                    ph += freq / sr
-                    let raw = std.f64.sin(std.f64.TAU * ph) * 0.85
-                        + std.f64.sin(std.f64.TAU * ph * 2.0) * 0.22
-                    let filt = biquad_step(mut lp, raw)
+                    let t = k.to_f64() * inv_sr
+                    ph += dph
+                    let ph_rad = std.f64.TAU * ph
+                    let raw = std.f64.sin(ph_rad) * 0.85
+                        + std.f64.sin(ph_rad * 2.0) * 0.22
+                    let (filt, _, _) = zdf_svf_tick_coeffs(mut svf, raw, svf_c)
                     let sat = tanh_f64(filt * 1.45)
                     let env = adsr_value(t, note.dur_sec, spec)
-                    let v = sat * env * voice_amp * 0.9
+                    let v = sat * env * amp_base
                     let idx = start_f + k
                     mix_l[idx] += v
                     mix_r[idx] += v
                 }
             }
             .SuperSaw => {
-                // 5-voice detuned stereo sawtooth unison spread across L/R.
+                // 5-voice detuned PolyBLEP stereo sawtooth unison + block-rate ZDF 12dB/oct SVF sweep.
                 let detunes: [f64; 5] = [0.98966, 0.99482, 1.0, 1.00521, 1.01045]
                 let pan_l: [f64; 5] = [0.95, 0.84, 0.707, 0.54, 0.30]
                 let pan_r: [f64; 5] = [0.30, 0.54, 0.707, 0.84, 0.95]
+                let dts: [f64; 5] = [
+                    (freq * detunes[0]) * inv_sr,
+                    (freq * detunes[1]) * inv_sr,
+                    (freq * detunes[2]) * inv_sr,
+                    (freq * detunes[3]) * inv_sr,
+                    (freq * detunes[4]) * inv_sr,
+                ]
                 let phases: [f64; 5] = [
                     seed_phase,
                     frac_phase(seed_phase + 0.19),
@@ -965,50 +1044,73 @@ pub fn render_poly_notes(
                     frac_phase(seed_phase + 0.59),
                     frac_phase(seed_phase + 0.81),
                 ]
-                let c_hi = std.f64.clamp(freq * 9.0, 600.0, sr * 0.42)
+                let c_hi = std.f64.clamp(freq * 9.0, 600.0, max_freq)
                 let c_lo = std.f64.clamp(freq * 3.0, 320.0, sr * 0.35)
-                let lp_l = make_biquad(.LowPass, c_hi, 1.1, sample_rate)
-                let lp_r = make_biquad(.LowPass, c_hi, 1.1, sample_rate)
+                let c_span = c_hi - c_lo
+                let fc_env: f64 = 1.0
+                let fc_mul = std.f64.exp(-4.2 * inv_sr)
+                let prev_fc: f64 = -1.0
+                let svf_c = zdf_svf_coeffs(c_hi, 1.1, sr)
+                let svf_l = zdf_svf_new()
+                let svf_r = zdf_svf_new()
+                let amp_base = voice_amp * 0.85
                 for k in 0..n_len {
-                    let t = k.to_f64() / sr
-                    if k % 32 == 0 {
-                        let fc = c_lo + (c_hi - c_lo) * std.f64.exp(-t * 4.2)
-                        biquad_update_coeffs(mut lp_l, .LowPass, fc, 1.1, sample_rate)
-                        biquad_update_coeffs(mut lp_r, .LowPass, fc, 1.1, sample_rate)
+                    let t = k.to_f64() * inv_sr
+                    let fc = c_lo + c_span * fc_env
+                    fc_env *= fc_mul
+                    if (k & 15) == 0 && (prev_fc < 0.0 || std.f64.abs(fc - prev_fc) > 0.5) {
+                        svf_c = zdf_svf_coeffs(fc, 1.1, sr)
+                        prev_fc = fc
                     }
                     let sum_l: f64 = 0.0
                     let sum_r: f64 = 0.0
                     for vi in 0..5u64 {
-                        phases[vi] += (freq * detunes[vi]) / sr
-                        let sv = saw_osc(phases[vi]) * 0.24
+                        let dt = dts[vi]
+                        phases[vi] += dt
+                        let sv = saw_osc(phases[vi], dt) * 0.24
                         sum_l += sv * pan_l[vi]
                         sum_r += sv * pan_r[vi]
                     }
-                    let env = adsr_value(t, note.dur_sec, spec)
+                    let (fl, _, _) = zdf_svf_tick_coeffs(mut svf_l, sum_l, svf_c)
+                    let (fr, _, _) = zdf_svf_tick_coeffs(mut svf_r, sum_r, svf_c)
+                    let env_g = adsr_value(t, note.dur_sec, spec) * amp_base
                     let idx = start_f + k
-                    mix_l[idx] += biquad_step(mut lp_l, sum_l) * env * voice_amp * 0.85
-                    mix_r[idx] += biquad_step(mut lp_r, sum_r) * env * voice_amp * 0.85
+                    mix_l[idx] += fl * env_g
+                    mix_r[idx] += fr * env_g
                 }
             }
             .ElectricPiano => {
                 // Rhodes-style FM bell tine attack + warm fundamental body + stereo tremolo.
                 let ph: f64 = seed_phase
+                let dph = freq * inv_sr
                 let trem_ph: f64 = seed_phase * std.f64.TAU
+                let dtrem = std.f64.TAU * 4.4 * inv_sr
+                let tine_base = (1.6 + vel * 1.4) * 0.35
+                let tine_env: f64 = 1.0
+                let body_env: f64 = 1.0
+                let h2_env: f64 = 1.0
+                let tine_mul = std.f64.exp(-14.0 * inv_sr)
+                let body_mul = std.f64.exp(-3.8 * inv_sr)
+                let h2_mul = std.f64.exp(-2.8 * inv_sr)
+                let amp_base = voice_amp * 0.95
                 for k in 0..n_len {
-                    let t = k.to_f64() / sr
-                    ph += freq / sr
-                    trem_ph += std.f64.TAU * 4.4 / sr
-                    let tine_idx = (1.6 + vel * 1.4) * std.f64.exp(-t * 14.0)
-                    let tine_mod = std.f64.sin(std.f64.TAU * ph * 14.0) * tine_idx * 0.35
-                    let body_mod = std.f64.sin(std.f64.TAU * ph * 2.0) * (0.45 * std.f64.exp(-t * 3.8))
-                    let sig = std.f64.sin(std.f64.TAU * ph + tine_mod + body_mod) * 0.78
-                        + std.f64.sin(std.f64.TAU * ph * 2.0) * 0.16 * std.f64.exp(-t * 2.8)
-                    let env = adsr_value(t, note.dur_sec, spec)
+                    let t = k.to_f64() * inv_sr
+                    ph += dph
+                    trem_ph += dtrem
+                    let ph_rad = std.f64.TAU * ph
+                    let tine_mod = std.f64.sin(ph_rad * 14.0) * (tine_base * tine_env)
+                    let body_mod = std.f64.sin(ph_rad * 2.0) * (0.45 * body_env)
+                    let sig = std.f64.sin(ph_rad + tine_mod + body_mod) * 0.78
+                        + std.f64.sin(ph_rad * 2.0) * (0.16 * h2_env)
+                    tine_env *= tine_mul
+                    body_env *= body_mul
+                    h2_env *= h2_mul
+                    let env_g = adsr_value(t, note.dur_sec, spec) * amp_base
                     let tr_l = 0.86 + 0.14 * std.f64.sin(trem_ph)
                     let tr_r = 0.86 + 0.14 * std.f64.sin(trem_ph + 1.2)
                     let idx = start_f + k
-                    mix_l[idx] += sig * env * tr_l * voice_amp * 0.95
-                    mix_r[idx] += sig * env * tr_r * voice_amp * 0.95
+                    mix_l[idx] += sig * env_g * tr_l
+                    mix_r[idx] += sig * env_g * tr_r
                 }
             }
             .WarmPad => {
@@ -1016,80 +1118,123 @@ pub fn render_poly_notes(
                 let p_l2: f64 = frac_phase(seed_phase + 0.31)
                 let p_r1: f64 = frac_phase(seed_phase + 0.53)
                 let p_r2: f64 = frac_phase(seed_phase + 0.79)
+                let dt_l1 = (freq * 0.9965) * inv_sr
+                let dt_l2 = (freq * 1.0028) * inv_sr
+                let dt_r1 = (freq * 1.0035) * inv_sr
+                let dt_r2 = (freq * 0.9972) * inv_sr
                 let fc = std.f64.clamp(freq * 3.4, 380.0, 2400.0)
-                let lp_l = make_biquad(.LowPass, fc, 0.75, sample_rate)
-                let lp_r = make_biquad(.LowPass, fc * 1.03, 0.75, sample_rate)
+                let svf_cl = zdf_svf_coeffs(fc, 0.75, sr)
+                let svf_cr = zdf_svf_coeffs(fc * 1.03, 0.75, sr)
+                let svf_l = zdf_svf_new()
+                let svf_r = zdf_svf_new()
+                let amp_base = voice_amp * 0.8
                 for k in 0..n_len {
-                    let t = k.to_f64() / sr
-                    p_l1 += (freq * 0.9965) / sr
-                    p_l2 += (freq * 1.0028) / sr
-                    p_r1 += (freq * 1.0035) / sr
-                    p_r2 += (freq * 0.9972) / sr
-                    let raw_l = saw_osc(p_l1) * 0.30 + tri_osc(p_l2) * 0.42
-                    let raw_r = saw_osc(p_r1) * 0.30 + tri_osc(p_r2) * 0.42
-                    let env = adsr_value(t, note.dur_sec, spec)
+                    let t = k.to_f64() * inv_sr
+                    p_l1 += dt_l1
+                    p_l2 += dt_l2
+                    p_r1 += dt_r1
+                    p_r2 += dt_r2
+                    let raw_l = saw_osc(p_l1, dt_l1) * 0.30 + tri_osc(p_l2) * 0.42
+                    let raw_r = saw_osc(p_r1, dt_r1) * 0.30 + tri_osc(p_r2) * 0.42
+                    let (fl, _, _) = zdf_svf_tick_coeffs(mut svf_l, raw_l, svf_cl)
+                    let (fr, _, _) = zdf_svf_tick_coeffs(mut svf_r, raw_r, svf_cr)
+                    let env_g = adsr_value(t, note.dur_sec, spec) * amp_base
                     let idx = start_f + k
-                    mix_l[idx] += biquad_step(mut lp_l, raw_l) * env * voice_amp * 0.8
-                    mix_r[idx] += biquad_step(mut lp_r, raw_r) * env * voice_amp * 0.8
+                    mix_l[idx] += fl * env_g
+                    mix_r[idx] += fr * env_g
                 }
             }
             .Pluck => {
                 let p_l: f64 = seed_phase
                 let p_r: f64 = frac_phase(seed_phase + 0.25)
-                let c_hi = std.f64.clamp(freq * 10.0, 800.0, sr * 0.42)
+                let dt_l = (freq * 0.999) * inv_sr
+                let dt_r = (freq * 1.001) * inv_sr
+                let c_hi = std.f64.clamp(freq * 10.0, 800.0, max_freq)
                 let c_lo = std.f64.clamp(freq * 1.2, 180.0, sr * 0.25)
-                let lp_l = make_biquad(.LowPass, c_hi, 1.4, sample_rate)
-                let lp_r = make_biquad(.LowPass, c_hi, 1.4, sample_rate)
+                let c_span = c_hi - c_lo
+                let fc_env: f64 = 1.0
+                let fc_mul = std.f64.exp(-11.5 * inv_sr)
+                let prev_fc: f64 = -1.0
+                let svf_cl = zdf_svf_coeffs(c_hi, 1.4, sr)
+                let svf_cr = zdf_svf_coeffs(c_hi * 1.02, 1.4, sr)
+                let svf_l = zdf_svf_new()
+                let svf_r = zdf_svf_new()
+                let amp_base = voice_amp * 0.72
                 for k in 0..n_len {
-                    let t = k.to_f64() / sr
-                    if k % 16 == 0 {
-                        let fc = c_lo + (c_hi - c_lo) * std.f64.exp(-t * 11.5)
-                        biquad_update_coeffs(mut lp_l, .LowPass, fc, 1.4, sample_rate)
-                        biquad_update_coeffs(mut lp_r, .LowPass, fc * 1.02, 1.4, sample_rate)
+                    let t = k.to_f64() * inv_sr
+                    let fc = c_lo + c_span * fc_env
+                    fc_env *= fc_mul
+                    if (k & 15) == 0 && (prev_fc < 0.0 || std.f64.abs(fc - prev_fc) > 0.5) {
+                        svf_cl = zdf_svf_coeffs(fc, 1.4, sr)
+                        svf_cr = zdf_svf_coeffs(fc * 1.02, 1.4, sr)
+                        prev_fc = fc
                     }
-                    p_l += (freq * 0.999) / sr
-                    p_r += (freq * 1.001) / sr
-                    let raw_l = saw_osc(p_l) * 0.55 + square_osc(p_l) * 0.30
-                    let raw_r = saw_osc(p_r) * 0.55 + square_osc(p_r) * 0.30
-                    let env = adsr_value(t, note.dur_sec, spec)
+                    p_l += dt_l
+                    p_r += dt_r
+                    let raw_l = saw_osc(p_l, dt_l) * 0.55 + square_osc(p_l, dt_l) * 0.30
+                    let raw_r = saw_osc(p_r, dt_r) * 0.55 + square_osc(p_r, dt_r) * 0.30
+                    let (fl, _, _) = zdf_svf_tick_coeffs(mut svf_l, raw_l, svf_cl)
+                    let (fr, _, _) = zdf_svf_tick_coeffs(mut svf_r, raw_r, svf_cr)
+                    let env_g = adsr_value(t, note.dur_sec, spec) * amp_base
                     let idx = start_f + k
-                    mix_l[idx] += biquad_step(mut lp_l, raw_l) * env * voice_amp * 0.72
-                    mix_r[idx] += biquad_step(mut lp_r, raw_r) * env * voice_amp * 0.72
+                    mix_l[idx] += fl * env_g
+                    mix_r[idx] += fr * env_g
                 }
             }
             .BellFm => {
                 // Crisp 2-operator inharmonic FM chime (mod_ratio = 3.5).
                 let ph_l: f64 = seed_phase
                 let ph_r: f64 = seed_phase
+                let dph_l = freq * inv_sr
+                let dph_r = (freq * 1.0016) * inv_sr
+                let mod_base = 3.0 + vel * 1.8
+                let mod_env: f64 = 1.0
+                let h_env: f64 = 1.0
+                let mod_mul = std.f64.exp(-3.8 * inv_sr)
+                let h_mul = std.f64.exp(-5.2 * inv_sr)
+                let amp_base = voice_amp * 0.85
                 for k in 0..n_len {
-                    let t = k.to_f64() / sr
-                    ph_l += freq / sr
-                    ph_r += (freq * 1.0016) / sr
-                    let mod_idx = (3.0 + vel * 1.8) * std.f64.exp(-t * 3.8)
-                    let mod_l = std.f64.sin(std.f64.TAU * ph_l * 3.5) * mod_idx
-                    let mod_r = std.f64.sin(std.f64.TAU * ph_r * 3.5 + 0.18) * mod_idx
-                    let sig_l = std.f64.sin(std.f64.TAU * ph_l + mod_l) * 0.72
-                        + std.f64.sin(std.f64.TAU * ph_l * 3.5) * 0.14 * std.f64.exp(-t * 5.2)
-                    let sig_r = std.f64.sin(std.f64.TAU * ph_r + mod_r) * 0.72
-                        + std.f64.sin(std.f64.TAU * ph_r * 3.5 + 0.25) * 0.14 * std.f64.exp(-t * 5.2)
-                    let env = adsr_value(t, note.dur_sec, spec)
+                    let t = k.to_f64() * inv_sr
+                    ph_l += dph_l
+                    ph_r += dph_r
+                    let pl_rad = std.f64.TAU * ph_l
+                    let pr_rad = std.f64.TAU * ph_r
+                    let mod_idx = mod_base * mod_env
+                    let mod_l = std.f64.sin(pl_rad * 3.5) * mod_idx
+                    let mod_r = std.f64.sin(pr_rad * 3.5 + 0.18) * mod_idx
+                    let h_gain = 0.14 * h_env
+                    let sig_l = std.f64.sin(pl_rad + mod_l) * 0.72
+                        + std.f64.sin(pl_rad * 3.5) * h_gain
+                    let sig_r = std.f64.sin(pr_rad + mod_r) * 0.72
+                        + std.f64.sin(pr_rad * 3.5 + 0.25) * h_gain
+                    mod_env *= mod_mul
+                    h_env *= h_mul
+                    let env_g = adsr_value(t, note.dur_sec, spec) * amp_base
                     let idx = start_f + k
-                    mix_l[idx] += sig_l * env * voice_amp * 0.85
-                    mix_r[idx] += sig_r * env * voice_amp * 0.85
+                    mix_l[idx] += sig_l * env_g
+                    mix_r[idx] += sig_r * env_g
                 }
             }
             .Bass808 => {
                 // Punchy downward pitch-envelope sine + soft harmonic overdrive saturation.
                 let ph: f64 = 0.0
+                let pitch_env: f64 = 1.0
+                let h2_env: f64 = 1.0
+                let pitch_mul = std.f64.exp(-34.0 * inv_sr)
+                let h2_mul = std.f64.exp(-8.0 * inv_sr)
+                let amp_base = voice_amp * 0.92
                 for k in 0..n_len {
-                    let t = k.to_f64() / sr
-                    let pitch_f = freq * (1.0 + 2.4 * std.f64.exp(-t * 34.0))
-                    ph += std.f64.clamp(pitch_f, 16.0, sr * 0.42) / sr
-                    let raw = std.f64.sin(std.f64.TAU * ph) * 0.92
-                        + std.f64.sin(std.f64.TAU * ph * 2.0) * 0.18 * std.f64.exp(-t * 8.0)
+                    let t = k.to_f64() * inv_sr
+                    let pitch_f = freq * (1.0 + 2.4 * pitch_env)
+                    ph += std.f64.clamp(pitch_f, 16.0, max_freq) * inv_sr
+                    let ph_rad = std.f64.TAU * ph
+                    let raw = std.f64.sin(ph_rad) * 0.92
+                        + std.f64.sin(ph_rad * 2.0) * (0.18 * h2_env)
+                    pitch_env *= pitch_mul
+                    h2_env *= h2_mul
                     let sat = tanh_f64(raw * 1.95)
                     let env = adsr_value(t, note.dur_sec, spec)
-                    let v = sat * env * voice_amp * 0.92
+                    let v = sat * env * amp_base
                     let idx = start_f + k
                     mix_l[idx] += v
                     mix_r[idx] += v

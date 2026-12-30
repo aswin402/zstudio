@@ -139,10 +139,331 @@ priv fn box_filter_f32(src: [f32], w: u32, h: u32, radius: u32) -> Vec<f32> {
     out
 }
 
-// --- 1. Poisson Seamless Cloning (Pérez et al. 2003, mixed gradients + SOR omega=1.65) ---
+// --- 1. Multigrid V-Cycle Linear-Light Poisson Solver (Pérez et al. 2003) ---
+
+priv fn poisson_rbgs_sweep(
+    w: u64,
+    h: u64,
+    indices: [u64],
+    rhs_r: [f32],
+    rhs_g: [f32],
+    rhs_b: [f32],
+    mut ur: Vec<f32>,
+    mut ug: Vec<f32>,
+    mut ub: Vec<f32>,
+) {
+    let wi = w.to_i32()
+    let hi = h.to_i32()
+    for i in 0..indices.len() {
+        let p = indices[i]
+        let x = (p % w).to_i32()
+        let y = (p / w).to_i32()
+        let nr: f32 = 0.0
+        let ng: f32 = 0.0
+        let nb: f32 = 0.0
+        let deg: f32 = 0.0
+        if x > 0 {
+            let np = p - 1
+            nr += ur[np]
+            ng += ug[np]
+            nb += ub[np]
+            deg += 1.0
+        }
+        if x + 1 < wi {
+            let np = p + 1
+            nr += ur[np]
+            ng += ug[np]
+            nb += ub[np]
+            deg += 1.0
+        }
+        if y > 0 {
+            let np = p - w
+            nr += ur[np]
+            ng += ug[np]
+            nb += ub[np]
+            deg += 1.0
+        }
+        if y + 1 < hi {
+            let np = p + w
+            nr += ur[np]
+            ng += ug[np]
+            nb += ub[np]
+            deg += 1.0
+        }
+        if deg > 0.0 {
+            let inv_d = 1.0 / deg
+            ur[p] = (nr + rhs_r[p]) * inv_d
+            ug[p] = (ng + rhs_g[p]) * inv_d
+            ub[p] = (nb + rhs_b[p]) * inv_d
+        }
+    }
+}
+
+priv fn poisson_rbgs_pass(
+    w: u64,
+    h: u64,
+    red: [u64],
+    black: [u64],
+    rhs_r: [f32],
+    rhs_g: [f32],
+    rhs_b: [f32],
+    mut ur: Vec<f32>,
+    mut ug: Vec<f32>,
+    mut ub: Vec<f32>,
+) {
+    poisson_rbgs_sweep(w, h, red, rhs_r, rhs_g, rhs_b, mut ur, mut ug, mut ub)
+    poisson_rbgs_sweep(w, h, black, rhs_r, rhs_g, rhs_b, mut ur, mut ug, mut ub)
+}
+
+priv fn poisson_compute_residuals(
+    w: u64,
+    h: u64,
+    indices: [u64],
+    rhs_r: [f32],
+    rhs_g: [f32],
+    rhs_b: [f32],
+    ur: [f32],
+    ug: [f32],
+    ub: [f32],
+    mut res_r: Vec<f32>,
+    mut res_g: Vec<f32>,
+    mut res_b: Vec<f32>,
+) -> f32 {
+    let wi = w.to_i32()
+    let hi = h.to_i32()
+    let max_r: f32 = 0.0
+    for i in 0..indices.len() {
+        let p = indices[i]
+        let x = (p % w).to_i32()
+        let y = (p / w).to_i32()
+        let nr: f32 = 0.0
+        let ng: f32 = 0.0
+        let nb: f32 = 0.0
+        let deg: f32 = 0.0
+        if x > 0 {
+            let np = p - 1
+            nr += ur[np]
+            ng += ug[np]
+            nb += ub[np]
+            deg += 1.0
+        }
+        if x + 1 < wi {
+            let np = p + 1
+            nr += ur[np]
+            ng += ug[np]
+            nb += ub[np]
+            deg += 1.0
+        }
+        if y > 0 {
+            let np = p - w
+            nr += ur[np]
+            ng += ug[np]
+            nb += ub[np]
+            deg += 1.0
+        }
+        if y + 1 < hi {
+            let np = p + w
+            nr += ur[np]
+            ng += ug[np]
+            nb += ub[np]
+            deg += 1.0
+        }
+        let rr = rhs_r[p] + nr - deg * ur[p]
+        let rg = rhs_g[p] + ng - deg * ug[p]
+        let rb = rhs_b[p] + nb - deg * ub[p]
+        res_r[p] = rr
+        res_g[p] = rg
+        res_b[p] = rb
+        let mr = max_f32(abs_f32(rr), max_f32(abs_f32(rg), abs_f32(rb)))
+        if mr > max_r {
+            max_r = mr
+        }
+    }
+    max_r
+}
+
+priv fn poisson_prolongate_add(
+    w: u64,
+    cw: u64,
+    ch: u64,
+    indices: [u64],
+    er: [f32],
+    eg: [f32],
+    eb: [f32],
+    mut ur: Vec<f32>,
+    mut ug: Vec<f32>,
+    mut ub: Vec<f32>,
+) {
+    let max_cx = (cw - 1).to_f32()
+    let max_cy = (ch - 1).to_f32()
+    for i in 0..indices.len() {
+        let p = indices[i]
+        let fx = (p % w).to_f32()
+        let fy = (p / w).to_f32()
+        let cgx = clamp_f32((fx - 0.5) * 0.5, 0.0, max_cx)
+        let cgy = clamp_f32((fy - 0.5) * 0.5, 0.0, max_cy)
+        let cx0 = std.f32.floor(cgx).to_u64()
+        let cy0 = std.f32.floor(cgy).to_u64()
+        let cx1 = if cx0 + 1 < cw { cx0 + 1 } else { cx0 }
+        let cy1 = if cy0 + 1 < ch { cy0 + 1 } else { cy0 }
+        let tx = cgx - cx0.to_f32()
+        let ty = cgy - cy0.to_f32()
+        let i00 = cy0 * cw + cx0
+        let i10 = cy0 * cw + cx1
+        let i01 = cy1 * cw + cx0
+        let i11 = cy1 * cw + cx1
+        let dr0 = lerp_f32(er[i00], er[i10], tx)
+        let dr1 = lerp_f32(er[i01], er[i11], tx)
+        let dg0 = lerp_f32(eg[i00], eg[i10], tx)
+        let dg1 = lerp_f32(eg[i01], eg[i11], tx)
+        let db0 = lerp_f32(eb[i00], eb[i10], tx)
+        let db1 = lerp_f32(eb[i01], eb[i11], tx)
+        ur[p] += lerp_f32(dr0, dr1, ty)
+        ug[p] += lerp_f32(dg0, dg1, ty)
+        ub[p] += lerp_f32(db0, db1, ty)
+    }
+}
+
+priv fn poisson_vcycle(
+    w: u64,
+    h: u64,
+    inside: [u8],
+    red: [u64],
+    black: [u64],
+    rhs_r: [f32],
+    rhs_g: [f32],
+    rhs_b: [f32],
+    mut ur: Vec<f32>,
+    mut ug: Vec<f32>,
+    mut ub: Vec<f32>,
+    depth: u32,
+) {
+    // Base case: coarsest grid (min(w, h) <= 8 or depth 4) runs 24 RBGS passes.
+    if depth >= 4 || w <= 8 || h <= 8 {
+        for _it in 0..24u32 {
+            poisson_rbgs_pass(w, h, red, black, rhs_r, rhs_g, rhs_b, mut ur, mut ug, mut ub)
+        }
+        return
+    }
+
+    // 1. Pre-smoothing: 2 Red-Black Gauss-Seidel passes.
+    poisson_rbgs_pass(w, h, red, black, rhs_r, rhs_g, rhs_b, mut ur, mut ug, mut ub)
+    poisson_rbgs_pass(w, h, red, black, rhs_r, rhs_g, rhs_b, mut ur, mut ug, mut ub)
+
+    // 2. Compute residual r = b - A * u on interior mask pixels.
+    let npix = w * h
+    let res_r: Vec<f32> = Vec.filled(npix, 0.0)
+    let res_g: Vec<f32> = Vec.filled(npix, 0.0)
+    let res_b: Vec<f32> = Vec.filled(npix, 0.0)
+    let _mr0 = poisson_compute_residuals(
+        w, h, red, rhs_r, rhs_g, rhs_b, ur.view_of(), ug.view_of(), ub.view_of(),
+        mut res_r, mut res_g, mut res_b,
+    )
+    let _mr1 = poisson_compute_residuals(
+        w, h, black, rhs_r, rhs_g, rhs_b, ur.view_of(), ug.view_of(), ub.view_of(),
+        mut res_r, mut res_g, mut res_b,
+    )
+
+    // 3. Restrict residual & interior mask to half_w x half_h grid.
+    //    Coarse cell is interior only if ALL contributing fine cells are interior.
+    //    Multiply restricted residual by h_c^2 / h_f^2 = 4.0 for the discrete Poisson operator.
+    let cw = (w + 1) / 2
+    let ch = (h + 1) / 2
+    let c_npix = cw * ch
+    let c_inside: Vec<u8> = Vec.filled(c_npix, 0)
+    let c_rhs_r: Vec<f32> = Vec.filled(c_npix, 0.0)
+    let c_rhs_g: Vec<f32> = Vec.filled(c_npix, 0.0)
+    let c_rhs_b: Vec<f32> = Vec.filled(c_npix, 0.0)
+    let c_red: Vec<u64> = []
+    let c_black: Vec<u64> = []
+
+    for cy in 0..ch {
+        let fy0 = cy * 2
+        let fy1 = if fy0 + 2 < h { fy0 + 2 } else { h }
+        for cx in 0..cw {
+            let fx0 = cx * 2
+            let fx1 = if fx0 + 2 < w { fx0 + 2 } else { w }
+            let cnt: u32 = 0
+            let in_cnt: u32 = 0
+            let sr: f32 = 0.0
+            let sg: f32 = 0.0
+            let sb: f32 = 0.0
+            for fy in fy0..fy1 {
+                let row = fy * w
+                for fx in fx0..fx1 {
+                    let fp = row + fx
+                    cnt += 1
+                    if inside[fp] != 0 {
+                        in_cnt += 1
+                        sr += res_r[fp]
+                        sg += res_g[fp]
+                        sb += res_b[fp]
+                    }
+                }
+            }
+            if cnt > 0 && in_cnt == cnt {
+                let cp = cy * cw + cx
+                c_inside[cp] = 1
+                let scale: f32 = 4.0 / cnt.to_f32()
+                c_rhs_r[cp] = sr * scale
+                c_rhs_g[cp] = sg * scale
+                c_rhs_b[cp] = sb * scale
+                if (cx + cy) % 2 == 0 {
+                    c_red.push(cp)
+                } else {
+                    c_black.push(cp)
+                }
+            }
+        }
+    }
+
+    // 4. Recursively solve A_c * e_c = r_c, then 5. bilinearly prolongate e_f back onto fine grid.
+    if !c_red.is_empty() || !c_black.is_empty() {
+        let er: Vec<f32> = Vec.filled(c_npix, 0.0)
+        let eg: Vec<f32> = Vec.filled(c_npix, 0.0)
+        let eb: Vec<f32> = Vec.filled(c_npix, 0.0)
+        poisson_vcycle(
+            cw, ch, c_inside.view_of(), c_red.view_of(), c_black.view_of(),
+            c_rhs_r.view_of(), c_rhs_g.view_of(), c_rhs_b.view_of(),
+            mut er, mut eg, mut eb,
+            depth + 1,
+        )
+        poisson_prolongate_add(
+            w, cw, ch, red, er.view_of(), eg.view_of(), eb.view_of(),
+            mut ur, mut ug, mut ub,
+        )
+        poisson_prolongate_add(
+            w, cw, ch, black, er.view_of(), eg.view_of(), eb.view_of(),
+            mut ur, mut ug, mut ub,
+        )
+    }
+
+    // 6. Post-smoothing: 2 Red-Black Gauss-Seidel passes.
+    poisson_rbgs_pass(w, h, red, black, rhs_r, rhs_g, rhs_b, mut ur, mut ug, mut ub)
+    poisson_rbgs_pass(w, h, red, black, rhs_r, rhs_g, rhs_b, mut ur, mut ug, mut ub)
+}
+
+priv fn poisson_solve_vcycles(
+    w: u64,
+    h: u64,
+    inside: [u8],
+    red: [u64],
+    black: [u64],
+    rhs_r: [f32],
+    rhs_g: [f32],
+    rhs_b: [f32],
+    mut ur: Vec<f32>,
+    mut ug: Vec<f32>,
+    mut ub: Vec<f32>,
+    v_cycles: u32,
+) {
+    for _vc in 0..v_cycles {
+        poisson_vcycle(w, h, inside, red, black, rhs_r, rhs_g, rhs_b, mut ur, mut ug, mut ub, 0)
+    }
+}
 
 /// Seamlessly clone masked pixels from `src` into `dst` shifted by `(dx, dy)` using mixed-gradient
-/// discrete Poisson editing solved via Gauss-Seidel SOR relaxation.
+/// discrete Poisson editing in linear light solved via 4-level Multigrid V-Cycles.
 priv fn poisson_clone_impl(
     dst: [u8],
     src: [u8],
@@ -165,9 +486,11 @@ priv fn poisson_clone_impl(
     let wi = w.to_i32()
     let hi = h.to_i32()
 
-    // Collect interior mask pixel indices and mark active mask in destination space.
-    let inside: Vec<u8> = Vec.filled(npix, 0)
-    let active: Vec<u64> = []
+    // Locate tight bounding box of active destination mask pixels.
+    let min_x = wi
+    let max_x: i32 = -1
+    let min_y = hi
+    let max_y: i32 = -1
     for y in 0..hi {
         let sy = y - dy
         if sy < 0 || sy >= hi {
@@ -180,169 +503,178 @@ priv fn poisson_clone_impl(
             }
             let s_idx = sy.to_u64() * wu + sx.to_u64()
             if mask[s_idx] > 127 {
-                let d_idx = y.to_u64() * wu + x.to_u64()
-                inside[d_idx] = 1
-                active.push(d_idx)
+                if x < min_x { min_x = x }
+                if x > max_x { max_x = x }
+                if y < min_y { min_y = y }
+                if y > max_y { max_y = y }
             }
         }
     }
-    if active.is_empty() {
+    if max_x < min_x || max_y < min_y {
         return out
     }
 
-    let inv255: f32 = 1.0 / 255.0
-    let dr: Vec<f32> = Vec.filled(npix, 0.0)
-    let dg: Vec<f32> = Vec.filled(npix, 0.0)
-    let db: Vec<f32> = Vec.filled(npix, 0.0)
-    let sr: Vec<f32> = Vec.filled(npix, 0.0)
-    let sg: Vec<f32> = Vec.filled(npix, 0.0)
-    let sb: Vec<f32> = Vec.filled(npix, 0.0)
-    for i in 0..npix {
-        let pi = i * 4
-        dr[i] = dst[pi].to_f32() * inv255
-        dg[i] = dst[pi + 1].to_f32() * inv255
-        db[i] = dst[pi + 2].to_f32() * inv255
-        sr[i] = src[pi].to_f32() * inv255
-        sg[i] = src[pi + 1].to_f32() * inv255
-        sb[i] = src[pi + 2].to_f32() * inv255
-    }
+    // Pad bounding box by 1 px (clamped to image bounds) so Dirichlet boundary is exact.
+    let bx0 = if min_x > 0 { min_x - 1 } else { 0 }
+    let by0 = if min_y > 0 { min_y - 1 } else { 0 }
+    let bx1 = if max_x + 1 < wi { max_x + 1 } else { wi - 1 }
+    let by1 = if max_y + 1 < hi { max_y + 1 } else { hi - 1 }
+    let lw = (bx1 - bx0 + 1).to_u64()
+    let lh = (by1 - by0 + 1).to_u64()
+    let l_npix = lw * lh
 
-    // Working solution arrays (initialized from dst for mixed cloning, or src for pure-gradient inpaint blending).
-    let ur: Vec<f32> = Vec.filled(npix, 0.0)
-    let ug: Vec<f32> = Vec.filled(npix, 0.0)
-    let ub: Vec<f32> = Vec.filled(npix, 0.0)
-    for i in 0..npix {
-        if !mixed_gradients && inside[i] != 0 {
-            ur[i] = sr[i]
-            ug[i] = sg[i]
-            ub[i] = sb[i]
-        } else {
-            ur[i] = dr[i]
-            ug[i] = dg[i]
-            ub[i] = db[i]
+    let inv255: f32 = 1.0 / 255.0
+    let inside: Vec<u8> = Vec.filled(l_npix, 0)
+    let dr: Vec<f32> = Vec.filled(l_npix, 0.0)
+    let dg: Vec<f32> = Vec.filled(l_npix, 0.0)
+    let db: Vec<f32> = Vec.filled(l_npix, 0.0)
+    let ur: Vec<f32> = Vec.filled(l_npix, 0.0)
+    let ug: Vec<f32> = Vec.filled(l_npix, 0.0)
+    let ub: Vec<f32> = Vec.filled(l_npix, 0.0)
+    let red: Vec<u64> = []
+    let black: Vec<u64> = []
+
+    for ly in 0..lh {
+        let gy = by0 + ly.to_i32()
+        let sy = gy - dy
+        for lx in 0..lw {
+            let gx = bx0 + lx.to_i32()
+            let sx = gx - dx
+            let lp = ly * lw + lx
+            let gp = gy.to_u64() * wu + gx.to_u64()
+            let gpi = gp * 4
+            let dlr = srgb_to_linear(dst[gpi].to_f32() * inv255)
+            let dlg = srgb_to_linear(dst[gpi + 1].to_f32() * inv255)
+            let dlb = srgb_to_linear(dst[gpi + 2].to_f32() * inv255)
+            dr[lp] = dlr
+            dg[lp] = dlg
+            db[lp] = dlb
+            let is_in = false
+            if sx >= 0 && sx < wi && sy >= 0 && sy < hi {
+                if mask[sy.to_u64() * wu + sx.to_u64()] > 127 {
+                    is_in = true
+                }
+            }
+            if is_in {
+                inside[lp] = 1
+                if (lx + ly) % 2 == 0 {
+                    red.push(lp)
+                } else {
+                    black.push(lp)
+                }
+                if !mixed_gradients {
+                    let spi = (sy.to_u64() * wu + sx.to_u64()) * 4
+                    ur[lp] = srgb_to_linear(src[spi].to_f32() * inv255)
+                    ug[lp] = srgb_to_linear(src[spi + 1].to_f32() * inv255)
+                    ub[lp] = srgb_to_linear(src[spi + 2].to_f32() * inv255)
+                } else {
+                    ur[lp] = dlr
+                    ug[lp] = dlg
+                    ub[lp] = dlb
+                }
+            } else {
+                ur[lp] = dlr
+                ug[lp] = dlg
+                ub[lp] = dlb
+            }
         }
     }
 
-    // Precompute divergence RHS for active pixels.
-    let n_act = active.len()
-    let rhs_r: Vec<f32> = Vec.filled(n_act, 0.0)
-    let rhs_g: Vec<f32> = Vec.filled(n_act, 0.0)
-    let rhs_b: Vec<f32> = Vec.filled(n_act, 0.0)
-    let deg_arr: Vec<f32> = Vec.filled(n_act, 0.0)
-
+    // Build linear-light guidance divergence RHS b[p] = div(v) for all mask interior pixels.
+    let rhs_r: Vec<f32> = Vec.filled(l_npix, 0.0)
+    let rhs_g: Vec<f32> = Vec.filled(l_npix, 0.0)
+    let rhs_b: Vec<f32> = Vec.filled(l_npix, 0.0)
     let offs_x: [i32; 4] = [-1, 1, 0, 0]
     let offs_y: [i32; 4] = [0, 0, -1, 1]
+    let lwi = lw.to_i32()
+    let lhi = lh.to_i32()
 
-    for ai in 0..n_act {
-        let p = active[ai]
-        let x = (p % wu).to_i32()
-        let y = (p / wu).to_i32()
-        let sx = x - dx
-        let sy = y - dy
-        let sp = sy.to_u64() * wu + sx.to_u64()
-
-        let sum_r: f32 = 0.0
-        let sum_g: f32 = 0.0
-        let sum_b: f32 = 0.0
-        let deg: f32 = 0.0
-
-        for k in 0..4u64 {
-            let nx = x + offs_x[k]
-            let ny = y + offs_y[k]
-            if nx < 0 || nx >= wi || ny < 0 || ny >= hi {
+    for ly in 0..lhi {
+        let gy = by0 + ly
+        let sy = gy - dy
+        for lx in 0..lwi {
+            let lp = ly.to_u64() * lw + lx.to_u64()
+            if inside[lp] == 0 {
                 continue
             }
-            let np = ny.to_u64() * wu + nx.to_u64()
-            let nsx = nx - dx
-            let nsy = ny - dy
-            let d_gr = dr[p] - dr[np]
-            let d_gg = dg[p] - dg[np]
-            let d_gb = db[p] - db[np]
-            if nsx >= 0 && nsx < wi && nsy >= 0 && nsy < hi {
-                let nsp = nsy.to_u64() * wu + nsx.to_u64()
-                let s_gr = sr[sp] - sr[nsp]
-                let s_gg = sg[sp] - sg[nsp]
-                let s_gb = sb[sp] - sb[nsp]
-                if mixed_gradients {
-                    sum_r += if abs_f32(s_gr) > abs_f32(d_gr) { s_gr } else { d_gr }
-                    sum_g += if abs_f32(s_gg) > abs_f32(d_gg) { s_gg } else { d_gg }
-                    sum_b += if abs_f32(s_gb) > abs_f32(d_gb) { s_gb } else { d_gb }
-                } else {
-                    sum_r += s_gr
-                    sum_g += s_gg
-                    sum_b += s_gb
+            let gx = bx0 + lx
+            let sx = gx - dx
+            let spi = (sy.to_u64() * wu + sx.to_u64()) * 4
+            let slr = srgb_to_linear(src[spi].to_f32() * inv255)
+            let slg = srgb_to_linear(src[spi + 1].to_f32() * inv255)
+            let slb = srgb_to_linear(src[spi + 2].to_f32() * inv255)
+            let sum_r: f32 = 0.0
+            let sum_g: f32 = 0.0
+            let sum_b: f32 = 0.0
+            for k in 0..4u64 {
+                let nlx = lx + offs_x[k]
+                let nly = ly + offs_y[k]
+                if nlx < 0 || nlx >= lwi || nly < 0 || nly >= lhi {
+                    continue
                 }
-            } else if mixed_gradients {
-                sum_r += d_gr
-                sum_g += d_gg
-                sum_b += d_gb
+                let nlp = nly.to_u64() * lw + nlx.to_u64()
+                let ngx = bx0 + nlx
+                let ngy = by0 + nly
+                let nsx = ngx - dx
+                let nsy = ngy - dy
+                let d_gr = dr[lp] - dr[nlp]
+                let d_gg = dg[lp] - dg[nlp]
+                let d_gb = db[lp] - db[nlp]
+                if nsx >= 0 && nsx < wi && nsy >= 0 && nsy < hi {
+                    let nspi = (nsy.to_u64() * wu + nsx.to_u64()) * 4
+                    let s_gr = slr - srgb_to_linear(src[nspi].to_f32() * inv255)
+                    let s_gg = slg - srgb_to_linear(src[nspi + 1].to_f32() * inv255)
+                    let s_gb = slb - srgb_to_linear(src[nspi + 2].to_f32() * inv255)
+                    if mixed_gradients {
+                        sum_r += if abs_f32(s_gr) > abs_f32(d_gr) { s_gr } else { d_gr }
+                        sum_g += if abs_f32(s_gg) > abs_f32(d_gg) { s_gg } else { d_gg }
+                        sum_b += if abs_f32(s_gb) > abs_f32(d_gb) { s_gb } else { d_gb }
+                    } else {
+                        sum_r += s_gr
+                        sum_g += s_gg
+                        sum_b += s_gb
+                    }
+                } else if mixed_gradients {
+                    sum_r += d_gr
+                    sum_g += d_gg
+                    sum_b += d_gb
+                }
             }
-            deg += 1.0
-        }
-        rhs_r[ai] = sum_r
-        rhs_g[ai] = sum_g
-        rhs_b[ai] = sum_b
-        deg_arr[ai] = if deg > 0.0 { 1.0 / deg } else { 1.0 }
-    }
-
-    // Gauss-Seidel SOR relaxation.
-    let omega: f32 = 1.65
-    let iters = clamp_u32(iterations, 1, 300)
-    for _it in 0..iters {
-        for ai in 0..n_act {
-            let p = active[ai]
-            let x = (p % wu).to_i32()
-            let y = (p / wu).to_i32()
-            let n_r: f32 = 0.0
-            let n_g: f32 = 0.0
-            let n_b: f32 = 0.0
-            if x > 0 {
-                let np = p - 1
-                n_r += ur[np]
-                n_g += ug[np]
-                n_b += ub[np]
-            }
-            if x + 1 < wi {
-                let np = p + 1
-                n_r += ur[np]
-                n_g += ug[np]
-                n_b += ub[np]
-            }
-            if y > 0 {
-                let np = p - wu
-                n_r += ur[np]
-                n_g += ug[np]
-                n_b += ub[np]
-            }
-            if y + 1 < hi {
-                let np = p + wu
-                n_r += ur[np]
-                n_g += ug[np]
-                n_b += ub[np]
-            }
-            let inv_d = deg_arr[ai]
-            let tr = (n_r + rhs_r[ai]) * inv_d
-            let tg = (n_g + rhs_g[ai]) * inv_d
-            let tb = (n_b + rhs_b[ai]) * inv_d
-            ur[p] = ur[p] + omega * (tr - ur[p])
-            ug[p] = ug[p] + omega * (tg - ug[p])
-            ub[p] = ub[p] + omega * (tb - ub[p])
+            rhs_r[lp] = sum_r
+            rhs_g[lp] = sum_g
+            rhs_b[lp] = sum_b
         }
     }
 
-    for ai in 0..n_act {
-        let p = active[ai]
-        let pi = p * 4
-        out[pi] = f32_to_u8(clamp_f32(ur[p], 0.0, 1.0))
-        out[pi + 1] = f32_to_u8(clamp_f32(ug[p], 0.0, 1.0))
-        out[pi + 2] = f32_to_u8(clamp_f32(ub[p], 0.0, 1.0))
-        out[pi + 3] = dst[pi + 3]
+    // Solve -Δ u = b via max(6, min(iters / 8, 12)) Multigrid V-cycles.
+    let v_raw = iterations / 8
+    let v_cycles = if v_raw < 6 { 6u32 } else if v_raw > 12 { 12u32 } else { v_raw }
+    poisson_solve_vcycles(
+        lw, lh, inside.view_of(), red.view_of(), black.view_of(),
+        rhs_r.view_of(), rhs_g.view_of(), rhs_b.view_of(),
+        mut ur, mut ug, mut ub,
+        v_cycles,
+    )
+
+    for ly in 0..lh {
+        let gy = (by0 + ly.to_i32()).to_u64()
+        for lx in 0..lw {
+            let lp = ly * lw + lx
+            if inside[lp] != 0 {
+                let gx = (bx0 + lx.to_i32()).to_u64()
+                let pi = (gy * wu + gx) * 4
+                out[pi] = f32_to_u8(linear_to_srgb(clamp_f32(ur[lp], 0.0, 1.0)))
+                out[pi + 1] = f32_to_u8(linear_to_srgb(clamp_f32(ug[lp], 0.0, 1.0)))
+                out[pi + 2] = f32_to_u8(linear_to_srgb(clamp_f32(ub[lp], 0.0, 1.0)))
+                out[pi + 3] = dst[pi + 3]
+            }
+        }
     }
     out
 }
 
 /// Seamlessly clone masked pixels from `src` into `dst` shifted by `(dx, dy)` using mixed-gradient
-/// discrete Poisson editing solved via Gauss-Seidel SOR relaxation.
+/// discrete Poisson editing in linear light solved via Multigrid V-Cycles.
 pub fn poisson_seamless_clone(
     dst: [u8],
     src: [u8],
@@ -356,108 +688,28 @@ pub fn poisson_seamless_clone(
     poisson_clone_impl(dst, src, mask, w, h, dx, dy, iterations, true)
 }
 
-// --- 2. Deterministic PatchMatch Content-Aware Inpainting ---
+// --- 2. Multi-Scale Coarse-to-Fine Pyramid PatchMatch Content-Aware Inpainting ---
 
-priv fn patch_ssd(
-    wr: [f32],
-    wg: [f32],
-    wb: [f32],
-    is_hole: [u8],
-    wi: i32,
-    hi: i32,
-    ax: i32,
-    ay: i32,
-    bx: i32,
-    by: i32,
-    pr: i32,
-) -> f32 {
-    let wu = wi.to_u64()
-    let sum: f32 = 0.0
-    let wt_sum: f32 = 0.0
-    for oy in -pr..=pr {
-        let py = ay + oy
-        let qy = by + oy
-        if py < 0 || py >= hi || qy < 0 || qy >= hi {
-            continue
-        }
-        let prow = py.to_u64() * wu
-        let qrow = qy.to_u64() * wu
-        for ox in -pr..=pr {
-            let px = ax + ox
-            let qx = bx + ox
-            if px < 0 || px >= wi || qx < 0 || qx >= wi {
-                continue
-            }
-            let pidx = prow + px.to_u64()
-            let qidx = qrow + qx.to_u64()
-            if is_hole[qidx] != 0 {
-                // Heavily penalize sampling source patch pixels that fall inside the hole.
-                // Must exceed max valid RGB SSD (3.0) so sharp edges never lose to hole overlap.
-                sum += 10.0
-                wt_sum += 1.0
-                continue
-            }
-            let wt: f32 = if is_hole[pidx] != 0 { 0.45 } else { 1.0 }
-            let dr = wr[pidx] - wr[qidx]
-            let dg = wg[pidx] - wg[qidx]
-            let db = wb[pidx] - wb[qidx]
-            sum += (dr * dr + dg * dg + db * db) * wt
-            wt_sum += wt
-        }
-    }
-    if wt_sum > 1e-6 { sum / wt_sum } else { 1e9 }
-}
-
-/// Deterministic Barnes et al. (2009) PatchMatch content-aware fill with Poisson boundary blending.
-pub fn inpaint_patchmatch(
-    rgba: [u8],
-    mask: [u8],
+priv struct PatchLevel {
     w: u32,
     h: u32,
-    patch_radius: u32 = 3,
-    iterations: u32 = 4,
-    seed: u64 = 1,
-) -> Vec<u8> {
+    wr: Vec<f32>,
+    wg: Vec<f32>,
+    wb: Vec<f32>,
+    src_r: Vec<f32>,
+    src_g: Vec<f32>,
+    src_b: Vec<f32>,
+    is_hole: Vec<u8>,
+    nearest_x: Vec<i32>,
+    nearest_y: Vec<i32>,
+}
+
+priv fn compute_chamfer_nearest(is_hole: [u8], w: u32, h: u32) -> (Vec<i32>, Vec<i32>) {
     let wu = w.to_u64()
     let hu = h.to_u64()
     let npix = wu * hu
-    let total = npix * 4
-    let out = clone_u8_slice(rgba)
-    if w == 0 || h == 0 || rgba.len() < total || mask.len() < npix {
-        return out
-    }
     let wi = w.to_i32()
     let hi = h.to_i32()
-    let pr = clamp_u32(patch_radius, 1, 6).to_i32()
-
-    let is_hole: Vec<u8> = Vec.filled(npix, 0)
-    let hole_count: u64 = 0
-    let valid_count: u64 = 0
-    for i in 0..npix {
-        if mask[i] > 127 {
-            is_hole[i] = 1
-            hole_count += 1
-        } else {
-            valid_count += 1
-        }
-    }
-    if hole_count == 0 || valid_count == 0 {
-        return out
-    }
-
-    // Float RGB working buffer.
-    let inv255: f32 = 1.0 / 255.0
-    let wr: Vec<f32> = Vec.filled(npix, 0.0)
-    let wg: Vec<f32> = Vec.filled(npix, 0.0)
-    let wb: Vec<f32> = Vec.filled(npix, 0.0)
-    for i in 0..npix {
-        let pi = i * 4
-        wr[i] = rgba[pi].to_f32() * inv255
-        wg[i] = rgba[pi + 1].to_f32() * inv255
-        wb[i] = rgba[pi + 2].to_f32() * inv255
-    }
-
-    // Nearest valid boundary pixel coordinates via 2-pass chamfer transform.
     let nearest_x: Vec<i32> = Vec.filled(npix, 0)
     let nearest_y: Vec<i32> = Vec.filled(npix, 0)
     let dist_v: Vec<f32> = Vec.filled(npix, 1e9)
@@ -522,48 +774,340 @@ pub fn inpaint_patchmatch(
             }
         }
     }
+    (nearest_x, nearest_y)
+}
 
-    // Seed initial hole colors with nearest valid boundary pixel so early SSD comparisons are meaningful.
-    let nnf_x: Vec<i32> = Vec.filled(npix, 0)
-    let nnf_y: Vec<i32> = Vec.filled(npix, 0)
-    let nnf_d: Vec<f32> = Vec.filled(npix, 0.0)
-    for i in 0..npix {
-        let nx = nearest_x[i]
-        let ny = nearest_y[i]
-        nnf_x[i] = nx
-        nnf_y[i] = ny
-        if is_hole[i] != 0 {
-            let sidx = ny.to_u64() * wu + nx.to_u64()
-            wr[i] = wr[sidx]
-            wg[i] = wg[sidx]
-            wb[i] = wb[sidx]
+priv fn downsample_patch_level(fine: PatchLevel) -> Option<PatchLevel> {
+    let fw = fine.w
+    let fh = fine.h
+    let cw = (fw + 1) / 2
+    let ch = (fh + 1) / 2
+    if cw < 8 || ch < 8 {
+        return .None
+    }
+    let fwu = fw.to_u64()
+    let fwi = fw.to_i32()
+    let fhi = fh.to_i32()
+    let cwu = cw.to_u64()
+    let chu = ch.to_u64()
+    let c_npix = cwu * chu
+    let c_hole: Vec<u8> = Vec.filled(c_npix, 0)
+    let c_src_r: Vec<f32> = Vec.filled(c_npix, 0.0)
+    let c_src_g: Vec<f32> = Vec.filled(c_npix, 0.0)
+    let c_src_b: Vec<f32> = Vec.filled(c_npix, 0.0)
+    let c_wr: Vec<f32> = Vec.filled(c_npix, 0.0)
+    let c_wg: Vec<f32> = Vec.filled(c_npix, 0.0)
+    let c_wb: Vec<f32> = Vec.filled(c_npix, 0.0)
+
+    let hole_count: u64 = 0
+    let valid_count: u64 = 0
+    let hx0 = cw.to_i32()
+    let hy0 = ch.to_i32()
+    let hx1: i32 = -1
+    let hy1: i32 = -1
+
+    // Symmetric [1, 3, 3, 1] weights aligned to the 2x2 block center (2*cx + 0.5, 2*cy + 0.5).
+    let g_wt: [f32; 4] = [1.0, 3.0, 3.0, 1.0]
+    let g_off: [i32; 4] = [-1, 0, 1, 2]
+
+    for cy in 0..chu {
+        let cyi = cy.to_i32()
+        let fy_base = cyi * 2
+        let fy0 = fy_base
+        let fy1 = if fy0 + 2 < fhi { fy0 + 2 } else { fhi }
+        for cx in 0..cwu {
+            let cxi = cx.to_i32()
+            let fx_base = cxi * 2
+            let fx0 = fx_base
+            let fx1 = if fx0 + 2 < fwi { fx0 + 2 } else { fwi }
+            let any_hole = false
+            for fy in fy0..fy1 {
+                let row = fy.to_u64() * fwu
+                for fx in fx0..fx1 {
+                    if fine.is_hole[row + fx.to_u64()] != 0 {
+                        any_hole = true
+                    }
+                }
+            }
+            let cp = cy * cwu + cx
+            if any_hole {
+                c_hole[cp] = 1
+                hole_count += 1
+                if cxi < hx0 { hx0 = cxi }
+                if cxi > hx1 { hx1 = cxi }
+                if cyi < hy0 { hy0 = cyi }
+                if cyi > hy1 { hy1 = cyi }
+            } else {
+                valid_count += 1
+            }
+
+            // Normalized Gaussian convolution over valid fine pixels only (zero hole bleed).
+            let sr: f32 = 0.0
+            let sg: f32 = 0.0
+            let sb: f32 = 0.0
+            let wsum: f32 = 0.0
+            for ky in 0..4u64 {
+                let fy = fy_base + g_off[ky]
+                if fy < 0 || fy >= fhi { continue }
+                let row = fy.to_u64() * fwu
+                let wy = g_wt[ky]
+                for kx in 0..4u64 {
+                    let fx = fx_base + g_off[kx]
+                    if fx < 0 || fx >= fwi { continue }
+                    let fp = row + fx.to_u64()
+                    if fine.is_hole[fp] != 0 { continue }
+                    let wt = wy * g_wt[kx]
+                    sr += fine.src_r[fp] * wt
+                    sg += fine.src_g[fp] * wt
+                    sb += fine.src_b[fp] * wt
+                    wsum += wt
+                }
+            }
+            if wsum > 1e-6 {
+                let inv_w = 1.0 / wsum
+                let rr = sr * inv_w
+                let rg = sg * inv_w
+                let rb = sb * inv_w
+                c_src_r[cp] = rr
+                c_src_g[cp] = rg
+                c_src_b[cp] = rb
+                c_wr[cp] = rr
+                c_wg[cp] = rg
+                c_wb[cp] = rb
+            }
         }
     }
 
-    // Initialize patch costs for hole pixels.
+    if hole_count == 0 || valid_count == 0 {
+        return .None
+    }
+    let hbw = hx1 - hx0 + 1
+    let hbh = hy1 - hy0 + 1
+    let hmax = if hbw > hbh { hbw } else { hbh }
+    if hmax < 2 {
+        return .None
+    }
+
+    let (nearest_x, nearest_y) = compute_chamfer_nearest(c_hole.view_of(), cw, ch)
+    .Some(PatchLevel {
+        w: cw,
+        h: ch,
+        wr: c_wr,
+        wg: c_wg,
+        wb: c_wb,
+        src_r: c_src_r,
+        src_g: c_src_g,
+        src_b: c_src_b,
+        is_hole: c_hole,
+        nearest_x,
+        nearest_y,
+    })
+}
+
+priv fn upsample_patch_state(
+    coarse_w: u32,
+    coarse_h: u32,
+    coarse_wr: [f32],
+    coarse_wg: [f32],
+    coarse_wb: [f32],
+    c_nnf_x: [i32],
+    c_nnf_y: [i32],
+    mut fine: PatchLevel,
+) -> (Vec<i32>, Vec<i32>) {
+    let fw = fine.w
+    let fh = fine.h
+    let fwu = fw.to_u64()
+    let fwi = fw.to_i32()
+    let fhi = fh.to_i32()
+    let f_npix = fwu * fh.to_u64()
+    let cwu = coarse_w.to_u64()
+    let cwi = coarse_w.to_i32()
+    let chi = coarse_h.to_i32()
+    let max_cx = (cwi - 1).to_f32()
+    let max_cy = (chi - 1).to_f32()
+
+    let nnf_x: Vec<i32> = Vec.filled(f_npix, 0)
+    let nnf_y: Vec<i32> = Vec.filled(f_npix, 0)
+
+    for fy in 0..fhi {
+        let fyu = fy.to_u64()
+        let row = fyu * fwu
+        let cy_nn = clamp_i32(fy / 2, 0, chi - 1).to_u64()
+        let cgy = clamp_f32((fy.to_f32() - 0.5) * 0.5, 0.0, max_cy)
+        let cy0 = std.f32.floor(cgy).to_u64()
+        let cy1 = if cy0 + 1 < coarse_h.to_u64() { cy0 + 1 } else { cy0 }
+        let ty = cgy - cy0.to_f32()
+        let sub_y = fy % 2
+
+        for fx in 0..fwi {
+            let fxu = fx.to_u64()
+            let fp = row + fxu
+            if fine.is_hole[fp] == 0 {
+                nnf_x[fp] = fx
+                nnf_y[fp] = fy
+                continue
+            }
+
+            // Bilinearly upsample coarse filled RGB into fine hole pixel.
+            let cgx = clamp_f32((fx.to_f32() - 0.5) * 0.5, 0.0, max_cx)
+            let cx0 = std.f32.floor(cgx).to_u64()
+            let cx1 = if cx0 + 1 < cwu { cx0 + 1 } else { cx0 }
+            let tx = cgx - cx0.to_f32()
+            let i00 = cy0 * cwu + cx0
+            let i10 = cy0 * cwu + cx1
+            let i01 = cy1 * cwu + cx0
+            let i11 = cy1 * cwu + cx1
+            let r0 = lerp_f32(coarse_wr[i00], coarse_wr[i10], tx)
+            let r1 = lerp_f32(coarse_wr[i01], coarse_wr[i11], tx)
+            let g0 = lerp_f32(coarse_wg[i00], coarse_wg[i10], tx)
+            let g1 = lerp_f32(coarse_wg[i01], coarse_wg[i11], tx)
+            let b0 = lerp_f32(coarse_wb[i00], coarse_wb[i10], tx)
+            let b1 = lerp_f32(coarse_wb[i01], coarse_wb[i11], tx)
+            fine.wr[fp] = lerp_f32(r0, r1, ty)
+            fine.wg[fp] = lerp_f32(g0, g1, ty)
+            fine.wb[fp] = lerp_f32(b0, b1, ty)
+
+            // Upsample Nearest-Neighbor Field (nnf * 2 + sub), clamped to valid non-hole pixels.
+            let cx_nn = clamp_i32(fx / 2, 0, cwi - 1).to_u64()
+            let cp = cy_nn * cwu + cx_nn
+            let sub_x = fx % 2
+            let c1x = clamp_i32(c_nnf_x[cp] * 2 + sub_x, 0, fwi - 1)
+            let c1y = clamp_i32(c_nnf_y[cp] * 2 + sub_y, 0, fhi - 1)
+            if fine.is_hole[c1y.to_u64() * fwu + c1x.to_u64()] == 0 {
+                nnf_x[fp] = c1x
+                nnf_y[fp] = c1y
+            } else {
+                let c2x = clamp_i32(c_nnf_x[cp] * 2, 0, fwi - 1)
+                let c2y = clamp_i32(c_nnf_y[cp] * 2, 0, fhi - 1)
+                if fine.is_hole[c2y.to_u64() * fwu + c2x.to_u64()] == 0 {
+                    nnf_x[fp] = c2x
+                    nnf_y[fp] = c2y
+                } else {
+                    nnf_x[fp] = fine.nearest_x[fp]
+                    nnf_y[fp] = fine.nearest_y[fp]
+                }
+            }
+        }
+    }
+    (nnf_x, nnf_y)
+}
+
+priv fn patch_ssd(
+    wr: [f32],
+    wg: [f32],
+    wb: [f32],
+    is_hole: [u8],
+    wi: i32,
+    hi: i32,
+    ax: i32,
+    ay: i32,
+    bx: i32,
+    by: i32,
+    pr: i32,
+) -> f32 {
+    let wu = wi.to_u64()
+    let sum: f32 = 0.0
+    let wt_sum: f32 = 0.0
+    for oy in -pr..=pr {
+        let py = ay + oy
+        let qy = by + oy
+        if py < 0 || py >= hi || qy < 0 || qy >= hi {
+            continue
+        }
+        let prow = py.to_u64() * wu
+        let qrow = qy.to_u64() * wu
+        for ox in -pr..=pr {
+            let px = ax + ox
+            let qx = bx + ox
+            if px < 0 || px >= wi || qx < 0 || qx >= wi {
+                continue
+            }
+            let pidx = prow + px.to_u64()
+            let qidx = qrow + qx.to_u64()
+            if is_hole[qidx] != 0 {
+                // Heavily penalize sampling source patch pixels that fall inside the hole.
+                // Must exceed max valid RGB SSD (3.0) so sharp edges never lose to hole overlap.
+                sum += 10.0
+                wt_sum += 1.0
+                continue
+            }
+            let wt: f32 = if is_hole[pidx] != 0 { 0.45 } else { 1.0 }
+            let dr = wr[pidx] - wr[qidx]
+            let dg = wg[pidx] - wg[qidx]
+            let db = wb[pidx] - wb[qidx]
+            sum += (dr * dr + dg * dg + db * db) * wt
+            wt_sum += wt
+        }
+    }
+    if wt_sum > 1e-6 { sum / wt_sum } else { 1e9 }
+}
+
+priv fn run_patchmatch_level(
+    mut level: PatchLevel,
+    mut nnf_x: Vec<i32>,
+    mut nnf_y: Vec<i32>,
+    warm_start: bool,
+    pr: i32,
+    iters: u32,
+    mut rng_s: u64,
+) {
+    let wu = level.w.to_u64()
+    let hu = level.h.to_u64()
+    let npix = wu * hu
+    let wi = level.w.to_i32()
+    let hi = level.h.to_i32()
+
+    if !warm_start {
+        for i in 0..npix {
+            let nx = level.nearest_x[i]
+            let ny = level.nearest_y[i]
+            nnf_x[i] = nx
+            nnf_y[i] = ny
+            if level.is_hole[i] != 0 {
+                let sidx = ny.to_u64() * wu + nx.to_u64()
+                level.wr[i] = level.src_r[sidx]
+                level.wg[i] = level.src_g[sidx]
+                level.wb[i] = level.src_b[sidx]
+            }
+        }
+    }
+
+    let nnf_d: Vec<f32> = Vec.filled(npix, 0.0)
     for y in 0..hi {
         let row = y.to_u64() * wu
         for x in 0..wi {
             let idx = row + x.to_u64()
-            if is_hole[idx] != 0 {
+            if level.is_hole[idx] != 0 {
                 nnf_d[idx] = patch_ssd(
-                    wr.view_of(), wg.view_of(), wb.view_of(), is_hole.view_of(),
+                    level.wr.view_of(), level.wg.view_of(), level.wb.view_of(), level.is_hole.view_of(),
                     wi, hi, x, y, nnf_x[idx], nnf_y[idx], pr,
                 )
             }
         }
     }
 
-    let rng_s = if seed == 0 { 0xA5A5A5A55A5A5A5Au64 } else { seed }
     let max_win = if wi > hi { wi } else { hi }
-    let iters = clamp_u32(iterations, 1, 10)
-
     let acc_r: Vec<f32> = Vec.filled(npix, 0.0)
     let acc_g: Vec<f32> = Vec.filled(npix, 0.0)
     let acc_b: Vec<f32> = Vec.filled(npix, 0.0)
     let acc_w: Vec<f32> = Vec.filled(npix, 0.0)
 
     for iter in 0..iters {
+        // Recompute NNF costs against the updated synthesized pixels (EM step).
+        if iter > 0 {
+            for y in 0..hi {
+                let row = y.to_u64() * wu
+                for x in 0..wi {
+                    let idx = row + x.to_u64()
+                    if level.is_hole[idx] != 0 {
+                        nnf_d[idx] = patch_ssd(
+                            level.wr.view_of(), level.wg.view_of(), level.wb.view_of(), level.is_hole.view_of(),
+                            wi, hi, x, y, nnf_x[idx], nnf_y[idx], pr,
+                        )
+                    }
+                }
+            }
+        }
         let forward = (iter % 2) == 0
         for step_y in 0..hi {
             let y = if forward { step_y } else { hi - 1 - step_y }
@@ -571,7 +1115,7 @@ pub fn inpaint_patchmatch(
             for step_x in 0..wi {
                 let x = if forward { step_x } else { wi - 1 - step_x }
                 let idx = row + x.to_u64()
-                if is_hole[idx] == 0 {
+                if level.is_hole[idx] == 0 {
                     continue
                 }
                 let best_x = nnf_x[idx]
@@ -585,9 +1129,9 @@ pub fn inpaint_patchmatch(
                     let cx = nnf_x[nb] + (if forward { 1 } else { -1 })
                     let cy = nnf_y[nb]
                     if cx >= 0 && cx < wi && cy >= 0 && cy < hi {
-                        if is_hole[cy.to_u64() * wu + cx.to_u64()] == 0 {
+                        if level.is_hole[cy.to_u64() * wu + cx.to_u64()] == 0 {
                             let d = patch_ssd(
-                                wr.view_of(), wg.view_of(), wb.view_of(), is_hole.view_of(),
+                                level.wr.view_of(), level.wg.view_of(), level.wb.view_of(), level.is_hole.view_of(),
                                 wi, hi, x, y, cx, cy, pr,
                             )
                             if d < best_d {
@@ -604,9 +1148,9 @@ pub fn inpaint_patchmatch(
                     let cx = nnf_x[nb]
                     let cy = nnf_y[nb] + (if forward { 1 } else { -1 })
                     if cx >= 0 && cx < wi && cy >= 0 && cy < hi {
-                        if is_hole[cy.to_u64() * wu + cx.to_u64()] == 0 {
+                        if level.is_hole[cy.to_u64() * wu + cx.to_u64()] == 0 {
                             let d = patch_ssd(
-                                wr.view_of(), wg.view_of(), wb.view_of(), is_hole.view_of(),
+                                level.wr.view_of(), level.wg.view_of(), level.wb.view_of(), level.is_hole.view_of(),
                                 wi, hi, x, y, cx, cy, pr,
                             )
                             if d < best_d {
@@ -628,9 +1172,9 @@ pub fn inpaint_patchmatch(
                     let dy_r = (ry_u % span).to_i32() - win
                     let cx = clamp_i32(best_x + dx_r, 0, wi - 1)
                     let cy = clamp_i32(best_y + dy_r, 0, hi - 1)
-                    if is_hole[cy.to_u64() * wu + cx.to_u64()] == 0 {
+                    if level.is_hole[cy.to_u64() * wu + cx.to_u64()] == 0 {
                         let d = patch_ssd(
-                            wr.view_of(), wg.view_of(), wb.view_of(), is_hole.view_of(),
+                            level.wr.view_of(), level.wg.view_of(), level.wb.view_of(), level.is_hole.view_of(),
                             wi, hi, x, y, cx, cy, pr,
                         )
                         if d < best_d {
@@ -648,7 +1192,7 @@ pub fn inpaint_patchmatch(
             }
         }
 
-        // Weighted patch voting reconstruction for hole pixels.
+        // Weighted patch voting reconstruction from valid known source pixels.
         for i in 0..npix {
             acc_r[i] = 0.0
             acc_g[i] = 0.0
@@ -659,7 +1203,7 @@ pub fn inpaint_patchmatch(
             let row = y.to_u64() * wu
             for x in 0..wi {
                 let idx = row + x.to_u64()
-                if is_hole[idx] == 0 {
+                if level.is_hole[idx] == 0 {
                     continue
                 }
                 let sx0 = nnf_x[idx]
@@ -678,54 +1222,223 @@ pub fn inpaint_patchmatch(
                             continue
                         }
                         let tidx = ty.to_u64() * wu + tx.to_u64()
-                        if is_hole[tidx] == 0 {
+                        if level.is_hole[tidx] == 0 {
                             continue
                         }
                         let qidx = qy.to_u64() * wu + qx.to_u64()
-                        if is_hole[qidx] != 0 {
+                        if level.is_hole[qidx] != 0 {
                             continue
                         }
-                        let qpi = qidx * 4
-                        acc_r[tidx] += rgba[qpi].to_f32() * inv255 * wt
-                        acc_g[tidx] += rgba[qpi + 1].to_f32() * inv255 * wt
-                        acc_b[tidx] += rgba[qpi + 2].to_f32() * inv255 * wt
+                        acc_r[tidx] += level.src_r[qidx] * wt
+                        acc_g[tidx] += level.src_g[qidx] * wt
+                        acc_b[tidx] += level.src_b[qidx] * wt
                         acc_w[tidx] += wt
                     }
                 }
             }
         }
         for i in 0..npix {
-            if is_hole[i] != 0 {
+            if level.is_hole[i] != 0 {
                 if acc_w[i] > 1e-6 {
                     let inv_w = 1.0 / acc_w[i]
-                    wr[i] = acc_r[i] * inv_w
-                    wg[i] = acc_g[i] * inv_w
-                    wb[i] = acc_b[i] * inv_w
+                    level.wr[i] = acc_r[i] * inv_w
+                    level.wg[i] = acc_g[i] * inv_w
+                    level.wb[i] = acc_b[i] * inv_w
                 } else {
                     let sidx = nnf_y[i].to_u64() * wu + nnf_x[i].to_u64()
-                    let spi = sidx * 4
-                    wr[i] = rgba[spi].to_f32() * inv255
-                    wg[i] = rgba[spi + 1].to_f32() * inv255
-                    wb[i] = rgba[spi + 2].to_f32() * inv255
+                    level.wr[i] = level.src_r[sidx]
+                    level.wg[i] = level.src_g[sidx]
+                    level.wb[i] = level.src_b[sidx]
                 }
             }
         }
     }
+}
+
+/// Multi-scale coarse-to-fine Barnes et al. (2009) PatchMatch content-aware fill
+/// finished with Multigrid V-Cycle linear-light Poisson boundary blending.
+pub fn inpaint_patchmatch(
+    rgba: [u8],
+    mask: [u8],
+    w: u32,
+    h: u32,
+    patch_radius: u32 = 3,
+    iterations: u32 = 4,
+    seed: u64 = 1,
+) -> Vec<u8> {
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let npix = wu * hu
+    let total = npix * 4
+    let out = clone_u8_slice(rgba)
+    if w == 0 || h == 0 || rgba.len() < total || mask.len() < npix {
+        return out
+    }
+    let wi = w.to_i32()
+    let hi = h.to_i32()
+    let pr = clamp_u32(patch_radius, 1, 6).to_i32()
+
+    let is_hole: Vec<u8> = Vec.filled(npix, 0)
+    let hole_count: u64 = 0
+    let valid_count: u64 = 0
+    let hx0 = wi
+    let hy0 = hi
+    let hx1: i32 = -1
+    let hy1: i32 = -1
+    for y in 0..hi {
+        let row = y.to_u64() * wu
+        for x in 0..wi {
+            let i = row + x.to_u64()
+            if mask[i] > 127 {
+                is_hole[i] = 1
+                hole_count += 1
+                if x < hx0 { hx0 = x }
+                if x > hx1 { hx1 = x }
+                if y < hy0 { hy0 = y }
+                if y > hy1 { hy1 = y }
+            } else {
+                valid_count += 1
+            }
+        }
+    }
+    if hole_count == 0 || valid_count == 0 {
+        return out
+    }
+
+    let inv255: f32 = 1.0 / 255.0
+    let src_r: Vec<f32> = Vec.filled(npix, 0.0)
+    let src_g: Vec<f32> = Vec.filled(npix, 0.0)
+    let src_b: Vec<f32> = Vec.filled(npix, 0.0)
+    let wr: Vec<f32> = Vec.filled(npix, 0.0)
+    let wg: Vec<f32> = Vec.filled(npix, 0.0)
+    let wb: Vec<f32> = Vec.filled(npix, 0.0)
+    for i in 0..npix {
+        let pi = i * 4
+        let rr = rgba[pi].to_f32() * inv255
+        let rg = rgba[pi + 1].to_f32() * inv255
+        let rb = rgba[pi + 2].to_f32() * inv255
+        src_r[i] = rr
+        src_g[i] = rg
+        src_b[i] = rb
+        wr[i] = rr
+        wg[i] = rg
+        wb[i] = rb
+    }
+
+    let (nearest_x, nearest_y) = compute_chamfer_nearest(is_hole.view_of(), w, h)
+    let levels: Vec<PatchLevel> = [PatchLevel {
+        w,
+        h,
+        wr,
+        wg,
+        wb,
+        src_r,
+        src_g,
+        src_b,
+        is_hole,
+        nearest_x,
+        nearest_y,
+    }]
+
+    // Build up to 3-level coarse-to-fine Gaussian image & mask pyramid when image >= 32 and hole >= 8px.
+    let min_dim = if w < h { w } else { h }
+    let hbw = hx1 - hx0 + 1
+    let hbh = hy1 - hy0 + 1
+    let hole_max = if hbw > hbh { hbw } else { hbh }
+    if min_dim >= 32 && hole_max >= 8 {
+        while levels.len() < 3 {
+            let last_idx = levels.len() - 1
+            match downsample_patch_level(levels[last_idx]) {
+                .Some(coarse) => levels.push(coarse),
+                .None => break,
+            }
+        }
+    }
+
+    let rng_s = if seed == 0 { 0xA5A5A5A55A5A5A5Au64 } else { seed }
+    let base_iters = clamp_u32(iterations, 1, 10)
+
+    // Solve coarse-to-fine: run PatchMatch on coarsest level, then upsample filled colors & NNF.
+    let n_levels = levels.len()
+    let prev_nnf_x: Vec<i32> = []
+    let prev_nnf_y: Vec<i32> = []
+    let prev_w: u32 = 0
+    let prev_h: u32 = 0
+    let prev_wr: Vec<f32> = []
+    let prev_wg: Vec<f32> = []
+    let prev_wb: Vec<f32> = []
+    let prev_hole: Vec<u8> = []
+    let li = n_levels
+    while li > 0 {
+        li -= 1
+        let is_coarsest = li + 1 == n_levels
+        let .Ok(cur_level) = try levels.pop() else { break }
+        let cur_w = cur_level.w
+        let cur_h = cur_level.h
+        let cur_npix = cur_w.to_u64() * cur_h.to_u64()
+        let min_cur = if cur_w < cur_h { cur_w } else { cur_h }
+        let pr_cap_raw = (min_cur / 6).to_i32()
+        let pr_cap = if pr_cap_raw > 1 { pr_cap_raw } else { 1 }
+        let pr_lvl = if pr < pr_cap { pr } else { pr_cap }
+        let lvl_iters = if is_coarsest && n_levels > 1 {
+            let boosted = base_iters + 2
+            if boosted > 10 { 10u32 } else { boosted }
+        } else {
+            base_iters
+        }
+
+        let init_x: Vec<i32> = []
+        let init_y: Vec<i32> = []
+        if is_coarsest {
+            init_x = Vec.filled(cur_npix, 0)
+            init_y = Vec.filled(cur_npix, 0)
+        } else {
+            let (ux, uy) = upsample_patch_state(
+                prev_w,
+                prev_h,
+                prev_wr.view_of(),
+                prev_wg.view_of(),
+                prev_wb.view_of(),
+                prev_nnf_x.view_of(),
+                prev_nnf_y.view_of(),
+                mut cur_level,
+            )
+            init_x = ux
+            init_y = uy
+        }
+
+        run_patchmatch_level(
+            mut cur_level,
+            mut init_x,
+            mut init_y,
+            !is_coarsest,
+            pr_lvl,
+            lvl_iters,
+            mut rng_s,
+        )
+        prev_nnf_x = init_x
+        prev_nnf_y = init_y
+        prev_w = cur_w
+        prev_h = cur_h
+        prev_wr = cur_level.wr
+        prev_wg = cur_level.wg
+        prev_wb = cur_level.wb
+        prev_hole = cur_level.is_hole
+    }
 
     let voted = clone_u8_slice(rgba)
     for i in 0..npix {
-        if is_hole[i] != 0 {
+        if prev_hole[i] != 0 {
             let pi = i * 4
-            voted[pi] = f32_to_u8(clamp_f32(wr[i], 0.0, 1.0))
-            voted[pi + 1] = f32_to_u8(clamp_f32(wg[i], 0.0, 1.0))
-            voted[pi + 2] = f32_to_u8(clamp_f32(wb[i], 0.0, 1.0))
+            voted[pi] = f32_to_u8(clamp_f32(prev_wr[i], 0.0, 1.0))
+            voted[pi + 1] = f32_to_u8(clamp_f32(prev_wg[i], 0.0, 1.0))
+            voted[pi + 2] = f32_to_u8(clamp_f32(prev_wb[i], 0.0, 1.0))
             voted[pi + 3] = rgba[pi + 3]
         }
     }
 
-    // Finish with pure-gradient Poisson boundary blending so any residual tonal seam vanishes
-    // without importing the artificial masked-hole boundary edge from `rgba`.
-    poisson_clone_impl(rgba, voted.view_of(), mask, w, h, 0, 0, 32, false)
+    // Finish with pure-gradient Multigrid V-Cycle linear-light Poisson boundary blending.
+    poisson_clone_impl(rgba, voted.view_of(), mask, w, h, 0, 0, 48, false)
 }
 
 // --- 3. Perceptual OkLab Color Range & Magic Wand Selections ---
@@ -1092,26 +1805,239 @@ priv fn mls_inverse_similarity(vx: f32, vy: f32, pins: [PuppetPin], alpha: f32) 
     (sx, sy)
 }
 
-priv fn puppet_warp_row(
+priv struct PuppetRoi {
+    empty: bool,
+    sx0: u64,
+    sy0: u64,
+    sx1: u64,
+    sy1: u64,
+    dx0: u64,
+    dy0: u64,
+    dx1: u64,
+    dy1: u64,
+    use_grid: bool,
+    gw: u64,
+    gh: u64,
+}
+
+priv fn compute_puppet_roi(rgba: [u8], w: u32, h: u32, pins: [PuppetPin]) -> PuppetRoi {
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let row_stride = wu * 4
+    let empty_roi = PuppetRoi {
+        empty: true,
+        sx0: 0, sy0: 0, sx1: 0, sy1: 0,
+        dx0: 0, dy0: 0, dx1: 0, dy1: 0,
+        use_grid: false, gw: 0, gh: 0,
+    }
+    if wu == 0 || hu == 0 {
+        return empty_roi
+    }
+
+    // Tight source alpha bounding box [sx0..=sx1, sy0..=sy1].
+    let sy0 = hu
+    for y in 0..hu {
+        let row = y * row_stride
+        let hit = for x in 0..wu {
+            if rgba[row + x * 4 + 3] > 0 {
+                break true
+            }
+        } else {
+            false
+        }
+        if hit {
+            sy0 = y
+            break
+        }
+    }
+    if sy0 == hu {
+        return empty_roi
+    }
+    let sy1 = sy0
+    let ry = hu
+    while ry > sy0 {
+        ry -= 1
+        let row = ry * row_stride
+        let hit = for x in 0..wu {
+            if rgba[row + x * 4 + 3] > 0 {
+                break true
+            }
+        } else {
+            false
+        }
+        if hit {
+            sy1 = ry
+            break
+        }
+    }
+    let sx0 = wu
+    let sx1: u64 = 0
+    for y in sy0..=sy1 {
+        let row = y * row_stride
+        for x in 0..sx0 {
+            if rgba[row + x * 4 + 3] > 0 {
+                sx0 = x
+                break
+            }
+        }
+        let rx = wu
+        while rx > sx1 {
+            rx -= 1
+            if rgba[row + rx * 4 + 3] > 0 {
+                sx1 = rx
+                break
+            }
+        }
+        if sx0 == 0 && sx1 + 1 == wu {
+            break
+        }
+    }
+
+    let max_disp: f32 = 0.0
+    let min_px = pins[0].dst_x
+    let max_px = pins[0].dst_x
+    let min_py = pins[0].dst_y
+    let max_py = pins[0].dst_y
+    let finite_pins = for i in 0..pins.len() {
+        let p = pins[i]
+        if !std.f32.is_finite(p.src_x) || !std.f32.is_finite(p.src_y) || !std.f32.is_finite(p.dst_x) || !std.f32.is_finite(p.dst_y) {
+            break false
+        }
+        let d = hypot_f32(p.dst_x - p.src_x, p.dst_y - p.src_y)
+        if d > max_disp { max_disp = d }
+        if p.dst_x < min_px { min_px = p.dst_x }
+        if p.dst_x > max_px { max_px = p.dst_x }
+        if p.dst_y < min_py { min_py = p.dst_y }
+        if p.dst_y > max_py { max_py = p.dst_y }
+    } else {
+        true
+    }
+
+    let wf = (wu - 1).to_f32()
+    let hf = (hu - 1).to_f32()
+    let dx0: u64 = 0
+    let dy0: u64 = 0
+    let dx1 = wu - 1
+    let dy1 = hu - 1
+    if finite_pins && std.f32.is_finite(max_disp) {
+        let pad = max_disp * 1.35 + 16.0
+        let rx0 = min_f32(sx0.to_f32(), min_px) - pad
+        let ry0 = min_f32(sy0.to_f32(), min_py) - pad
+        let rx1 = max_f32(sx1.to_f32(), max_px) + pad
+        let ry1 = max_f32(sy1.to_f32(), max_py) + pad
+        dx0 = std.f32.floor(clamp_f32(rx0, 0.0, wf)).to_u64()
+        dy0 = std.f32.floor(clamp_f32(ry0, 0.0, hf)).to_u64()
+        dx1 = std.f32.ceil(clamp_f32(rx1, 0.0, wf)).to_u64()
+        dy1 = std.f32.ceil(clamp_f32(ry1, 0.0, hf)).to_u64()
+    }
+
+    let rw = dx1 - dx0 + 1
+    let rh = dy1 - dy0 + 1
+    let use_grid = rw * rh >= 4096 && pins.len() >= 2
+    let gw = if use_grid { (rw + 2) / 4 + 1 } else { 0 }
+    let gh = if use_grid { (rh + 2) / 4 + 1 } else { 0 }
+
+    PuppetRoi {
+        empty: false,
+        sx0, sy0, sx1, sy1,
+        dx0, dy0, dx1, dy1,
+        use_grid, gw, gh,
+    }
+}
+
+priv fn build_puppet_grid(roi: PuppetRoi, pins: [PuppetPin], alpha: f32) -> (Vec<f32>, Vec<f32>) {
+    if !roi.use_grid {
+        return ([], [])
+    }
+    let count = roi.gw * roi.gh
+    let grid_x: Vec<f32> = Vec.filled(count, 0.0)
+    let grid_y: Vec<f32> = Vec.filled(count, 0.0)
+    for gy in 0..roi.gh {
+        let py = (roi.dy0 + gy * 4).to_f32()
+        let row = gy * roi.gw
+        for gx in 0..roi.gw {
+            let px = (roi.dx0 + gx * 4).to_f32()
+            let (sx, sy) = mls_inverse_similarity(px, py, pins, alpha)
+            grid_x[row + gx] = sx
+            grid_y[row + gx] = sy
+        }
+    }
+    (grid_x, grid_y)
+}
+
+priv fn puppet_warp_row_roi(
     rgba: [u8],
     w: u32,
     h: u32,
     y: u64,
     pins: [PuppetPin],
     alpha: f32,
+    roi: PuppetRoi,
+    grid_x: [f32],
+    grid_y: [f32],
     mut out_buf: [u8],
     out_off: u64,
 ) {
+    if y < roi.dy0 || y > roi.dy1 {
+        return
+    }
     let wu = w.to_u64()
+    let hu = h.to_u64()
     let fy = y.to_f32()
-    for x in 0..wu {
-        let (sx, sy) = mls_inverse_similarity(x.to_f32(), fy, pins, alpha)
-        let (r, g, b, a) = sample_rgba_bilinear(rgba, w, h, sx, sy)
-        let oidx = out_off + x * 4
-        out_buf[oidx] = f32_to_u8(r)
-        out_buf[oidx + 1] = f32_to_u8(g)
-        out_buf[oidx + 2] = f32_to_u8(b)
-        out_buf[oidx + 3] = f32_to_u8(a)
+    let check_left = roi.sx0 > 0
+    let check_right = roi.sx1 + 1 < wu
+    let check_top = roi.sy0 > 0
+    let check_bot = roi.sy1 + 1 < hu
+    let min_sx = if check_left { (roi.sx0 - 1).to_f32() } else { 0.0 }
+    let max_sx = if check_right { (roi.sx1 + 1).to_f32() } else { 0.0 }
+    let min_sy = if check_top { (roi.sy0 - 1).to_f32() } else { 0.0 }
+    let max_sy = if check_bot { (roi.sy1 + 1).to_f32() } else { 0.0 }
+
+    if roi.use_grid {
+        let ly = y - roi.dy0
+        let gy0 = ly / 4
+        let gy1 = if gy0 + 1 < roi.gh { gy0 + 1 } else { gy0 }
+        let ty = (ly % 4).to_f32() * 0.25
+        let row0 = gy0 * roi.gw
+        let row1 = gy1 * roi.gw
+        for x in roi.dx0..=roi.dx1 {
+            let lx = x - roi.dx0
+            let gx0 = lx / 4
+            let gx1 = if gx0 + 1 < roi.gw { gx0 + 1 } else { gx0 }
+            let tx = (lx % 4).to_f32() * 0.25
+            let i00 = row0 + gx0
+            let i10 = row0 + gx1
+            let i01 = row1 + gx0
+            let i11 = row1 + gx1
+            let sx0 = lerp_f32(grid_x[i00], grid_x[i10], tx)
+            let sx1 = lerp_f32(grid_x[i01], grid_x[i11], tx)
+            let sy0 = lerp_f32(grid_y[i00], grid_y[i10], tx)
+            let sy1 = lerp_f32(grid_y[i01], grid_y[i11], tx)
+            let sx = lerp_f32(sx0, sx1, ty)
+            let sy = lerp_f32(sy0, sy1, ty)
+            if (check_left && sx < min_sx) || (check_right && sx > max_sx) || (check_top && sy < min_sy) || (check_bot && sy > max_sy) {
+                continue
+            }
+            let (r, g, b, a) = sample_rgba_bilinear(rgba, w, h, sx, sy)
+            let oidx = out_off + x * 4
+            out_buf[oidx] = f32_to_u8(r)
+            out_buf[oidx + 1] = f32_to_u8(g)
+            out_buf[oidx + 2] = f32_to_u8(b)
+            out_buf[oidx + 3] = f32_to_u8(a)
+        }
+    } else {
+        for x in roi.dx0..=roi.dx1 {
+            let (sx, sy) = mls_inverse_similarity(x.to_f32(), fy, pins, alpha)
+            if (check_left && sx < min_sx) || (check_right && sx > max_sx) || (check_top && sy < min_sy) || (check_bot && sy > max_sy) {
+                continue
+            }
+            let (r, g, b, a) = sample_rgba_bilinear(rgba, w, h, sx, sy)
+            let oidx = out_off + x * 4
+            out_buf[oidx] = f32_to_u8(r)
+            out_buf[oidx + 1] = f32_to_u8(g)
+            out_buf[oidx + 2] = f32_to_u8(b)
+            out_buf[oidx + 3] = f32_to_u8(a)
+        }
     }
 }
 
@@ -1124,9 +2050,16 @@ pub fn apply_puppet_warp(rgba: [u8], w: u32, h: u32, pins: [PuppetPin], alpha: f
         return clone_u8_slice(rgba)
     }
     let out: Vec<u8> = Vec.filled(rgba.len(), 0)
+    let roi = compute_puppet_roi(rgba, w, h, pins)
+    if roi.empty {
+        return out
+    }
+    let (grid_x, grid_y) = build_puppet_grid(roi, pins, alpha)
+    let gx_v = grid_x.view_of()
+    let gy_v = grid_y.view_of()
     let row_stride = wu * 4
-    for y in 0..hu {
-        puppet_warp_row(rgba, w, h, y, pins, alpha, mut out.items.slice_mut(0, total), y * row_stride)
+    for y in roi.dy0..=roi.dy1 {
+        puppet_warp_row_roi(rgba, w, h, y, pins, alpha, roi, gx_v, gy_v, mut out.items.slice_mut(0, total), y * row_stride)
     }
     out
 }
@@ -1150,13 +2083,30 @@ pub fn apply_puppet_warp_parallel(
         return clone_u8_slice(rgba)
     }
     let out: Vec<u8> = Vec.filled(rgba.len(), 0)
+    let roi = compute_puppet_roi(rgba, w, h, pins)
+    if roi.empty {
+        return out
+    }
+    let (grid_x, grid_y) = build_puppet_grid(roi, pins, alpha)
+    let gx_v = grid_x.view_of()
+    let gy_v = grid_y.view_of()
     let chunk_rows = parallel_chunk_rows(hu)
     let chunk_len = row_stride * chunk_rows
     std.tasks.par_for_chunks_mut(mut out.items.slice_mut(0, total), chunk_len, { ci, mut chunk =>
         let y0 = ci * chunk_rows
         let nrows = chunk.len() / row_stride
+        if nrows == 0 {
+            return
+        }
+        let y_end = y0 + nrows - 1
+        if y_end < roi.dy0 || y0 > roi.dy1 {
+            return
+        }
         for ly in 0..nrows {
-            puppet_warp_row(rgba, w, h, y0 + ly, pins, alpha, mut chunk, ly * row_stride)
+            let y = y0 + ly
+            if y >= roi.dy0 && y <= roi.dy1 {
+                puppet_warp_row_roi(rgba, w, h, y, pins, alpha, roi, gx_v, gy_v, mut chunk, ly * row_stride)
+            }
         }
     })
     out
@@ -1183,6 +2133,63 @@ pub struct LiquifyStroke {
     pub dy: f32 = 0.0,
     pub radius: f32 = 60.0,
     pub strength: f32 = 0.5,
+}
+
+@derive(Copy)
+priv struct LiquifyRoi {
+    empty: bool,
+    lx0: u64,
+    ly0: u64,
+    lx1: u64,
+    ly1: u64,
+}
+
+priv fn compute_liquify_roi(w: u32, h: u32, strokes: [LiquifyStroke]) -> LiquifyRoi {
+    let empty_roi = LiquifyRoi { empty: true, lx0: 0, ly0: 0, lx1: 0, ly1: 0 }
+    if w == 0 || h == 0 || strokes.is_empty() {
+        return empty_roi
+    }
+    let wf = (w - 1).to_f32()
+    let hf = (h - 1).to_f32()
+    let any = false
+    let min_x: f32 = 0.0
+    let min_y: f32 = 0.0
+    let max_x: f32 = 0.0
+    let max_y: f32 = 0.0
+    for i in 0..strokes.len() {
+        let s = strokes[i]
+        if s.radius <= 1e-3 {
+            continue
+        }
+        if !std.f32.is_finite(s.x) || !std.f32.is_finite(s.y) || !std.f32.is_finite(s.radius) || !std.f32.is_finite(s.dx) || !std.f32.is_finite(s.dy) {
+            return LiquifyRoi { empty: false, lx0: 0, ly0: 0, lx1: w.to_u64() - 1, ly1: h.to_u64() - 1 }
+        }
+        let pad_x = s.radius + abs_f32(s.dx) + 2.0
+        let pad_y = s.radius + abs_f32(s.dy) + 2.0
+        let sx0 = s.x - pad_x
+        let sx1 = s.x + pad_x
+        let sy0 = s.y - pad_y
+        let sy1 = s.y + pad_y
+        if !any {
+            min_x = sx0; max_x = sx1; min_y = sy0; max_y = sy1
+            any = true
+        } else {
+            if sx0 < min_x { min_x = sx0 }
+            if sx1 > max_x { max_x = sx1 }
+            if sy0 < min_y { min_y = sy0 }
+            if sy1 > max_y { max_y = sy1 }
+        }
+    }
+    if !any || max_x < 0.0 || min_x > wf || max_y < 0.0 || min_y > hf {
+        return empty_roi
+    }
+    LiquifyRoi {
+        empty: false,
+        lx0: std.f32.floor(clamp_f32(min_x, 0.0, wf)).to_u64(),
+        ly0: std.f32.floor(clamp_f32(min_y, 0.0, hf)).to_u64(),
+        lx1: std.f32.ceil(clamp_f32(max_x, 0.0, wf)).to_u64(),
+        ly1: std.f32.ceil(clamp_f32(max_y, 0.0, hf)).to_u64(),
+    }
 }
 
 priv fn liquify_inverse_map(dst_x: f32, dst_y: f32, strokes: [LiquifyStroke]) -> (f32, f32) {
@@ -1233,25 +2240,51 @@ priv fn liquify_inverse_map(dst_x: f32, dst_y: f32, strokes: [LiquifyStroke]) ->
     (px, py)
 }
 
-priv fn liquify_row(
+priv fn liquify_row_roi(
     rgba: [u8],
     w: u32,
     h: u32,
     y: u64,
     strokes: [LiquifyStroke],
+    roi: LiquifyRoi,
     mut out_buf: [u8],
     out_off: u64,
 ) {
     let wu = w.to_u64()
+    let row_stride = wu * 4
+    let src_off = y * row_stride
+    if y < roi.ly0 || y > roi.ly1 {
+        for b in 0..row_stride {
+            out_buf[out_off + b] = rgba[src_off + b]
+        }
+        return
+    }
+    let prefix_bytes = roi.lx0 * 4
+    for b in 0..prefix_bytes {
+        out_buf[out_off + b] = rgba[src_off + b]
+    }
     let fy = y.to_f32()
-    for x in 0..wu {
-        let (sx, sy) = liquify_inverse_map(x.to_f32(), fy, strokes)
-        let (r, g, b, a) = sample_rgba_bilinear(rgba, w, h, sx, sy)
+    for x in roi.lx0..=roi.lx1 {
+        let fx = x.to_f32()
+        let (sx, sy) = liquify_inverse_map(fx, fy, strokes)
         let oidx = out_off + x * 4
-        out_buf[oidx] = f32_to_u8(r)
-        out_buf[oidx + 1] = f32_to_u8(g)
-        out_buf[oidx + 2] = f32_to_u8(b)
-        out_buf[oidx + 3] = f32_to_u8(a)
+        if sx == fx && sy == fy {
+            let sidx = src_off + x * 4
+            out_buf[oidx] = rgba[sidx]
+            out_buf[oidx + 1] = rgba[sidx + 1]
+            out_buf[oidx + 2] = rgba[sidx + 2]
+            out_buf[oidx + 3] = rgba[sidx + 3]
+        } else {
+            let (r, g, b, a) = sample_rgba_bilinear(rgba, w, h, sx, sy)
+            out_buf[oidx] = f32_to_u8(r)
+            out_buf[oidx + 1] = f32_to_u8(g)
+            out_buf[oidx + 2] = f32_to_u8(b)
+            out_buf[oidx + 3] = f32_to_u8(a)
+        }
+    }
+    let suffix_start = (roi.lx1 + 1) * 4
+    for b in suffix_start..row_stride {
+        out_buf[out_off + b] = rgba[src_off + b]
     }
 }
 
@@ -1263,10 +2296,14 @@ pub fn apply_liquify(rgba: [u8], w: u32, h: u32, strokes: [LiquifyStroke]) -> Ve
     if w == 0 || h == 0 || rgba.len() < total || strokes.is_empty() {
         return clone_u8_slice(rgba)
     }
+    let roi = compute_liquify_roi(w, h, strokes)
+    if roi.empty {
+        return clone_u8_slice(rgba)
+    }
     let out: Vec<u8> = Vec.filled(rgba.len(), 0)
     let row_stride = wu * 4
     for y in 0..hu {
-        liquify_row(rgba, w, h, y, strokes, mut out.items.slice_mut(0, total), y * row_stride)
+        liquify_row_roi(rgba, w, h, y, strokes, roi, mut out.items.slice_mut(0, total), y * row_stride)
     }
     out
 }
@@ -1288,6 +2325,10 @@ pub fn apply_liquify_parallel(
     if w == 0 || rgba.len() < total {
         return clone_u8_slice(rgba)
     }
+    let roi = compute_liquify_roi(w, h, strokes)
+    if roi.empty {
+        return clone_u8_slice(rgba)
+    }
     let out: Vec<u8> = Vec.filled(rgba.len(), 0)
     let chunk_rows = parallel_chunk_rows(hu)
     let chunk_len = row_stride * chunk_rows
@@ -1295,7 +2336,7 @@ pub fn apply_liquify_parallel(
         let y0 = ci * chunk_rows
         let nrows = chunk.len() / row_stride
         for ly in 0..nrows {
-            liquify_row(rgba, w, h, y0 + ly, strokes, mut chunk, ly * row_stride)
+            liquify_row_roi(rgba, w, h, y0 + ly, strokes, roi, mut chunk, ly * row_stride)
         }
     })
     out

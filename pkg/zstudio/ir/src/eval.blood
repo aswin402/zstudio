@@ -1298,7 +1298,19 @@ priv fn prepare_stage_render(
         .Some(rm) => rm,
         .None => mode,
     }
-    let eff_mode = if sec_z_opt.is_some() && base_mode == .Shaded { zcad.RenderMode.Section } else { base_mode }
+    let eff_channel_inspect = if !(options.channel_inspect is .Final) {
+        options.channel_inspect
+    } else {
+        channel_inspect
+    }
+    let eff_mode = if eff_channel_inspect != .Final && base_mode == .Pathtrace {
+        // Diagnostic channel inspection (ao/curvature/thickness/normal/uv) runs fast Shaded/inspect rasterizer.
+        zcad.RenderMode.Shaded
+    } else if sec_z_opt.is_some() && base_mode == .Shaded {
+        zcad.RenderMode.Section
+    } else {
+        base_mode
+    }
     let raw_pt_samples = if options.pt_samples != 32 { options.pt_samples } else { pt_samples }
     let eff_pt_samples = if options.fast_preview {
         std.num.min(std.num.max(raw_pt_samples, 1), 4)
@@ -1308,11 +1320,6 @@ priv fn prepare_stage_render(
     let raw_pt_bounces = if options.pt_bounces != 4 { options.pt_bounces } else { pt_bounces }
     let eff_pt_bounces = std.num.max(raw_pt_bounces, 1)
     let eff_pt_denoise = if !options.pt_denoise { false } else { pt_denoise }
-    let eff_channel_inspect = if !(options.channel_inspect is .Final) {
-        options.channel_inspect
-    } else {
-        channel_inspect
-    }
     let rcfg = zcad.RenderConfig {
         mode: eff_mode,
         transparent_bg: transparent,
@@ -2060,7 +2067,7 @@ priv fn apply_photocraft_plate_fx_parallel(
     }
     if layer.sharpen_amount > 1e-4 {
         let sr = std.f32.max(layer.sharpen_radius * preview_scale, 0.35)
-        pixels = zvector.apply_smart_sharpen(pixels.view_of(), w, h, layer.sharpen_amount, sr, 0.02, 2)
+        pixels = zvector.apply_smart_sharpen_parallel(pixels.view_of(), w, h, layer.sharpen_amount, sr, 0.02, 2)
     }
     if layer.high_pass_radius > 1e-4 {
         let hr = std.f32.max(layer.high_pass_radius * preview_scale, 0.35)
@@ -2181,6 +2188,7 @@ priv fn emit_layer_nonraster_common(
     layer_xf: zvector.Transform2D,
     eff_opacity: f32,
     audio_ctx: Option<AudioReactState>,
+    cached_spec: Option<(f64, u32, zmedia.AudioSpectrum)>,
 ) -> bool fails { Error } {
     let eval_t = eval_tick.to_seconds()
     match layer.kind {
@@ -2190,7 +2198,7 @@ priv fn emit_layer_nonraster_common(
         .Adjustment => true,
         .AudioBars { bands, gap, rx, mirror, gain } => {
             eval_apply_audio_bars_layer(
-                mut canvas, layer, audio_ctx, eval_t,
+                mut canvas, layer, audio_ctx, eval_t, cached_spec,
                 bands, gap, rx, mirror, gain,
                 px, py, pw, ph, preview_scale, layer_xf, eff_opacity,
             )?
@@ -2592,6 +2600,181 @@ priv fn composite_post_plate_parallel(
     apply_canvas_node_style(mut target_canvas, rid, zvector.Transform2D.identity(), eff_opacity, layer.blend)?
 }
 
+priv fn find_cached_plate(plates: [(str, zmedia.ImageRgba)], name: str) -> Option<zmedia.ImageRgba> {
+    for i in 0..plates.len() {
+        if plates[i].0 == name {
+            return .Some(clone_image_rgba(plates[i].1))
+        }
+    }
+    .None
+}
+
+priv fn find_cache_entry(entries: [(str, zmedia.ImageRgba)], key: str) -> Option<zmedia.ImageRgba> {
+    for i in 0..entries.len() {
+        if entries[i].0 == key {
+            return .Some(clone_image_rgba(entries[i].1))
+        }
+    }
+    .None
+}
+
+priv fn has_backdrop_blur_effect(effects: [zvector.LayerEffect]) -> bool {
+    for i in 0..effects.len() {
+        if effects[i] is .BackdropBlur { sigma } && sigma >= 0.1 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn layer_has_heavy_blur(layer: Layer) -> bool {
+    for i in 0..layer.effects.len() {
+        match layer.effects[i] {
+            .GaussianBlur { sigma } => if sigma >= 8.0 { return true },
+            .BoxBlur { radius } => if radius >= 8.0 { return true },
+            _ => (),
+        }
+    }
+    false
+}
+
+priv fn layer_targeted_by_reaction_or_expr(comp: Composition, layer_name: str) -> bool {
+    for i in 0..comp.reactions.len() {
+        if comp.reactions[i].target_layer == layer_name {
+            return true
+        }
+    }
+    for i in 0..comp.exprs.len() {
+        if comp.exprs[i].target_layer == layer_name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn comp_is_static_depth(doc: Document, comp: Composition, depth: u32) -> bool {
+    if depth > 4 {
+        return false
+    }
+    if !comp.reactions.is_empty()
+        || !comp.exprs.is_empty()
+        || !comp.transitions.is_empty()
+        || comp.time_remap.is_some()
+        || !comp.spline_rails.is_empty()
+        || !comp.ik_bindings.is_empty()
+        || !comp.rig_bindings.is_empty()
+        || !comp.physics_bodies.is_empty()
+        || (comp.motion_blur_shutter_deg > 0.0 && comp.motion_blur_samples > 1)
+        || comp.echo_copies > 0
+        || comp.temporal_denoise > 0.0
+        || !comp.sequences.is_empty()
+    {
+        return false
+    }
+    for li in 0..comp.layers.len() {
+        let layer = comp.layers[li]
+        if !layer.tracks.is_empty() || extract_seq_window(layer).is_some() {
+            return false
+        }
+        if layer.grade is .Some(g) && g.grain > 1e-6 {
+            return false
+        }
+        match layer.kind {
+            .AudioBars { .. } => return false,
+            .Particles { .. } => return false,
+            .Timecode { .. } => return false,
+            .Captions { .. } => return false,
+            .Video { .. } => return false,
+            .FractalNoise { .. } => return false,
+            .RecipeRef { .. } => return false,
+            .Text { stagger_ticks, enter_kind, .. } => {
+                if stagger_ticks > 0 || !enter_kind.is_empty() {
+                    return false
+                }
+            }
+            .Precomp { comp_name, .. } => {
+                let .Some(sub_ci) = find_comp_index(doc, comp_name) else {
+                    return false
+                }
+                let (sub_comp, _) = resolve_effective_comp(doc, doc.comps[sub_ci])
+                if !comp_is_static_depth(doc, sub_comp, depth + 1) {
+                    return false
+                }
+            }
+            _ => (),
+        }
+    }
+    true
+}
+
+priv fn comp_is_static(doc: Document, comp: Composition) -> bool {
+    comp_is_static_depth(doc, comp, 0)
+}
+
+priv fn layer_plate_is_static(
+    doc: Document,
+    comp: Composition,
+    layer: Layer,
+    parent_of: [Option<u64>],
+    li: u64,
+) -> bool {
+    if doc.comps.is_empty() || li >= comp.layers.len() {
+        return false
+    }
+    if layer.blend is .AlphaMatte || layer.blend is .LumaMatte {
+        return false
+    }
+    if !layer.color_match_ref.is_empty() && layer.color_match_strength > 1e-4 {
+        return false
+    }
+    if !layer.matte_target.is_empty() {
+        return false
+    }
+    if has_backdrop_blur_effect(layer.effects.view_of()) {
+        return false
+    }
+    if layer.grade is .Some(g) && g.grain > 1e-6 {
+        return false
+    }
+    match layer.kind {
+        .Box => (),
+        .Path(_) => (),
+        .Image(_) => (),
+        .Raster { .. } => (),
+        .Svg { .. } => (),
+        .TextOnPath { .. } => (),
+        .Text { stagger_ticks, enter_kind, .. } => {
+            if stagger_ticks > 0 || !enter_kind.is_empty() {
+                return false
+            }
+        }
+        _ => return false,
+    }
+    let cur = li
+    let steps: u32 = 0
+    while steps < 64 {
+        let cl = comp.layers[cur]
+        if !cl.tracks.is_empty() || extract_seq_window(cl).is_some() {
+            return false
+        }
+        if layer_targeted_by_reaction_or_expr(comp, cl.name) {
+            return false
+        }
+        match parent_of[cur] {
+            .Some(pi) => {
+                if pi < comp.layers.len() {
+                    cur = pi
+                } else {
+                    break
+                }
+            }
+            .None => break,
+        }
+        steps += 1
+    }
+    true
+}
+
 priv fn emit_layer_into_canvas(
     mut canvas: zvector.Canvas2D,
     doc: Document,
@@ -2613,16 +2796,19 @@ priv fn emit_layer_into_canvas(
     eff_opacity: f32,
     audio_ctx: Option<AudioReactState>,
     react_metrics: Option<AudioFrameMetrics>,
+    cached_spec: Option<(f64, u32, zmedia.AudioSpectrum)>,
     expr_map: std.OrderedMap<str, f64>,
     depth: u32,
     mut last_mrt: Option<zcad.FrameMrt>,
     mut last_stage_rect: Option<(f32, f32, f32, f32)>,
+    use_frame_cache: bool,
+    mut frame_cache: SequenceFrameCache,
 ) needs { std.tasks.Tasks } fails { Error } {
     let seed = (eval_tick.value & 0xFFFFFFFFu64).to_u32()
     let eval_t = eval_tick.to_seconds()
     if emit_layer_nonraster_common(
         mut canvas, comp, font, font_map, layer, tracks, eval_tick,
-        preview_scale, cw_p, ch_p, px, py, pw, ph, layer_xf, eff_opacity, audio_ctx,
+        preview_scale, cw_p, ch_p, px, py, pw, ph, layer_xf, eff_opacity, audio_ctx, cached_spec,
     )? {
         return
     }
@@ -2667,9 +2853,50 @@ priv fn emit_layer_into_canvas(
             let .Some(mapped_u64) = map_precomp_tick(doc, comp_name, eval_tick, offset_ticks, speed, loop_comp) else {
                 return
             }
-            let sub_opts = make_precomp_sub_opts(options)
-            let sub_res = render_single_tick_parallel(doc, comp_name, zmotion.Tick { value: mapped_u64 }, sub_opts, depth + 1, false, .None)?
-            let plate = apply_layer_raster_fx(move sub_res.rgba, layer, seed)
+            let sub_rgba: zmedia.ImageRgba = if use_frame_cache {
+                match find_comp_index(doc, comp_name) {
+                    .Some(sub_ci) => {
+                        let (sub_comp, _) = resolve_effective_comp(doc, doc.comps[sub_ci])
+                        if comp_is_static(doc, sub_comp) {
+                            let sub_scale: f32 = if options.fast_preview && sub_comp.width >= 640 { 0.5 } else { 1.0 }
+                            let sub_cw = std.num.max(std.f32.round(sub_comp.width.to_f32() * sub_scale).to_u32(), 1)
+                            let sub_ch = std.num.max(std.f32.round(sub_comp.height.to_f32() * sub_scale).to_u32(), 1)
+                            let pkey = "${comp_name}:${sub_cw}x${sub_ch}"
+                            match find_cache_entry(frame_cache.precomps.view_of(), pkey) {
+                                .Some(hit) => hit,
+                                .None => {
+                                    let sub_opts = make_precomp_sub_opts(options)
+                                    let sub_res = render_single_tick_parallel(
+                                        doc, comp_name, zmotion.Tick { value: mapped_u64 }, sub_opts, depth + 1, false, .None, true, mut frame_cache,
+                                    )?
+                                    frame_cache.precomps.push((pkey, clone_image_rgba(sub_res.rgba)))
+                                    sub_res.rgba
+                                }
+                            }
+                        } else {
+                            let sub_opts = make_precomp_sub_opts(options)
+                            let sub_res = render_single_tick_parallel(
+                                doc, comp_name, zmotion.Tick { value: mapped_u64 }, sub_opts, depth + 1, false, .None, true, mut frame_cache,
+                            )?
+                            sub_res.rgba
+                        }
+                    }
+                    .None => {
+                        let sub_opts = make_precomp_sub_opts(options)
+                        let sub_res = render_single_tick_parallel(
+                            doc, comp_name, zmotion.Tick { value: mapped_u64 }, sub_opts, depth + 1, false, .None, true, mut frame_cache,
+                        )?
+                        sub_res.rgba
+                    }
+                }
+            } else {
+                let sub_opts = make_precomp_sub_opts(options)
+                let sub_res = render_single_tick_parallel(
+                    doc, comp_name, zmotion.Tick { value: mapped_u64 }, sub_opts, depth + 1, false, .None, false, mut frame_cache,
+                )?
+                sub_res.rgba
+            }
+            let plate = apply_layer_raster_fx(move sub_rgba, layer, seed)
             let rid = canvas.add_raster(plate, px, py, pw, ph)
             apply_canvas_node_style(mut canvas, rid, layer_xf, eff_opacity, layer.blend)?
             attach_layer_effects_and_clip(mut canvas, rid, layer, preview_scale)?
@@ -2793,6 +3020,8 @@ priv fn render_matte_source_img(
     react_metrics: Option<AudioFrameMetrics>,
     expr_map: std.OrderedMap<str, f64>,
     depth: u32,
+    use_frame_cache: bool,
+    mut frame_cache: SequenceFrameCache,
 ) -> Option<zmedia.ImageRgba> needs { std.tasks.Tasks } fails { Error } {
     for ei in 0..entries.len() {
         let entry = entries[ei]
@@ -2816,7 +3045,8 @@ priv fn render_matte_source_img(
         emit_layer_into_canvas(
             mut mc, doc, comp, mf, mf_map, layer, tracks.view_of(), tick, options,
             preview_scale, cw_p, ch_p, px, py, pw, ph, layer_xf, eff_opacity,
-            audio_ctx, react_metrics, expr_map, depth, mut dummy_mrt, mut dummy_rect,
+            audio_ctx, react_metrics, .None, expr_map, depth, mut dummy_mrt, mut dummy_rect,
+            use_frame_cache, mut frame_cache,
         )?
         let img = zvector.render_rgba_parallel(mc) catch {
             zvector.Error { detail, .. } => fail make_error(.EvalFailed, detail)
@@ -2848,8 +3078,11 @@ priv fn render_scene_pass_parallel(
     force_win: Option<(u64, u64)>,
     audio_ctx: Option<AudioReactState>,
     react_metrics: Option<AudioFrameMetrics>,
+    cached_spec: Option<(f64, u32, zmedia.AudioSpectrum)>,
     expr_map: std.OrderedMap<str, f64>,
     depth: u32,
+    use_frame_cache: bool,
+    mut frame_cache: SequenceFrameCache,
 ) -> (zvector.Canvas2D, zmedia.ImageRgba, Option<zcad.FrameMrt>, Option<(f32, f32, f32, f32)>) needs { std.tasks.Tasks } fails { Error } {
     let canvas = zvector.Canvas2D.new(cw_p, ch_p, comp.background) catch {
         zvector.Error { detail, .. } => fail make_error(.EvalFailed, detail)
@@ -2861,10 +3094,16 @@ priv fn render_scene_pass_parallel(
 
     // Collect layer names referenced as another layer's matte_target so they render offscreen only.
     let matte_sources: std.Set<str> = std.Set.new()
+    // Track layers referenced as another layer's color_match_ref so they cache their plate on first render.
+    let color_match_refs: std.Set<str> = std.Set.new()
+    let color_match_plates: Vec<(str, zmedia.ImageRgba)> = []
     for ei in 0..entries.len() {
         let li = entries[ei].layer_idx
         if visible[li] && !comp.layers[li].matte_target.is_empty() {
             matte_sources.insert(comp.layers[li].matte_target.clone())
+        }
+        if visible[li] && !comp.layers[li].color_match_ref.is_empty() && comp.layers[li].color_match_strength > 1e-4 {
+            color_match_refs.insert(comp.layers[li].color_match_ref.clone())
         }
     }
 
@@ -2919,6 +3158,9 @@ priv fn render_scene_pass_parallel(
         let (tracks, layer_xf, eff_opacity) = compute_layer_eval_state(
             doc, comp, visible, parent_of, li, layer, eval_tick, preview_scale, react_metrics, expr_map,
         )
+        if eff_opacity <= 0.0005 && !color_match_refs.contains(layer.name) {
+            continue
+        }
         let px = entry.abs_x * preview_scale
         let py = entry.abs_y * preview_scale
         let pw = entry.width * preview_scale
@@ -2934,6 +3176,7 @@ priv fn render_scene_pass_parallel(
                 render_matte_source_img(
                     doc, comp, visible, entries, parent_of, layer.matte_target, eval_tick, options,
                     preview_scale, cw_p, ch_p, audio_ctx, react_metrics, expr_map, depth,
+                    use_frame_cache, mut frame_cache,
                 )?
             } else {
                 .None
@@ -2975,65 +3218,126 @@ priv fn render_scene_pass_parallel(
             .Video { .. } => true,
             _ => false,
         }
-        let need_offscreen = layer_needs_full_plate(layer, tracks.view_of()) || (!is_raster_kind && layer_needs_nonraster_fx(layer, tracks.view_of()))
+        let is_cm_ref = color_match_refs.contains(layer.name)
+        let base_need_offscreen = is_cm_ref || layer_needs_full_plate(layer, tracks.view_of()) || (!is_raster_kind && layer_needs_nonraster_fx(layer, tracks.view_of()))
+        let is_static_plate = use_frame_cache && tracks.is_empty() && layer_plate_is_static(doc, comp, layer, parent_of, li)
+        let pure_heavy_blur_cache = is_static_plate && !is_raster_kind && !base_need_offscreen && layer_has_heavy_blur(layer)
+        let need_offscreen = base_need_offscreen || pure_heavy_blur_cache
 
         if need_offscreen {
-            let off_c = zvector.Canvas2D.new(cw_p, ch_p, zvector.Color.rgba(0.0, 0.0, 0.0, 0.0)) catch {
-                zvector.Error { detail, .. } => fail make_error(.EvalFailed, detail)
+            let plate_key = "${comp.name}:${layer.name}:${cw_p}x${ch_p}"
+            if pure_heavy_blur_cache {
+                let cached_blur: zmedia.ImageRgba = match find_cache_entry(frame_cache.plates.view_of(), plate_key) {
+                    .Some(hit) => hit,
+                    .None => {
+                        let off_c = zvector.Canvas2D.new(cw_p, ch_p, zvector.Color.rgba(0.0, 0.0, 0.0, 0.0)) catch {
+                            zvector.Error { detail, .. } => fail make_error(.EvalFailed, detail)
+                        }
+                        let off_fm = load_doc_fonts(doc, mut off_c)
+                        let raw_layer = clone_layer(layer)
+                        raw_layer.blend = .Normal
+                        raw_layer.opacity = 1.0
+                        emit_layer_into_canvas(
+                            mut off_c, doc, comp, font, off_fm, raw_layer, tracks.view_of(), eval_tick, options,
+                            preview_scale, cw_p, ch_p, px, py, pw, ph, layer_xf, 1.0,
+                            audio_ctx, react_metrics, cached_spec, expr_map, depth, mut last_mrt, mut last_stage_rect,
+                            use_frame_cache, mut frame_cache,
+                        )?
+                        let off_img = zvector.render_rgba_parallel(off_c) catch {
+                            zvector.Error { detail, .. } => fail make_error(.EvalFailed, detail)
+                        }
+                        frame_cache.plates.push((plate_key, clone_image_rgba(off_img)))
+                        off_img
+                    }
+                }
+                let rid = canvas.add_raster(cached_blur, 0.0, 0.0, cw_p.to_f32(), ch_p.to_f32())
+                apply_canvas_node_style(mut canvas, rid, zvector.Transform2D.identity(), eff_opacity, layer.blend)?
+                continue
             }
-            let off_fm = load_doc_fonts(doc, mut off_c)
-            let raw_layer = clone_layer(layer)
-            raw_layer.corner_pin = .None
-            raw_layer.matte_target = ""
-            if !is_raster_kind {
-                // Non-raster kinds apply chroma_key/displace/grade to the rendered offscreen plate.
-                raw_layer.chroma_key = .None
-                raw_layer.displace = .None
-                raw_layer.grade = .None
-            }
-            emit_layer_into_canvas(
-                mut off_c, doc, comp, font, off_fm, raw_layer, tracks.view_of(), eval_tick, options,
-                preview_scale, cw_p, ch_p, px, py, pw, ph, layer_xf, 1.0,
-                audio_ctx, react_metrics, expr_map, depth, mut last_mrt, mut last_stage_rect,
-            )?
-            let off_img = zvector.render_rgba_parallel(off_c) catch {
-                zvector.Error { detail, .. } => fail make_error(.EvalFailed, detail)
-            }
-            let processed = if !is_raster_kind {
-                apply_layer_raster_fx(move off_img, layer, seed)
-            } else {
-                off_img
-            }
-            let matte_opt: Option<zmedia.ImageRgba> = if !layer.matte_target.is_empty() {
-                render_matte_source_img(
-                    doc, comp, visible, entries, parent_of, layer.matte_target, eval_tick, options,
-                    preview_scale, cw_p, ch_p, audio_ctx, react_metrics, expr_map, depth,
-                )?
+            let cached_plate_opt: Option<zmedia.ImageRgba> = if is_static_plate {
+                find_cache_entry(frame_cache.plates.view_of(), plate_key)
             } else {
                 .None
             }
-            let ref_opt: Option<zmedia.ImageRgba> = if !layer.color_match_ref.is_empty() && layer.color_match_strength > 1e-4 {
-                let named_ref = render_matte_source_img(
-                    doc, comp, visible, entries, parent_of, layer.color_match_ref, eval_tick, options,
-                    preview_scale, cw_p, ch_p, audio_ctx, react_metrics, expr_map, depth,
-                )?
-                if named_ref.is_some() {
-                    named_ref
-                } else {
-                    let bg_img = zvector.render_rgba_parallel(canvas) catch {
+            let processed: zmedia.ImageRgba = match cached_plate_opt {
+                .Some(hit) => hit,
+                .None => {
+                    let off_c = zvector.Canvas2D.new(cw_p, ch_p, zvector.Color.rgba(0.0, 0.0, 0.0, 0.0)) catch {
                         zvector.Error { detail, .. } => fail make_error(.EvalFailed, detail)
                     }
-                    .Some(bg_img)
+                    let off_fm = load_doc_fonts(doc, mut off_c)
+                    let raw_layer = clone_layer(layer)
+                    raw_layer.corner_pin = .None
+                    raw_layer.matte_target = ""
+                    if !is_raster_kind {
+                        // Non-raster kinds apply chroma_key/displace/grade to the rendered offscreen plate.
+                        raw_layer.chroma_key = .None
+                        raw_layer.displace = .None
+                        raw_layer.grade = .None
+                    }
+                    emit_layer_into_canvas(
+                        mut off_c, doc, comp, font, off_fm, raw_layer, tracks.view_of(), eval_tick, options,
+                        preview_scale, cw_p, ch_p, px, py, pw, ph, layer_xf, 1.0,
+                        audio_ctx, react_metrics, cached_spec, expr_map, depth, mut last_mrt, mut last_stage_rect,
+                        use_frame_cache, mut frame_cache,
+                    )?
+                    let off_img = zvector.render_rgba_parallel(off_c) catch {
+                        zvector.Error { detail, .. } => fail make_error(.EvalFailed, detail)
+                    }
+                    let built = if !is_raster_kind {
+                        apply_layer_raster_fx(move off_img, layer, seed)
+                    } else {
+                        off_img
+                    }
+                    if is_static_plate {
+                        frame_cache.plates.push((plate_key, clone_image_rgba(built)))
+                    }
+                    built
                 }
-            } else {
-                .None
             }
-            composite_post_plate_parallel(mut canvas, move processed, layer, tracks.view_of(), eval_tick, preview_scale, matte_opt, ref_opt, cw_p, ch_p, eff_opacity)?
+            if is_cm_ref {
+                color_match_plates.push((layer.name.clone(), clone_image_rgba(processed)))
+            }
+            if eff_opacity > 0.0005 {
+                let matte_opt: Option<zmedia.ImageRgba> = if !layer.matte_target.is_empty() {
+                    render_matte_source_img(
+                        doc, comp, visible, entries, parent_of, layer.matte_target, eval_tick, options,
+                        preview_scale, cw_p, ch_p, audio_ctx, react_metrics, expr_map, depth,
+                        use_frame_cache, mut frame_cache,
+                    )?
+                } else {
+                    .None
+                }
+                let ref_opt: Option<zmedia.ImageRgba> = if !layer.color_match_ref.is_empty() && layer.color_match_strength > 1e-4 {
+                    let cached_ref = find_cached_plate(color_match_plates.view_of(), layer.color_match_ref)
+                    if cached_ref.is_some() {
+                        cached_ref
+                    } else {
+                        let named_ref = render_matte_source_img(
+                            doc, comp, visible, entries, parent_of, layer.color_match_ref, eval_tick, options,
+                            preview_scale, cw_p, ch_p, audio_ctx, react_metrics, expr_map, depth,
+                            use_frame_cache, mut frame_cache,
+                        )?
+                        if named_ref.is_some() {
+                            named_ref
+                        } else {
+                            let bg_img = zvector.render_rgba_parallel(canvas) catch {
+                                zvector.Error { detail, .. } => fail make_error(.EvalFailed, detail)
+                            }
+                            .Some(bg_img)
+                        }
+                    }
+                } else {
+                    .None
+                }
+                composite_post_plate_parallel(mut canvas, move processed, layer, tracks.view_of(), eval_tick, preview_scale, matte_opt, ref_opt, cw_p, ch_p, eff_opacity)?
+            }
         } else {
             emit_layer_into_canvas(
                 mut canvas, doc, comp, font, font_map, layer, tracks.view_of(), eval_tick, options,
                 preview_scale, cw_p, ch_p, px, py, pw, ph, layer_xf, eff_opacity,
-                audio_ctx, react_metrics, expr_map, depth, mut last_mrt, mut last_stage_rect,
+                audio_ctx, react_metrics, cached_spec, expr_map, depth, mut last_mrt, mut last_stage_rect,
+                use_frame_cache, mut frame_cache,
             )?
         }
     }
@@ -3168,6 +3472,8 @@ priv fn render_single_tick_parallel(
     depth: u32,
     use_precomputed_audio: bool,
     precomputed_audio: Option<AudioReactState>,
+    use_frame_cache: bool,
+    mut frame_cache: SequenceFrameCache,
 ) -> RenderResult needs { std.tasks.Tasks } fails { Error } {
     let .Some(ci) = find_comp_index(doc, comp_name) else {
         fail make_error(.UnknownComp, "unknown composition '$comp_name'")
@@ -3196,7 +3502,7 @@ priv fn render_single_tick_parallel(
     } else {
         owned_audio
     }
-    let react_metrics = eval_audio_frame_metrics(audio_ctx, eff_tick.to_seconds())
+    let (react_metrics, cached_spec) = eval_audio_frame_metrics_with_spec(audio_ctx, eff_tick.to_seconds())
     let preview_scale: f32 = if options.fast_preview && comp.width >= 640 { 0.5 } else { 1.0 }
     let cw_p = std.num.max(std.f32.round(comp.width.to_f32() * preview_scale).to_u32(), 1)
     let ch_p = std.num.max(std.f32.round(comp.height.to_f32() * preview_scale).to_u32(), 1)
@@ -3209,12 +3515,14 @@ priv fn render_single_tick_parallel(
             let (_, from_rgba, _, _) = render_scene_pass_parallel(
                 doc, comp, visible.view_of(), entries.view_of(), parent_of.view_of(),
                 eff_tick, options, preview_scale, cw_p, ch_p, .Some(in_win), prev_win,
-                audio_ctx, react_metrics, expr_map, depth,
+                audio_ctx, react_metrics, cached_spec, expr_map, depth,
+                use_frame_cache, mut frame_cache,
             )?
             let (to_canvas, to_rgba, mrt_to, rect_to) = render_scene_pass_parallel(
                 doc, comp, visible.view_of(), entries.view_of(), parent_of.view_of(),
                 eff_tick, options, preview_scale, cw_p, ch_p, prev_win, .Some(in_win),
-                audio_ctx, react_metrics, expr_map, depth,
+                audio_ctx, react_metrics, cached_spec, expr_map, depth,
+                use_frame_cache, mut frame_cache,
             )?
             let seed = (eff_tick.value & 0xFFFFFFFFu64).to_u32()
             let blended = zvector.apply_transition_parallel(from_rgba, to_rgba, tr.kind, progress, tr.feather, seed)
@@ -3224,7 +3532,8 @@ priv fn render_single_tick_parallel(
             let (cv, raw, mrt, rect) = render_scene_pass_parallel(
                 doc, comp, visible.view_of(), entries.view_of(), parent_of.view_of(),
                 eff_tick, options, preview_scale, cw_p, ch_p, .None, .None,
-                audio_ctx, react_metrics, expr_map, depth,
+                audio_ctx, react_metrics, cached_spec, expr_map, depth,
+                use_frame_cache, mut frame_cache,
             )?
             (cv, raw, mrt, rect, false)
         }
@@ -3266,6 +3575,10 @@ priv fn render_frame_with_temporal_parallel(
     comp_name: str,
     tick: zmotion.Tick,
     options: FrameRenderOptions,
+    use_precomputed_audio: bool,
+    precomputed_audio: Option<AudioReactState>,
+    use_frame_cache: bool,
+    mut frame_cache: SequenceFrameCache,
 ) -> RenderResult needs { std.tasks.Tasks } fails { Error } {
     let .Some(ci) = find_comp_index(doc, comp_name) else {
         fail make_error(.UnknownComp, "unknown composition '$comp_name'")
@@ -3275,18 +3588,31 @@ priv fn render_frame_with_temporal_parallel(
     let use_echo = !options.fast_preview && comp.echo_copies > 0
     let use_td = !options.fast_preview && comp.temporal_denoise > 0.0
     if !use_mb && !use_echo && !use_td {
-        return render_single_tick_parallel(doc, comp_name, tick, options, 0, false, .None)?
+        return render_single_tick_parallel(
+            doc, comp_name, tick, options, 0, use_precomputed_audio, precomputed_audio, use_frame_cache, mut frame_cache,
+        )?
     }
 
     let fps_f = std.f64.max(comp.fps.to_f64(), 1.0)
-    let audio_ctx = prepare_audio_react_state(comp)
+    let owned_audio: Option<AudioReactState> = if use_precomputed_audio {
+        .None
+    } else {
+        prepare_audio_react_state(comp)
+    }
+    let audio_ctx: Option<AudioReactState> = if use_precomputed_audio {
+        precomputed_audio
+    } else {
+        owned_audio
+    }
     let out_rgba = zmedia.ImageRgba { width: 0, height: 0, pixels: [] }
     let base_svg: Option<str> = .None
     let base_mrt: Option<zcad.FrameMrt> = .None
     let base_stage_rect: Option<(f32, f32, f32, f32)> = .None
 
     if !use_mb {
-        let base_res = render_single_tick_parallel(doc, comp_name, tick, options, 0, true, audio_ctx)?
+        let base_res = render_single_tick_parallel(
+            doc, comp_name, tick, options, 0, true, audio_ctx, use_frame_cache, mut frame_cache,
+        )?
         out_rgba = base_res.rgba
         base_svg = base_res.svg
         base_mrt = base_res.mrt
@@ -3303,7 +3629,9 @@ priv fn render_frame_with_temporal_parallel(
             let sample_t = std.f64.max(0.0, t_center - half_s + frac * shutter_s)
             let is_mid = si == mid_si
             let sub_opts = make_temporal_sub_opts(options, is_mid && options.include_svg)
-            let sres = render_single_tick_parallel(doc, comp_name, zmotion.Tick.from_seconds(sample_t), sub_opts, 0, true, audio_ctx)?
+            let sres = render_single_tick_parallel(
+                doc, comp_name, zmotion.Tick.from_seconds(sample_t), sub_opts, 0, true, audio_ctx, use_frame_cache, mut frame_cache,
+            )?
             if is_mid {
                 base_svg = sres.svg
                 base_mrt = sres.mrt
@@ -3326,7 +3654,9 @@ priv fn render_frame_with_temporal_parallel(
         for ci_rev in 0u32..copies {
             let age_idx = copies - ci_rev
             let sample_t = std.f64.max(0.0, t_center - age_idx.to_f64() * delay_s)
-            let sres = render_single_tick_parallel(doc, comp_name, zmotion.Tick.from_seconds(sample_t), sub_opts, 0, true, audio_ctx)?
+            let sres = render_single_tick_parallel(
+                doc, comp_name, zmotion.Tick.from_seconds(sample_t), sub_opts, 0, true, audio_ctx, use_frame_cache, mut frame_cache,
+            )?
             echo_frames.push(sres.rgba)
         }
         echo_frames.push(out_rgba)
@@ -3342,8 +3672,12 @@ priv fn render_frame_with_temporal_parallel(
         let t_prev = std.f64.max(0.0, t_center - dt)
         let t_next = std.f64.min(dur_s, t_center + dt)
         let sub_opts = make_temporal_sub_opts(options, false)
-        let prev_res = render_single_tick_parallel(doc, comp_name, zmotion.Tick.from_seconds(t_prev), sub_opts, 0, true, audio_ctx)?
-        let next_res = render_single_tick_parallel(doc, comp_name, zmotion.Tick.from_seconds(t_next), sub_opts, 0, true, audio_ctx)?
+        let prev_res = render_single_tick_parallel(
+            doc, comp_name, zmotion.Tick.from_seconds(t_prev), sub_opts, 0, true, audio_ctx, use_frame_cache, mut frame_cache,
+        )?
+        let next_res = render_single_tick_parallel(
+            doc, comp_name, zmotion.Tick.from_seconds(t_next), sub_opts, 0, true, audio_ctx, use_frame_cache, mut frame_cache,
+        )?
         let denoised_px = zvector.temporal_denoise_frame(
             prev_res.rgba.pixels.view_of(),
             out_rgba.pixels.view_of(),
@@ -3432,6 +3766,7 @@ priv fn emit_layer_into_canvas_scalar(
     eff_opacity: f32,
     audio_ctx: Option<AudioReactState>,
     react_metrics: Option<AudioFrameMetrics>,
+    cached_spec: Option<(f64, u32, zmedia.AudioSpectrum)>,
     expr_map: std.OrderedMap<str, f64>,
     depth: u32,
     mut last_mrt: Option<zcad.FrameMrt>,
@@ -3439,7 +3774,7 @@ priv fn emit_layer_into_canvas_scalar(
 ) fails { Error } {
     if emit_layer_nonraster_common(
         mut canvas, comp, font, font_map, layer, tracks, eval_tick,
-        preview_scale, cw_p, ch_p, px, py, pw, ph, layer_xf, eff_opacity, audio_ctx,
+        preview_scale, cw_p, ch_p, px, py, pw, ph, layer_xf, eff_opacity, audio_ctx, cached_spec,
     )? {
         return
     }
@@ -3557,7 +3892,7 @@ priv fn render_matte_source_img_scalar(
             preview_scale, cw_p, ch_p,
             entry.abs_x * preview_scale, entry.abs_y * preview_scale,
             entry.width * preview_scale, entry.height * preview_scale,
-            layer_xf, eff_opacity, audio_ctx, react_metrics, expr_map, depth,
+            layer_xf, eff_opacity, audio_ctx, react_metrics, .None, expr_map, depth,
             mut dummy_mrt, mut dummy_rect,
         )?
         return .Some(zvector.render_rgba(mc) catch {
@@ -3582,6 +3917,7 @@ priv fn render_scene_pass_scalar(
     force_win: Option<(u64, u64)>,
     audio_ctx: Option<AudioReactState>,
     react_metrics: Option<AudioFrameMetrics>,
+    cached_spec: Option<(f64, u32, zmedia.AudioSpectrum)>,
     expr_map: std.OrderedMap<str, f64>,
     depth: u32,
 ) -> (zvector.Canvas2D, zmedia.ImageRgba, Option<zcad.FrameMrt>, Option<(f32, f32, f32, f32)>) fails { Error } {
@@ -3594,10 +3930,15 @@ priv fn render_scene_pass_scalar(
     let font_map = load_doc_fonts(doc, mut canvas)
 
     let matte_sources: std.Set<str> = std.Set.new()
+    let color_match_refs: std.Set<str> = std.Set.new()
+    let color_match_plates: Vec<(str, zmedia.ImageRgba)> = []
     for ei in 0..entries.len() {
         let li = entries[ei].layer_idx
         if visible[li] && !comp.layers[li].matte_target.is_empty() {
             matte_sources.insert(comp.layers[li].matte_target.clone())
+        }
+        if visible[li] && !comp.layers[li].color_match_ref.is_empty() && comp.layers[li].color_match_strength > 1e-4 {
+            color_match_refs.insert(comp.layers[li].color_match_ref.clone())
         }
     }
 
@@ -3629,6 +3970,9 @@ priv fn render_scene_pass_scalar(
         let (tracks, layer_xf, eff_opacity) = compute_layer_eval_state(
             doc, comp, visible, parent_of, li, layer, eval_tick, preview_scale, react_metrics, expr_map,
         )
+        if eff_opacity <= 0.0005 && !color_match_refs.contains(layer.name) {
+            continue
+        }
         let px = entry.abs_x * preview_scale
         let py = entry.abs_y * preview_scale
         let pw = entry.width * preview_scale
@@ -3661,7 +4005,8 @@ priv fn render_scene_pass_scalar(
         }
 
         let is_raster_kind = is_raster_layer_kind(layer.kind)
-        if layer_needs_full_plate(layer, tracks.view_of()) || (!is_raster_kind && layer_needs_nonraster_fx(layer, tracks.view_of())) {
+        let is_cm_ref = color_match_refs.contains(layer.name)
+        if is_cm_ref || layer_needs_full_plate(layer, tracks.view_of()) || (!is_raster_kind && layer_needs_nonraster_fx(layer, tracks.view_of())) {
             let off_c = zvector.Canvas2D.new(cw_p, ch_p, zvector.Color.rgba(0.0, 0.0, 0.0, 0.0)) catch { zvector.Error { detail, .. } => fail make_error(.EvalFailed, detail) }
             let off_fm = load_doc_fonts(doc, mut off_c)
             let raw_layer = clone_layer(layer)
@@ -3675,25 +4020,35 @@ priv fn render_scene_pass_scalar(
             emit_layer_into_canvas_scalar(
                 mut off_c, doc, comp, font, off_fm, raw_layer, tracks.view_of(), eval_tick, options,
                 preview_scale, cw_p, ch_p, px, py, pw, ph, layer_xf, 1.0,
-                audio_ctx, react_metrics, expr_map, depth, mut last_mrt, mut last_stage_rect,
+                audio_ctx, react_metrics, cached_spec, expr_map, depth, mut last_mrt, mut last_stage_rect,
             )?
             let off_img = zvector.render_rgba(off_c) catch { zvector.Error { detail, .. } => fail make_error(.EvalFailed, detail) }
             let processed = if !is_raster_kind { apply_layer_raster_fx_scalar(move off_img, layer, seed) } else { off_img }
-            let matte_opt: Option<zmedia.ImageRgba> = if !layer.matte_target.is_empty() {
-                render_matte_source_img_scalar(doc, comp, visible, entries, parent_of, layer.matte_target, eval_tick, options, preview_scale, cw_p, ch_p, audio_ctx, react_metrics, expr_map, depth)?
-            } else { .None }
-            let ref_opt: Option<zmedia.ImageRgba> = if !layer.color_match_ref.is_empty() && layer.color_match_strength > 1e-4 {
-                let named_ref = render_matte_source_img_scalar(doc, comp, visible, entries, parent_of, layer.color_match_ref, eval_tick, options, preview_scale, cw_p, ch_p, audio_ctx, react_metrics, expr_map, depth)?
-                if named_ref.is_some() { named_ref } else {
-                    .Some(zvector.render_rgba(canvas) catch { zvector.Error { detail, .. } => fail make_error(.EvalFailed, detail) })
-                }
-            } else { .None }
-            composite_post_plate_scalar(mut canvas, move processed, layer, tracks.view_of(), eval_tick, preview_scale, matte_opt, ref_opt, cw_p, ch_p, eff_opacity)?
+            if is_cm_ref {
+                color_match_plates.push((layer.name.clone(), clone_image_rgba(processed)))
+            }
+            if eff_opacity > 0.0005 {
+                let matte_opt: Option<zmedia.ImageRgba> = if !layer.matte_target.is_empty() {
+                    render_matte_source_img_scalar(doc, comp, visible, entries, parent_of, layer.matte_target, eval_tick, options, preview_scale, cw_p, ch_p, audio_ctx, react_metrics, expr_map, depth)?
+                } else { .None }
+                let ref_opt: Option<zmedia.ImageRgba> = if !layer.color_match_ref.is_empty() && layer.color_match_strength > 1e-4 {
+                    let cached_ref = find_cached_plate(color_match_plates.view_of(), layer.color_match_ref)
+                    if cached_ref.is_some() {
+                        cached_ref
+                    } else {
+                        let named_ref = render_matte_source_img_scalar(doc, comp, visible, entries, parent_of, layer.color_match_ref, eval_tick, options, preview_scale, cw_p, ch_p, audio_ctx, react_metrics, expr_map, depth)?
+                        if named_ref.is_some() { named_ref } else {
+                            .Some(zvector.render_rgba(canvas) catch { zvector.Error { detail, .. } => fail make_error(.EvalFailed, detail) })
+                        }
+                    }
+                } else { .None }
+                composite_post_plate_scalar(mut canvas, move processed, layer, tracks.view_of(), eval_tick, preview_scale, matte_opt, ref_opt, cw_p, ch_p, eff_opacity)?
+            }
         } else {
             emit_layer_into_canvas_scalar(
                 mut canvas, doc, comp, font, font_map, layer, tracks.view_of(), eval_tick, options,
                 preview_scale, cw_p, ch_p, px, py, pw, ph, layer_xf, eff_opacity,
-                audio_ctx, react_metrics, expr_map, depth, mut last_mrt, mut last_stage_rect,
+                audio_ctx, react_metrics, cached_spec, expr_map, depth, mut last_mrt, mut last_stage_rect,
             )?
         }
     }
@@ -3726,7 +4081,7 @@ priv fn render_single_tick_scalar(
     let eff_tick = remap_comp_tick(comp, tick)
     let owned_audio: Option<AudioReactState> = if use_precomputed_audio { .None } else { prepare_audio_react_state(comp) }
     let audio_ctx: Option<AudioReactState> = if use_precomputed_audio { precomputed_audio } else { owned_audio }
-    let react_metrics = eval_audio_frame_metrics(audio_ctx, eff_tick.to_seconds())
+    let (react_metrics, cached_spec) = eval_audio_frame_metrics_with_spec(audio_ctx, eff_tick.to_seconds())
     let preview_scale: f32 = if options.fast_preview && comp.width >= 640 { 0.5 } else { 1.0 }
     let cw_p = std.num.max(std.f32.round(comp.width.to_f32() * preview_scale).to_u32(), 1)
     let ch_p = std.num.max(std.f32.round(comp.height.to_f32() * preview_scale).to_u32(), 1)
@@ -3739,12 +4094,12 @@ priv fn render_single_tick_scalar(
             let (_, from_rgba, _, _) = render_scene_pass_scalar(
                 doc, comp, visible.view_of(), entries.view_of(), parent_of.view_of(),
                 eff_tick, options, preview_scale, cw_p, ch_p, .Some(in_win), prev_win,
-                audio_ctx, react_metrics, expr_map, depth,
+                audio_ctx, react_metrics, cached_spec, expr_map, depth,
             )?
             let (to_canvas, to_rgba, mrt_to, rect_to) = render_scene_pass_scalar(
                 doc, comp, visible.view_of(), entries.view_of(), parent_of.view_of(),
                 eff_tick, options, preview_scale, cw_p, ch_p, prev_win, .Some(in_win),
-                audio_ctx, react_metrics, expr_map, depth,
+                audio_ctx, react_metrics, cached_spec, expr_map, depth,
             )?
             let seed = (eff_tick.value & 0xFFFFFFFFu64).to_u32()
             (to_canvas, zvector.apply_transition(from_rgba, to_rgba, tr.kind, progress, tr.feather, seed), mrt_to, rect_to, true)
@@ -3753,7 +4108,7 @@ priv fn render_single_tick_scalar(
             let (cv, raw, mrt, rect) = render_scene_pass_scalar(
                 doc, comp, visible.view_of(), entries.view_of(), parent_of.view_of(),
                 eff_tick, options, preview_scale, cw_p, ch_p, .None, .None,
-                audio_ctx, react_metrics, expr_map, depth,
+                audio_ctx, react_metrics, cached_spec, expr_map, depth,
             )?
             (cv, raw, mrt, rect, false)
         }
@@ -3888,6 +4243,64 @@ pub fn render_frame_with(
     render_frame_with_temporal_scalar(doc, comp_name, tick, options)?
 }
 
+/// Precomputed composition audio-reactivity state shared across frames in a sequence render.
+pub struct SequenceAudioCache {
+    priv inner: Option<AudioReactState>,
+}
+
+/// Return a clone of the precomputed mixed & mastered audio buffer, if present.
+pub fn SequenceAudioCache.mixed_audio(cache: SequenceAudioCache) -> Option<zmedia.AudioBuffer> {
+    match cache.inner {
+        .Some(st) => .Some(clone_audio_buffer(st.mixed)),
+        .None => .None,
+    }
+}
+
+/// Precompute the mixed audio buffer and beat timestamps for `comp_name` once before rendering a sequence.
+/// Returns an empty cache if `comp_name` is missing or has no audio-reactive consumers.
+pub fn prepare_sequence_audio(doc: Document, comp_name: str) -> SequenceAudioCache {
+    let .Some(ci) = find_comp_index(doc, comp_name) else {
+        return SequenceAudioCache { inner: .None }
+    }
+    let (comp, _) = resolve_effective_comp(doc, doc.comps[ci])
+    SequenceAudioCache { inner: prepare_audio_react_state(comp) }
+}
+
+/// Cached static precomp and static offscreen plate images reused across frames in a sequence render.
+pub struct SequenceFrameCache {
+    pub precomps: Vec<(str, zmedia.ImageRgba)>,
+    pub plates: Vec<(str, zmedia.ImageRgba)>,
+}
+
+/// Construct an empty `SequenceFrameCache`.
+pub fn SequenceFrameCache.new() -> SequenceFrameCache {
+    SequenceFrameCache { precomps: [], plates: [] }
+}
+
+/// Multi-core parallel frame evaluator reusing both `SequenceAudioCache` and `SequenceFrameCache`.
+pub fn render_frame_parallel_with_cache(
+    doc: Document,
+    comp_name: str,
+    tick: zmotion.Tick,
+    options: FrameRenderOptions,
+    audio_cache: SequenceAudioCache,
+    mut frame_cache: SequenceFrameCache,
+) -> RenderResult needs { std.tasks.Tasks } fails { Error } {
+    render_frame_with_temporal_parallel(doc, comp_name, tick, options, true, audio_cache.inner, true, mut frame_cache)?
+}
+
+/// Multi-core parallel frame evaluator reusing a precomputed `SequenceAudioCache`.
+pub fn render_frame_parallel_with_audio(
+    doc: Document,
+    comp_name: str,
+    tick: zmotion.Tick,
+    options: FrameRenderOptions,
+    cached_audio: SequenceAudioCache,
+) -> RenderResult needs { std.tasks.Tasks } fails { Error } {
+    let dummy_cache = SequenceFrameCache.new()
+    render_frame_with_temporal_parallel(doc, comp_name, tick, options, true, cached_audio.inner, false, mut dummy_cache)?
+}
+
 /// Multi-core parallel frame evaluator using `zcad.render_camera_parallel` / `zcad.render_studio_parallel`
 /// for `Stage3D` layers, scaled `Comp2D` fast preview, and pre-baked `EnvMap` caching.
 pub fn render_frame_parallel(
@@ -3896,7 +4309,8 @@ pub fn render_frame_parallel(
     tick: zmotion.Tick,
     options: FrameRenderOptions,
 ) -> RenderResult needs { std.tasks.Tasks } fails { Error } {
-    render_frame_with_temporal_parallel(doc, comp_name, tick, options)?
+    let dummy_cache = SequenceFrameCache.new()
+    render_frame_with_temporal_parallel(doc, comp_name, tick, options, false, .None, false, mut dummy_cache)?
 }
 
 /// Deterministically evaluate and composite one frame of `comp_name` at `tick`.
@@ -4140,11 +4554,63 @@ priv fn comp_has_particle_burst(comp: Composition) -> bool {
     false
 }
 
+priv fn is_expr_ident_byte(b: u8) -> bool {
+    (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 95
+}
+
+priv fn expr_contains_ident(src: str, ident: str) -> bool {
+    let ilen = ident.len()
+    let slen = src.len()
+    if ilen == 0 || ilen > slen {
+        return false
+    }
+    let pos: u64 = 0
+    while pos + ilen <= slen {
+        let idx = src.find_from(ident, pos) catch {
+            NotFound { .. } => return false,
+        }
+        let left_ok = idx == 0 || !is_expr_ident_byte(src.byte(idx - 1))
+        let right_ok = idx + ilen >= slen || !is_expr_ident_byte(src.byte(idx + ilen))
+        if left_ok && right_ok {
+            return true
+        }
+        pos = idx + 1
+    }
+    false
+}
+
+priv fn comp_exprs_use_audio(exprs: [MotionExprBinding]) -> bool {
+    for i in 0..exprs.len() {
+        let s = exprs[i].expr_src
+        if expr_contains_ident(s, "beat")
+            || expr_contains_ident(s, "bass")
+            || expr_contains_ident(s, "mid")
+            || expr_contains_ident(s, "high")
+            || expr_contains_ident(s, "energy")
+        {
+            return true
+        }
+    }
+    false
+}
+
+priv fn comp_exprs_use_beat(exprs: [MotionExprBinding]) -> bool {
+    for i in 0..exprs.len() {
+        if expr_contains_ident(exprs[i].expr_src, "beat") {
+            return true
+        }
+    }
+    false
+}
+
 priv fn prepare_audio_react_state(comp: Composition) -> Option<AudioReactState> {
     if comp.audio_tracks.is_empty() {
         return .None
     }
-    let need_audio = comp_has_audio_bars(comp) || comp_has_particle_burst(comp) || !comp.reactions.is_empty() || !comp.exprs.is_empty()
+    let need_audio = comp_has_audio_bars(comp)
+        || comp_has_particle_burst(comp)
+        || !comp.reactions.is_empty()
+        || comp_exprs_use_audio(comp.exprs.view_of())
     if !need_audio {
         return .None
     }
@@ -4157,7 +4623,7 @@ priv fn prepare_audio_react_state(comp: Composition) -> Option<AudioReactState> 
         Error { .. } => return .None
     }
     let mixed = apply_audio_master_fx(move raw, comp.audio_fx)
-    let need_beats = !comp.exprs.is_empty()
+    let need_beats = comp_exprs_use_beat(comp.exprs.view_of())
     if !need_beats {
         for i in 0..comp.reactions.len() {
             if comp.reactions[i].band == "beat" {
@@ -4187,9 +4653,26 @@ priv fn prepare_audio_react_state(comp: Composition) -> Option<AudioReactState> 
     .Some(AudioReactState { mixed, beat_times })
 }
 
-priv fn eval_audio_frame_metrics(ctx_opt: Option<AudioReactState>, eval_t: f64) -> Option<AudioFrameMetrics> {
+priv fn clone_audio_spectrum(sp: zmedia.AudioSpectrum) -> zmedia.AudioSpectrum {
+    let b: Vec<f32> = Vec.with_capacity(sp.bands.len())
+    for i in 0..sp.bands.len() {
+        b.push(sp.bands[i])
+    }
+    zmedia.AudioSpectrum {
+        bands: b,
+        bass: sp.bass,
+        mid: sp.mid,
+        high: sp.high,
+        energy: sp.energy,
+    }
+}
+
+priv fn eval_audio_frame_metrics_with_spec(
+    ctx_opt: Option<AudioReactState>,
+    eval_t: f64,
+) -> (Option<AudioFrameMetrics>, Option<(f64, u32, zmedia.AudioSpectrum)>) {
     let .Some(ctx) = ctx_opt else {
-        return .None
+        return (.None, .None)
     }
     let spec = zmedia.analyze_spectrum_at(ctx.mixed, eval_t, 16)
     let beat: f64 = 0.0
@@ -4206,13 +4689,19 @@ priv fn eval_audio_frame_metrics(ctx_opt: Option<AudioReactState>, eval_t: f64) 
             beat = v
         }
     }
-    .Some(AudioFrameMetrics {
+    let metrics = AudioFrameMetrics {
         bass: spec.bass.to_f64(),
         mid: spec.mid.to_f64(),
         high: spec.high.to_f64(),
         energy: spec.energy.to_f64(),
         beat: std.f64.clamp(beat, 0.0, 1.0),
-    })
+    }
+    (.Some(metrics), .Some((eval_t, 16, spec)))
+}
+
+priv fn eval_audio_frame_metrics(ctx_opt: Option<AudioReactState>, eval_t: f64) -> Option<AudioFrameMetrics> {
+    let (m, _) = eval_audio_frame_metrics_with_spec(ctx_opt, eval_t)
+    m
 }
 
 priv fn reaction_band_value(band: str, m: AudioFrameMetrics) -> f64 {
@@ -4284,6 +4773,7 @@ priv fn eval_apply_audio_bars_layer(
     layer: Layer,
     audio_ctx: Option<AudioReactState>,
     eval_t: f64,
+    cached_spec: Option<(f64, u32, zmedia.AudioSpectrum)>,
     bands: u32,
     gap: f32,
     rx: f32,
@@ -4301,14 +4791,24 @@ priv fn eval_apply_audio_bars_layer(
         return
     }
     let n_bands = std.num.max(bands, 1)
-    let spec: zmedia.AudioSpectrum = match audio_ctx {
-        .Some(ctx) => zmedia.analyze_spectrum_at(ctx.mixed, eval_t, n_bands),
-        .None => zmedia.AudioSpectrum {
-            bands: Vec.filled(n_bands.to_u64(), 0.0f32),
-            bass: 0.0,
-            mid: 0.0,
-            high: 0.0,
-            energy: 0.0,
+    let spec: zmedia.AudioSpectrum = match cached_spec {
+        .Some((ct, cb, cs)) => if std.f64.abs(ct - eval_t) <= 1e-9 && cb == n_bands {
+            clone_audio_spectrum(cs)
+        } else {
+            match audio_ctx {
+                .Some(ctx) => zmedia.analyze_spectrum_at(ctx.mixed, eval_t, n_bands),
+                .None => zmedia.AudioSpectrum {
+                    bands: Vec.filled(n_bands.to_u64(), 0.0f32),
+                    bass: 0.0, mid: 0.0, high: 0.0, energy: 0.0,
+                },
+            }
+        },
+        .None => match audio_ctx {
+            .Some(ctx) => zmedia.analyze_spectrum_at(ctx.mixed, eval_t, n_bands),
+            .None => zmedia.AudioSpectrum {
+                bands: Vec.filled(n_bands.to_u64(), 0.0f32),
+                bass: 0.0, mid: 0.0, high: 0.0, energy: 0.0,
+            },
         },
     }
     let gap_s = std.f32.max(0.0, gap * preview_scale)
@@ -4317,6 +4817,8 @@ priv fn eval_apply_audio_bars_layer(
     let fill_scaled = scale_opt_paint(layer.fill, preview_scale)
     let stroke_scaled = scale_opt_stroke(layer.stroke, preview_scale)
 
+    // Group all bars into one node so layer effects (e.g. OuterGlow) allocate and run once instead of N times.
+    let gid = canvas.add_group(layer.name, layer_xf, eff_opacity, layer.blend)
     for bi in 0..n_bands {
         let raw_v = if bi.to_u64() < spec.bands.len() { spec.bands[bi.to_u64()] } else { 0.0 }
         let amp = clamp_f32(raw_v * gain, 0.04, 1.0)
@@ -4335,12 +4837,15 @@ priv fn eval_apply_audio_bars_layer(
             clone_opt_paint(fill_scaled),
             layer.fill_rule,
             clone_opt_stroke(stroke_scaled),
-            layer_xf,
-            eff_opacity,
-            layer.blend,
+            zvector.Transform2D.identity(),
+            1.0,
+            .Normal,
         )
-        attach_layer_effects_and_clip(mut canvas, sid, layer, preview_scale)?
+        canvas.append_child(gid, sid) catch {
+            zvector.Error { detail, .. } => fail make_error(.EvalFailed, detail)
+        }
     }
+    attach_layer_effects_and_clip(mut canvas, gid, layer, preview_scale)?
 }
 
 /// Mix and render a composition's audio tracks into a stereo `zmedia.AudioBuffer`.
@@ -4613,7 +5118,7 @@ pub fn export_comp_psd(
         emit_layer_into_canvas_scalar(
             mut lc, work_doc, eff_comp, lf, lfm, layer, tracks.view_of(), eval_tick, fopts,
             1.0, w, h, entry.abs_x, entry.abs_y, entry.width, entry.height, layer_xf, 1.0,
-            audio_ctx, react_metrics, expr_map, 0, mut dmrt, mut drect,
+            audio_ctx, react_metrics, .None, expr_map, 0, mut dmrt, mut drect,
         )?
         let limg = zvector.render_rgba(lc) catch {
             zvector.Error { detail, .. } => fail make_error(.EvalFailed, detail)

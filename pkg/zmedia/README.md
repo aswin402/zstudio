@@ -5,7 +5,7 @@ Pure-Blood, zero-FFI (`caps: []`) image, video, caption, and audio codec suite â
 ## Install
 
 ```sh
-blood pkg add github:aswin402/zstudio@v0.3.1 --path pkg/zmedia
+blood pkg add github:aswin402/zstudio@v0.4.0 --path pkg/zmedia
 ```
 
 Zero runtime capabilities (`caps: []`), zero FFmpeg, zero C/C++ FFI.
