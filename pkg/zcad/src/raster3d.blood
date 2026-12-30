@@ -137,19 +137,21 @@ pub fn orbit_angles_for_preset(view: ViewPreset) -> (f64, f64) {
     }
 }
 
-/// Compute singularity-free interactive 360°×360° orbit/pan/zoom camera `(eye, target, up, fov_deg)` around `bb`.
-/// Default `yaw_deg = -43.0, pitch_deg = 28.0, zoom = 1.0, pan = 0` matches the studio `.Iso` view.
-pub fn orbit_camera(
+/// Compute singularity-free interactive 360°×360° orbit/pan/zoom camera `(eye, target, up, fov_deg)` around `bb`
+/// for an explicit viewport `aspect` ratio (`width / height`).
+pub fn orbit_camera_aspect(
     bb: BBox3,
     yaw_deg: f64,
     pitch_deg: f64,
     zoom: f64,
     pan_x: f64,
     pan_y: f64,
+    aspect: f64,
 ) -> (Vec3, Vec3, Vec3, f64) {
     let c = bb.center()
     let rad = std.f64.max(0.5, bb.diagonal() * 0.5)
     let z_clamped = std.f64.clamp(zoom, 0.15, 12.0)
+    let safe_aspect = std.f64.max(0.1, aspect)
     let yaw = deg_to_rad(yaw_deg)
     let pitch = deg_to_rad(pitch_deg)
     let cos_p = std.f64.cos(pitch)
@@ -168,10 +170,23 @@ pub fn orbit_camera(
     let cam_up = v3_norm(v3_cross(right, fwd))
     let pan_off = v3_add(v3_scale(right, pan_x * rad), v3_scale(cam_up, pan_y * rad))
     let target = v3_add(c, pan_off)
-    let base_dist = fit_bbox_camera_dist(bb, dir, cam_up, 38.0, 16.0 / 9.0, 0.78)
+    let base_dist = fit_bbox_camera_dist(bb, dir, cam_up, 38.0, safe_aspect, 0.78)
     let dist = base_dist / z_clamped
     let eye = v3_add(target, v3_scale(dir, dist))
     (eye, target, cam_up, 38.0)
+}
+
+/// Compute singularity-free interactive 360°×360° orbit/pan/zoom camera `(eye, target, up, fov_deg)` around `bb`.
+/// Default `yaw_deg = -43.0, pitch_deg = 28.0, zoom = 1.0, pan = 0` matches the studio `.Iso` view.
+pub fn orbit_camera(
+    bb: BBox3,
+    yaw_deg: f64,
+    pitch_deg: f64,
+    zoom: f64,
+    pan_x: f64,
+    pan_y: f64,
+) -> (Vec3, Vec3, Vec3, f64) {
+    orbit_camera_aspect(bb, yaw_deg, pitch_deg, zoom, pan_x, pan_y, 16.0 / 9.0)
 }
 
 priv fn edge_fn(ax: f64, ay: f64, bx: f64, by: f64, px: f64, py: f64) -> f64 {
@@ -197,11 +212,6 @@ priv fn bayer4x4(px: u32, py: u32) -> f32 {
     mat[((py & 3) * 4 + (px & 3)).to_u64()]
 }
 
-priv fn hdr_to_u8_dither(v: f32, exposure: f32, dither: f32) -> u8 {
-    let s = linear_to_srgb_f32(aces_tonemap(v * exposure)) + dither
-    std.f32.clamp(s * 255.0 + 0.5, 0.0, 255.0).to_u8()
-}
-
 priv fn hdr_rgb_to_u8_dither(r: f32, g: f32, b: f32, exposure: f32, dither: f32, mode: ToneMap) -> (u8, u8, u8) {
     let (tr, tg, tb) = tonemap_rgb(r * exposure, g * exposure, b * exposure, mode)
     let sr = linear_to_srgb_f32(tr) + dither
@@ -212,6 +222,133 @@ priv fn hdr_rgb_to_u8_dither(r: f32, g: f32, b: f32, exposure: f32, dither: f32,
         std.f32.clamp(sg * 255.0 + 0.5, 0.0, 255.0).to_u8(),
         std.f32.clamp(sb * 255.0 + 0.5, 0.0, 255.0).to_u8(),
     )
+}
+
+/// Unified pixel tonemapper with 4x4 Bayer ordered dithering (or raw diagnostic inspect).
+priv fn tonemap_bayer_pixel(
+    r: f32, g: f32, b: f32,
+    lx: u32, ly: u32,
+    exposure: f32,
+    mode: ToneMap,
+    is_inspect: bool,
+) -> (u8, u8, u8) {
+    if is_inspect {
+        inspect_rgb_to_u8(r, g, b)
+    } else {
+        let dither = (bayer4x4(lx, ly) - 0.5) * (0.8 / 255.0)
+        hdr_rgb_to_u8_dither(r, g, b, exposure, dither, mode)
+    }
+}
+
+/// Average a 2x2 linear HDR supersample quad into one RGB texel.
+priv fn downsample_2x2_hdr(ss_hdr: [f32], i00: u64, i10: u64, i01: u64, i11: u64) -> (f32, f32, f32) {
+    (
+        (ss_hdr[i00] + ss_hdr[i10] + ss_hdr[i01] + ss_hdr[i11]) * 0.25,
+        (ss_hdr[i00 + 1] + ss_hdr[i10 + 1] + ss_hdr[i01 + 1] + ss_hdr[i11 + 1]) * 0.25,
+        (ss_hdr[i00 + 2] + ss_hdr[i10 + 2] + ss_hdr[i01 + 2] + ss_hdr[i11 + 2]) * 0.25,
+    )
+}
+
+/// Apply linear or exponential-squared atmospheric distance fog to a single HDR pixel.
+priv fn apply_atmospheric_fog_pixel(
+    r: f32, g: f32, b: f32,
+    zd: f32,
+    near_f: f32, far_f: f32,
+    fog_r: f32, fog_g: f32, fog_b: f32,
+    use_linear_fog: bool,
+    fog_near: f32,
+    fog_span: f32,
+    density_eff: f32,
+) -> (f32, f32, f32) {
+    let dist_lin: f32 = if zd < 1.0 {
+        let z_ndc = zd * 2.0 - 1.0
+        let denom = far_f + near_f - z_ndc * (far_f - near_f)
+        if std.f32.abs(denom) > 1e-6 {
+            (2.0 * near_f * far_f) / denom
+        } else {
+            far_f
+        }
+    } else {
+        far_f * 0.65
+    }
+    let fog_f: f32 = if use_linear_fog {
+        std.f32.clamp((dist_lin - fog_near) / fog_span, 0.0, 1.0)
+    } else {
+        let dd = dist_lin * density_eff
+        std.f32.clamp(1.0 - std.f32.exp(-(dd * dd)), 0.0, 1.0)
+    }
+    if fog_f > 0.0001 {
+        let inv_f = 1.0 - fog_f
+        (r * inv_f + fog_r * fog_f, g * inv_f + fog_g * fog_f, b * inv_f + fog_b * fog_f)
+    } else {
+        (r, g, b)
+    }
+}
+
+/// Compute tight-fitting orthographic view-projection matrix for the primary directional shadow map.
+priv fn setup_primary_shadow_frustum(bb: BBox3, c: Vec3, rad: f64, key_dir: Vec3) -> Mat4 {
+    let light_eye = v3_add(c, v3_scale(key_dir, rad * 3.0))
+    let light_view = Mat4.look_at(light_eye, c, shadow_light_up(key_dir))
+    let ls_min_x = std.f64.INFINITY
+    let ls_max_x = std.f64.NEG_INFINITY
+    let ls_min_y = std.f64.INFINITY
+    let ls_max_y = std.f64.NEG_INFINITY
+    let ls_min_z = std.f64.INFINITY
+    let ls_max_z = std.f64.NEG_INFINITY
+    for ix in 0..2u64 {
+        let bx = if ix == 0 { bb.min.x } else { bb.max.x }
+        for iy in 0..2u64 {
+            let by = if iy == 0 { bb.min.y } else { bb.max.y }
+            for iz in 0..2u64 {
+                let bz = if iz == 0 { bb.min.z } else { bb.max.z }
+                let lv = light_view.mul_point(Vec3 { x: bx, y: by, z: bz })
+                let d_l = -lv.z
+                if lv.x < ls_min_x { ls_min_x = lv.x }
+                if lv.x > ls_max_x { ls_max_x = lv.x }
+                if lv.y < ls_min_y { ls_min_y = lv.y }
+                if lv.y > ls_max_y { ls_max_y = lv.y }
+                if d_l < ls_min_z { ls_min_z = d_l }
+                if d_l > ls_max_z { ls_max_z = d_l }
+            }
+        }
+    }
+    let span_l = std.f64.max(ls_max_x - ls_min_x, ls_max_y - ls_min_y)
+    let pad_l = std.f64.max(span_l * 0.14, rad * 0.08)
+    let near_l = std.f64.max(0.05, ls_min_z - rad * 0.5)
+    let far_l = std.f64.max(near_l + 1.0, ls_max_z + rad * 1.6)
+    let light_proj = Mat4.ortho(ls_min_x - pad_l, ls_max_x + pad_l, ls_min_y - pad_l, ls_max_y + pad_l, near_l, far_l)
+    Mat4.mul(light_proj, light_view)
+}
+
+/// Composite studio cyclorama ground pool light, contact AO, cast shadow, and Fresnel reflection.
+priv fn eval_studio_floor_sample(
+    base_r: f32, base_g: f32, base_b: f32,
+    pool: f32, contact_occ: f32, cast_vis: f32,
+    use_floor_refl: bool, floor_refl_val: f32,
+    ref_r: f32, ref_g: f32, ref_b: f32, ref_a: f32,
+    rdz: f64, dist_n: f64,
+) -> (f32, f32, f32) {
+    let amb_darken = (1.0 - 0.80 * contact_occ) * (0.45 + 0.55 * cast_vis)
+    let pool_lit = pool * cast_vis * (1.0 - 0.84 * contact_occ)
+    let floor_blend = std.f32.max(pool, std.f32.max(contact_occ, 1.0 - cast_vis))
+    let out_r = base_r * (1.0 - floor_blend) + (base_r * amb_darken + pool_lit * 0.022) * floor_blend
+    let out_g = base_g * (1.0 - floor_blend) + (base_g * amb_darken + pool_lit * 0.026) * floor_blend
+    let out_b = base_b * (1.0 - floor_blend) + (base_b * amb_darken + pool_lit * 0.036) * floor_blend
+    if use_floor_refl && ref_a > 0.005 {
+        let ndv_fl = std.f32.clamp((-rdz).to_f32(), 0.0, 1.0)
+        let omf = 1.0 - ndv_fl
+        let fres_fl = 0.08 + 0.92 * omf * omf * omf
+        let fade_r = 1.0 - smoothstep_f32(0.0, 1.25, std.f32.clamp(dist_n.to_f32(), 0.0, 1.25))
+        let refl_w = std.f32.clamp(
+            floor_refl_val * (0.45 + 0.55 * fres_fl) * (0.30 + 0.70 * fade_r) * (0.35 + 0.65 * cast_vis) * (1.0 - 0.45 * contact_occ),
+            0.0,
+            0.85,
+        )
+        out_r += ref_r * refl_w
+        out_g += ref_g * refl_w
+        out_b += ref_b * refl_w
+    }
+    (out_r, out_g, out_b)
 }
 
 /// Precomputed 16-tap Vogel-disk unit `(x, y)` coordinates (zero trig per shadow sample).
@@ -233,43 +370,6 @@ priv const VOGEL12_Y: [f64; 12] = [
     0.0000000, 0.2382876, -0.4546635, 0.4531753, -0.2278179, -0.3458354,
     0.7264067, -0.6350171, 0.1979297, 0.5368196, -0.9105074, 0.7992147,
 ]
-
-/// 1-tap shadow lookup for fast interactive orbit/slider previews.
-priv fn sample_shadow_1tap(
-    shadow_buf: [f32],
-    sw: u32,
-    sh: u32,
-    light_vp: Mat4,
-    wp: Vec3,
-    n: Vec3,
-    light_dir: Vec3,
-    rad: f64,
-) -> f32 {
-    let bias_p = v3_add(wp, v3_scale(n, rad * 0.0045))
-    let (cx, cy, cz, cw) = mat4_mul_h(light_vp, bias_p)
-    if std.f64.abs(cw) <= 1e-12 {
-        return 1.0
-    }
-    let ndc_x = cx / cw
-    let ndc_y = cy / cw
-    let ndc_z = cz / cw
-    if ndc_x < -1.0 || ndc_x > 1.0 || ndc_y < -1.0 || ndc_y > 1.0 || ndc_z < 0.0 || ndc_z > 1.0 {
-        return 1.0
-    }
-    let sx = ((ndc_x * 0.5 + 0.5) * sw.to_f64()).to_i32()
-    let sy = ((0.5 - ndc_y * 0.5) * sh.to_f64()).to_i32()
-    if sx < 0 || sx >= sw.to_i32() || sy < 0 || sy >= sh.to_i32() {
-        return 1.0
-    }
-    let n_dot_l = std.f64.max(v3_dot(n, light_dir), 0.0)
-    let depth_bias = (0.003 + 0.006 * (1.0 - n_dot_l)).to_f32()
-    let z_cmp = ndc_z.to_f32() - depth_bias
-    if z_cmp <= shadow_buf[sy.to_u64() * sw.to_u64() + sx.to_u64()] {
-        1.0
-    } else {
-        0.0
-    }
-}
 
 /// 16-tap rotated Vogel-disk PCF shadow sampling (1 `cos`/`sin` per pixel, zero per-tap trig).
 priv fn sample_shadow(
@@ -521,6 +621,42 @@ priv fn compute_ssao_rect(
         }
     }
     blur_ao
+}
+
+priv fn shadow_light_up(key_dir: Vec3) -> Vec3 {
+    if std.f64.abs(key_dir.z) > 0.99 {
+        Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    } else {
+        Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+    }
+}
+
+/// Build vertex-to-face adjacency and per-face normals for angle-respecting smooth normals.
+priv fn build_smooth_corner_data(s: PolySolid, nv: u64, nf: u64) -> (Vec<Vec<u64>>, Vec<Vec3>, Vec<Vec3>, f64) {
+    let cos_crease = std.f64.cos(deg_to_rad(std.f64.clamp(s.smooth_angle_deg, 0.0, 180.0)))
+    let v_faces: Vec<Vec<u64>> = Vec.filled(nv, [])
+    let face_raw: Vec<Vec3> = Vec.with_capacity(nf)
+    let face_n: Vec<Vec3> = Vec.with_capacity(nf)
+    for fi in 0..nf {
+        let ia = s.fa[fi]
+        let ib = s.fb[fi]
+        let ic = s.fc[fi]
+        let p0 = solid_v(s, ia)
+        let p1 = solid_v(s, ib)
+        let p2 = solid_v(s, ic)
+        let fn_raw = v3_cross(v3_sub(p1, p0), v3_sub(p2, p0))
+        if v3_len_sq(fn_raw) <= 1e-18 {
+            face_raw.push(Vec3.zero())
+            face_n.push(Vec3.zero())
+        } else {
+            face_raw.push(fn_raw)
+            face_n.push(v3_norm(fn_raw))
+            v_faces[ia.to_u64()].push(fi)
+            v_faces[ib.to_u64()].push(fi)
+            v_faces[ic.to_u64()].push(fi)
+        }
+    }
+    (v_faces, face_n, face_raw, cos_crease)
 }
 
 priv fn smooth_corner_normal(
@@ -994,10 +1130,11 @@ priv fn downsample_ss_to_rgb(ss_hdr: [f32], ss_w: u32, rw: u32, rh: u32) -> Vec<
             let i10 = i00 + 4
             let i01 = (sy1 + sx0) * 4
             let i11 = i01 + 4
+            let (dr, dg, db) = downsample_2x2_hdr(ss_hdr, i00, i10, i01, i11)
             let oi = (o_row + lx.to_u64()) * 3
-            out[oi] = (ss_hdr[i00] + ss_hdr[i10] + ss_hdr[i01] + ss_hdr[i11]) * 0.25
-            out[oi + 1] = (ss_hdr[i00 + 1] + ss_hdr[i10 + 1] + ss_hdr[i01 + 1] + ss_hdr[i11 + 1]) * 0.25
-            out[oi + 2] = (ss_hdr[i00 + 2] + ss_hdr[i10 + 2] + ss_hdr[i01 + 2] + ss_hdr[i11 + 2]) * 0.25
+            out[oi] = dr
+            out[oi + 1] = dg
+            out[oi + 2] = db
         }
     }
     out
@@ -1682,37 +1819,7 @@ priv fn render_into_rect(
     let light_ref_d = std.f32.max((rad * 1.8).to_f32(), 4.0)
 
     // Tight-fitting high-resolution shadow map pass from primary shadow-casting light.
-    let light_eye = v3_add(c, v3_scale(key_dir, rad * 3.0))
-    let light_view = Mat4.look_at(light_eye, c, Vec3 { x: 0.0, y: 0.0, z: 1.0 })
-    let ls_min_x = std.f64.INFINITY
-    let ls_max_x = std.f64.NEG_INFINITY
-    let ls_min_y = std.f64.INFINITY
-    let ls_max_y = std.f64.NEG_INFINITY
-    let ls_min_z = std.f64.INFINITY
-    let ls_max_z = std.f64.NEG_INFINITY
-    for ix in 0..2u64 {
-        let bx = if ix == 0 { bb.min.x } else { bb.max.x }
-        for iy in 0..2u64 {
-            let by = if iy == 0 { bb.min.y } else { bb.max.y }
-            for iz in 0..2u64 {
-                let bz = if iz == 0 { bb.min.z } else { bb.max.z }
-                let lv = light_view.mul_point(Vec3 { x: bx, y: by, z: bz })
-                let d_l = -lv.z
-                if lv.x < ls_min_x { ls_min_x = lv.x }
-                if lv.x > ls_max_x { ls_max_x = lv.x }
-                if lv.y < ls_min_y { ls_min_y = lv.y }
-                if lv.y > ls_max_y { ls_max_y = lv.y }
-                if d_l < ls_min_z { ls_min_z = d_l }
-                if d_l > ls_max_z { ls_max_z = d_l }
-            }
-        }
-    }
-    let span_l = std.f64.max(ls_max_x - ls_min_x, ls_max_y - ls_min_y)
-    let pad_l = std.f64.max(span_l * 0.14, rad * 0.08)
-    let near_l = std.f64.max(0.05, ls_min_z - rad * 0.5)
-    let far_l = std.f64.max(near_l + 1.0, ls_max_z + rad * 1.6)
-    let light_proj = Mat4.ortho(ls_min_x - pad_l, ls_max_x + pad_l, ls_min_y - pad_l, ls_max_y + pad_l, near_l, far_l)
-    let light_vp = Mat4.mul(light_proj, light_view)
+    let light_vp = setup_primary_shadow_frustum(bb, c, rad, key_dir)
     let sw: u32 = if is_clay || is_fast { 1 } else if rw >= 256 || rh >= 256 { 768 } else { 384 }
     let sh: u32 = sw
     let shadow_buf: Vec<f32> = if is_clay || is_fast {
@@ -2372,36 +2479,16 @@ priv fn render_into_rect(
                     }
                     let floor_wp = Vec3 { x: hx, y: hy, z: floor_z }
                     let cast_vis = sample_shadow(shadow_buf.view_of(), sw, sh, light_vp, floor_wp, floor_n, key_dir, rad, lx, ly)
-                    let amb_darken = (1.0 - 0.80 * contact_occ) * (0.45 + 0.55 * cast_vis)
-                    let pool_lit = pool * cast_vis * (1.0 - 0.84 * contact_occ)
                     let c00 = (srow0 + sx0_u) * 4
                     let c10 = c00 + 4
                     let c01 = (srow1 + sx0_u) * 4
                     let c11 = c01 + 4
-                    let base_r = ss_hdr[c00]
-                    let base_g = ss_hdr[c00 + 1]
-                    let base_b = ss_hdr[c00 + 2]
-                    let floor_blend = std.f32.max(pool, std.f32.max(contact_occ, 1.0 - cast_vis))
-                    let fl_r = base_r * amb_darken + pool_lit * 0.022
-                    let fl_g = base_g * amb_darken + pool_lit * 0.026
-                    let fl_b = base_b * amb_darken + pool_lit * 0.036
-                    let out_r = base_r * (1.0 - floor_blend) + fl_r * floor_blend
-                    let out_g = base_g * (1.0 - floor_blend) + fl_g * floor_blend
-                    let out_b = base_b * (1.0 - floor_blend) + fl_b * floor_blend
-                    if use_floor_refl && ref_a > 0.005 {
-                        let ndv_fl = std.f32.clamp((-rdz).to_f32(), 0.0, 1.0)
-                        let omf = 1.0 - ndv_fl
-                        let fres_fl = 0.08 + 0.92 * omf * omf * omf
-                        let fade_r = 1.0 - smoothstep_f32(0.0, 1.25, std.f32.clamp(dist_n.to_f32(), 0.0, 1.25))
-                        let refl_w = std.f32.clamp(
-                            config.floor_reflectivity * (0.45 + 0.55 * fres_fl) * (0.30 + 0.70 * fade_r) * (0.35 + 0.65 * cast_vis) * (1.0 - 0.45 * contact_occ),
-                            0.0,
-                            0.85,
-                        )
-                        out_r += ref_r * refl_w
-                        out_g += ref_g * refl_w
-                        out_b += ref_b * refl_w
-                    }
+                    let (out_r, out_g, out_b) = eval_studio_floor_sample(
+                        ss_hdr[c00], ss_hdr[c00 + 1], ss_hdr[c00 + 2],
+                        pool, contact_occ, cast_vis,
+                        use_floor_refl, config.floor_reflectivity,
+                        ref_r, ref_g, ref_b, ref_a, rdz, dist_n,
+                    )
                     ss_hdr[c00] = out_r
                     ss_hdr[c00 + 1] = out_g
                     ss_hdr[c00 + 2] = out_b
@@ -2471,33 +2558,13 @@ priv fn render_into_rect(
                             }
                             let floor_wp = Vec3 { x: hx, y: hy, z: floor_z }
                             let cast_vis = sample_shadow(shadow_buf.view_of(), sw, sh, light_vp, floor_wp, floor_n, key_dir, rad, sx, sy)
-                            let amb_darken = (1.0 - 0.80 * contact_occ) * (0.45 + 0.55 * cast_vis)
-                            let pool_lit = pool * cast_vis * (1.0 - 0.84 * contact_occ)
                             let cidx = sidx * 4
-                            let base_r = ss_hdr[cidx]
-                            let base_g = ss_hdr[cidx + 1]
-                            let base_b = ss_hdr[cidx + 2]
-                            let floor_blend = std.f32.max(pool, std.f32.max(contact_occ, 1.0 - cast_vis))
-                            let fl_r = base_r * amb_darken + pool_lit * 0.022
-                            let fl_g = base_g * amb_darken + pool_lit * 0.026
-                            let fl_b = base_b * amb_darken + pool_lit * 0.036
-                            let out_r = base_r * (1.0 - floor_blend) + fl_r * floor_blend
-                            let out_g = base_g * (1.0 - floor_blend) + fl_g * floor_blend
-                            let out_b = base_b * (1.0 - floor_blend) + fl_b * floor_blend
-                            if use_floor_refl && ref_a > 0.005 {
-                                let ndv_fl = std.f32.clamp((-rdz).to_f32(), 0.0, 1.0)
-                                let omf = 1.0 - ndv_fl
-                                let fres_fl = 0.08 + 0.92 * omf * omf * omf
-                                let fade_r = 1.0 - smoothstep_f32(0.0, 1.25, std.f32.clamp(dist_n.to_f32(), 0.0, 1.25))
-                                let refl_w = std.f32.clamp(
-                                    config.floor_reflectivity * (0.45 + 0.55 * fres_fl) * (0.30 + 0.70 * fade_r) * (0.35 + 0.65 * cast_vis) * (1.0 - 0.45 * contact_occ),
-                                    0.0,
-                                    0.85,
-                                )
-                                out_r += ref_r * refl_w
-                                out_g += ref_g * refl_w
-                                out_b += ref_b * refl_w
-                            }
+                            let (out_r, out_g, out_b) = eval_studio_floor_sample(
+                                ss_hdr[cidx], ss_hdr[cidx + 1], ss_hdr[cidx + 2],
+                                pool, contact_occ, cast_vis,
+                                use_floor_refl, config.floor_reflectivity,
+                                ref_r, ref_g, ref_b, ref_a, rdz, dist_n,
+                            )
                             ss_hdr[cidx] = out_r
                             ss_hdr[cidx + 1] = out_g
                             ss_hdr[cidx + 2] = out_b
@@ -3026,31 +3093,15 @@ priv fn render_into_rect(
                     continue
                 }
                 let pidx = gy + (rx + lx).to_u64()
-                let zd = depth[pidx]
-                let dist_lin: f32 = if zd < 1.0 {
-                    let z_ndc = zd * 2.0 - 1.0
-                    let denom = far_f + near_f - z_ndc * (far_f - near_f)
-                    if std.f32.abs(denom) > 1e-6 {
-                        (2.0 * near_f * far_f) / denom
-                    } else {
-                        far_f
-                    }
-                } else {
-                    far_f * 0.65
-                }
-                let fog_f: f32 = if use_linear_fog {
-                    std.f32.clamp((dist_lin - fog.near) / fog_span, 0.0, 1.0)
-                } else {
-                    let dd = dist_lin * density_eff
-                    std.f32.clamp(1.0 - std.f32.exp(-(dd * dd)), 0.0, 1.0)
-                }
-                if fog_f > 0.0001 {
-                    let ci = lidx * 3
-                    let inv_f = 1.0 - fog_f
-                    nat_hdr[ci] = nat_hdr[ci] * inv_f + fog_r * fog_f
-                    nat_hdr[ci + 1] = nat_hdr[ci + 1] * inv_f + fog_g * fog_f
-                    nat_hdr[ci + 2] = nat_hdr[ci + 2] * inv_f + fog_b * fog_f
-                }
+                let ci = lidx * 3
+                let (fr, fg, fb) = apply_atmospheric_fog_pixel(
+                    nat_hdr[ci], nat_hdr[ci + 1], nat_hdr[ci + 2],
+                    depth[pidx], near_f, far_f, fog_r, fog_g, fog_b,
+                    use_linear_fog, fog.near, fog_span, density_eff,
+                )
+                nat_hdr[ci] = fr
+                nat_hdr[ci + 1] = fg
+                nat_hdr[ci + 2] = fb
             }
         }
     }
@@ -3073,12 +3124,10 @@ priv fn render_into_rect(
                 rgba[dst + 3] = 0
             } else {
                 let ci = lidx * 3
-                let (ur, ug, ub) = if is_inspect {
-                    inspect_rgb_to_u8(nat_hdr[ci], nat_hdr[ci + 1], nat_hdr[ci + 2])
-                } else {
-                    let dither = (bayer4x4(lx, ly) - 0.5) * (0.8 / 255.0)
-                    hdr_rgb_to_u8_dither(nat_hdr[ci], nat_hdr[ci + 1], nat_hdr[ci + 2], exposure, dither, config.tonemap)
-                }
+                let (ur, ug, ub) = tonemap_bayer_pixel(
+                    nat_hdr[ci], nat_hdr[ci + 1], nat_hdr[ci + 2],
+                    lx, ly, exposure, config.tonemap, is_inspect,
+                )
                 rgba[dst] = ur
                 rgba[dst + 1] = ug
                 rgba[dst + 2] = ub
@@ -3158,9 +3207,10 @@ pub fn render_studio_with(
         fail make_error(.InvalidParameter, "render dimensions must be > 0")
     }
     let bb = scene_bbox(scene)
-    if !(view is .Quad) {
+    if !(view is .Quad) || width < 2 || height < 2 {
         let aspect = width.to_f64() / height.to_f64()
-        let (eye, target, up, fov) = preset_camera_for_aspect(bb, view, aspect, 0.78)
+        let v_eff: ViewPreset = if view is .Quad { .Iso } else { view }
+        let (eye, target, up, fov) = preset_camera_for_aspect(bb, v_eff, aspect, 0.78)
         return render_camera_with(scene, width, height, eye, target, up, fov, config)?
     }
 
@@ -3170,10 +3220,10 @@ pub fn render_studio_with(
     let normals: Vec<f32> = Vec.filled(total * 3, 0.0)
     let object_id: Vec<u32> = Vec.filled(total, 0)
 
-    let hw = width / 2
-    let hh = height / 2
-    let rw = width - hw
-    let rh = height - hh
+    let hw = std.num.max(width / 2, 1)
+    let hh = std.num.max(height / 2, 1)
+    let rw = std.num.max(width - hw, 1)
+    let rh = std.num.max(height - hh, 1)
 
     let c_top = preset_camera_for_aspect(bb, .Top, hw.to_f64() / hh.to_f64(), 0.74)
     let c_iso = preset_camera_for_aspect(bb, .Iso, rw.to_f64() / hh.to_f64(), 0.74)
@@ -3664,6 +3714,13 @@ priv fn project_scene_tris(
     let opaque: Vec<ProjectedTri> = []
     let glass: Vec<ProjectedTri> = []
     let n_mats = mat_snaps.len()
+    let scene_has_pbr_maps = for mi in 0..scene.materials.len() {
+        if scene.materials[mi].pbr_maps.is_some() {
+            break true
+        }
+    } else {
+        false
+    }
 
     for pi in 0..scene.parts.len() {
         let s = scene.parts[pi].1
@@ -3681,7 +3738,7 @@ priv fn project_scene_tris(
         let has_vcolors = s.vcolors.len() == nv
         let has_fuv = s.fuv_a.len() == nf && s.fuv_b.len() == nf && s.fuv_c.len() == nf
         let has_uv = has_fuv || (s.uvs.len() == nv && nv > 0)
-        let corner_tans: CornerTangents = if has_uv {
+        let corner_tans: CornerTangents = if has_uv && scene_has_pbr_maps {
             compute_mikktspace_tangents(s)
         } else {
             CornerTangents { ta: [], tb: [], tc: [] }
@@ -3892,12 +3949,10 @@ priv fn tonemap_rgba_parallel(
                     chunk[dst] = 0; chunk[dst + 1] = 0; chunk[dst + 2] = 0; chunk[dst + 3] = 0
                 } else {
                     let hci = lidx * 3
-                    let (ur, ug, ub) = if is_inspect {
-                        inspect_rgb_to_u8(hdr_v[hci], hdr_v[hci + 1], hdr_v[hci + 2])
-                    } else {
-                        let dither = (bayer4x4(lx, ly) - 0.5) * (0.8 / 255.0)
-                        hdr_rgb_to_u8_dither(hdr_v[hci], hdr_v[hci + 1], hdr_v[hci + 2], exposure, dither, tonemap)
-                    }
+                    let (ur, ug, ub) = tonemap_bayer_pixel(
+                        hdr_v[hci], hdr_v[hci + 1], hdr_v[hci + 2],
+                        lx, ly, exposure, tonemap, is_inspect,
+                    )
                     chunk[dst] = ur; chunk[dst + 1] = ug; chunk[dst + 2] = ub
                     chunk[dst + 3] = if transparent_bg {
                         std.f32.clamp(alpha_v[lidx] * 255.0 + 0.5, 0.0, 255.0).to_u8()
@@ -4170,37 +4225,7 @@ pub fn render_camera_parallel(
     let lights_view = scene.lights.view_of()
 
     // Shadow map (skipped in Clay and fast_preview).
-    let light_eye = v3_add(c, v3_scale(key_dir, rad * 3.0))
-    let light_view = Mat4.look_at(light_eye, c, Vec3 { x: 0.0, y: 0.0, z: 1.0 })
-    let ls_min_x = std.f64.INFINITY
-    let ls_max_x = std.f64.NEG_INFINITY
-    let ls_min_y = std.f64.INFINITY
-    let ls_max_y = std.f64.NEG_INFINITY
-    let ls_min_z = std.f64.INFINITY
-    let ls_max_z = std.f64.NEG_INFINITY
-    for ix in 0..2u64 {
-        let bx = if ix == 0 { bb.min.x } else { bb.max.x }
-        for iy in 0..2u64 {
-            let by = if iy == 0 { bb.min.y } else { bb.max.y }
-            for iz in 0..2u64 {
-                let bz = if iz == 0 { bb.min.z } else { bb.max.z }
-                let lv = light_view.mul_point(Vec3 { x: bx, y: by, z: bz })
-                let d_l = -lv.z
-                if lv.x < ls_min_x { ls_min_x = lv.x }
-                if lv.x > ls_max_x { ls_max_x = lv.x }
-                if lv.y < ls_min_y { ls_min_y = lv.y }
-                if lv.y > ls_max_y { ls_max_y = lv.y }
-                if d_l < ls_min_z { ls_min_z = d_l }
-                if d_l > ls_max_z { ls_max_z = d_l }
-            }
-        }
-    }
-    let span_l = std.f64.max(ls_max_x - ls_min_x, ls_max_y - ls_min_y)
-    let pad_l = std.f64.max(span_l * 0.14, rad * 0.08)
-    let near_l = std.f64.max(0.05, ls_min_z - rad * 0.5)
-    let far_l = std.f64.max(near_l + 1.0, ls_max_z + rad * 1.6)
-    let light_proj = Mat4.ortho(ls_min_x - pad_l, ls_max_x + pad_l, ls_min_y - pad_l, ls_max_y + pad_l, near_l, far_l)
-    let light_vp = Mat4.mul(light_proj, light_view)
+    let light_vp = setup_primary_shadow_frustum(bb, c, rad, key_dir)
     let sw: u32 = if is_clay || is_fast { 1 } else if width >= 256 || height >= 256 { 768 } else { 384 }
     let sh: u32 = sw
     let shadow_buf: Vec<f32> = if is_clay || is_fast {
@@ -4850,25 +4875,16 @@ pub fn render_camera_parallel(
                             }
                             let floor_wp = Vec3 { x: hx, y: hy, z: floor_z }
                             let cast_vis = sample_shadow(shadow_view, sw, sh, light_vp, floor_wp, floor_n, key_dir, rad, lx, ly)
-                            let amb_darken = (1.0 - 0.80 * contact_occ) * (0.45 + 0.55 * cast_vis)
-                            let pool_lit = pool * cast_vis * (1.0 - 0.84 * contact_occ)
                             let c00 = (srow0 + sx0_u) * 4
                             let c10 = c00 + 4
                             let c01 = (srow1 + sx0_u) * 4
                             let c11 = c01 + 4
-                            let base_r = b_ss_hdr[c00]; let base_g = b_ss_hdr[c00 + 1]; let base_b = b_ss_hdr[c00 + 2]
-                            let floor_blend = std.f32.max(pool, std.f32.max(contact_occ, 1.0 - cast_vis))
-                            let out_r = base_r * (1.0 - floor_blend) + (base_r * amb_darken + pool_lit * 0.022) * floor_blend
-                            let out_g = base_g * (1.0 - floor_blend) + (base_g * amb_darken + pool_lit * 0.026) * floor_blend
-                            let out_b = base_b * (1.0 - floor_blend) + (base_b * amb_darken + pool_lit * 0.036) * floor_blend
-                            if use_floor_refl && ref_a > 0.005 {
-                                let ndv_fl = std.f32.clamp((-rdz).to_f32(), 0.0, 1.0)
-                                let omf = 1.0 - ndv_fl
-                                let fres_fl = 0.08 + 0.92 * omf * omf * omf
-                                let fade_r = 1.0 - smoothstep_f32(0.0, 1.25, std.f32.clamp(dist_n.to_f32(), 0.0, 1.25))
-                                let refl_w = std.f32.clamp(floor_refl_val * (0.45 + 0.55 * fres_fl) * (0.30 + 0.70 * fade_r) * (0.35 + 0.65 * cast_vis) * (1.0 - 0.45 * contact_occ), 0.0, 0.85)
-                                out_r += ref_r * refl_w; out_g += ref_g * refl_w; out_b += ref_b * refl_w
-                            }
+                            let (out_r, out_g, out_b) = eval_studio_floor_sample(
+                                b_ss_hdr[c00], b_ss_hdr[c00 + 1], b_ss_hdr[c00 + 2],
+                                pool, contact_occ, cast_vis,
+                                use_floor_refl, floor_refl_val,
+                                ref_r, ref_g, ref_b, ref_a, rdz, dist_n,
+                            )
                             b_ss_hdr[c00] = out_r; b_ss_hdr[c00 + 1] = out_g; b_ss_hdr[c00 + 2] = out_b
                             b_ss_hdr[c10] = out_r; b_ss_hdr[c10 + 1] = out_g; b_ss_hdr[c10 + 2] = out_b
                             b_ss_hdr[c01] = out_r; b_ss_hdr[c01 + 1] = out_g; b_ss_hdr[c01 + 2] = out_b
@@ -4914,22 +4930,13 @@ pub fn render_camera_parallel(
                                     }
                                     let floor_wp = Vec3 { x: hx, y: hy, z: floor_z }
                                     let cast_vis = sample_shadow(shadow_view, sw, sh, light_vp, floor_wp, floor_n, key_dir, rad, sx, sy)
-                                    let amb_darken = (1.0 - 0.80 * contact_occ) * (0.45 + 0.55 * cast_vis)
-                                    let pool_lit = pool * cast_vis * (1.0 - 0.84 * contact_occ)
                                     let cidx = sidx * 4
-                                    let base_r = b_ss_hdr[cidx]; let base_g = b_ss_hdr[cidx + 1]; let base_b = b_ss_hdr[cidx + 2]
-                                    let floor_blend = std.f32.max(pool, std.f32.max(contact_occ, 1.0 - cast_vis))
-                                    let out_r = base_r * (1.0 - floor_blend) + (base_r * amb_darken + pool_lit * 0.022) * floor_blend
-                                    let out_g = base_g * (1.0 - floor_blend) + (base_g * amb_darken + pool_lit * 0.026) * floor_blend
-                                    let out_b = base_b * (1.0 - floor_blend) + (base_b * amb_darken + pool_lit * 0.036) * floor_blend
-                                    if use_floor_refl && ref_a > 0.005 {
-                                        let ndv_fl = std.f32.clamp((-rdz).to_f32(), 0.0, 1.0)
-                                        let omf = 1.0 - ndv_fl
-                                        let fres_fl = 0.08 + 0.92 * omf * omf * omf
-                                        let fade_r = 1.0 - smoothstep_f32(0.0, 1.25, std.f32.clamp(dist_n.to_f32(), 0.0, 1.25))
-                                        let refl_w = std.f32.clamp(floor_refl_val * (0.45 + 0.55 * fres_fl) * (0.30 + 0.70 * fade_r) * (0.35 + 0.65 * cast_vis) * (1.0 - 0.45 * contact_occ), 0.0, 0.85)
-                                        out_r += ref_r * refl_w; out_g += ref_g * refl_w; out_b += ref_b * refl_w
-                                    }
+                                    let (out_r, out_g, out_b) = eval_studio_floor_sample(
+                                        b_ss_hdr[cidx], b_ss_hdr[cidx + 1], b_ss_hdr[cidx + 2],
+                                        pool, contact_occ, cast_vis,
+                                        use_floor_refl, floor_refl_val,
+                                        ref_r, ref_g, ref_b, ref_a, rdz, dist_n,
+                                    )
                                     b_ss_hdr[cidx] = out_r; b_ss_hdr[cidx + 1] = out_g; b_ss_hdr[cidx + 2] = out_b; b_ss_hdr[cidx + 3] = 1.0
                                 }
                             }
@@ -4953,14 +4960,18 @@ pub fn render_camera_parallel(
                     if transparent_bg {
                         let sa = std.f32.clamp(b_ss_hdr[s0 + 3], 0.0, 1.0)
                         if sa > 1e-6 {
-                            let dither = (bayer4x4(lx, ly) - 0.5) * (0.8 / 255.0)
-                            let (ur, ug, ub) = hdr_rgb_to_u8_dither(b_ss_hdr[s0], b_ss_hdr[s0 + 1], b_ss_hdr[s0 + 2], exposure, dither, tonemap)
+                            let (ur, ug, ub) = tonemap_bayer_pixel(
+                                b_ss_hdr[s0], b_ss_hdr[s0 + 1], b_ss_hdr[s0 + 2],
+                                lx, ly, exposure, tonemap, false,
+                            )
                             b_rgba[dst] = ur; b_rgba[dst + 1] = ug; b_rgba[dst + 2] = ub
                             b_rgba[dst + 3] = std.f32.clamp(sa * 255.0 + 0.5, 0.0, 255.0).to_u8()
                         }
                     } else {
-                        let dither = (bayer4x4(lx, ly) - 0.5) * (0.8 / 255.0)
-                        let (ur, ug, ub) = hdr_rgb_to_u8_dither(b_ss_hdr[s0], b_ss_hdr[s0 + 1], b_ss_hdr[s0 + 2], exposure, dither, tonemap)
+                        let (ur, ug, ub) = tonemap_bayer_pixel(
+                            b_ss_hdr[s0], b_ss_hdr[s0 + 1], b_ss_hdr[s0 + 2],
+                            lx, ly, exposure, tonemap, false,
+                        )
                         b_rgba[dst] = ur; b_rgba[dst + 1] = ug; b_rgba[dst + 2] = ub; b_rgba[dst + 3] = 255
                     }
                 }
@@ -5026,10 +5037,11 @@ pub fn render_camera_parallel(
                     for lx in 0..width {
                         let sx0 = lx.to_u64() * 2
                         let i00 = (sy0 + sx0) * 4; let i10 = i00 + 4; let i01 = (sy1 + sx0) * 4; let i11 = i01 + 4
+                        let (dr, dg, db) = downsample_2x2_hdr(b_ss_hdr.view_of(), i00, i10, i01, i11)
                         let ci = (lrow + lx.to_u64()) * 3
-                        b_nat_hdr[ci] = (b_ss_hdr[i00] + b_ss_hdr[i10] + b_ss_hdr[i01] + b_ss_hdr[i11]) * 0.25
-                        b_nat_hdr[ci + 1] = (b_ss_hdr[i00 + 1] + b_ss_hdr[i10 + 1] + b_ss_hdr[i01 + 1] + b_ss_hdr[i11 + 1]) * 0.25
-                        b_nat_hdr[ci + 2] = (b_ss_hdr[i00 + 2] + b_ss_hdr[i10 + 2] + b_ss_hdr[i01 + 2] + b_ss_hdr[i11 + 2]) * 0.25
+                        b_nat_hdr[ci] = dr
+                        b_nat_hdr[ci + 1] = dg
+                        b_nat_hdr[ci + 2] = db
                     }
                 }
             }
@@ -5430,27 +5442,15 @@ pub fn render_camera_parallel(
         let density_eff = if fog.density > 0.0 { fog.density } else { 0.012 }
         for i in 0..total {
             if transparent_bg && nat_alpha[i] <= 1e-6 { continue }
-            let zd = depth[i]
-            let dist_lin: f32 = if zd < 1.0 {
-                let z_ndc = zd * 2.0 - 1.0
-                let denom = far_f + near_f - z_ndc * (far_f - near_f)
-                if std.f32.abs(denom) > 1e-6 { (2.0 * near_f * far_f) / denom } else { far_f }
-            } else {
-                far_f * 0.65
-            }
-            let fog_f: f32 = if use_linear_fog {
-                std.f32.clamp((dist_lin - fog.near) / fog_span, 0.0, 1.0)
-            } else {
-                let dd = dist_lin * density_eff
-                std.f32.clamp(1.0 - std.f32.exp(-(dd * dd)), 0.0, 1.0)
-            }
-            if fog_f > 0.0001 {
-                let ci = i * 3
-                let inv_f = 1.0 - fog_f
-                nat_hdr[ci] = nat_hdr[ci] * inv_f + fog_r * fog_f
-                nat_hdr[ci + 1] = nat_hdr[ci + 1] * inv_f + fog_g * fog_f
-                nat_hdr[ci + 2] = nat_hdr[ci + 2] * inv_f + fog_b * fog_f
-            }
+            let ci = i * 3
+            let (fr, fg, fb) = apply_atmospheric_fog_pixel(
+                nat_hdr[ci], nat_hdr[ci + 1], nat_hdr[ci + 2],
+                depth[i], near_f, far_f, fog_r, fog_g, fog_b,
+                use_linear_fog, fog.near, fog_span, density_eff,
+            )
+            nat_hdr[ci] = fr
+            nat_hdr[ci + 1] = fg
+            nat_hdr[ci + 2] = fb
         }
     }
 
@@ -5522,16 +5522,17 @@ pub fn render_studio_parallel(
         fail make_error(.InvalidParameter, "render dimensions must be > 0")
     }
     let bb = scene_bbox(scene)
-    if !(view is .Quad) {
+    if !(view is .Quad) || width < 2 || height < 2 {
         let aspect = width.to_f64() / height.to_f64()
-        let (eye, target, up, fov) = preset_camera_for_aspect(bb, view, aspect, 0.78)
+        let v_eff: ViewPreset = if view is .Quad { .Iso } else { view }
+        let (eye, target, up, fov) = preset_camera_for_aspect(bb, v_eff, aspect, 0.78)
         return render_camera_parallel(scene, width, height, eye, target, up, fov, config)?
     }
 
-    let hw = width / 2
-    let hh = height / 2
-    let rw = width - hw
-    let rh = height - hh
+    let hw = std.num.max(width / 2, 1)
+    let hh = std.num.max(height / 2, 1)
+    let rw = std.num.max(width - hw, 1)
+    let rh = std.num.max(height - hh, 1)
 
     let c_top = preset_camera_for_aspect(bb, .Top, hw.to_f64() / hh.to_f64(), 0.74)
     let c_iso = preset_camera_for_aspect(bb, .Iso, rw.to_f64() / hh.to_f64(), 0.74)

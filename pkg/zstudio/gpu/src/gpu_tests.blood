@@ -285,21 +285,37 @@ test "phase c pack_scene_for_gpu packs 56-byte batched vbo ibo materials lights 
     assert p1.index_count == p1.vertex_count
     assert p1.vertex_bytes.len() == p1.vertex_count.to_u64() * 56u64
     assert p1.index_bytes.len() == p1.index_count.to_u64() * 4u64
-    assert p1.material_bytes.len() == 2u64 * 80u64
+    assert p1.material_bytes.len() == 2u64 * 96u64
     assert p1.light_bytes.len() == 64u64
     assert p1.env_width > 0u32 && p1.env_height > 0u32
     assert p1.env_rgba_bytes.len() == p1.env_width.to_u64() * p1.env_height.to_u64() * 4u64
     assert p1.mesh_hash != 0u64
     assert p1.mesh_hash == p2.mesh_hash
 
-    // Verify all new WGSL shaders are non-empty and carry expected entry points
+    // Verify all WGSL shaders carry Wave 4 contracts (single Pass 1 target, bilinear PMREM,
+    // non-INV_PI diffuse IBL, Karis representative-point specular, range attenuation, world-space GTAO,
+    // configurable HDR bloom/AgX).
     assert SHADOW_DEPTH_WGSL.contains("fn vs_main")
     assert MESH_PHYSICAL_PMREM_WGSL.contains("env_brdf_approx")
     assert MESH_PHYSICAL_PMREM_WGSL.contains("pmrem_tex")
+    assert MESH_PHYSICAL_PMREM_WGSL.contains("sample_pmrem_bilinear_uv")
     assert MESH_PHYSICAL_PMREM_WGSL.contains("eval_rect_area_karis")
+    assert MESH_PHYSICAL_PMREM_WGSL.contains("eval_range_atten")
+    assert MESH_PHYSICAL_PMREM_WGSL.contains("sheen_params")
+    assert MESH_PHYSICAL_PMREM_WGSL.contains("fn fs_main(in: VsOut) -> @location(0) vec4<f32>")
+    assert !MESH_PHYSICAL_PMREM_WGSL.contains("MrtOut")
+    assert !MESH_PHYSICAL_PMREM_WGSL.contains("albedo * env_diff * INV_PI")
+    assert MESH_PHYSICAL_PMREM_WGSL.contains("albedo * env_diff;")
+    assert MESH_PHYSICAL_PMREM_WGSL.contains("alpha_prime")
+    assert MESH_PHYSICAL_PMREM_WGSL.contains("p_rep")
+    assert !MESH_PHYSICAL_PMREM_WGSL.contains("eval_rect_area_karis(in.world_pos, n, v, light) * albedo")
     assert GTAO_POST_WGSL.contains("fn fs_main")
+    assert GTAO_POST_WGSL.contains("view_right")
+    assert GTAO_POST_WGSL.contains("horizon_ws")
     assert BLOOM_AGX_POST_WGSL.contains("agx_tonemap")
     assert BLOOM_AGX_POST_WGSL.contains("bayer4x4")
+    assert BLOOM_AGX_POST_WGSL.contains("PostUniforms")
+    assert BLOOM_AGX_POST_WGSL.contains("decode_hdr")
 }
 
 test "phase c gpu 2-pass batched mesh and agx post graph zero leaks and fault safety" {
@@ -309,10 +325,11 @@ test "phase c gpu 2-pass batched mesh and agx post graph zero leaks and fault sa
         let cpu_mrt = zcad.render_studio_with(scene, 32u32, 24u32, .Iso, cfg)?
         let r = Renderer.new()
 
-        // Frame 1: 2 shader misses (MESH_PHYSICAL_PMREM_WGSL + BLOOM_AGX_POST_WGSL), 2 draw calls
+        // Frame 1: 2 shader misses (MESH_PHYSICAL_PMREM_WGSL + BLOOM_AGX_POST_WGSL), 2 draw calls.
+        // Under Gpu.Sim readback is all-zero, so honest CPU fallback triggers (used_cpu_fallback == true).
         let (mrt1, st1) = r.render_studio_with(scene, 32u32, 24u32, .Iso, cfg, RenderOptions {})?
         assert st1.draw_calls == 2u32
-        assert st1.used_cpu_fallback == false
+        assert st1.used_cpu_fallback == true
         assert st1.uploaded_bytes > 0u64
         assert st1.cache_misses == 2u32
         assert st1.cache_hits == 0u32
@@ -323,8 +340,18 @@ test "phase c gpu 2-pass batched mesh and agx post graph zero leaks and fault sa
         // Frame 2: both shaders hit cache
         let (_mrt2, st2) = r.render_studio_with(scene, 32u32, 24u32, .Iso, cfg, RenderOptions {})?
         assert st2.draw_calls == 2u32
+        assert st2.used_cpu_fallback == true
         assert st2.cache_hits == 2u32
         assert st2.cache_misses == 2u32
+        assert_zero_gpu_leaks()
+
+        // allow_fallback=false rejects empty Sim readback honestly instead of returning CPU pixels
+        let empty_rb_res: Result<(zcad.FrameMrt, FrameStats), Error> = try {
+            .Ok(r.render_studio_with(scene, 32u32, 24u32, .Iso, cfg, RenderOptions { allow_fallback: false })?)
+        } catch {
+            e => .Err(e)
+        }
+        assert empty_rb_res.is_err()
         assert_zero_gpu_leaks()
 
         // Injected CreateBuffer fault -> 0 leaks, clean fallback
@@ -355,4 +382,94 @@ test "phase c gpu 2-pass batched mesh and agx post graph zero leaks and fault sa
         assert sub_res.is_err()
         assert_zero_gpu_leaks()
     }
+}
+
+test "wave4 depth hdr pipeline desc f16 reinhard parity and empty scene safety" {
+    // 1. Pass 1 pipeline desc enforces linear HDR Rgba16Float + Depth32Float Z-testing
+    let geo_desc = studio_geo_pipeline_desc()
+    assert geo_desc.color_format is .Rgba16Float
+    assert geo_desc.depth_format is .Some(.Depth32Float)
+    assert geo_desc.depth_write == true
+    assert geo_desc.depth_compare is .Less
+    assert geo_desc.vertex_stride == 56u32
+    assert geo_desc.cull is .Back
+    let geo_valid: Result<(), gpu.Error> = try {
+        geo_desc.validate()?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    assert geo_valid.is_ok()
+
+    let post_desc = studio_post_pipeline_desc()
+    assert post_desc.color_format is .Rgba8Unorm
+    assert post_desc.depth_format is .None
+    assert post_desc.depth_write == false
+    assert post_desc.depth_compare is .Always
+    assert post_desc.vertex_stride == 0u32
+    let post_valid: Result<(), gpu.Error> = try {
+        post_desc.validate()?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    assert post_valid.is_ok()
+
+    // 2. HDR IEEE 754 binary16 round-trip preserves values > 1.0
+    let hdr_vals: Vec<f32> = [0.0f32, 0.25f32, 1.0f32, 2.5f32, 12.75f32, 250.0f32]
+    for i in 0..hdr_vals.len() {
+        let orig = hdr_vals[i]
+        let rt = f16_bits_to_f32(f32_to_f16_bits(orig))
+        let err = std.f32.abs(rt - orig)
+        let tol = std.f32.max(0.01f32, orig * 0.002f32)
+        assert err <= tol
+    }
+
+    // 3. Reinhard inverse recovers linear HDR > 1.0
+    for i in 0..4u64 {
+        let lr = [0.2f32, 1.0f32, 4.0f32, 15.0f32][i]
+        let packed = lr / (1.0f32 + lr)
+        let unpacked = reinhard_decode_hdr(packed)
+        assert std.f32.abs(unpacked - lr) <= lr * 0.005f32
+    }
+
+    // 4. Empty-scene guard skips OOB draw on dummy buffer and renders cleanly with 0 leaks
+    assert should_draw_geometry(0u32) == false
+    assert should_draw_geometry(3u32) == true
+    let empty_scene = zcad.Scene3D { units: "mm", parts: [], materials: [] }
+    let packed_empty = pack_scene_for_gpu(empty_scene)
+    assert packed_empty.index_count == 0u32
+
+    provide { gpu.Gpu.Sim } {
+        let r = Renderer.new()
+        let cfg = zcad.RenderConfig { mode: .Shaded, fast_preview: true, bloom_strength: 0.35, bloom_threshold: 0.9 }
+        let (_mrt, st) = r.render_studio_with(empty_scene, 16u32, 16u32, .Iso, cfg, RenderOptions {})?
+        assert st.used_cpu_fallback == true
+        assert_zero_gpu_leaks()
+    }
+}
+
+test "wave4 camera fov and inv_view_proj uniform encoding" {
+    let scene = make_test_scene()
+    let u38 = build_camera_uniform_bytes(scene, 64u32, 48u32, .Iso, 38.0, 1.0f32)
+    let u60 = build_camera_uniform_bytes(scene, 64u32, 48u32, .Iso, 60.0, 1.0f32)
+    assert u38.len() == 192u64
+    assert u60.len() == 192u64
+
+    // Differing FOV must change view_proj bytes
+    let vp_diff = for i in 0..64u64 {
+        if u38[i] != u60[i] { break true }
+    } else { false }
+    assert vp_diff
+
+    // inv_view_proj (bytes 64..128) must not be identity placeholder
+    let id_bytes: Vec<u8> = []
+    for ci in 0..16u64 {
+        let val: f32 = if ci % 5 == 0 { 1.0f32 } else { 0.0f32 }
+        push_f32_le(mut id_bytes, val)
+    }
+    let inv_is_non_identity = for i in 0..64u64 {
+        if u38[64 + i] != id_bytes[i] { break true }
+    } else { false }
+    assert inv_is_non_identity
 }

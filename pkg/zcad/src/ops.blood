@@ -970,110 +970,7 @@ pub fn bevel(s: PolySolid, sel: Selector, width: f64, segs: u32 = 1) -> PolySoli
 /// Hollow a closed solid into a thin-walled vessel with wall `thickness`.
 /// When `open_top == true`, removes top faces and bridges the rim with a watertight lip.
 pub fn shell(s: PolySolid, thickness: f64, open_top: bool = true) -> PolySolid fails { Error } {
-    if thickness <= 0.0 || !std.f64.is_finite(thickness) {
-        fail make_error(.InvalidParameter, "shell thickness must be > 0")
-    }
-    let rep = verify_manifold(s)
-    if !rep.watertight {
-        fail make_error(.NonManifold, "shell requires a watertight solid")
-    }
-    let bb = rep.bbox
-    let sz = bb.size()
-    if thickness * 2.0 >= std.f64.min(sz.x, std.f64.min(sz.y, sz.z)) {
-        fail make_error(.InvalidParameter, "shell thickness exceeds half of solid minimum extent")
-    }
-
-    let miter = vertex_miter_normals(s)
-    let top_mask: Vec<bool> = Vec.filled(s.fa.len(), false)
-    let top_count: u64 = 0
-    if open_top {
-        let top_faces = select_faces(s, .Top)
-        for i in 0..top_faces.len() {
-            top_mask[top_faces[i].to_u64()] = true
-            top_count += 1
-        }
-    }
-
-    let out = PolySolid.new()
-    out.smooth_angle_deg = s.smooth_angle_deg
-    let nv = s.vx.len()
-    // Outer vertices: 0..nv
-    for i in 0..nv {
-        out.vx.push(s.vx[i])
-        out.vy.push(s.vy[i])
-        out.vz.push(s.vz[i])
-    }
-    // Inner vertices: nv..2*nv (top rim vertices keep exact top Z when open_top == true).
-    let rim_v: Vec<bool> = Vec.filled(nv, false)
-    if open_top && top_count > 0 {
-        for fi in 0..s.fa.len() {
-            if top_mask[fi] {
-                rim_v[s.fa[fi].to_u64()] = true
-                rim_v[s.fb[fi].to_u64()] = true
-                rim_v[s.fc[fi].to_u64()] = true
-            }
-        }
-    }
-    for i in 0..nv {
-        let p = solid_v(s, i.to_u32())
-        let off = v3_scale(miter[i], thickness)
-        let ip = v3_sub(p, off)
-        if open_top && rim_v[i] {
-            ip = Vec3 { x: ip.x, y: ip.y, z: p.z }
-        }
-        out.vx.push(ip.x)
-        out.vy.push(ip.y)
-        out.vz.push(ip.z)
-    }
-
-    let nv_u32 = nv.to_u32()
-    // Keep non-top outer faces (outward) and inner faces (inward).
-    for fi in 0..s.fa.len() {
-        if open_top && top_count > 0 && top_mask[fi] {
-            continue
-        }
-        let a = s.fa[fi]
-        let b = s.fb[fi]
-        let c = s.fc[fi]
-        let m = s.fmat[fi]
-        solid_push_f(mut out, a, b, c, m)
-        solid_push_f(mut out, a + nv_u32, c + nv_u32, b + nv_u32, m)
-    }
-
-    if open_top && top_count > 0 {
-        // Find directed boundary edges of the kept outer patch and bridge outer -> inner rim.
-        let dir_set: Set<u64> = Set.new()
-        for fi in 0..s.fa.len() {
-            if top_mask[fi] {
-                continue
-            }
-            let a = s.fa[fi]
-            let b = s.fb[fi]
-            let c = s.fc[fi]
-            let _ = dir_set.insert(edge_key_dir(a, b))
-            let _ = dir_set.insert(edge_key_dir(b, c))
-            let _ = dir_set.insert(edge_key_dir(c, a))
-        }
-        let keys = dir_set.items_view()
-        for i in 0..keys.len() {
-            let dk = keys[i]
-            let u = edge_key_a(dk)
-            let v = edge_key_b(dk)
-            if !dir_set.contains(edge_key_dir(v, u)) {
-                // Kept outer uses (u, v); rim bridge needs (v, u, u+nv) and (v, u+nv, v+nv).
-                solid_push_f(mut out, v, u, u + nv_u32, 0)
-                solid_push_f(mut out, v, u + nv_u32, v + nv_u32, 0)
-            }
-        }
-    }
-
-    let compacted = solid_compact(out)
-    solid_orient_outward(mut compacted)
-    let r2 = verify_manifold(compacted)
-    if !r2.watertight || r2.non_manifold_edges > 0 {
-        fail make_error(.NonManifold, "shell failed watertight manifold verification")
-    }
-    compacted
+    solidify(s, thickness, -1.0, open_top)?
 }
 
 /// Extrude faces selected by `sel` along their averaged normal by `distance`.
@@ -1561,6 +1458,59 @@ priv fn qem_collapse_valid(
     true
 }
 
+@derive(Copy)
+priv struct QemHeapItem {
+    err: f64,
+    ek: u64,
+    ver: u64,
+}
+
+priv fn qem_heap_push(mut heap: Vec<QemHeapItem>, item: QemHeapItem) {
+    let i = heap.len()
+    heap.push(item)
+    while i > 0 {
+        let p = (i - 1) / 2
+        if heap[i].err < heap[p].err {
+            let tmp = heap[i]
+            heap[i] = heap[p]
+            heap[p] = tmp
+            i = p
+        } else {
+            break
+        }
+    }
+}
+
+priv fn qem_heap_pop(mut heap: Vec<QemHeapItem>) -> Option<QemHeapItem> {
+    if heap.is_empty() {
+        return .None
+    }
+    let top = heap[0]
+    let last = heap.pop() catch { NotFound => return .None }
+    if !heap.is_empty() {
+        heap[0] = last
+        let n = heap.len()
+        let i: u64 = 0
+        while true {
+            let l = i * 2 + 1
+            if l >= n {
+                break
+            }
+            let r = l + 1
+            let smallest = if r < n && heap[r].err < heap[l].err { r } else { l }
+            if heap[smallest].err < heap[i].err {
+                let tmp = heap[i]
+                heap[i] = heap[smallest]
+                heap[smallest] = tmp
+                i = smallest
+            } else {
+                break
+            }
+        }
+    }
+    .Some(top)
+}
+
 /// Garland-Heckbert QEM manifold-preserving edge-collapse simplification down to `target_faces`.
 pub fn decimate(s: PolySolid, target_faces: u64) -> PolySolid fails { Error } {
     if target_faces < 4 {
@@ -1626,8 +1576,9 @@ pub fn decimate(s: PolySolid, target_faces: u64) -> PolySolid fails { Error } {
         comp_face_count[cid] += 1
     }
 
-    // Build initial undirected edge cost map.
-    let edge_costs: Map<u64, (f64, Vec3)> = Map.new()
+    // Build initial undirected edge cost map + binary min-heap with lazy version invalidation.
+    let edge_costs: Map<u64, (f64, Vec3, u64)> = Map.new()
+    let heap: Vec<QemHeapItem> = Vec.with_capacity(nf * 3)
     for fi in 0..nf {
         let a = cur.fa[fi]
         let b = cur.fb[fi]
@@ -1640,7 +1591,8 @@ pub fn decimate(s: PolySolid, target_faces: u64) -> PolySolid fails { Error } {
                 let ev = edge_key_b(ek)
                 let qsum = quadric_add(quadrics[eu.to_u64()], quadrics[ev.to_u64()])
                 let (pos, err) = quadric_best_pos(qsum, solid_v(cur, eu), solid_v(cur, ev))
-                edge_costs.insert(ek, (err, pos))
+                edge_costs.insert(ek, (err, pos, 1))
+                qem_heap_push(mut heap, QemHeapItem { err, ek, ver: 1 })
             }
         }
     }
@@ -1649,37 +1601,52 @@ pub fn decimate(s: PolySolid, target_faces: u64) -> PolySolid fails { Error } {
     let f_count = nf
     let max_iters = nf * 2
     let iter: u64 = 0
+    let deferred: Vec<QemHeapItem> = []
 
     while f_count > target_faces && iter < max_iters {
         iter += 1
         let best_ek: u64 = 0
-        let best_err = std.f64.INFINITY
         let best_pos = Vec3.zero()
         let found = false
+        deferred.clear()
 
-        let keys = edge_costs.keys_view()
-        for ki in 0..keys.len() {
-            let ek = keys[ki]
-            if edge_costs.lookup(ek) is .Some(entry) {
-                let err = entry.0
-                if err < best_err {
-                    let u = edge_key_a(ek)
-                    let v = edge_key_b(ek)
-                    if qem_collapse_valid(cur, alive_f.view_of(), v_faces.view_of(), comp_id.view_of(), comp_face_count.view_of(), u, v, entry.1) {
-                        best_err = err
-                        best_ek = ek
-                        best_pos = entry.1
-                        found = true
-                    }
+        while qem_heap_pop(mut heap) is .Some(item) {
+            if edge_costs.lookup(item.ek) is .Some(entry) {
+                if entry.2 != item.ver {
+                    continue
+                }
+                let u = edge_key_a(item.ek)
+                let v = edge_key_b(item.ek)
+                if v_faces[u.to_u64()].is_empty() || v_faces[v.to_u64()].is_empty() {
+                    let _ = edge_costs.remove(item.ek)
+                    continue
+                }
+                if qem_collapse_valid(cur, alive_f.view_of(), v_faces.view_of(), comp_id.view_of(), comp_face_count.view_of(), u, v, entry.1) {
+                    best_ek = item.ek
+                    best_pos = entry.1
+                    found = true
+                    break
+                } else {
+                    // Defer valid-version but currently blocked edge until topology changes.
+                    deferred.push(item)
                 }
             }
         }
         if !found {
             break
         }
-
+        // Only keep deferred items whose endpoints might become valid after collapse.
         let u = edge_key_a(best_ek)
         let v = edge_key_b(best_ek)
+        for di in 0..deferred.len() {
+            let dit = deferred[di]
+            let da = edge_key_a(dit.ek)
+            let db = edge_key_b(dit.ek)
+            if da != u && db != u && da != v && db != v {
+                qem_heap_push(mut heap, dit)
+            }
+        }
+
         cur.vx[u.to_u64()] = best_pos.x
         cur.vy[u.to_u64()] = best_pos.y
         cur.vz[u.to_u64()] = best_pos.z
@@ -1725,21 +1692,10 @@ pub fn decimate(s: PolySolid, target_faces: u64) -> PolySolid fails { Error } {
         v_faces[u.to_u64()] = new_uf
         v_faces[v.to_u64()] = []
 
-        // Drop stale edges referencing v/u and refresh quadric costs for edges around u.
-        let remove_keys: Vec<u64> = []
-        let ekeys = edge_costs.keys_view()
-        for ki in 0..ekeys.len() {
-            let ek = ekeys[ki]
-            let ea = edge_key_a(ek)
-            let eb = edge_key_b(ek)
-            if ea == v || eb == v || ea == u || eb == u {
-                remove_keys.push(ek)
-            }
-        }
-        for ki in 0..remove_keys.len() {
-            let _ = edge_costs.remove(remove_keys[ki])
-        }
+        // Drop old incident edge entries on u/v (only from their local face lists) and push fresh costs.
+        let _ = edge_costs.remove(best_ek)
         let u_list = v_faces[u.to_u64()].view_of()
+        let refreshed: Set<u64> = Set.new()
         for i in 0..u_list.len() {
             let fi = u_list[i]
             let a = cur.fa[fi]
@@ -1750,10 +1706,13 @@ pub fn decimate(s: PolySolid, target_faces: u64) -> PolySolid fails { Error } {
                 let ek = eks[k]
                 let ea = edge_key_a(ek)
                 let eb = edge_key_b(ek)
-                if (ea == u || eb == u) && edge_costs.lookup(ek) is .None {
+                if (ea == u || eb == u) && !refreshed.contains(ek) {
+                    let _ = refreshed.insert(ek)
+                    let next_ver = if edge_costs.lookup(ek) is .Some(prev) { prev.2 + 1 } else { 1 }
                     let qsum = quadric_add(quadrics[ea.to_u64()], quadrics[eb.to_u64()])
                     let (pos, err) = quadric_best_pos(qsum, solid_v(cur, ea), solid_v(cur, eb))
-                    edge_costs.insert(ek, (err, pos))
+                    edge_costs.insert(ek, (err, pos, next_ver))
+                    qem_heap_push(mut heap, QemHeapItem { err, ek, ver: next_ver })
                 }
             }
         }
@@ -1788,6 +1747,7 @@ pub fn deform(s: PolySolid, kind: DeformKind, amount: f64, axis: Axis = .Z) -> P
         return s.clone()
     }
     let mid = 0.5 * (lo + hi)
+    let bc = bb.center()
     let out = s.clone()
     solid_clear_analytic(mut out)
 
@@ -1809,9 +1769,9 @@ pub fn deform(s: PolySolid, kind: DeformKind, amount: f64, axis: Axis = .Z) -> P
             .Taper => {
                 let sc = std.f64.max(0.05, 1.0 + amount * (t - 0.5))
                 match axis {
-                    .Z => Vec3 { x: p.x * sc, y: p.y * sc, z: p.z },
-                    .Y => Vec3 { x: p.x * sc, y: p.y, z: p.z * sc },
-                    .X => Vec3 { x: p.x, y: p.y * sc, z: p.z * sc },
+                    .Z => Vec3 { x: bc.x + (p.x - bc.x) * sc, y: bc.y + (p.y - bc.y) * sc, z: p.z },
+                    .Y => Vec3 { x: bc.x + (p.x - bc.x) * sc, y: p.y, z: bc.z + (p.z - bc.z) * sc },
+                    .X => Vec3 { x: p.x, y: bc.y + (p.y - bc.y) * sc, z: bc.z + (p.z - bc.z) * sc },
                 }
             }
             .Bend => {
@@ -1824,16 +1784,16 @@ pub fn deform(s: PolySolid, kind: DeformKind, amount: f64, axis: Axis = .Z) -> P
                     let rad = span / amount
                     match axis {
                         .Z => {
-                            let r_local = rad - p.x
-                            Vec3 { x: rad - r_local * c, y: p.y, z: mid + r_local * sn }
+                            let r_local = rad - (p.x - bc.x)
+                            Vec3 { x: bc.x + rad - r_local * c, y: p.y, z: mid + r_local * sn }
                         }
                         .Y => {
-                            let r_local = rad - p.x
-                            Vec3 { x: rad - r_local * c, y: mid + r_local * sn, z: p.z }
+                            let r_local = rad - (p.x - bc.x)
+                            Vec3 { x: bc.x + rad - r_local * c, y: mid + r_local * sn, z: p.z }
                         }
                         .X => {
-                            let r_local = rad - p.z
-                            Vec3 { x: mid + r_local * sn, y: p.y, z: rad - r_local * c }
+                            let r_local = rad - (p.z - bc.z)
+                            Vec3 { x: mid + r_local * sn, y: p.y, z: bc.z + rad - r_local * c }
                         }
                     }
                 }

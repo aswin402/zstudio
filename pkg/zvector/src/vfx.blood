@@ -212,54 +212,33 @@ priv fn vfx_chunk_rows(h: u32) -> u64 {
     if target < 1 { 1 } else { target }
 }
 
-// Bilinearly sample an RGBA pixel slice `(w, h)` at continuous pixel coords `(fx, fy)`.
-// Clamps to edge so camera shake and blurs never pull black borders.
-priv fn vfx_sample_bilinear(px: [u8], w: u32, h: u32, fx: f32, fy: f32) -> (f32, f32, f32, f32) {
-    let wu = w.to_u64()
-    let hu = h.to_u64()
-    if wu == 0 || hu == 0 {
-        return (0.0, 0.0, 0.0, 0.0)
-    }
-    let max_x = (w - 1).to_f32()
-    let max_y = (h - 1).to_f32()
-    let cx = clamp_f32(fx, 0.0, max_x)
-    let cy = clamp_f32(fy, 0.0, max_y)
-    let x0 = std.f32.floor(cx).to_u64()
-    let y0 = std.f32.floor(cy).to_u64()
-    let x1 = if x0 + 1 < wu { x0 + 1 } else { x0 }
-    let y1 = if y0 + 1 < hu { y0 + 1 } else { y0 }
-    let tx = cx - x0.to_f32()
-    let ty = cy - y0.to_f32()
-    let inv_tx = 1.0 - tx
-    let inv_ty = 1.0 - ty
-
-    let w00 = inv_tx * inv_ty
-    let w10 = tx * inv_ty
-    let w01 = inv_tx * ty
-    let w11 = tx * ty
-
-    let i00 = (y0 * wu + x0) * 4
-    let i10 = (y0 * wu + x1) * 4
-    let i01 = (y1 * wu + x0) * 4
-    let i11 = (y1 * wu + x1) * 4
-
-    let inv255: f32 = 1.0 / 255.0
-    let r = (px[i00].to_f32() * w00 + px[i10].to_f32() * w10 + px[i01].to_f32() * w01 + px[i11].to_f32() * w11) * inv255
-    let g = (px[i00 + 1].to_f32() * w00 + px[i10 + 1].to_f32() * w10 + px[i01 + 1].to_f32() * w01 + px[i11 + 1].to_f32() * w11) * inv255
-    let b = (px[i00 + 2].to_f32() * w00 + px[i10 + 2].to_f32() * w10 + px[i01 + 2].to_f32() * w01 + px[i11 + 2].to_f32() * w11) * inv255
-    let a = (px[i00 + 3].to_f32() * w00 + px[i10 + 3].to_f32() * w10 + px[i01 + 3].to_f32() * w01 + px[i11 + 3].to_f32() * w11) * inv255
-    (r, g, b, a)
-}
-
+// Bilinearly sample an RGBA pixel slice `(w, h)` at normalized UV coords `(u, v)`.
 priv fn vfx_sample_uv(px: [u8], w: u32, h: u32, u: f32, v: f32) -> (f32, f32, f32, f32) {
     let fx = u * w.to_f32() - 0.5
     let fy = v * h.to_f32() - 0.5
-    vfx_sample_bilinear(px, w, h, fx, fy)
+    sample_rgba_bilinear(px, w, h, fx, fy)
 }
 
 priv fn vfx_sample_linear_rgb(px: [u8], w: u32, h: u32, u: f32, v: f32) -> (f32, f32, f32, f32) {
     let (r, g, b, a) = vfx_sample_uv(px, w, h, u, v)
     (srgb_to_linear(r), srgb_to_linear(g), srgb_to_linear(b), a)
+}
+
+priv fn vfx_lerp_premul_linear(
+    fr: f32, fg: f32, fb: f32, fa: f32,
+    tr: f32, tg: f32, tb: f32, ta: f32,
+    t: f32,
+) -> (u8, u8, u8, u8) {
+    let pr = lerp_f32(fr * fa, tr * ta, t)
+    let pg = lerp_f32(fg * fa, tg * ta, t)
+    let pb = lerp_f32(fb * fa, tb * ta, t)
+    let oa = lerp_f32(fa, ta, t)
+    if oa > 1e-6 {
+        let inv = 1.0 / oa
+        vfx_linear_to_rgba8(pr * inv, pg * inv, pb * inv, oa)
+    } else {
+        (0, 0, 0, 0)
+    }
 }
 
 priv fn vfx_sample_zoom_linear(
@@ -288,13 +267,19 @@ priv fn vfx_sample_zoom_linear(
         let f = i.to_f32() / denom
         let s = 1.0 - strength * f
         let (r, g, b, a) = vfx_sample_linear_rgb(px, w, h, cx + du * s, cy + dv * s)
-        acc_r += r
-        acc_g += g
-        acc_b += b
+        // Accumulate premultiplied linear RGBA so semi-transparent edges never darken.
+        acc_r += r * a
+        acc_g += g * a
+        acc_b += b * a
         acc_a += a
     }
-    let inv = 1.0 / n.to_f32()
-    (acc_r * inv, acc_g * inv, acc_b * inv, acc_a * inv)
+    if acc_a > 1e-6 {
+        let inv_a = 1.0 / acc_a
+        let inv_n = 1.0 / n.to_f32()
+        (acc_r * inv_a, acc_g * inv_a, acc_b * inv_a, acc_a * inv_n)
+    } else {
+        (0.0, 0.0, 0.0, 0.0)
+    }
 }
 
 priv fn vfx_linear_to_rgba8(r: f32, g: f32, b: f32, a: f32) -> (u8, u8, u8, u8) {
@@ -338,40 +323,35 @@ priv fn eval_transition_pixel(
         .Crossfade => {
             let (fr, fg, fb, fa) = vfx_sample_linear_rgb(from_px, fw, fh, u, v)
             let (tr, tg, tb, ta) = vfx_sample_linear_rgb(to_px, tw, th, u, v)
-            vfx_linear_to_rgba8(
-                lerp_f32(fr, tr, t),
-                lerp_f32(fg, tg, t),
-                lerp_f32(fb, tb, t),
-                lerp_f32(fa, ta, t),
-            )
+            vfx_lerp_premul_linear(fr, fg, fb, fa, tr, tg, tb, ta, t)
         }
         .WipeLeft => {
             let edge = lerp_f32(1.0 + hf_fe, -hf_fe, t)
             let m = smoothstep_f32(edge - hf_fe, edge + hf_fe, u)
             let (fr, fg, fb, fa) = vfx_sample_linear_rgb(from_px, fw, fh, u, v)
             let (tr, tg, tb, ta) = vfx_sample_linear_rgb(to_px, tw, th, u, v)
-            vfx_linear_to_rgba8(lerp_f32(fr, tr, m), lerp_f32(fg, tg, m), lerp_f32(fb, tb, m), lerp_f32(fa, ta, m))
+            vfx_lerp_premul_linear(fr, fg, fb, fa, tr, tg, tb, ta, m)
         }
         .WipeRight => {
             let edge = lerp_f32(-hf_fe, 1.0 + hf_fe, t)
             let m = 1.0 - smoothstep_f32(edge - hf_fe, edge + hf_fe, u)
             let (fr, fg, fb, fa) = vfx_sample_linear_rgb(from_px, fw, fh, u, v)
             let (tr, tg, tb, ta) = vfx_sample_linear_rgb(to_px, tw, th, u, v)
-            vfx_linear_to_rgba8(lerp_f32(fr, tr, m), lerp_f32(fg, tg, m), lerp_f32(fb, tb, m), lerp_f32(fa, ta, m))
+            vfx_lerp_premul_linear(fr, fg, fb, fa, tr, tg, tb, ta, m)
         }
         .WipeUp => {
             let edge = lerp_f32(1.0 + hf_fe, -hf_fe, t)
             let m = smoothstep_f32(edge - hf_fe, edge + hf_fe, v)
             let (fr, fg, fb, fa) = vfx_sample_linear_rgb(from_px, fw, fh, u, v)
             let (tr, tg, tb, ta) = vfx_sample_linear_rgb(to_px, tw, th, u, v)
-            vfx_linear_to_rgba8(lerp_f32(fr, tr, m), lerp_f32(fg, tg, m), lerp_f32(fb, tb, m), lerp_f32(fa, ta, m))
+            vfx_lerp_premul_linear(fr, fg, fb, fa, tr, tg, tb, ta, m)
         }
         .WipeDown => {
             let edge = lerp_f32(-hf_fe, 1.0 + hf_fe, t)
             let m = 1.0 - smoothstep_f32(edge - hf_fe, edge + hf_fe, v)
             let (fr, fg, fb, fa) = vfx_sample_linear_rgb(from_px, fw, fh, u, v)
             let (tr, tg, tb, ta) = vfx_sample_linear_rgb(to_px, tw, th, u, v)
-            vfx_linear_to_rgba8(lerp_f32(fr, tr, m), lerp_f32(fg, tg, m), lerp_f32(fb, tb, m), lerp_f32(fa, ta, m))
+            vfx_lerp_premul_linear(fr, fg, fb, fa, tr, tg, tb, ta, m)
         }
         .WipeDiag => {
             let diag = (u + v) * 0.5
@@ -379,7 +359,7 @@ priv fn eval_transition_pixel(
             let m = 1.0 - smoothstep_f32(edge - hf_fe, edge + hf_fe, diag)
             let (fr, fg, fb, fa) = vfx_sample_linear_rgb(from_px, fw, fh, u, v)
             let (tr, tg, tb, ta) = vfx_sample_linear_rgb(to_px, tw, th, u, v)
-            vfx_linear_to_rgba8(lerp_f32(fr, tr, m), lerp_f32(fg, tg, m), lerp_f32(fb, tb, m), lerp_f32(fa, ta, m))
+            vfx_lerp_premul_linear(fr, fg, fb, fa, tr, tg, tb, ta, m)
         }
         .Iris => {
             let aspect = wf / hf
@@ -391,7 +371,7 @@ priv fn eval_transition_pixel(
             let m = 1.0 - smoothstep_f32(radius - hf_fe, radius + hf_fe, dist)
             let (fr, fg, fb, fa) = vfx_sample_linear_rgb(from_px, fw, fh, u, v)
             let (tr, tg, tb, ta) = vfx_sample_linear_rgb(to_px, tw, th, u, v)
-            vfx_linear_to_rgba8(lerp_f32(fr, tr, m), lerp_f32(fg, tg, m), lerp_f32(fb, tb, m), lerp_f32(fa, ta, m))
+            vfx_lerp_premul_linear(fr, fg, fb, fa, tr, tg, tb, ta, m)
         }
         .SlideLeft => {
             let su = u + t
@@ -419,12 +399,7 @@ priv fn eval_transition_pixel(
             let (fr, fg, fb, fa) = vfx_sample_zoom_linear(from_px, fw, fh, u, v, 0.5, 0.5, blur_s, 8)
             let (tr, tg, tb, ta) = vfx_sample_zoom_linear(to_px, tw, th, u, v, 0.5, 0.5, -blur_s * 0.65, 8)
             let m = smoothstep_f32(0.15, 0.85, t)
-            vfx_linear_to_rgba8(
-                lerp_f32(fr, tr, m),
-                lerp_f32(fg, tg, m),
-                lerp_f32(fb, tb, m),
-                lerp_f32(fa, ta, m),
-            )
+            vfx_lerp_premul_linear(fr, fg, fb, fa, tr, tg, tb, ta, m)
         }
         .Glitch => {
             let pulse = std.f32.sin(std.f32.PI * t)
@@ -597,7 +572,7 @@ priv fn eval_shake_pixel(
     let oy = y.to_f32() + 0.5 - cy
     let rx = (ox * cs - oy * sn) * inv_zoom + cx + dx - 0.5
     let ry = (ox * sn + oy * cs) * inv_zoom + cy + dy - 0.5
-    let (r, g, b, a) = vfx_sample_bilinear(px, w, h, rx, ry)
+    let (r, g, b, a) = sample_rgba_bilinear(px, w, h, rx, ry)
     (f32_to_u8(r), f32_to_u8(g), f32_to_u8(b), f32_to_u8(a))
 }
 
@@ -635,14 +610,20 @@ priv fn eval_dir_blur_pixel(
     let acc_a: f32 = 0.0
     for i in 0u32..n {
         let f = i.to_f32() / denom - 0.5
-        let (r, g, b, a) = vfx_sample_bilinear(px, w, h, fx + dir_x * f, fy + dir_y * f)
-        acc_r += srgb_to_linear(r)
-        acc_g += srgb_to_linear(g)
-        acc_b += srgb_to_linear(b)
+        let (r, g, b, a) = sample_rgba_bilinear(px, w, h, fx + dir_x * f, fy + dir_y * f)
+        // Premultiplied linear accumulation prevents dark edge halos on transparent cutouts.
+        acc_r += srgb_to_linear(r) * a
+        acc_g += srgb_to_linear(g) * a
+        acc_b += srgb_to_linear(b) * a
         acc_a += a
     }
-    let inv = 1.0 / n.to_f32()
-    vfx_linear_to_rgba8(acc_r * inv, acc_g * inv, acc_b * inv, acc_a * inv)
+    if acc_a > 1e-6 {
+        let inv_a = 1.0 / acc_a
+        let inv_n = 1.0 / n.to_f32()
+        vfx_linear_to_rgba8(acc_r * inv_a, acc_g * inv_a, acc_b * inv_a, acc_a * inv_n)
+    } else {
+        (0, 0, 0, 0)
+    }
 }
 
 priv fn eval_glitch_pixel(
@@ -670,9 +651,9 @@ priv fn eval_glitch_pixel(
     let rgb_off = amt * gl.rgb_shift_px
     let fx = x.to_f32() + shift_x
     let fy = y.to_f32()
-    let (rr, _, _, ra) = vfx_sample_bilinear(px, w, h, fx + rgb_off, fy)
-    let (_, gg, _, ga) = vfx_sample_bilinear(px, w, h, fx, fy)
-    let (_, _, bb, ba) = vfx_sample_bilinear(px, w, h, fx - rgb_off, fy)
+    let (rr, _, _, ra) = sample_rgba_bilinear(px, w, h, fx + rgb_off, fy)
+    let (_, gg, _, ga) = sample_rgba_bilinear(px, w, h, fx, fy)
+    let (_, _, bb, ba) = sample_rgba_bilinear(px, w, h, fx - rgb_off, fy)
     let scan = if gl.scanlines > 1e-4 && (y % 2) == 1 {
         1.0 - clamp_f32(gl.scanlines, 0.0, 0.9) * 0.45
     } else {

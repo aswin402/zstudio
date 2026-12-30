@@ -7,28 +7,15 @@ priv const PT_FLOOR_HIT: u32 = 0xFFFFFFFF
 priv const PT_NO_HIT: u32 = 0xFFFFFFFE
 priv const PT_MAX_RADIANCE: f32 = 18.0
 
-/// Compact 32-byte flat BVH node (`count > 0` => leaf at `left_or_first..left_or_first+count`;
-/// `count == 0` => internal node with children at `left_or_first` and `left_or_first + 1`).
-@derive(Copy)
-pub struct PtBvhNode {
-    pub min_x: f32,
-    pub min_y: f32,
-    pub min_z: f32,
-    pub max_x: f32,
-    pub max_y: f32,
-    pub max_z: f32,
-    pub left_or_first: u32,
-    pub count: u32,
-}
-
 /// Cacheable flattened triangle soup + 8-bin SAH BVH + material/shader/light snapshot.
 pub struct PtScene {
-    pub nodes: Vec<PtBvhNode>,
+    pub nodes: Vec<BvhNode>,
     pub tri_geo: Vec<f32>,
     pub tri_norm: Vec<f32>,
     pub tri_vcol: Vec<f32>,
     pub tri_has_vcol: Vec<u8>,
     pub tri_mat: Vec<u32>,
+    pub tri_obj_id: Vec<u32> = [],
     pub tri_uv: Vec<f32>,
     pub tri_tan: Vec<f32>,
     pub tri_has_uv: Vec<u8>,
@@ -64,6 +51,8 @@ pub struct PathtraceBuffer {
     pub aov_albedo: Vec<f32>,
     pub aov_normal: Vec<f32>,
     pub aov_depth: Vec<f32>,
+    pub aov_obj_id: Vec<u32> = [],
+    pub aov_far: f32 = 1000.0,
 }
 
 /// Create a zero-initialized `PathtraceBuffer` for `(width, height)`.
@@ -78,6 +67,8 @@ pub fn PathtraceBuffer.new(width: u32, height: u32) -> PathtraceBuffer {
         aov_albedo: Vec.filled(total * 3, 0.0),
         aov_normal: Vec.filled(total * 3, 0.0),
         aov_depth: Vec.filled(total, 1e6),
+        aov_obj_id: Vec.filled(total, 0),
+        aov_far: 1000.0,
     }
 }
 
@@ -92,18 +83,24 @@ pub fn PathtraceBuffer.reset(mut b: PathtraceBuffer, width: u32, height: u32) {
         b.aov_albedo = Vec.filled(total * 3, 0.0)
         b.aov_normal = Vec.filled(total * 3, 0.0)
         b.aov_depth = Vec.filled(total, 1e6)
+        b.aov_obj_id = Vec.filled(total, 0)
     } else {
         for i in 0..(total * 3) {
             b.accum_rgb[i] = 0.0
             b.aov_albedo[i] = 0.0
             b.aov_normal[i] = 0.0
         }
+        if b.aov_obj_id.len() != total {
+            b.aov_obj_id = Vec.filled(total, 0)
+        }
         for i in 0..total {
             b.accum_alpha[i] = 0.0
             b.aov_depth[i] = 1e6
+            b.aov_obj_id[i] = 0
         }
     }
     b.total_spp = 0
+    b.aov_far = 1000.0
 }
 
 // --- Deterministic PCG32 RNG & Sampling Helpers ---
@@ -140,14 +137,6 @@ priv fn pt_halton(idx: u32, base: u32) -> f32 {
         i /= base
     }
     r
-}
-
-priv fn pt_safe_inv(d: f32) -> f32 {
-    if std.f32.abs(d) < 1e-12 {
-        if d >= 0.0 { 1e12 } else { -1e12 }
-    } else {
-        1.0 / d
-    }
 }
 
 priv fn pt_f32_norm3(x: f32, y: f32, z: f32) -> (f32, f32, f32) {
@@ -407,51 +396,6 @@ priv fn pt_env_pdf_dir(
 
 // --- 8-Bin SAH Flat BVH Builder ---
 
-@derive(Copy)
-priv struct PtBuildTask {
-    node_idx: u32,
-    start: u32,
-    end: u32,
-}
-
-@derive(Copy)
-priv struct SahBin {
-    min_x: f32,
-    min_y: f32,
-    min_z: f32,
-    max_x: f32,
-    max_y: f32,
-    max_z: f32,
-    count: u32,
-}
-
-priv fn sah_bin_empty() -> SahBin {
-    SahBin {
-        min_x: 1e30,
-        min_y: 1e30,
-        min_z: 1e30,
-        max_x: -1e30,
-        max_y: -1e30,
-        max_z: -1e30,
-        count: 0,
-    }
-}
-
-priv fn box_area_f32(min_x: f32, min_y: f32, min_z: f32, max_x: f32, max_y: f32, max_z: f32) -> f32 {
-    let sx = max_x - min_x
-    let sy = max_y - min_y
-    let sz = max_z - min_z
-    if sx < 0.0 || sy < 0.0 || sz < 0.0 {
-        0.0
-    } else {
-        2.0 * (sx * sy + sy * sz + sz * sx)
-    }
-}
-
-priv fn pt_tri_cen_axis(tri_cen: [f32], ti: u64, axis: u32) -> f32 {
-    tri_cen[ti * 3 + axis.to_u64()]
-}
-
 /// Build an 8-bin SAH-binned BVH over all triangles in `scene` and snapshot materials/lights.
 pub fn pathtrace_build_scene(scene: Scene3D, config: RenderConfig) -> PtScene {
     let bb = scene_bbox(scene)
@@ -473,22 +417,30 @@ pub fn pathtrace_build_scene(scene: Scene3D, config: RenderConfig) -> PtScene {
     let raw_tan: Vec<f32> = Vec.with_capacity(total_tris * 12)
     let raw_has_uv: Vec<u8> = Vec.with_capacity(total_tris)
     let raw_mat: Vec<u32> = Vec.with_capacity(total_tris)
-    let tri_min: Vec<f32> = Vec.with_capacity(total_tris * 3)
-    let tri_max: Vec<f32> = Vec.with_capacity(total_tris * 3)
-    let tri_cen: Vec<f32> = Vec.with_capacity(total_tris * 3)
+    let raw_obj_id: Vec<u32> = Vec.with_capacity(total_tris)
+    let tri_min_x: Vec<f32> = Vec.with_capacity(total_tris)
+    let tri_min_y: Vec<f32> = Vec.with_capacity(total_tris)
+    let tri_min_z: Vec<f32> = Vec.with_capacity(total_tris)
+    let tri_max_x: Vec<f32> = Vec.with_capacity(total_tris)
+    let tri_max_y: Vec<f32> = Vec.with_capacity(total_tris)
+    let tri_max_z: Vec<f32> = Vec.with_capacity(total_tris)
+    let tri_cx: Vec<f32> = Vec.with_capacity(total_tris)
+    let tri_cy: Vec<f32> = Vec.with_capacity(total_tris)
+    let tri_cz: Vec<f32> = Vec.with_capacity(total_tris)
 
     for pi in 0..scene.parts.len() {
         let s = scene.parts[pi].1
+        let obj_tag = (pi + 1).to_u32()
         let nv = s.vx.len()
         let nf = s.fa.len()
         if nf == 0 {
             continue
         }
-        let has_smooth = s.smooth_angle_deg > 1.0 && nv > 0
-        let vnorms: Vec<Vec3> = if has_smooth {
-            compute_fast_smooth_normals(s, nv, nf)
+        let has_smooth = s.smooth_angle_deg > 0.0 && nv > 0
+        let (v_faces, face_n, face_raw, cos_crease): (Vec<Vec<u64>>, Vec<Vec3>, Vec<Vec3>, f64) = if has_smooth {
+            build_smooth_corner_data(s, nv, nf)
         } else {
-            []
+            ([], [], [], 1.0)
         }
         let has_vc = s.vcolors.len() == nv && nv > 0
         let has_fuv = s.fuv_a.len() == nf && s.fuv_b.len() == nf && s.fuv_c.len() == nf
@@ -514,9 +466,21 @@ pub fn pathtrace_build_scene(scene: Scene3D, config: RenderConfig) -> PtScene {
                 continue
             }
             let fn_unit = v3_norm(fn_raw)
-            let n0 = if has_smooth { vnorms[ia.to_u64()] } else { fn_unit }
-            let n1 = if has_smooth { vnorms[ib.to_u64()] } else { fn_unit }
-            let n2 = if has_smooth { vnorms[ic.to_u64()] } else { fn_unit }
+            let n0 = if has_smooth {
+                smooth_corner_normal(ia, fn_unit, cos_crease, v_faces.view_of(), face_n.view_of(), face_raw.view_of())
+            } else {
+                fn_unit
+            }
+            let n1 = if has_smooth {
+                smooth_corner_normal(ib, fn_unit, cos_crease, v_faces.view_of(), face_n.view_of(), face_raw.view_of())
+            } else {
+                fn_unit
+            }
+            let n2 = if has_smooth {
+                smooth_corner_normal(ic, fn_unit, cos_crease, v_faces.view_of(), face_n.view_of(), face_raw.view_of())
+            } else {
+                fn_unit
+            }
 
             let x0 = p0.x.to_f32()
             let y0 = p0.y.to_f32()
@@ -581,6 +545,7 @@ pub fn pathtrace_build_scene(scene: Scene3D, config: RenderConfig) -> PtScene {
 
             let mid = s.fmat[fi]
             raw_mat.push(if mid < n_mats { mid } else { 0 })
+            raw_obj_id.push(obj_tag)
 
             let bmin_x = std.f32.min(x0, std.f32.min(x1, x2))
             let bmin_y = std.f32.min(y0, std.f32.min(y1, y2))
@@ -588,186 +553,24 @@ pub fn pathtrace_build_scene(scene: Scene3D, config: RenderConfig) -> PtScene {
             let bmax_x = std.f32.max(x0, std.f32.max(x1, x2))
             let bmax_y = std.f32.max(y0, std.f32.max(y1, y2))
             let bmax_z = std.f32.max(z0, std.f32.max(z1, z2))
-            tri_min.push(bmin_x); tri_min.push(bmin_y); tri_min.push(bmin_z)
-            tri_max.push(bmax_x); tri_max.push(bmax_y); tri_max.push(bmax_z)
-            tri_cen.push((x0 + x1 + x2) * (1.0 / 3.0))
-            tri_cen.push((y0 + y1 + y2) * (1.0 / 3.0))
-            tri_cen.push((z0 + z1 + z2) * (1.0 / 3.0))
+            tri_min_x.push(bmin_x)
+            tri_min_y.push(bmin_y)
+            tri_min_z.push(bmin_z)
+            tri_max_x.push(bmax_x)
+            tri_max_y.push(bmax_y)
+            tri_max_z.push(bmax_z)
+            tri_cx.push((x0 + x1 + x2) * (1.0 / 3.0))
+            tri_cy.push((y0 + y1 + y2) * (1.0 / 3.0))
+            tri_cz.push((z0 + z1 + z2) * (1.0 / 3.0))
         }
     }
 
     let n_tris = raw_mat.len()
-    let nodes: Vec<PtBvhNode> = Vec.with_capacity(if n_tris > 0 { n_tris * 2 } else { 1 })
-    let order: Vec<u32> = Vec.with_capacity(n_tris)
-    for i in 0..n_tris {
-        order.push(i.to_u32())
-    }
-
-    if n_tris > 0 {
-        nodes.push(PtBvhNode {
-            min_x: 0.0, min_y: 0.0, min_z: 0.0,
-            max_x: 0.0, max_y: 0.0, max_z: 0.0,
-            left_or_first: 0, count: 0,
-        })
-        let stack: Vec<PtBuildTask> = [PtBuildTask { node_idx: 0, start: 0, end: n_tris.to_u32() }]
-        while !stack.is_empty() {
-            let task = stack.pop() catch { NotFound => break }
-            let start_u = task.start.to_u64()
-            let end_u = task.end.to_u64()
-            let cnt = task.end - task.start
-
-            let bmin_x: f32 = 1e30; let bmin_y: f32 = 1e30; let bmin_z: f32 = 1e30
-            let bmax_x: f32 = -1e30; let bmax_y: f32 = -1e30; let bmax_z: f32 = -1e30
-            let cmin_x: f32 = 1e30; let cmin_y: f32 = 1e30; let cmin_z: f32 = 1e30
-            let cmax_x: f32 = -1e30; let cmax_y: f32 = -1e30; let cmax_z: f32 = -1e30
-            for idx in start_u..end_u {
-                let ti = order[idx].to_u64() * 3
-                bmin_x = std.f32.min(bmin_x, tri_min[ti])
-                bmin_y = std.f32.min(bmin_y, tri_min[ti + 1])
-                bmin_z = std.f32.min(bmin_z, tri_min[ti + 2])
-                bmax_x = std.f32.max(bmax_x, tri_max[ti])
-                bmax_y = std.f32.max(bmax_y, tri_max[ti + 1])
-                bmax_z = std.f32.max(bmax_z, tri_max[ti + 2])
-                cmin_x = std.f32.min(cmin_x, tri_cen[ti])
-                cmin_y = std.f32.min(cmin_y, tri_cen[ti + 1])
-                cmin_z = std.f32.min(cmin_z, tri_cen[ti + 2])
-                cmax_x = std.f32.max(cmax_x, tri_cen[ti])
-                cmax_y = std.f32.max(cmax_y, tri_cen[ti + 1])
-                cmax_z = std.f32.max(cmax_z, tri_cen[ti + 2])
-            }
-
-            if cnt <= 4 {
-                nodes[task.node_idx.to_u64()] = PtBvhNode {
-                    min_x: bmin_x, min_y: bmin_y, min_z: bmin_z,
-                    max_x: bmax_x, max_y: bmax_y, max_z: bmax_z,
-                    left_or_first: task.start, count: cnt,
-                }
-                continue
-            }
-
-            let best_cost: f32 = 1e30
-            let best_axis: u32 = 0
-            let best_split: f32 = 0.0
-            let found_split = false
-            let cmins: [f32; 3] = [cmin_x, cmin_y, cmin_z]
-            let cmaxs: [f32; 3] = [cmax_x, cmax_y, cmax_z]
-
-            for ax in 0..3u32 {
-                let c_lo = cmins[ax.to_u64()]
-                let c_hi = cmaxs[ax.to_u64()]
-                let extent = c_hi - c_lo
-                if extent < 1e-6 {
-                    continue
-                }
-                let bins: [SahBin; 8] = [sah_bin_empty(); 8]
-                let scale = 8.0 / extent
-                for idx in start_u..end_u {
-                    let ti = order[idx].to_u64()
-                    let c = pt_tri_cen_axis(tri_cen.view_of(), ti, ax)
-                    let bi = std.num.min(std.f32.max(0.0, (c - c_lo) * scale).to_u64(), 7)
-                    let b = bins[bi]
-                    let t3 = ti * 3
-                    b.min_x = std.f32.min(b.min_x, tri_min[t3])
-                    b.min_y = std.f32.min(b.min_y, tri_min[t3 + 1])
-                    b.min_z = std.f32.min(b.min_z, tri_min[t3 + 2])
-                    b.max_x = std.f32.max(b.max_x, tri_max[t3])
-                    b.max_y = std.f32.max(b.max_y, tri_max[t3 + 1])
-                    b.max_z = std.f32.max(b.max_z, tri_max[t3 + 2])
-                    b.count += 1
-                    bins[bi] = b
-                }
-
-                let left_area: [f32; 7] = [0.0; 7]
-                let left_cnt: [u32; 7] = [0; 7]
-                let lb = sah_bin_empty()
-                for s in 0..7u64 {
-                    let b = bins[s]
-                    if b.count > 0 {
-                        lb.min_x = std.f32.min(lb.min_x, b.min_x)
-                        lb.min_y = std.f32.min(lb.min_y, b.min_y)
-                        lb.min_z = std.f32.min(lb.min_z, b.min_z)
-                        lb.max_x = std.f32.max(lb.max_x, b.max_x)
-                        lb.max_y = std.f32.max(lb.max_y, b.max_y)
-                        lb.max_z = std.f32.max(lb.max_z, b.max_z)
-                        lb.count += b.count
-                    }
-                    left_cnt[s] = lb.count
-                    left_area[s] = if lb.count > 0 {
-                        box_area_f32(lb.min_x, lb.min_y, lb.min_z, lb.max_x, lb.max_y, lb.max_z)
-                    } else {
-                        0.0
-                    }
-                }
-
-                let rb = sah_bin_empty()
-                for ri in 0..7u64 {
-                    let s = 6 - ri
-                    let b = bins[s + 1]
-                    if b.count > 0 {
-                        rb.min_x = std.f32.min(rb.min_x, b.min_x)
-                        rb.min_y = std.f32.min(rb.min_y, b.min_y)
-                        rb.min_z = std.f32.min(rb.min_z, b.min_z)
-                        rb.max_x = std.f32.max(rb.max_x, b.max_x)
-                        rb.max_y = std.f32.max(rb.max_y, b.max_y)
-                        rb.max_z = std.f32.max(rb.max_z, b.max_z)
-                        rb.count += b.count
-                    }
-                    let lc = left_cnt[s]
-                    if lc > 0 && rb.count > 0 {
-                        let r_area = box_area_f32(rb.min_x, rb.min_y, rb.min_z, rb.max_x, rb.max_y, rb.max_z)
-                        let cost = lc.to_f32() * left_area[s] + rb.count.to_f32() * r_area
-                        if cost < best_cost {
-                            best_cost = cost
-                            best_axis = ax
-                            best_split = c_lo + (s + 1).to_f32() * (extent * 0.125)
-                            found_split = true
-                        }
-                    }
-                }
-            }
-
-            let mid_u = start_u
-            if found_split {
-                let i = start_u
-                let j = end_u
-                while i < j {
-                    let ti = order[i].to_u64()
-                    if pt_tri_cen_axis(tri_cen.view_of(), ti, best_axis) < best_split {
-                        i += 1
-                    } else {
-                        j -= 1
-                        let tmp = order[i]
-                        order[i] = order[j]
-                        order[j] = tmp
-                    }
-                }
-                mid_u = i
-            }
-            if mid_u == start_u || mid_u == end_u {
-                mid_u = start_u + (end_u - start_u) / 2
-            }
-
-            let left_idx = nodes.len().to_u32()
-            nodes.push(PtBvhNode {
-                min_x: 0.0, min_y: 0.0, min_z: 0.0,
-                max_x: 0.0, max_y: 0.0, max_z: 0.0,
-                left_or_first: 0, count: 0,
-            })
-            nodes.push(PtBvhNode {
-                min_x: 0.0, min_y: 0.0, min_z: 0.0,
-                max_x: 0.0, max_y: 0.0, max_z: 0.0,
-                left_or_first: 0, count: 0,
-            })
-            nodes[task.node_idx.to_u64()] = PtBvhNode {
-                min_x: bmin_x, min_y: bmin_y, min_z: bmin_z,
-                max_x: bmax_x, max_y: bmax_y, max_z: bmax_z,
-                left_or_first: left_idx, count: 0,
-            }
-            let mid_u32 = mid_u.to_u32()
-            stack.push(PtBuildTask { node_idx: left_idx + 1, start: mid_u32, end: task.end })
-            stack.push(PtBuildTask { node_idx: left_idx, start: task.start, end: mid_u32 })
-        }
-    }
+    let (nodes, order) = build_sah_bvh_nodes(
+        tri_min_x.view_of(), tri_min_y.view_of(), tri_min_z.view_of(),
+        tri_max_x.view_of(), tri_max_y.view_of(), tri_max_z.view_of(),
+        tri_cx.view_of(), tri_cy.view_of(), tri_cz.view_of(),
+    )
 
     // Reorder triangle arrays into BVH leaf order for contiguous cache-friendly traversal.
     let tri_geo: Vec<f32> = Vec.with_capacity(n_tris * 9)
@@ -778,6 +581,7 @@ pub fn pathtrace_build_scene(scene: Scene3D, config: RenderConfig) -> PtScene {
     let tri_tan: Vec<f32> = Vec.with_capacity(n_tris * 12)
     let tri_has_uv: Vec<u8> = Vec.with_capacity(n_tris)
     let tri_mat: Vec<u32> = Vec.with_capacity(n_tris)
+    let tri_obj_id: Vec<u32> = Vec.with_capacity(n_tris)
     for idx in 0..n_tris {
         let src = order[idx].to_u64()
         let s9 = src * 9
@@ -793,6 +597,7 @@ pub fn pathtrace_build_scene(scene: Scene3D, config: RenderConfig) -> PtScene {
         tri_has_vcol.push(raw_has_vcol[src])
         tri_has_uv.push(raw_has_uv[src])
         tri_mat.push(raw_mat[src])
+        tri_obj_id.push(raw_obj_id[src])
     }
 
     let lights_copy: Vec<SceneLight> = Vec.with_capacity(scene.lights.len())
@@ -813,6 +618,7 @@ pub fn pathtrace_build_scene(scene: Scene3D, config: RenderConfig) -> PtScene {
         tri_vcol,
         tri_has_vcol,
         tri_mat,
+        tri_obj_id,
         tri_uv,
         tri_tan,
         tri_has_uv,
@@ -841,30 +647,6 @@ pub fn pathtrace_build_scene(scene: Scene3D, config: RenderConfig) -> PtScene {
 
 // --- Iterative Stack BVH Traversal & Moller-Trumbore Intersection ---
 
-priv fn pt_slab_dist(
-    node: PtBvhNode,
-    ox: f32, oy: f32, oz: f32,
-    inv_dx: f32, inv_dy: f32, inv_dz: f32,
-    t_min: f32, t_max: f32,
-) -> f32 {
-    let tx0 = (node.min_x - ox) * inv_dx
-    let tx1 = (node.max_x - ox) * inv_dx
-    let t0 = std.f32.max(t_min, std.f32.min(tx0, tx1))
-    let t1 = std.f32.min(t_max, std.f32.max(tx0, tx1))
-
-    let ty0 = (node.min_y - oy) * inv_dy
-    let ty1 = (node.max_y - oy) * inv_dy
-    t0 = std.f32.max(t0, std.f32.min(ty0, ty1))
-    t1 = std.f32.min(t1, std.f32.max(ty0, ty1))
-
-    let tz0 = (node.min_z - oz) * inv_dz
-    let tz1 = (node.max_z - oz) * inv_dz
-    t0 = std.f32.max(t0, std.f32.min(tz0, tz1))
-    t1 = std.f32.min(t1, std.f32.max(tz0, tz1))
-
-    if t1 >= t0 { t0 } else { 1e30 }
-}
-
 @derive(Copy)
 priv struct PtHit {
     t: f32,
@@ -874,7 +656,7 @@ priv struct PtHit {
 }
 
 priv fn pt_intersect_bvh(
-    nodes: [PtBvhNode],
+    nodes: [BvhNode],
     tri_geo: [f32],
     ox: f32, oy: f32, oz: f32,
     dx: f32, dy: f32, dz: f32,
@@ -884,95 +666,10 @@ priv fn pt_intersect_bvh(
     floor_enabled: bool,
     floor_z: f32,
 ) -> PtHit {
-    let best_t = t_max
-    let best_u: f32 = 0.0
-    let best_v: f32 = 0.0
-    let best_id: u32 = PT_NO_HIT
-
-    let inv_dx = pt_safe_inv(dx)
-    let inv_dy = pt_safe_inv(dy)
-    let inv_dz = pt_safe_inv(dz)
-
-    if !nodes.is_empty() {
-        let root_d = pt_slab_dist(nodes[0], ox, oy, oz, inv_dx, inv_dy, inv_dz, t_min, best_t)
-        if root_d < 1e29 {
-            let stack: [u32; 64] = [0; 64]
-            let sp: u64 = 1
-            while sp > 0 {
-                sp -= 1
-                let node = nodes[stack[sp].to_u64()]
-                if node.count > 0 {
-                    let first = node.left_or_first.to_u64()
-                    let end = first + node.count.to_u64()
-                    for ti in first..end {
-                        let g = ti * 9
-                        let v0x = tri_geo[g]
-                        let v0y = tri_geo[g + 1]
-                        let v0z = tri_geo[g + 2]
-                        let e1x = tri_geo[g + 3]
-                        let e1y = tri_geo[g + 4]
-                        let e1z = tri_geo[g + 5]
-                        let e2x = tri_geo[g + 6]
-                        let e2y = tri_geo[g + 7]
-                        let e2z = tri_geo[g + 8]
-
-                        let px = dy * e2z - dz * e2y
-                        let py = dz * e2x - dx * e2z
-                        let pz = dx * e2y - dy * e2x
-                        let det = e1x * px + e1y * py + e1z * pz
-                        if std.f32.abs(det) < 1e-10 {
-                            continue
-                        }
-                        let inv_det = 1.0 / det
-                        let tx = ox - v0x
-                        let ty = oy - v0y
-                        let tz = oz - v0z
-                        let u = (tx * px + ty * py + tz * pz) * inv_det
-                        if u < 0.0 || u > 1.0 {
-                            continue
-                        }
-                        let qx = ty * e1z - tz * e1y
-                        let qy = tz * e1x - tx * e1z
-                        let qz = tx * e1y - ty * e1x
-                        let v = (dx * qx + dy * qy + dz * qz) * inv_det
-                        if v < 0.0 || u + v > 1.0 {
-                            continue
-                        }
-                        let t = (e2x * qx + e2y * qy + e2z * qz) * inv_det
-                        if t > t_min && t < best_t {
-                            if has_section && (oz + dz * t) > section_z {
-                                continue
-                            }
-                            best_t = t
-                            best_u = u
-                            best_v = v
-                            best_id = ti.to_u32()
-                        }
-                    }
-                } else {
-                    let li = node.left_or_first
-                    let ri = li + 1
-                    let ld = pt_slab_dist(nodes[li.to_u64()], ox, oy, oz, inv_dx, inv_dy, inv_dz, t_min, best_t)
-                    let rd = pt_slab_dist(nodes[ri.to_u64()], ox, oy, oz, inv_dx, inv_dy, inv_dz, t_min, best_t)
-                    let hit_l = ld < 1e29
-                    let hit_r = rd < 1e29
-                    if hit_l && hit_r {
-                        if ld < rd {
-                            if sp < 64 { stack[sp] = ri; sp += 1 }
-                            if sp < 64 { stack[sp] = li; sp += 1 }
-                        } else {
-                            if sp < 64 { stack[sp] = li; sp += 1 }
-                            if sp < 64 { stack[sp] = ri; sp += 1 }
-                        }
-                    } else if hit_l {
-                        if sp < 64 { stack[sp] = li; sp += 1 }
-                    } else if hit_r {
-                        if sp < 64 { stack[sp] = ri; sp += 1 }
-                    }
-                }
-            }
-        }
-    }
+    let (found, best_t, best_u, best_v, best_ti) = bvh_ray_closest_hit(
+        nodes, tri_geo, ox, oy, oz, dx, dy, dz, t_min, t_max, has_section, section_z,
+    )
+    let best_id: u32 = if found { best_ti.to_u32() } else { PT_NO_HIT }
 
     if floor_enabled && dz < -1e-6 {
         let t_fl = (floor_z - oz) / dz
@@ -989,7 +686,7 @@ priv fn pt_intersect_bvh(
 
 /// Shadow transmittance through BVH (returns RGB transmittance; glass tints shadows!).
 priv fn pt_intersect_shadow_bvh(
-    nodes: [PtBvhNode],
+    nodes: [BvhNode],
     tri_geo: [f32],
     tri_mat: [u32],
     mat_snaps: [MatSnap],
@@ -1002,75 +699,71 @@ priv fn pt_intersect_shadow_bvh(
     if nodes.is_empty() {
         return (1.0, 1.0, 1.0)
     }
-    let inv_dx = pt_safe_inv(dx)
-    let inv_dy = pt_safe_inv(dy)
-    let inv_dz = pt_safe_inv(dz)
-    if pt_slab_dist(nodes[0], ox, oy, oz, inv_dx, inv_dy, inv_dz, t_min, t_max) >= 1e29 {
+    let inv_dx = bvh_safe_inv(dx)
+    let inv_dy = bvh_safe_inv(dy)
+    let inv_dz = bvh_safe_inv(dz)
+    if ray_aabb_intersect(nodes[0], ox, oy, oz, inv_dx, inv_dy, inv_dz, t_min, t_max) >= 1e29 {
         return (1.0, 1.0, 1.0)
     }
 
     let tr_r: f32 = 1.0
     let tr_g: f32 = 1.0
     let tr_b: f32 = 1.0
+    let seen_t: [f32; 8] = [0.0; 8]
+    let seen_m: [u32; 8] = [0; 8]
+    let n_seen: u64 = 0
     let stack: [u32; 64] = [0; 64]
     let sp: u64 = 1
+    let overflow: Vec<u32> = []
 
-    while sp > 0 {
-        sp -= 1
-        let node = nodes[stack[sp].to_u64()]
+    while sp > 0 || !overflow.is_empty() {
+        let node_idx = if !overflow.is_empty() {
+            overflow.pop() catch { NotFound => break }
+        } else {
+            sp -= 1
+            stack[sp]
+        }
+        let node = nodes[node_idx.to_u64()]
         if node.count > 0 {
             let first = node.left_or_first.to_u64()
             let end = first + node.count.to_u64()
             for ti in first..end {
-                let g = ti * 9
-                let v0x = tri_geo[g]
-                let v0y = tri_geo[g + 1]
-                let v0z = tri_geo[g + 2]
-                let e1x = tri_geo[g + 3]
-                let e1y = tri_geo[g + 4]
-                let e1z = tri_geo[g + 5]
-                let e2x = tri_geo[g + 6]
-                let e2y = tri_geo[g + 7]
-                let e2z = tri_geo[g + 8]
-
-                let px = dy * e2z - dz * e2y
-                let py = dz * e2x - dx * e2z
-                let pz = dx * e2y - dy * e2x
-                let det = e1x * px + e1y * py + e1z * pz
-                if std.f32.abs(det) < 1e-10 {
-                    continue
-                }
-                let inv_det = 1.0 / det
-                let tx = ox - v0x
-                let ty = oy - v0y
-                let tz = oz - v0z
-                let u = (tx * px + ty * py + tz * pz) * inv_det
-                if u < 0.0 || u > 1.0 {
-                    continue
-                }
-                let qx = ty * e1z - tz * e1y
-                let qy = tz * e1x - tx * e1z
-                let qz = tx * e1y - ty * e1x
-                let v = (dx * qx + dy * qy + dz * qz) * inv_det
-                if v < 0.0 || u + v > 1.0 {
-                    continue
-                }
-                let t = (e2x * qx + e2y * qy + e2z * qz) * inv_det
-                if t > t_min && t < t_max {
+                let (hit, t, _u, _v, det) = ray_tri_intersect(tri_geo, ti, ox, oy, oz, dx, dy, dz, t_min, t_max)
+                if hit {
                     if has_section && (oz + dz * t) > section_z {
                         continue
                     }
                     let ms = mat_snaps[tri_mat[ti].to_u64()]
                     if ms.transmission > 0.05 {
-                        let tw = std.f32.clamp(ms.transmission, 0.0, 1.0)
-                        let cr = srgb_to_linear_f32(ms.color[0])
-                        let cg = srgb_to_linear_f32(ms.color[1])
-                        let cb = srgb_to_linear_f32(ms.color[2])
-                        tr_r *= 0.25 * tw + 0.75 * tw * cr
-                        tr_g *= 0.25 * tw + 0.75 * tw * cg
-                        tr_b *= 0.25 * tw + 0.75 * tw * cb
-                        if tr_r < 0.01 && tr_g < 0.01 && tr_b < 0.01 {
-                            return (0.0, 0.0, 0.0)
+                        // Only attenuate on entry faces (det > 0 <=> dot(ray_dir, n_geo) < 0)
+                        // and deduplicate shared-edge coplanar hits so attenuation is never squared.
+                        if det > 0.0 {
+                            let mid = tri_mat[ti]
+                            let dup = false
+                            let eps_t = std.f32.max(1e-4, t * 1e-4)
+                            for sk in 0..n_seen {
+                                if seen_m[sk] == mid && std.f32.abs(seen_t[sk] - t) < eps_t {
+                                    dup = true
+                                    break
+                                }
+                            }
+                            if !dup {
+                                if n_seen < 8 {
+                                    seen_t[n_seen] = t
+                                    seen_m[n_seen] = mid
+                                    n_seen += 1
+                                }
+                                let tw = std.f32.clamp(ms.transmission, 0.0, 1.0)
+                                let cr = srgb_to_linear_f32(ms.color[0])
+                                let cg = srgb_to_linear_f32(ms.color[1])
+                                let cb = srgb_to_linear_f32(ms.color[2])
+                                tr_r *= 0.25 * tw + 0.75 * tw * cr
+                                tr_g *= 0.25 * tw + 0.75 * tw * cg
+                                tr_b *= 0.25 * tw + 0.75 * tw * cb
+                                if tr_r < 0.01 && tr_g < 0.01 && tr_b < 0.01 {
+                                    return (0.0, 0.0, 0.0)
+                                }
+                            }
                         }
                     } else {
                         return (0.0, 0.0, 0.0)
@@ -1080,11 +773,11 @@ priv fn pt_intersect_shadow_bvh(
         } else {
             let li = node.left_or_first
             let ri = li + 1
-            if pt_slab_dist(nodes[ri.to_u64()], ox, oy, oz, inv_dx, inv_dy, inv_dz, t_min, t_max) < 1e29 {
-                if sp < 64 { stack[sp] = ri; sp += 1 }
+            if ray_aabb_intersect(nodes[ri.to_u64()], ox, oy, oz, inv_dx, inv_dy, inv_dz, t_min, t_max) < 1e29 {
+                if sp < 64 { stack[sp] = ri; sp += 1 } else { overflow.push(ri) }
             }
-            if pt_slab_dist(nodes[li.to_u64()], ox, oy, oz, inv_dx, inv_dy, inv_dz, t_min, t_max) < 1e29 {
-                if sp < 64 { stack[sp] = li; sp += 1 }
+            if ray_aabb_intersect(nodes[li.to_u64()], ox, oy, oz, inv_dx, inv_dy, inv_dz, t_min, t_max) < 1e29 {
+                if sp < 64 { stack[sp] = li; sp += 1 } else { overflow.push(li) }
             }
         }
     }
@@ -1144,7 +837,7 @@ priv fn pt_phase_hg(cos_theta: f32, g: f32) -> f32 {
 /// Stratified jittered single-scattering ray march along primary camera ray `(0 .. march_dist)`.
 priv fn pt_march_volumetric(
     ctx: PtTraceCtx,
-    nodes: [PtBvhNode],
+    nodes: [BvhNode],
     tri_geo: [f32],
     tri_mat: [u32],
     mat_snaps: [MatSnap],
@@ -1346,12 +1039,13 @@ priv struct PtTraceCtx {
 
 priv fn pt_trace_sample(
     ctx: PtTraceCtx,
-    nodes: [PtBvhNode],
+    nodes: [BvhNode],
     tri_geo: [f32],
     tri_norm: [f32],
     tri_vcol: [f32],
     tri_has_vcol: [u8],
     tri_mat: [u32],
+    tri_obj_id: [u32],
     tri_uv: [f32],
     tri_tan: [f32],
     tri_has_uv: [u8],
@@ -1370,7 +1064,7 @@ priv fn pt_trace_sample(
     ray_ox: f32, ray_oy: f32, ray_oz: f32,
     ray_dx: f32, ray_dy: f32, ray_dz: f32,
     mut rng: u64,
-) -> (f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32) {
+) -> (f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, u32) {
     let ox = ray_ox
     let oy = ray_oy
     let oz = ray_oz
@@ -1389,6 +1083,7 @@ priv fn pt_trace_sample(
     let aov_ar: f32 = 0.0; let aov_ag: f32 = 0.0; let aov_ab: f32 = 0.0
     let aov_nx: f32 = 0.0; let aov_ny: f32 = 0.0; let aov_nz: f32 = 0.0
     let aov_d: f32 = ctx.rad * 20.0
+    let aov_obj: u32 = 0
     let primary_hit = false
     let primary_hit_t: f32 = std.f32.max(ctx.rad * 4.5, 80.0)
 
@@ -1630,25 +1325,23 @@ priv fn pt_trace_sample(
             }
         }
 
-        // Capture primary-ray AOVs for edge-preserving À-Trous denoising
+        // Capture primary-ray AOVs for edge-preserving À-Trous denoising and MRT output
         if bounce == 0 {
             primary_hit = true
             primary_hit_t = hit.t
-            if transmission > 0.25 {
-                aov_ar = 0.65 + 0.35 * base_r
-                aov_ag = 0.65 + 0.35 * base_g
-                aov_ab = 0.65 + 0.35 * base_b
-            } else {
-                aov_ar = base_r + std.f32.min(em_r, 1.0)
-                aov_ag = base_g + std.f32.min(em_g, 1.0)
-                aov_ab = base_b + std.f32.min(em_b, 1.0)
+            if !is_floor && hit.tri_idx.to_u64() < tri_obj_id.len() {
+                aov_obj = tri_obj_id[hit.tri_idx.to_u64()]
             }
+            let tr_w = transmission
+            aov_ar = (base_r + std.f32.min(em_r, 1.0)) * (1.0 - tr_w) + (0.65 + 0.35 * base_r) * tr_w
+            aov_ag = (base_g + std.f32.min(em_g, 1.0)) * (1.0 - tr_w) + (0.65 + 0.35 * base_g) * tr_w
+            aov_ab = (base_b + std.f32.min(em_b, 1.0)) * (1.0 - tr_w) + (0.65 + 0.35 * base_b) * tr_w
             aov_nx = n_x; aov_ny = n_y; aov_nz = n_z
             aov_d = hit.t
             if is_inspect {
                 let n_ins = Vec3 { x: n_x.to_f64(), y: n_y.to_f64(), z: n_z.to_f64() }
                 let ic = eval_inspect_channel_rgb(ctx.channel_inspect, (base_r, base_g, base_b), n_ins, pbr_ao, pbr_curv, pbr_thick, roughness, metallic)
-                return (ic.0, ic.1, ic.2, 1.0, ic.0, ic.1, ic.2, aov_nx, aov_ny, aov_nz, aov_d)
+                return (ic.0, ic.1, ic.2, 1.0, ic.0, ic.1, ic.2, aov_nx, aov_ny, aov_nz, aov_d, aov_obj)
             }
         }
 
@@ -1663,8 +1356,9 @@ priv fn pt_trace_sample(
             break
         }
 
-        // --- Dielectric Glass / Transmissive Branch ---
-        if transmission > 0.05 && !is_floor {
+        // --- Dielectric Glass / Transmissive Branch (stochastic blend over [0, 1]) ---
+        let do_transmit = transmission > 0.001 && !is_floor && (transmission >= 0.999 || pt_rand(mut rng) < transmission)
+        if do_transmit {
             // Beer-Lambert interior absorption when exiting medium
             if !front_face {
                 let d_scale = hit.t / thickness
@@ -1674,20 +1368,24 @@ priv fn pt_trace_sample(
             }
 
             let ior_eff = ior
-            if dispersion > 0.001 && hero_disp_ch < 0 {
-                let u_ch = pt_rand(mut rng)
-                if u_ch < 0.3333333 {
-                    hero_disp_ch = 0
+            if dispersion > 0.001 {
+                if hero_disp_ch < 0 {
+                    let u_ch = pt_rand(mut rng)
+                    if u_ch < 0.3333333 {
+                        hero_disp_ch = 0
+                        th_r *= 3.0; th_g = 0.0; th_b = 0.0
+                    } else if u_ch < 0.6666667 {
+                        hero_disp_ch = 1
+                        th_r = 0.0; th_g *= 3.0; th_b = 0.0
+                    } else {
+                        hero_disp_ch = 2
+                        th_r = 0.0; th_g = 0.0; th_b *= 3.0
+                    }
+                }
+                if hero_disp_ch == 0 {
                     ior_eff = std.f32.max(ior - dispersion * 0.6, 1.02)
-                    th_r *= 3.0; th_g = 0.0; th_b = 0.0
-                } else if u_ch < 0.6666667 {
-                    hero_disp_ch = 1
-                    ior_eff = ior
-                    th_r = 0.0; th_g *= 3.0; th_b = 0.0
-                } else {
-                    hero_disp_ch = 2
+                } else if hero_disp_ch == 2 {
                     ior_eff = ior + dispersion * 0.6
-                    th_r = 0.0; th_g = 0.0; th_b *= 3.0
                 }
             }
 
@@ -2090,7 +1788,7 @@ priv fn pt_trace_sample(
     }
 
     let (cr, cg, cb) = pt_clamp_firefly(rad_r, rad_g, rad_b)
-    (cr, cg, cb, out_alpha, aov_ar, aov_ag, aov_ab, aov_nx, aov_ny, aov_nz, aov_d)
+    (cr, cg, cb, out_alpha, aov_ar, aov_ag, aov_ab, aov_nx, aov_ny, aov_nz, aov_d, aov_obj)
 }
 
 // --- Edge-Preserving À-Trous Wavelet Denoiser ---
@@ -2300,38 +1998,44 @@ priv fn pt_make_trace_ctx(
     }
 }
 
-priv fn pt_merge_batch(mut buf: PathtraceBuffer, batch: [f32], spp_batch: u32) {
+priv fn pt_merge_batch(mut buf: PathtraceBuffer, batch: [f32], spp_batch: u32, aov_far: f32) {
     let total = buf.width.to_u64() * buf.height.to_u64()
+    if buf.aov_obj_id.len() != total {
+        buf.aov_obj_id = Vec.filled(total, 0)
+    }
+    buf.aov_far = std.f32.max(aov_far, 1e-3)
     let prev_spp = buf.total_spp
     let new_spp = prev_spp + spp_batch
     let inv_batch = 1.0 / spp_batch.to_f32()
     let w_old = prev_spp.to_f32() / new_spp.to_f32()
     let w_new = spp_batch.to_f32() / new_spp.to_f32()
     for i in 0..total {
-        let b11 = i * 11
+        let b12 = i * 12
         let i3 = i * 3
-        buf.accum_rgb[i3] += batch[b11]
-        buf.accum_rgb[i3 + 1] += batch[b11 + 1]
-        buf.accum_rgb[i3 + 2] += batch[b11 + 2]
-        buf.accum_alpha[i] += batch[b11 + 3]
+        buf.accum_rgb[i3] += batch[b12]
+        buf.accum_rgb[i3 + 1] += batch[b12 + 1]
+        buf.accum_rgb[i3 + 2] += batch[b12 + 2]
+        buf.accum_alpha[i] += batch[b12 + 3]
+        let oid = batch[b12 + 11].to_u32()
         if prev_spp == 0 {
-            buf.aov_albedo[i3] = batch[b11 + 4] * inv_batch
-            buf.aov_albedo[i3 + 1] = batch[b11 + 5] * inv_batch
-            buf.aov_albedo[i3 + 2] = batch[b11 + 6] * inv_batch
-            let (nx, ny, nz) = pt_f32_norm3(batch[b11 + 7], batch[b11 + 8], batch[b11 + 9])
-            if (batch[b11 + 7] * batch[b11 + 7] + batch[b11 + 8] * batch[b11 + 8] + batch[b11 + 9] * batch[b11 + 9]) > 1e-4 {
+            buf.aov_albedo[i3] = batch[b12 + 4] * inv_batch
+            buf.aov_albedo[i3 + 1] = batch[b12 + 5] * inv_batch
+            buf.aov_albedo[i3 + 2] = batch[b12 + 6] * inv_batch
+            let (nx, ny, nz) = pt_f32_norm3(batch[b12 + 7], batch[b12 + 8], batch[b12 + 9])
+            if (batch[b12 + 7] * batch[b12 + 7] + batch[b12 + 8] * batch[b12 + 8] + batch[b12 + 9] * batch[b12 + 9]) > 1e-4 {
                 buf.aov_normal[i3] = nx; buf.aov_normal[i3 + 1] = ny; buf.aov_normal[i3 + 2] = nz
             } else {
                 buf.aov_normal[i3] = 0.0; buf.aov_normal[i3 + 1] = 0.0; buf.aov_normal[i3 + 2] = 0.0
             }
-            buf.aov_depth[i] = batch[b11 + 10] * inv_batch
+            buf.aov_depth[i] = batch[b12 + 10] * inv_batch
+            buf.aov_obj_id[i] = oid
         } else {
-            buf.aov_albedo[i3] = buf.aov_albedo[i3] * w_old + (batch[b11 + 4] * inv_batch) * w_new
-            buf.aov_albedo[i3 + 1] = buf.aov_albedo[i3 + 1] * w_old + (batch[b11 + 5] * inv_batch) * w_new
-            buf.aov_albedo[i3 + 2] = buf.aov_albedo[i3 + 2] * w_old + (batch[b11 + 6] * inv_batch) * w_new
-            let bx = batch[b11 + 7] * inv_batch
-            let by = batch[b11 + 8] * inv_batch
-            let bz = batch[b11 + 9] * inv_batch
+            buf.aov_albedo[i3] = buf.aov_albedo[i3] * w_old + (batch[b12 + 4] * inv_batch) * w_new
+            buf.aov_albedo[i3 + 1] = buf.aov_albedo[i3 + 1] * w_old + (batch[b12 + 5] * inv_batch) * w_new
+            buf.aov_albedo[i3 + 2] = buf.aov_albedo[i3 + 2] * w_old + (batch[b12 + 6] * inv_batch) * w_new
+            let bx = batch[b12 + 7] * inv_batch
+            let by = batch[b12 + 8] * inv_batch
+            let bz = batch[b12 + 9] * inv_batch
             let mx = buf.aov_normal[i3] * w_old + bx * w_new
             let my = buf.aov_normal[i3 + 1] * w_old + by * w_new
             let mz = buf.aov_normal[i3 + 2] * w_old + bz * w_new
@@ -2339,7 +2043,10 @@ priv fn pt_merge_batch(mut buf: PathtraceBuffer, batch: [f32], spp_batch: u32) {
                 let (nx, ny, nz) = pt_f32_norm3(mx, my, mz)
                 buf.aov_normal[i3] = nx; buf.aov_normal[i3 + 1] = ny; buf.aov_normal[i3 + 2] = nz
             }
-            buf.aov_depth[i] = buf.aov_depth[i] * w_old + (batch[b11 + 10] * inv_batch) * w_new
+            buf.aov_depth[i] = buf.aov_depth[i] * w_old + (batch[b12 + 10] * inv_batch) * w_new
+            if buf.aov_obj_id[i] == 0 && oid > 0 {
+                buf.aov_obj_id[i] = oid
+            }
         }
     }
     buf.total_spp = new_spp
@@ -2411,6 +2118,7 @@ pub fn pathtrace_step_parallel(
     let vcol_v = pt_scene.tri_vcol.view_of()
     let hvc_v = pt_scene.tri_has_vcol.view_of()
     let mat_v = pt_scene.tri_mat.view_of()
+    let oid_v = pt_scene.tri_obj_id.view_of()
     let uv_v = pt_scene.tri_uv.view_of()
     let tan_v = pt_scene.tri_tan.view_of()
     let huv_v = pt_scene.tri_has_uv.view_of()
@@ -2427,21 +2135,22 @@ pub fn pathtrace_step_parallel(
     let cc_v = env_cdf.cond_cdf.view_of()
     let cp_v = env_cdf.pdf_texel.view_of()
 
-    let batch: Vec<f32> = Vec.filled(total * 11, 0.0)
+    let batch: Vec<f32> = Vec.filled(total * 12, 0.0)
     let workers = std.num.max(std.tasks.Tasks.width(), 1)
     let rows_per_chunk: u64 = std.num.max((h.to_u64() + workers * 2 - 1) / (workers * 2), 1)
-    let chunk_len = rows_per_chunk * w64 * 11
+    let chunk_len = rows_per_chunk * w64 * 12
 
-    std.tasks.par_for_chunks_mut(mut batch.items.slice_mut(0, total * 11), chunk_len, { ci, mut chunk =>
+    std.tasks.par_for_chunks_mut(mut batch.items.slice_mut(0, total * 12), chunk_len, { ci, mut chunk =>
         let y0 = (ci * rows_per_chunk).to_u32()
-        let nrows = (chunk.len() / (w64 * 11)).to_u32()
+        let nrows = (chunk.len() / (w64 * 12)).to_u32()
         for ly in 0..nrows {
             let py = y0 + ly
-            let crow = ly.to_u64() * w64 * 11
+            let crow = ly.to_u64() * w64 * 12
             for px in 0..w {
                 let sr: f32 = 0.0; let sg: f32 = 0.0; let sb: f32 = 0.0; let sa: f32 = 0.0
                 let ar: f32 = 0.0; let ag: f32 = 0.0; let ab: f32 = 0.0
                 let nx: f32 = 0.0; let ny: f32 = 0.0; let nz: f32 = 0.0; let dp: f32 = 0.0
+                let first_oid: u32 = 0
                 for si in 0..spp_batch {
                     let s_idx = base_spp + si
                     let rng = pt_rng_seed(px, py, s_idx + 1)
@@ -2471,23 +2180,25 @@ pub fn pathtrace_step_parallel(
                         dx = nddx; dy = nddy; dz = nddz
                     }
                     let res = pt_trace_sample(
-                        ctx, nodes_v, geo_v, norm_v, vcol_v, hvc_v, mat_v, uv_v, tan_v, huv_v, pbr_v, baked_v, mmi_v, snaps_v, zsl_v,
+                        ctx, nodes_v, geo_v, norm_v, vcol_v, hvc_v, mat_v, oid_v, uv_v, tan_v, huv_v, pbr_v, baked_v, mmi_v, snaps_v, zsl_v,
                         lights_v, mips_v, offs_v, dims_v, cm_v, cc_v, cp_v,
                         rox, roy, roz, dx, dy, dz, mut rng,
                     )
                     sr += res.0; sg += res.1; sb += res.2; sa += res.3
                     ar += res.4; ag += res.5; ab += res.6
                     nx += res.7; ny += res.8; nz += res.9; dp += res.10
+                    if first_oid == 0 && res.11 > 0 { first_oid = res.11 }
                 }
-                let oi = crow + px.to_u64() * 11
+                let oi = crow + px.to_u64() * 12
                 chunk[oi] = sr; chunk[oi + 1] = sg; chunk[oi + 2] = sb; chunk[oi + 3] = sa
                 chunk[oi + 4] = ar; chunk[oi + 5] = ag; chunk[oi + 6] = ab
                 chunk[oi + 7] = nx; chunk[oi + 8] = ny; chunk[oi + 9] = nz; chunk[oi + 10] = dp
+                chunk[oi + 11] = first_oid.to_f32()
             }
         }
     })
 
-    pt_merge_batch(mut buf, batch.view_of(), spp_batch)
+    pt_merge_batch(mut buf, batch.view_of(), spp_batch, ctx.rad * 20.0)
 }
 
 /// Resolve `PathtraceBuffer` into an sRGB `zmedia.ImageRgba` with optional À-Trous denoising,
@@ -2577,9 +2288,23 @@ pub fn render_pathtrace_scalar(
     config: RenderConfig,
     env: EnvMap,
 ) -> zmedia.ImageRgba {
+    render_pathtrace_scalar_buf(scene, width, height, eye, target, up, fov_deg, config, env).1
+}
+
+priv fn render_pathtrace_scalar_buf(
+    scene: Scene3D,
+    width: u32,
+    height: u32,
+    eye: Vec3,
+    target: Vec3,
+    up: Vec3,
+    fov_deg: f64,
+    config: RenderConfig,
+    env: EnvMap,
+) -> (PathtraceBuffer, zmedia.ImageRgba) {
     let total = width.to_u64() * height.to_u64()
     if total == 0 {
-        return zmedia.ImageRgba { width, height, pixels: [] }
+        return (PathtraceBuffer.new(width, height), zmedia.ImageRgba { width, height, pixels: [] })
     }
     let pt_scene = pathtrace_build_scene(scene, config)
     let buf = PathtraceBuffer.new(width, height)
@@ -2619,13 +2344,14 @@ pub fn render_pathtrace_scalar(
     let inv_h = 1.0 / height.to_f32()
     let inv_spp = 1.0 / spp.to_f32()
 
-    let batch: Vec<f32> = Vec.filled(total * 11, 0.0)
+    let batch: Vec<f32> = Vec.filled(total * 12, 0.0)
     let nodes_v = pt_scene.nodes.view_of()
     let geo_v = pt_scene.tri_geo.view_of()
     let norm_v = pt_scene.tri_norm.view_of()
     let vcol_v = pt_scene.tri_vcol.view_of()
     let hvc_v = pt_scene.tri_has_vcol.view_of()
     let mat_v = pt_scene.tri_mat.view_of()
+    let oid_v = pt_scene.tri_obj_id.view_of()
     let uv_v = pt_scene.tri_uv.view_of()
     let tan_v = pt_scene.tri_tan.view_of()
     let huv_v = pt_scene.tri_has_uv.view_of()
@@ -2643,11 +2369,12 @@ pub fn render_pathtrace_scalar(
     let cp_v = env_cdf.pdf_texel.view_of()
 
     for py in 0..height {
-        let row = py.to_u64() * width.to_u64() * 11
+        let row = py.to_u64() * width.to_u64() * 12
         for px in 0..width {
             let sr: f32 = 0.0; let sg: f32 = 0.0; let sb: f32 = 0.0; let sa: f32 = 0.0
             let ar: f32 = 0.0; let ag: f32 = 0.0; let ab: f32 = 0.0
             let nx: f32 = 0.0; let ny: f32 = 0.0; let nz: f32 = 0.0; let dp: f32 = 0.0
+            let first_oid: u32 = 0
             for si in 0..spp {
                 let rng = pt_rng_seed(px, py, si + 1)
                 let cp_x = pt_rand(mut rng)
@@ -2676,21 +2403,23 @@ pub fn render_pathtrace_scalar(
                     dx = nddx; dy = nddy; dz = nddz
                 }
                 let res = pt_trace_sample(
-                    ctx, nodes_v, geo_v, norm_v, vcol_v, hvc_v, mat_v, uv_v, tan_v, huv_v, pbr_v, baked_v, mmi_v, snaps_v, zsl_v,
+                    ctx, nodes_v, geo_v, norm_v, vcol_v, hvc_v, mat_v, oid_v, uv_v, tan_v, huv_v, pbr_v, baked_v, mmi_v, snaps_v, zsl_v,
                     lights_v, mips_v, offs_v, dims_v, cm_v, cc_v, cp_v,
                     rox, roy, roz, dx, dy, dz, mut rng,
                 )
                 sr += res.0; sg += res.1; sb += res.2; sa += res.3
                 ar += res.4; ag += res.5; ab += res.6
                 nx += res.7; ny += res.8; nz += res.9; dp += res.10
+                if first_oid == 0 && res.11 > 0 { first_oid = res.11 }
             }
-            let oi = row + px.to_u64() * 11
+            let oi = row + px.to_u64() * 12
             batch[oi] = sr; batch[oi + 1] = sg; batch[oi + 2] = sb; batch[oi + 3] = sa
             batch[oi + 4] = ar; batch[oi + 5] = ag; batch[oi + 6] = ab
             batch[oi + 7] = nx; batch[oi + 8] = ny; batch[oi + 9] = nz; batch[oi + 10] = dp
+            batch[oi + 11] = first_oid.to_f32()
         }
     }
-    pt_merge_batch(mut buf, batch.view_of(), spp)
+    pt_merge_batch(mut buf, batch.view_of(), spp, ctx.rad * 20.0)
 
     let hdr_rgb: Vec<f32> = Vec.filled(total * 3, 0.0)
     let alpha: Vec<f32> = Vec.filled(total, 1.0)
@@ -2740,7 +2469,7 @@ pub fn render_pathtrace_scalar(
             }
         }
     }
-    zmedia.ImageRgba { width, height, pixels: rgba }
+    (buf, zmedia.ImageRgba { width, height, pixels: rgba })
 }
 
 /// Helper building an `EnvMap` from `scene` matching `raster3d` conventions.
@@ -2757,15 +2486,18 @@ priv fn pt_buf_to_mrt(buf: PathtraceBuffer, move img: zmedia.ImageRgba) -> Frame
     let depth: Vec<f32> = Vec.filled(total, 1.0)
     let normals: Vec<f32> = Vec.with_capacity(total * 3)
     let object_id: Vec<u32> = Vec.filled(total, 0)
+    let far_d = std.f32.max(buf.aov_far, 1e-3)
+    let has_oid = buf.aov_obj_id.len() == total
     for i in 0..total {
         let ni = i * 3
         let nx = buf.aov_normal[ni]
         let ny = buf.aov_normal[ni + 1]
         let nz = buf.aov_normal[ni + 2]
         normals.push(nx); normals.push(ny); normals.push(nz)
-        if (nx * nx + ny * ny + nz * nz) > 0.1 {
-            depth[i] = std.f32.clamp(buf.aov_depth[i] / 1000.0, 0.0, 1.0)
-            object_id[i] = 1
+        let is_hit = (nx * nx + ny * ny + nz * nz) > 0.1 || (has_oid && buf.aov_obj_id[i] > 0)
+        if is_hit {
+            depth[i] = std.f32.clamp(buf.aov_depth[i] / far_d, 0.0, 0.9999)
+            object_id[i] = if has_oid { buf.aov_obj_id[i] } else { 0 }
         }
     }
     FrameMrt {
@@ -2812,18 +2544,6 @@ priv fn pt_render_mrt_scalar(
     cfg: RenderConfig,
 ) -> FrameMrt {
     let env = pt_scene_env(scene)
-    let img = render_pathtrace_scalar(scene, width, height, eye, target, up, fov_deg, cfg, env)
-    let total = width.to_u64() * height.to_u64()
-    let object_id: Vec<u32> = Vec.filled(total, 0)
-    for i in 0..total {
-        if img.pixels[i * 4 + 3] > 0 {
-            object_id[i] = 1
-        }
-    }
-    FrameMrt {
-        rgba: img,
-        depth: Vec.filled(total, 0.5),
-        normals: Vec.filled(total * 3, 0.0),
-        object_id,
-    }
+    let (buf, img) = render_pathtrace_scalar_buf(scene, width, height, eye, target, up, fov_deg, cfg, env)
+    pt_buf_to_mrt(buf, move img)
 }

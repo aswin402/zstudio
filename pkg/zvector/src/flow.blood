@@ -105,6 +105,83 @@ priv fn flow_sample_bilinear(field: [f32], w: u32, h: u32, x: f32, y: f32) -> f3
     lerp_f32(top, bot, ty)
 }
 
+priv fn compute_lk_gradients(
+    lv_a_v: [f32],
+    w: u32,
+    h: u32,
+    win_r: u32,
+) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let wi = w.to_i32()
+    let hi = h.to_i32()
+    let npix = wu * hu
+    let ix: Vec<f32> = Vec.filled(npix, 0.0)
+    let iy: Vec<f32> = Vec.filled(npix, 0.0)
+    let ixx: Vec<f32> = Vec.filled(npix, 0.0)
+    let iyy: Vec<f32> = Vec.filled(npix, 0.0)
+    let ixy: Vec<f32> = Vec.filled(npix, 0.0)
+    for y in 0..hi {
+        let row = y.to_u64() * wu
+        let ym = clamp_i32(y - 1, 0, hi - 1).to_u64() * wu
+        let yp = clamp_i32(y + 1, 0, hi - 1).to_u64() * wu
+        for x in 0..wi {
+            let xu = x.to_u64()
+            let idx = row + xu
+            let xm = clamp_i32(x - 1, 0, wi - 1).to_u64()
+            let xp = clamp_i32(x + 1, 0, wi - 1).to_u64()
+            let gx = 0.5 * (lv_a_v[row + xp] - lv_a_v[row + xm])
+            let gy = 0.5 * (lv_a_v[yp + xu] - lv_a_v[ym + xu])
+            ix[idx] = gx
+            iy[idx] = gy
+            ixx[idx] = gx * gx
+            iyy[idx] = gy * gy
+            ixy[idx] = gx * gy
+        }
+    }
+    let sxx = box_filter_f32(ixx.view_of(), w, h, win_r)
+    let syy = box_filter_f32(iyy.view_of(), w, h, win_r)
+    let sxy = box_filter_f32(ixy.view_of(), w, h, win_r)
+    (ix, iy, sxx, syy, sxy)
+}
+
+priv fn solve_lk_step(
+    sxx: [f32],
+    syy: [f32],
+    sxy: [f32],
+    ixt: [f32],
+    iyt: [f32],
+    w: u32,
+    h: u32,
+    win_r: u32,
+    mut u: Vec<f32>,
+    mut v: Vec<f32>,
+) {
+    let sxt = box_filter_f32(ixt, w, h, win_r)
+    let syt = box_filter_f32(iyt, w, h, win_r)
+    let npix = w.to_u64() * h.to_u64()
+    let eps: f32 = 0.002
+    for i in 0..npix {
+        let a00 = sxx[i] + eps
+        let a11 = syy[i] + eps
+        let a01 = sxy[i]
+        let det = a00 * a11 - a01 * a01
+        if det > 1e-7 {
+            let inv_d = 1.0 / det
+            let b0 = -sxt[i]
+            let b1 = -syt[i]
+            u[i] += clamp_f32((a11 * b0 - a01 * b1) * inv_d, -4.0, 4.0)
+            v[i] += clamp_f32((-a01 * b0 + a00 * b1) * inv_d, -4.0, 4.0)
+        }
+    }
+    let su = box_filter_f32(u.view_of(), w, h, 1)
+    let sv = box_filter_f32(v.view_of(), w, h, 1)
+    for i in 0..npix {
+        u[i] = su[i]
+        v[i] = sv[i]
+    }
+}
+
 priv fn refine_flow_level(
     lv_a: GrayLevel,
     lv_b: GrayLevel,
@@ -118,35 +195,9 @@ priv fn refine_flow_level(
     let wu = w.to_u64()
     let hu = h.to_u64()
     let npix = wu * hu
-    let wi = w.to_i32()
-    let hi = h.to_i32()
-
-    // Spatial gradients and structure tensor components computed once per level.
-    let ix: Vec<f32> = Vec.filled(npix, 0.0)
-    let iy: Vec<f32> = Vec.filled(npix, 0.0)
-    let ixx: Vec<f32> = Vec.filled(npix, 0.0)
-    let iyy: Vec<f32> = Vec.filled(npix, 0.0)
-    let ixy: Vec<f32> = Vec.filled(npix, 0.0)
-    for y in 0..hi {
-        let row = y.to_u64() * wu
-        for x in 0..wi {
-            let idx = row + x.to_u64()
-            let gx = 0.5 * (sample_gray_clamped(lv_a, x + 1, y) - sample_gray_clamped(lv_a, x - 1, y))
-            let gy = 0.5 * (sample_gray_clamped(lv_a, x, y + 1) - sample_gray_clamped(lv_a, x, y - 1))
-            ix[idx] = gx
-            iy[idx] = gy
-            ixx[idx] = gx * gx
-            iyy[idx] = gy * gy
-            ixy[idx] = gx * gy
-        }
-    }
-    let sxx = box_filter_f32(ixx.view_of(), w, h, win_r)
-    let syy = box_filter_f32(iyy.view_of(), w, h, win_r)
-    let sxy = box_filter_f32(ixy.view_of(), w, h, win_r)
-
+    let (ix, iy, sxx, syy, sxy) = compute_lk_gradients(lv_a.data.view_of(), w, h, win_r)
     let ixt: Vec<f32> = Vec.filled(npix, 0.0)
     let iyt: Vec<f32> = Vec.filled(npix, 0.0)
-    let eps: f32 = 0.002
 
     for _it in 0..iters {
         for y in 0..hu {
@@ -154,36 +205,13 @@ priv fn refine_flow_level(
             let row = y * wu
             for x in 0..wu {
                 let idx = row + x
-                let bw = sample_gray_bilinear(lv_b, x.to_f32() + u[idx], yf + v[idx])
+                let bw = flow_sample_bilinear(lv_b.data.view_of(), w, h, x.to_f32() + u[idx], yf + v[idx])
                 let it_v = bw - lv_a.data[idx]
                 ixt[idx] = ix[idx] * it_v
                 iyt[idx] = iy[idx] * it_v
             }
         }
-        let sxt = box_filter_f32(ixt.view_of(), w, h, win_r)
-        let syt = box_filter_f32(iyt.view_of(), w, h, win_r)
-
-        for i in 0..npix {
-            let a00 = sxx[i] + eps
-            let a11 = syy[i] + eps
-            let a01 = sxy[i]
-            let det = a00 * a11 - a01 * a01
-            if det > 1e-7 {
-                let inv_d = 1.0 / det
-                let b0 = -sxt[i]
-                let b1 = -syt[i]
-                let du = clamp_f32((a11 * b0 - a01 * b1) * inv_d, -4.0, 4.0)
-                let dv = clamp_f32((-a01 * b0 + a00 * b1) * inv_d, -4.0, 4.0)
-                u[i] += du
-                v[i] += dv
-            }
-        }
-        let su = box_filter_f32(u.view_of(), w, h, 1)
-        let sv = box_filter_f32(v.view_of(), w, h, 1)
-        for i in 0..npix {
-            u[i] = su[i]
-            v[i] = sv[i]
-        }
+        solve_lk_step(sxx.view_of(), syy.view_of(), sxy.view_of(), ixt.view_of(), iyt.view_of(), w, h, win_r, mut u, mut v)
     }
 }
 
@@ -273,47 +301,22 @@ pub fn compute_dense_optical_flow_parallel(
         if li == 0 {
             let wu = cw.to_u64()
             let hu = ch.to_u64()
-            let wi = cw.to_i32()
-            let hi = ch.to_i32()
             let n0 = wu * hu
             let chunk_rows = parallel_chunk_rows(hu)
             let chunk_len = wu * chunk_rows
             let lv_a_v = pyr_a[0].data.view_of()
             let lv_b_v = pyr_b[0].data.view_of()
-            let ix: Vec<f32> = Vec.filled(n0, 0.0)
-            let iy: Vec<f32> = Vec.filled(n0, 0.0)
-            let ixx: Vec<f32> = Vec.filled(n0, 0.0)
-            let iyy: Vec<f32> = Vec.filled(n0, 0.0)
-            let ixy: Vec<f32> = Vec.filled(n0, 0.0)
-            for y in 0..hi {
-                let row = y.to_u64() * wu
-                for x in 0..wi {
-                    let idx = row + x.to_u64()
-                    let xm = clamp_i32(x - 1, 0, wi - 1).to_u64()
-                    let xp = clamp_i32(x + 1, 0, wi - 1).to_u64()
-                    let ym = clamp_i32(y - 1, 0, hi - 1).to_u64() * wu
-                    let yp = clamp_i32(y + 1, 0, hi - 1).to_u64() * wu
-                    let gx = 0.5 * (lv_a_v[row + xp] - lv_a_v[row + xm])
-                    let gy = 0.5 * (lv_a_v[yp + x.to_u64()] - lv_a_v[ym + x.to_u64()])
-                    ix[idx] = gx
-                    iy[idx] = gy
-                    ixx[idx] = gx * gx
-                    iyy[idx] = gy * gy
-                    ixy[idx] = gx * gy
-                }
-            }
-            let sxx = box_filter_f32(ixx.view_of(), cw, ch, win_r)
-            let syy = box_filter_f32(iyy.view_of(), cw, ch, win_r)
-            let sxy = box_filter_f32(ixy.view_of(), cw, ch, win_r)
+            let (ix, iy, sxx, syy, sxy) = compute_lk_gradients(lv_a_v, cw, ch, win_r)
             let ix_v = ix.view_of()
             let iy_v = iy.view_of()
+            // Single parallel warp pass computes temporal residual `it_v` once, eliminating double bilinear warp.
+            let it_buf: Vec<f32> = Vec.filled(n0, 0.0)
             let ixt: Vec<f32> = Vec.filled(n0, 0.0)
             let iyt: Vec<f32> = Vec.filled(n0, 0.0)
-            let eps: f32 = 0.002
             for _it in 0..4u32 {
                 let uv_r = u.view_of()
                 let vv_r = v.view_of()
-                std.tasks.par_for_chunks_mut(mut ixt.items.slice_mut(0, n0), chunk_len, { ci, mut chunk =>
+                std.tasks.par_for_chunks_mut(mut it_buf.items.slice_mut(0, n0), chunk_len, { ci, mut chunk =>
                     let y0 = ci * chunk_rows
                     let nrows = chunk.len() / wu
                     for ly in 0..nrows {
@@ -324,44 +327,16 @@ pub fn compute_dense_optical_flow_parallel(
                         for x in 0..wu {
                             let idx = row + x
                             let bw = flow_sample_bilinear(lv_b_v, cw, ch, x.to_f32() + uv_r[idx], yf + vv_r[idx])
-                            chunk[crow + x] = ix_v[idx] * (bw - lv_a_v[idx])
+                            chunk[crow + x] = bw - lv_a_v[idx]
                         }
                     }
                 })
-                std.tasks.par_for_chunks_mut(mut iyt.items.slice_mut(0, n0), chunk_len, { ci, mut chunk =>
-                    let y0 = ci * chunk_rows
-                    let nrows = chunk.len() / wu
-                    for ly in 0..nrows {
-                        let y = y0 + ly
-                        let yf = y.to_f32()
-                        let row = y * wu
-                        let crow = ly * wu
-                        for x in 0..wu {
-                            let idx = row + x
-                            let bw = flow_sample_bilinear(lv_b_v, cw, ch, x.to_f32() + uv_r[idx], yf + vv_r[idx])
-                            chunk[crow + x] = iy_v[idx] * (bw - lv_a_v[idx])
-                        }
-                    }
-                })
-                let sxt = box_filter_f32(ixt.view_of(), cw, ch, win_r)
-                let syt = box_filter_f32(iyt.view_of(), cw, ch, win_r)
                 for i in 0..n0 {
-                    let a00 = sxx[i] + eps
-                    let a11 = syy[i] + eps
-                    let a01 = sxy[i]
-                    let det = a00 * a11 - a01 * a01
-                    if det > 1e-7 {
-                        let inv_d = 1.0 / det
-                        u[i] += clamp_f32((a11 * (-sxt[i]) - a01 * (-syt[i])) * inv_d, -4.0, 4.0)
-                        v[i] += clamp_f32((-a01 * (-sxt[i]) + a00 * (-syt[i])) * inv_d, -4.0, 4.0)
-                    }
+                    let it_v = it_buf[i]
+                    ixt[i] = ix_v[i] * it_v
+                    iyt[i] = iy_v[i] * it_v
                 }
-                let su = box_filter_f32(u.view_of(), cw, ch, 1)
-                let sv = box_filter_f32(v.view_of(), cw, ch, 1)
-                for i in 0..n0 {
-                    u[i] = su[i]
-                    v[i] = sv[i]
-                }
+                solve_lk_step(sxx.view_of(), syy.view_of(), sxy.view_of(), ixt.view_of(), iyt.view_of(), cw, ch, win_r, mut u, mut v)
             }
         } else {
             refine_flow_level(pyr_a[li], pyr_b[li], mut u, mut v, win_r, 6)
@@ -670,17 +645,51 @@ pub fn estimate_frame_motion_affine(
             let ey = py - (ry + sdy[i])
             errs[i] = ex * ex + ey * ey
         }
-        // Copy and sort residuals to pick 75th percentile threshold.
+        // Copy and heapsort residuals in O(N log N) to pick 75th percentile threshold.
         let sorted: Vec<f32> = Vec.with_capacity(n)
         for i in 0..n { sorted.push(errs[i]) }
-        for i in 1..n {
-            let key = sorted[i]
-            let j = i
-            while j > 0 && sorted[j - 1] > key {
-                sorted[j] = sorted[j - 1]
-                j -= 1
+        let start = n / 2
+        while start > 0 {
+            start -= 1
+            let root = start
+            loop {
+                let child = root * 2 + 1
+                if child >= n { break }
+                if child + 1 < n && sorted[child] < sorted[child + 1] {
+                    child += 1
+                }
+                if sorted[root] < sorted[child] {
+                    let tmp = sorted[root]
+                    sorted[root] = sorted[child]
+                    sorted[child] = tmp
+                    root = child
+                } else {
+                    break
+                }
             }
-            sorted[j] = key
+        }
+        let end = n
+        while end > 1 {
+            end -= 1
+            let tmp = sorted[end]
+            sorted[end] = sorted[0]
+            sorted[0] = tmp
+            let root: u64 = 0
+            loop {
+                let child = root * 2 + 1
+                if child >= end { break }
+                if child + 1 < end && sorted[child] < sorted[child + 1] {
+                    child += 1
+                }
+                if sorted[root] < sorted[child] {
+                    let sw = sorted[root]
+                    sorted[root] = sorted[child]
+                    sorted[child] = sw
+                    root = child
+                } else {
+                    break
+                }
+            }
         }
         let thr_idx = (n * 3) / 4
         let thr = sorted[if thr_idx < n { thr_idx } else { n - 1 }] + 1e-4

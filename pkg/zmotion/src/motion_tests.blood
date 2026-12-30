@@ -1241,15 +1241,17 @@ test "filmcraft nle edit algebra, j/l cuts, and markers" {
     assert seq.tracks[0].clips[1].source_in.value == f24(24 + 12).value
     assert nle_track_end(seq.tracks[0]) == before_roll
 
-    // Roll edit back past left edge clamps at >= 1 frame
+    // Roll edit back past right clip's source_in clamps without slipping/desyncing
     nle_roll_edit(mut seq, 0, "c1", "c2", -(f24(200).value.to_i64()))?
-    assert seq.tracks[0].clips[0].duration.value == f24(1).value
-    assert seq.tracks[0].clips[1].start.value == f24(1).value
+    assert seq.tracks[0].clips[1].source_in.value == 0
+    assert seq.tracks[0].clips[0].duration.value == f24(36).value
+    assert seq.tracks[0].clips[1].start.value == f24(36).value
     assert nle_track_end(seq.tracks[0]) == before_roll
 
     // Reset c1/c2 boundary via roll edit
-    nle_roll_edit(mut seq, 0, "c1", "c2", f24(47).value.to_i64())?
+    nle_roll_edit(mut seq, 0, "c1", "c2", f24(12).value.to_i64())?
     assert seq.tracks[0].clips[0].duration.value == f24(48).value
+    assert seq.tracks[0].clips[1].source_in.value == f24(24).value
     assert nle_track_end(seq.tracks[0]) == before_roll
 
     // Slip edit clamps strictly within [0, source_duration - active_source_span]
@@ -1286,14 +1288,18 @@ test "filmcraft nle edit algebra, j/l cuts, and markers" {
     nle_ripple_trim(mut seq, 0, "c3", false, -(f24(1000).value.to_i64()))?
     assert seq.tracks[0].clips[3].source_in.value == 0
 
-    // Rate stretch updates speed clamped to [0.1, 16.0]
+    // Rate stretch updates speed clamped to [0.1, 16.0] without overlapping following clips
     nle_rate_stretch(mut seq, 0, "c1", f24(20))?
     assert seq.tracks[0].clips[0].duration.value == f24(20).value
     assert approx_eq(seq.tracks[0].clips[0].speed, 2.0, 1e-9)
     nle_rate_stretch(mut seq, 0, "c1", f24(1))?
     assert approx_eq(seq.tracks[0].clips[0].speed, 16.0, 1e-9)
+    assert seq.tracks[0].clips[0].start.value + seq.tracks[0].clips[0].duration.value <= seq.tracks[0].clips[1].start.value
     nle_rate_stretch(mut seq, 0, "c1", f24(1000))?
-    assert approx_eq(seq.tracks[0].clips[0].speed, 0.1, 1e-9)
+    assert seq.tracks[0].clips[0].start.value + seq.tracks[0].clips[0].duration.value <= seq.tracks[0].clips[1].start.value
+    // Last clip has no following clip, so it hits the 0.1x lower speed clamp cleanly.
+    nle_rate_stretch(mut seq, 0, "c3", f24(10000))?
+    assert approx_eq(seq.tracks[0].clips[3].speed, 0.1, 1e-9)
 
     // Split audio trim (J-cut negative in, L-cut positive out)
     let j_ticks = -(f24(6).value.to_i64())
@@ -1481,4 +1487,426 @@ test "fcpxml v1.10 and otio markers interchange round-trip" {
     assert rt_otio.markers.len() == 3
     assert rt_otio.markers[0].frame == 12 && rt_otio.markers[0].label == "Logo Hit"
     assert rt_otio.markers[2].frame == 96 && rt_otio.markers[2].color == "#22c55e"
+}
+
+test "wave1 regression: physics sleep collision, nle invariants, recipes, and interchange" {
+    // 1. Sleeping dynamic body collision does not tunnel (moving body stops/rebounds cleanly).
+    let id_q = Quat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
+    let sleeper = SimBody {
+        body_kind: .Dynamic,
+        shape: .Sphere,
+        pos: Vec3d { x: 0.0, y: 0.0, z: 0.0 },
+        vel: Vec3d { x: 0.0, y: 0.0, z: 0.0 },
+        quat: id_q,
+        ang_vel: Vec3d { x: 0.0, y: 0.0, z: 0.0 },
+        half_extents: Vec3d { x: 1.0, y: 1.0, z: 1.0 },
+        bound_radius: 1.0,
+        inv_mass: 1.0,
+        inv_i_local: Vec3d { x: 2.5, y: 2.5, z: 2.5 },
+        restitution: 0.0,
+        friction: 0.3,
+        linear_damping: 0.0,
+        angular_damping: 0.0,
+        start_time_s: 0.0,
+        sleeping: true,
+        sleep_timer: 1.0,
+        grounded: true,
+    }
+    let mover = SimBody {
+        body_kind: .Dynamic,
+        shape: .Sphere,
+        pos: Vec3d { x: 0.0, y: 0.0, z: 1.9 },
+        vel: Vec3d { x: 0.0, y: 0.0, z: -0.02 },
+        quat: id_q,
+        ang_vel: Vec3d { x: 0.0, y: 0.0, z: 0.0 },
+        half_extents: Vec3d { x: 1.0, y: 1.0, z: 1.0 },
+        bound_radius: 1.0,
+        inv_mass: 1.0,
+        inv_i_local: Vec3d { x: 2.5, y: 2.5, z: 2.5 },
+        restitution: 0.0,
+        friction: 0.3,
+        linear_damping: 0.0,
+        angular_damping: 0.0,
+        start_time_s: 0.0,
+        sleeping: false,
+        sleep_timer: 0.0,
+        grounded: false,
+    }
+    resolve_body_pair(mut sleeper, mut mover, 0.5)
+    assert sleeper.sleeping
+    assert mover.vel.z >= -1e-6 // received full stopping impulse, not 50%
+
+    // 2. Repeated razor split produces unique IDs.
+    let seq = NleSequence {
+        name: "Wave1",
+        fps: FrameRate.fps_24(),
+        tracks: [
+            NleTrack {
+                name: "V1",
+                kind: "video",
+                clips: [
+                    NleClip {
+                        id: "clip",
+                        name: "A",
+                        source: "a.mov",
+                        start: f24(0),
+                        duration: f24(100),
+                        source_in: f24(20),
+                        source_duration: f24(120),
+                        speed: 1.0,
+                    },
+                    NleClip {
+                        id: "clip2",
+                        name: "B",
+                        source: "b.mov",
+                        start: f24(100),
+                        duration: f24(40),
+                        source_in: f24(10),
+                        source_duration: f24(80),
+                        speed: 1.0,
+                    },
+                    NleClip {
+                        id: "clip3",
+                        name: "C",
+                        source: "c.mov",
+                        start: f24(140),
+                        duration: f24(40),
+                        source_in: f24(5),
+                        source_duration: f24(80),
+                        speed: 1.0,
+                    },
+                ],
+            },
+        ],
+    }
+    assert nle_razor_split(mut seq, 0, f24(50))?
+    assert nle_razor_split(mut seq, 0, f24(25))?
+    assert nle_razor_split(mut seq, 0, f24(10))?
+    assert seq.tracks[0].clips.len() == 6
+    for i in 0..seq.tracks[0].clips.len() {
+        for j in (i + 1)..seq.tracks[0].clips.len() {
+            assert seq.tracks[0].clips[i].id != seq.tracks[0].clips[j].id
+        }
+    }
+
+    // 3. Slide clamps against both prev.source_duration and next.source_in.
+    let sseq = NleSequence {
+        name: "Slide",
+        fps: FrameRate.fps_24(),
+        tracks: [
+            NleTrack {
+                name: "V1",
+                kind: "video",
+                clips: [
+                    NleClip { id: "p", name: "P", source: "p.mov", start: f24(0), duration: f24(20), source_in: f24(0), source_duration: f24(25), speed: 1.0 },
+                    NleClip { id: "m", name: "M", source: "m.mov", start: f24(20), duration: f24(20), source_in: f24(0), source_duration: f24(40), speed: 1.0 },
+                    NleClip { id: "n", name: "N", source: "n.mov", start: f24(40), duration: f24(20), source_in: f24(4), source_duration: f24(60), speed: 1.0 },
+                ],
+            },
+        ],
+    }
+    nle_slide_edit(mut sseq, 0, "m", f24(15).value.to_i64())?
+    assert sseq.tracks[0].clips[0].duration.value == f24(25).value
+    nle_slide_edit(mut sseq, 0, "m", -(f24(20).value.to_i64()))?
+    assert sseq.tracks[0].clips[2].source_in.value == 0
+    assert sseq.tracks[0].clips[1].start.value == f24(16).value
+
+    // 4. Ripple trim & ripple delete refuse locked downstream clips atomically.
+    sseq.tracks[0].clips[2].locked = true
+    assert (try nle_ripple_trim(mut sseq, 0, "p", true, -(f24(5).value.to_i64()))) is .Err(_)
+    assert (try nle_ripple_delete(mut sseq, 0, "p")) is .Err(_)
+    assert sseq.tracks[0].clips[0].id == "p"
+    assert sseq.tracks[0].clips[2].start.value == f24(36).value
+
+    // 5. Rate stretch prevents overlap and keeps duration matching clamped speed.
+    sseq.tracks[0].clips[2].locked = false
+    nle_rate_stretch(mut sseq, 0, "p", f24(50))?
+    let p_end = sseq.tracks[0].clips[0].start.value + sseq.tracks[0].clips[0].duration.value
+    assert p_end <= sseq.tracks[0].clips[1].start.value
+
+    // 6. Recipes property alignment.
+    let empty_params: std.OrderedMap<str, str> = std.OrderedMap.new()
+    let ld = expand_recipe("svg_line_draw", "ld", .Absolute(Tick { value: 0 }), TICKS_PER_SEC, empty_params)?
+    assert ld.tracks[0].property == "draw_end"
+    let bf = expand_recipe("beat_flash", "bf", .Absolute(Tick { value: 0 }), TICKS_PER_SEC, empty_params)?
+    assert bf.tracks[0].property == "grade_exposure"
+
+    // 7. EDL sanitizes CR/LF; FCPXML omits empty single-track gap children and matches sequence format ID.
+    let dirty_tl = InterchangeTimeline {
+        name: "My\r\nTitle",
+        fps: FrameRate.fps_24(),
+        tracks: [
+            InterchangeTrack {
+                name: "V1",
+                kind: "Video",
+                clips: [
+                    InterchangeClip { name: "Shot\nOne", source: "dir/a\r.mov", start_frame: 10, duration_frames: 24 },
+                ],
+            },
+        ],
+    }
+    let edl = export_edl(dirty_tl)
+    assert edl.contains("TITLE: MyTitle\n")
+    assert edl.contains("* FROM CLIP NAME: ShotOne\n")
+    assert edl.contains("* SOURCE FILE: dir/a.mov\n")
+
+    let fcpx = export_fcpxml(dirty_tl)
+    assert fcpx.contains("name=\"Gap\" offset=\"0s\" start=\"0s\" duration=\"5/12s\"/>")
+
+    let multi_fmt_xml = "<fcpxml version=\"1.10\"><resources><format id=\"r1\" frameDuration=\"1/24s\"/><format id=\"r2\" frameDuration=\"1/60s\"/></resources><library><event name=\"E\"><project name=\"P\"><sequence format=\"r1\" duration=\"2s\"><spine><asset-clip name=\"A\" offset=\"0s\" start=\"0s\" duration=\"1s\"/></spine></sequence></project></event></library></fcpxml>"
+    let rt_fmt = import_fcpxml(multi_fmt_xml)?
+    assert rt_fmt.fps.num == 24 && rt_fmt.fps.den == 1
+}
+
+test "wave2_3: unified parse_easing, non-ASCII ascii_lower, scaled spline LUT, and windowed NCC sync" {
+    // 1. Unified parse_easing covers aliases, spring arities, clamped bezier, steps, and errors.
+    assert parse_easing("Linear")? is .Linear
+    assert parse_easing("step")? is .Hold
+    assert parse_easing("ease-in")? is .InCubic
+    assert parse_easing("ease-out")? is .OutCubic
+    assert parse_easing("ease-in-out")? is .InOutCubic
+    assert parse_easing("in-out-sine")? is .InOutSine
+    match parse_easing("ease")? {
+        .CubicBezier(x1, y1, x2, y2) => {
+            assert std.f64.abs(x1 - 0.25) < 1e-9
+            assert std.f64.abs(y1 - 0.1) < 1e-9
+            assert std.f64.abs(x2 - 0.25) < 1e-9
+            assert std.f64.abs(y2 - 1.0) < 1e-9
+        }
+        _ => assert false,
+    }
+    match parse_easing("spring")? {
+        .Spring { stiffness, damping, mass } => {
+            assert std.f64.abs(stiffness - 180.0) < 1e-9
+            assert std.f64.abs(damping - 16.0) < 1e-9
+            assert std.f64.abs(mass - 1.0) < 1e-9
+        }
+        _ => assert false,
+    }
+    match parse_easing("spring(240, 22)")? {
+        .Spring { stiffness, damping, mass } => {
+            assert std.f64.abs(stiffness - 240.0) < 1e-9
+            assert std.f64.abs(damping - 22.0) < 1e-9
+            assert std.f64.abs(mass - 1.0) < 1e-9
+        }
+        _ => assert false,
+    }
+    match parse_easing("spring(300, -5, 2.5)")? {
+        .Spring { stiffness, damping, mass } => {
+            assert std.f64.abs(stiffness - 300.0) < 1e-9
+            assert std.f64.abs(damping - 0.0) < 1e-9
+            assert std.f64.abs(mass - 2.5) < 1e-9
+        }
+        _ => assert false,
+    }
+    match parse_easing("bezier(-0.4, 0.2, 1.7, 0.9)")? {
+        .CubicBezier(x1, y1, x2, y2) => {
+            assert std.f64.abs(x1 - 0.0) < 1e-9
+            assert std.f64.abs(y1 - 0.2) < 1e-9
+            assert std.f64.abs(x2 - 1.0) < 1e-9
+            assert std.f64.abs(y2 - 0.9) < 1e-9
+        }
+        _ => assert false,
+    }
+    assert parse_easing("steps(6)")? is .Steps(6)
+    assert (try parse_easing("steps(0)")) is .Err(_)
+    assert (try parse_easing("not_an_easing")) is .Err(_)
+
+    // 2. Non-ASCII ascii_lower preserves UTF-8 bytes while lowercasing ASCII A-Z.
+    assert ascii_lower("Café-BRAND") == "café-brand"
+    assert parse_brand_md("# Café\n## ÉLAN\n- Primary: `#112233`\n- EASING_HERO: `bezier(-0.2, 0.1, 1.2, 0.9)`\n")?.easings.contains("EASING_HERO")
+
+    // 3. Spline LUT scales linearly with segment count beyond 256.
+    assert spline_lut_steps(4) == 256
+    assert spline_lut_steps(16) == 512
+    let pts: Vec<Vec3d> = []
+    for i in 0..20 {
+        pts.push(Vec3d { x: i.to_f64() * 2.0, y: std.f64.sin(i.to_f64() * 0.6), z: 0.0 })
+    }
+    let slen = spline3d_length(pts.view_of(), .Open)?
+    assert slen > 38.0
+    let p_mid = sample_spline3d(pts.view_of(), 0.5, .Open, 0.0)?
+    assert std.f64.abs(p_mid.pos.x - 19.0) < 1.5
+
+    // 4. Overlapping-window NCC multicam sync accurately recovers non-zero lag even with extra trailing energy.
+    let sr: u32 = 1000
+    let n_ref: u64 = 2000
+    let n_cam: u64 = 2000
+    let ref_s: Vec<f32> = Vec.filled(n_ref, 0.0)
+    let cam_s: Vec<f32> = Vec.filled(n_cam, 0.0)
+    // Shared clap pattern at ref t=0.40s and cam t=0.75s (+0.35s offset).
+    for i in 0..30 {
+        ref_s[400 + i] = 0.9
+        cam_s[750 + i] = 0.9
+    }
+    for i in 0..20 {
+        ref_s[900 + i] = 0.6
+        cam_s[1250 + i] = 0.6
+    }
+    let ref_buf = zmedia.AudioBuffer { sample_rate: sr, channels: 1, samples: ref_s }
+    let cam_buf = zmedia.AudioBuffer { sample_rate: sr, channels: 1, samples: cam_s }
+    let lag = sync_multicam_audio_offset(ref_buf, cam_buf, 1.0)
+    assert std.f64.abs(lag - 0.35) < 0.03
+}
+
+test "wave4 pgs stacked boxes clamped obb contact and scale-aware sleep" {
+    // 1. Clamped OBB contact point on offset overlapping boxes stays inside BOTH boxes' half-extents.
+    let id_q = quat_identity()
+    let box_a = SimBody {
+        body_kind: .Dynamic,
+        shape: .Box,
+        pos: Vec3d { x: 0.0, y: 0.0, z: 1.0 },
+        vel: Vec3d { x: 0.0, y: 0.0, z: 0.0 },
+        quat: id_q,
+        ang_vel: Vec3d { x: 0.0, y: 0.0, z: 0.0 },
+        half_extents: Vec3d { x: 1.0, y: 1.0, z: 1.0 },
+        bound_radius: std.f64.sqrt(3.0),
+        inv_mass: 1.0,
+        inv_i_local: Vec3d { x: 1.5, y: 1.5, z: 1.5 },
+        restitution: 0.0,
+        friction: 0.6,
+        linear_damping: 0.05,
+        angular_damping: 0.1,
+        start_time_s: 0.0,
+        sleeping: false,
+        sleep_timer: 0.0,
+        grounded: false,
+    }
+    let box_b = SimBody {
+        body_kind: .Dynamic,
+        shape: .Box,
+        pos: Vec3d { x: 1.6, y: 0.0, z: 2.8 },
+        vel: Vec3d { x: 0.0, y: 0.0, z: 0.0 },
+        quat: id_q,
+        ang_vel: Vec3d { x: 0.0, y: 0.0, z: 0.0 },
+        half_extents: Vec3d { x: 1.0, y: 1.0, z: 1.0 },
+        bound_radius: std.f64.sqrt(3.0),
+        inv_mass: 1.0,
+        inv_i_local: Vec3d { x: 1.5, y: 1.5, z: 1.5 },
+        restitution: 0.0,
+        friction: 0.6,
+        linear_damping: 0.05,
+        angular_damping: 0.1,
+        start_time_s: 0.0,
+        sleeping: false,
+        sleep_timer: 0.0,
+        grounded: false,
+    }
+    let .Some(m) = test_box_box_sat(box_a, box_b) else { assert false }
+    assert m.point.x >= -1.0001 && m.point.x <= 1.0001
+    assert m.point.z >= -0.0001 && m.point.z <= 2.0001
+    assert m.point.x >= 0.5999 && m.point.x <= 2.6001
+    assert m.point.z >= 1.7999 && m.point.z <= 3.8001
+
+    // 2. Iterative 4-pass PGS stabilizes two stacked boxes on a floor.
+    let stack: Vec<RigidBodySpec> = [
+        RigidBodySpec {
+            name: "bot",
+            init_pos: Vec3d { x: 0.0, y: 0.0, z: 1.0 },
+            half_extents: Vec3d { x: 1.0, y: 1.0, z: 1.0 },
+            shape: .Box,
+            mass: 2.0,
+            restitution: 0.0,
+            friction: 0.7,
+        },
+        RigidBodySpec {
+            name: "top",
+            init_pos: Vec3d { x: 0.0, y: 0.0, z: 3.0 },
+            half_extents: Vec3d { x: 1.0, y: 1.0, z: 1.0 },
+            shape: .Box,
+            mass: 1.0,
+            restitution: 0.0,
+            friction: 0.7,
+        },
+    ]
+    let meter_cfg = PhysicsWorldConfig {
+        gravity: Vec3d { x: 0.0, y: 0.0, z: -9.81 },
+        floor_z: 0.0,
+        substeps_per_sec: 240,
+    }
+    let settled = simulate_rigid_bodies_at(stack.view_of(), meter_cfg, 2.0)
+    let bot_pose = settled.get("bot")?
+    let top_pose = settled.get("top")?
+    assert std.f64.abs(bot_pose.pos.z - 1.0) < 0.05
+    assert std.f64.abs(top_pose.pos.z - 3.0) < 0.08
+    assert std.f64.abs(top_pose.pos.x) < 0.05
+    assert std.f64.abs(top_pose.pos.y) < 0.05
+
+    // 3. Meter-scale (g = -9.81) body moving at v = -1.5 m/s must NOT sleep prematurely.
+    let sim_vec: Vec<SimBody> = [
+        SimBody {
+            body_kind: .Dynamic,
+            shape: .Box,
+            pos: Vec3d { x: 0.0, y: 0.0, z: 1.0 },
+            vel: Vec3d { x: 0.0, y: 0.0, z: -1.5 },
+            quat: id_q,
+            ang_vel: Vec3d { x: 0.0, y: 0.0, z: 0.0 },
+            half_extents: Vec3d { x: 1.0, y: 1.0, z: 1.0 },
+            bound_radius: std.f64.sqrt(3.0),
+            inv_mass: 1.0,
+            inv_i_local: Vec3d { x: 1.5, y: 1.5, z: 1.5 },
+            restitution: 0.0,
+            friction: 0.0,
+            linear_damping: 0.0,
+            angular_damping: 0.0,
+            start_time_s: 0.0,
+            sleeping: false,
+            sleep_timer: 0.34,
+            grounded: true,
+        },
+    ]
+    let dt = 1.0 / 240.0
+    // Place well above floor so gravity/velocity stays around -1.5 m/s after setting grounded directly
+    sim_vec[0].pos.z = 10.0
+    step_physics_world(mut sim_vec, meter_cfg, 0.0, dt, 0.5)
+    assert !sim_vec[0].sleeping
+    assert sim_vec[0].sleep_timer == 0.0
+
+    // Direct grounded slow-moving check: keep vel.z = -1.5 m/s while resting on a static slab (no floor bounce).
+    let slab_vec: Vec<SimBody> = [
+        SimBody {
+            body_kind: .Static,
+            shape: .Box,
+            pos: Vec3d { x: 0.0, y: 0.0, z: 0.0 },
+            vel: Vec3d { x: 0.0, y: 0.0, z: 0.0 },
+            quat: id_q,
+            ang_vel: Vec3d { x: 0.0, y: 0.0, z: 0.0 },
+            half_extents: Vec3d { x: 5.0, y: 5.0, z: 1.0 },
+            bound_radius: std.f64.sqrt(51.0),
+            inv_mass: 0.0,
+            inv_i_local: Vec3d { x: 0.0, y: 0.0, z: 0.0 },
+            restitution: 0.0,
+            friction: 0.0,
+            linear_damping: 0.0,
+            angular_damping: 0.0,
+            start_time_s: 0.0,
+            sleeping: false,
+            sleep_timer: 0.0,
+            grounded: true,
+        },
+        SimBody {
+            body_kind: .Dynamic,
+            shape: .Box,
+            pos: Vec3d { x: 0.0, y: 0.0, z: 1.999 },
+            vel: Vec3d { x: 1.5, y: 0.0, z: 0.0 },
+            quat: id_q,
+            ang_vel: Vec3d { x: 0.0, y: 0.0, z: 0.0 },
+            half_extents: Vec3d { x: 1.0, y: 1.0, z: 1.0 },
+            bound_radius: std.f64.sqrt(3.0),
+            inv_mass: 1.0,
+            inv_i_local: Vec3d { x: 1.5, y: 1.5, z: 1.5 },
+            restitution: 0.0,
+            friction: 0.0,
+            linear_damping: 0.0,
+            angular_damping: 0.0,
+            start_time_s: 0.0,
+            sleeping: false,
+            sleep_timer: 0.34,
+            grounded: true,
+        },
+    ]
+    step_physics_world(mut slab_vec, meter_cfg, 0.0, dt, 0.5)
+    assert slab_vec[1].grounded
+    assert !slab_vec[1].sleeping
+    assert slab_vec[1].sleep_timer == 0.0
 }

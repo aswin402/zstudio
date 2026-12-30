@@ -1,4 +1,4 @@
-# ZStudio MCP & AI Agent Setup Guide (`v0.3.0`)
+# ZStudio MCP & AI Agent Setup Guide (`v0.3.1`)
 
 **`zstudio-mcp`** is a pure-Blood, zero-external-binary Model Context Protocol (MCP) server speaking newline-delimited JSON-RPC 2.0 over `stdio`. Its entire 5-tool schema fits in **`<= 4,400` characters** and its `.zs` core specification fits in **`<= 2,400` characters** — giving AI coding agents full 2D vector & photo finishing, kinetic video & NLE timelines, watertight 3D CAD, volumetric path tracing, polyphonic music, and **25-format** pure-Blood export powers (including layered `.psd` and `.fcpxml` v1.10) without bloating the context window.
 

@@ -3,7 +3,7 @@ name: zstudio
 description: Author, lint, inspect, render, and export unified 2D motion graphics, PhotoCraft retouching/warps/layered PSD, FilmCraft NLE optical-flow/multicam/FCPXML, watertight 3D CAD & procedural worlds, volumetric path tracing, polyphonic music/MIDI synthesis, and hybrid 2D+3D videos from a single declarative `.zs` script using ZStudio (pure Blood, zero external binaries). Use for kinetic typography, UI/diagram promos, mechanical CAD parts, procedural worlds, blueprints, `.png`/`.apng`/`.gif`/`.exr`/`.svg`/`.pdf`/`.psd`/`.lottie.json`/`.wav`/`.flac`/`.ffv1`/`.h264`/`.mkv`/`.mp4`/`.otio`/`.edl`/`.fcpxml`/`.srt`/`.vtt` renders, `.glb`/`.step`/`.3mf`/`.stl`/`.obj` exports, and live previews in `zstudio-ui`.
 ---
 
-# ZStudio — Unified 2D, PhotoCraft, FilmCraft, MaterialCraft, TextureCraft, 3D CAD, Music & Motion Studio (`v0.3.0`)
+# ZStudio — Unified 2D, PhotoCraft, FilmCraft, MaterialCraft, TextureCraft, 3D CAD, Music & Motion Studio (`v0.3.1`)
 
 ZStudio is a headless, pure-Blood creative and CAD studio engine with zero external binaries (no ffmpeg, no Node, no GPU required). One declarative `.zs` language drives vector layout, typography, kinetic timelines, color grading, optical tracking, polyphonic music/MIDI synthesis, broadcast audio mixing, watertight 3D polyhedral CAD, procedural terrain/scatter/shatter, and pure-Blood volumetric BVH path tracing with transactional strict linting.
 
@@ -31,7 +31,7 @@ Exposed tools (**5 tools**, compact schema strictly under 4,400 chars):
 | `inspect` | Read scene state without mutating: summary, `part` (`WT`, `NM`, `genus`, `vol`, `bbox`), pairwise `clearance`, planar `section`, MRT `pick`, `recipes`, spec `topic`, `audit`, or image `diff`. | `part?`, `clearance?: [a,b]`, `section?: {part,z}`, `pick?: {x,y,view?,width?,height?}`, `recipes?`, `topic?: "core\|2d\|3d\|motion\|shaders\|recipes\|audio\|gbnf\|audit\|diff"`, `at?`, `a?`, `b?` |
 | `tx` | Instant copy-on-write state control with atomic journal sync. | `action: "checkpoint"\|"rollback"\|"undo"\|"redo"\|"reset"`, `tag?`, `journal?` |
 | `lint` | Static pre-render lint across solids, contact overlap, layout/text overflow, timeline/rig cycles, negative-z occlusion, audio clipping/loudness, and `STALE_OVERRIDE_PATH` drift. | `overrides?` (`.zs.overrides.json` path) |
-| `export` | Export one `path` or batch `paths[]` across all **25** pure-Blood formats. | `path?`, `paths?`, `comp?`, `at?`, `frames?: "a..b"`, `view?`, `mode?`, `channel?`, `samples?`, `bounces?`, `transparent?`, `width?`, `height?`, `scene?=true`, `part?` |
+| `export` | Export one `path` or batch `paths[]` across all **25** pure-Blood formats + packed PBR texture sets. | `path?`, `paths?`, `export_textures?`, `texture_preset?`, `comp?`, `at?`, `frames?: "a..b"`, `view?`, `mode?`, `channel?`, `samples?`, `bounces?`, `transparent?`, `width?`, `height?`, `scene?=true`, `part?` |
 
 Supported pure-Blood formats (25 extensions):
 - **2D / Raster / Print / Layered:** `.png`, `.jpg`, `.apng`, `.gif`, `.exr`, `.svg`, `.pdf`, `.psd` (layered Photoshop v1 RLE), `.lottie.json`
@@ -81,7 +81,7 @@ zstudio-ui scene.zs --view iso --at 0 --screenshot out/preview.png
 
 ---
 
-## 3. `.zs` Language Quick Reference (`v0.3.0`)
+## 3. `.zs` Language Quick Reference (`v0.3.1`)
 
 Matches `zstudio.dsl.core_spec()` (`<= 2,400` chars; full details via `inspect(topic="2d"|"3d"|"motion"|"shaders"|"recipes"|"audio"|"color"|"gbnf")`):
 

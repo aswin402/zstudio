@@ -3,16 +3,6 @@ namespace zcad
 // 2D parametric sketch primitives, transforms, corner modifiers (fillet/chamfer/offset),
 // exact segment-subdivision planar 2D boolean engine, and multi-loop extrusion helper.
 
-/// Collection of closed 2D contours where CCW loops are outer boundaries and CW loops are holes.
-pub struct Sketch2D {
-    pub loops: Vec<Vec<(f64, f64)>>,
-}
-
-/// Construct an empty `Sketch2D`.
-pub fn Sketch2D.new() -> Sketch2D {
-    Sketch2D { loops: [] }
-}
-
 priv fn pt2_dist(a: (f64, f64), b: (f64, f64)) -> f64 {
     let dx = b.0 - a.0
     let dy = b.1 - a.1
@@ -284,7 +274,225 @@ priv fn line_intersect_2d(p: (f64, f64), r: (f64, f64), q: (f64, f64), s: (f64, 
     .Some(pt2_add(p, pt2_scale(r, t)))
 }
 
-/// Offset a 2D polygon outward (`delta > 0`) or inward (`delta < 0`) with miter-limit beveling.
+priv fn poly2d_has_self_intersection(pts: [(f64, f64)]) -> bool {
+    let n = pts.len()
+    if n < 4 {
+        return false
+    }
+    for i in 0..n {
+        let a = pts[i]
+        let b = pts[(i + 1) % n]
+        let min_ax = std.f64.min(a.0, b.0)
+        let max_ax = std.f64.max(a.0, b.0)
+        let min_ay = std.f64.min(a.1, b.1)
+        let max_ay = std.f64.max(a.1, b.1)
+        for j in (i + 2)..n {
+            if i == 0 && j == n - 1 {
+                continue
+            }
+            let c = pts[j]
+            let d = pts[(j + 1) % n]
+            if std.f64.max(c.0, d.0) < min_ax - 1e-9 || std.f64.min(c.0, d.0) > max_ax + 1e-9 {
+                continue
+            }
+            if std.f64.max(c.1, d.1) < min_ay - 1e-9 || std.f64.min(c.1, d.1) > max_ay + 1e-9 {
+                continue
+            }
+            let o1 = orient2d(a.0, a.1, b.0, b.1, c.0, c.1)
+            let o2 = orient2d(a.0, a.1, b.0, b.1, d.0, d.1)
+            let o3 = orient2d(c.0, c.1, d.0, d.1, a.0, a.1)
+            let o4 = orient2d(c.0, c.1, d.0, d.1, b.0, b.1)
+            if ((o1 > 1e-12 && o2 < -1e-12) || (o1 < -1e-12 && o2 > 1e-12))
+                && ((o3 > 1e-12 && o4 < -1e-12) || (o3 < -1e-12 && o4 > 1e-12))
+            {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn min_dist_to_poly_edges(p: (f64, f64), poly: [(f64, f64)]) -> f64 {
+    let n = poly.len()
+    let best_d2 = std.f64.INFINITY
+    for i in 0..n {
+        let d2 = point_to_seg_dist2(p, poly[i], poly[(i + 1) % n])
+        if d2 < best_d2 {
+            best_d2 = d2
+        }
+    }
+    std.f64.sqrt(best_d2)
+}
+
+/// Remove self-intersecting butterfly/inverted sub-loops from a polygon offset by subdividing
+/// all edges at intersections and filtering with exact winding + Minkowski erosion distance.
+priv fn offset2d_resolve_self_intersections(
+    orig_ccw: [(f64, f64)],
+    raw_ccw: [(f64, f64)],
+    delta: f64,
+) -> Vec<Vec<(f64, f64)>> {
+    let segs: Vec<Seg2D> = []
+    let min_x = std.f64.INFINITY
+    let min_y = std.f64.INFINITY
+    let max_x = std.f64.NEG_INFINITY
+    let max_y = std.f64.NEG_INFINITY
+    let n = raw_ccw.len()
+    for i in 0..n {
+        let a = raw_ccw[i]
+        let b = raw_ccw[(i + 1) % n]
+        if pt2_dist(a, b) > 1e-9 {
+            segs.push(Seg2D { a, b })
+            min_x = std.f64.min(min_x, a.0)
+            min_y = std.f64.min(min_y, a.1)
+            max_x = std.f64.max(max_x, a.0)
+            max_y = std.f64.max(max_y, a.1)
+        }
+    }
+    if segs.len() == 0 {
+        return []
+    }
+    let diag = std.f64.max(1.0, std.f64.hypot(max_x - min_x, max_y - min_y))
+    let snap_eps = std.f64.max(1e-7, diag * 1e-7)
+    let verts: Vec<(f64, f64)> = []
+    let seen_undir: Set<u64> = Set.new()
+    let undir_edges: Vec<(u32, u32)> = []
+    for i in 0..segs.len() {
+        let seg = segs[i]
+        let ts = collect_split_params(seg, segs.view_of())
+        let d = pt2_sub(seg.b, seg.a)
+        for k in 0..(ts.len() - 1) {
+            let t0 = ts[k]
+            let t1 = ts[k + 1]
+            if t1 - t0 <= 1e-9 {
+                continue
+            }
+            let u = pt2_snap_id(mut verts, pt2_add(seg.a, pt2_scale(d, t0)), snap_eps)
+            let v = pt2_snap_id(mut verts, pt2_add(seg.a, pt2_scale(d, t1)), snap_eps)
+            if u == v {
+                continue
+            }
+            let ek = edge_key_undir(u, v)
+            if seen_undir.insert(ek) {
+                undir_edges.push((u, v))
+            }
+        }
+    }
+
+    let kept_edges: Vec<(u32, u32)> = []
+    let base_eps = std.f64.max(1e-6, diag * 1e-5)
+    let is_inward = delta < 0.0
+
+    for i in 0..undir_edges.len() {
+        let (u, v) = undir_edges[i]
+        let pu = verts[u.to_u64()]
+        let pv = verts[v.to_u64()]
+        let d = pt2_sub(pv, pu)
+        let elen = std.f64.sqrt(pt2_dot(d, d))
+        if elen <= snap_eps * 0.5 {
+            continue
+        }
+        let mid = ((pu.0 + pv.0) * 0.5, (pu.1 + pv.1) * 0.5)
+        let min_d2 = base_eps * base_eps * 4.0
+        for j in 0..undir_edges.len() {
+            if j == i {
+                continue
+            }
+            let (ou, ov) = undir_edges[j]
+            let d2 = point_to_seg_dist2(mid, verts[ou.to_u64()], verts[ov.to_u64()])
+            if d2 > 1e-18 && d2 < min_d2 {
+                min_d2 = d2
+            }
+        }
+        let probe_eps = std.f64.clamp(std.f64.sqrt(min_d2) * 0.35, 1e-8, std.f64.min(base_eps, elen * 0.25))
+        let req_dist = std.f64.abs(delta) - probe_eps * 0.1
+        let n_left = (-d.1 / elen, d.0 / elen)
+        let pl = pt2_add(mid, pt2_scale(n_left, probe_eps))
+        let pr = pt2_sub(mid, pt2_scale(n_left, probe_eps))
+        let in_l = if is_inward {
+            winding_loop2d(pl.0, pl.1, orig_ccw) > 0 && min_dist_to_poly_edges(pl, orig_ccw) >= req_dist
+        } else {
+            winding_loop2d(pl.0, pl.1, raw_ccw) > 0 || winding_loop2d(pl.0, pl.1, orig_ccw) > 0
+        }
+        let in_r = if is_inward {
+            winding_loop2d(pr.0, pr.1, orig_ccw) > 0 && min_dist_to_poly_edges(pr, orig_ccw) >= req_dist
+        } else {
+            winding_loop2d(pr.0, pr.1, raw_ccw) > 0 || winding_loop2d(pr.0, pr.1, orig_ccw) > 0
+        }
+        if in_l && !in_r {
+            kept_edges.push((u, v))
+        } else if in_r && !in_l {
+            kept_edges.push((v, u))
+        }
+    }
+
+    if kept_edges.len() == 0 {
+        return []
+    }
+    let out_adj: Vec<Vec<u64>> = Vec.filled(verts.len(), [])
+    for ei in 0..kept_edges.len() {
+        out_adj[kept_edges[ei].0.to_u64()].push(ei)
+    }
+    let used: Vec<bool> = Vec.filled(kept_edges.len(), false)
+    let result: Vec<Vec<(f64, f64)>> = []
+    for start_ei in 0..kept_edges.len() {
+        if used[start_ei] {
+            continue
+        }
+        let loop_pts: Vec<(f64, f64)> = []
+        let cur_ei = start_ei
+        let guard: u64 = kept_edges.len() + 2
+        let steps: u64 = 0
+        let closed = false
+        while steps < guard {
+            steps += 1
+            if used[cur_ei] {
+                break
+            }
+            used[cur_ei] = true
+            let (u, v) = kept_edges[cur_ei]
+            loop_pts.push(verts[u.to_u64()])
+            if v == kept_edges[start_ei].0 {
+                closed = true
+                break
+            }
+            let cands = out_adj[v.to_u64()].view_of()
+            let next_ei: u64 = std.u64.MAX
+            let in_dir = pt2_sub(verts[u.to_u64()], verts[v.to_u64()])
+            let in_ang = std.f64.atan2(in_dir.1, in_dir.0)
+            let best_turn = std.f64.INFINITY
+            for ci in 0..cands.len() {
+                let cei = cands[ci]
+                if used[cei] {
+                    continue
+                }
+                let w = kept_edges[cei].1
+                let out_dir = pt2_sub(verts[w.to_u64()], verts[v.to_u64()])
+                let out_ang = std.f64.atan2(out_dir.1, out_dir.0)
+                let turn = out_ang - in_ang
+                while turn <= 0.0 { turn += 2.0 * std.f64.PI }
+                while turn > 2.0 * std.f64.PI { turn -= 2.0 * std.f64.PI }
+                if turn < best_turn {
+                    best_turn = turn
+                    next_ei = cei
+                }
+            }
+            if next_ei == std.u64.MAX {
+                break
+            }
+            cur_ei = next_ei
+        }
+        if closed && loop_pts.len() >= 3 {
+            let simplified = remove_collinear_2d(loop_pts.view_of())
+            if simplified.len() >= 3 && std.f64.abs(poly2d_signed_area(simplified.view_of())) > 1e-10 {
+                result.push(simplified)
+            }
+        }
+    }
+    result
+}
+
+/// Offset a 2D polygon outward (`delta > 0`) or inward (`delta < 0`) with miter-limit beveling
+/// and self-intersection / inverted butterfly loop resolution.
 pub fn offset2d(poly: [(f64, f64)], delta: f64, miter_limit: f64 = 4.0) -> Vec<(f64, f64)> fails { Error } {
     let pts = clean_loop2d(poly, 1e-9)
     let n = pts.len()
@@ -337,12 +545,33 @@ pub fn offset2d(poly: [(f64, f64)], delta: f64, miter_limit: f64 = 4.0) -> Vec<(
     if cleaned.len() < 3 {
         fail make_error(.DegenerateGeometry, "offset2d collapsed polygon")
     }
+    // Resolve self-intersections / butterfly loops created by concave inward or outward offsets.
+    if poly2d_has_self_intersection(cleaned.view_of()) || (delta < 0.0 && poly2d_signed_area(cleaned.view_of()) * orig_sign <= 1e-10) {
+        let orig_ccw = if orig_sign >= 0.0 { pts.clone() } else { reverse_pts2d(pts.view_of()) }
+        let raw_ccw = if orig_sign >= 0.0 { cleaned.clone() } else { reverse_pts2d(cleaned.view_of()) }
+        let resolved = offset2d_resolve_self_intersections(orig_ccw.view_of(), raw_ccw.view_of(), delta)
+        let best_idx: u64 = 0
+        let best_area = 0.0
+        let found = false
+        for ri in 0..resolved.len() {
+            let a = poly2d_signed_area(resolved[ri].view_of())
+            if a > best_area {
+                best_area = a
+                best_idx = ri
+                found = true
+            }
+        }
+        if !found || best_area <= 1e-10 {
+            fail make_error(.DegenerateGeometry, "offset2d collapsed or inverted polygon")
+        }
+        let picked = resolved[best_idx].clone()
+        return if orig_sign >= 0.0 { picked } else { reverse_pts2d(picked.view_of()) }
+    }
     // Check if an inward offset inverted the polygon area.
     let new_area = poly2d_signed_area(cleaned.view_of())
     if new_area * orig_sign <= 1e-10 {
         fail make_error(.DegenerateGeometry, "offset2d collapsed or inverted polygon")
     }
-    // Resolve simple self-intersections via boolean union with self if needed.
     cleaned
 }
 
@@ -765,6 +994,43 @@ pub fn intersect2d(a: [(f64, f64)], b: [(f64, f64)]) -> Vec<Vec<(f64, f64)>> fai
     bool2d_loops_impl(va.view_of(), vb.view_of(), .Intersect)
 }
 
+/// Compute a guaranteed strictly interior probe point for a hole loop using the centroid
+/// of the largest triangle from `earcut_2d` (falling back to vertex 0 if degenerate).
+priv fn hole_interior_probe(h_pts: [(f64, f64)]) -> (f64, f64) {
+    let n = h_pts.len()
+    if n < 3 {
+        return h_pts[0]
+    }
+    let ccw = if poly2d_signed_area(h_pts) < 0.0 {
+        reverse_pts2d(h_pts)
+    } else {
+        clean_loop2d(h_pts, 1e-12)
+    }
+    let m = ccw.len()
+    if m < 3 {
+        return h_pts[0]
+    }
+    let ids: Vec<u32> = Vec.with_capacity(m)
+    for i in 0..m {
+        ids.push(i.to_u32())
+    }
+    let tris = earcut_2d(ccw.view_of(), ids.view_of())
+    let best_area: f64 = 0.0
+    let best_pt = h_pts[0]
+    for ti in 0..tris.len() {
+        let (ia, ib, ic) = tris[ti]
+        let a = ccw[ia.to_u64()]
+        let b = ccw[ib.to_u64()]
+        let c = ccw[ic.to_u64()]
+        let area2 = std.f64.abs((b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0))
+        if area2 > best_area {
+            best_area = area2
+            best_pt = ((a.0 + b.0 + c.0) / 3.0, (a.1 + b.1 + c.1) / 3.0)
+        }
+    }
+    best_pt
+}
+
 /// Extrude a multi-loop 2D sketch (CCW outer contours, CW hole contours) into a watertight `PolySolid`.
 /// Automatically pairs each CW hole with its smallest enclosing CCW outer loop.
 pub fn extrude_sketch2d(loops: [Vec<(f64, f64)>], height: f64) -> PolySolid fails { Error } {
@@ -794,7 +1060,7 @@ pub fn extrude_sketch2d(loops: [Vec<(f64, f64)>], height: f64) -> PolySolid fail
     let grouped_holes: Vec<Vec<Vec<(f64, f64)>>> = Vec.filled(outers.len(), [])
     for hi in 0..holes.len() {
         let h_pts = holes[hi].view_of()
-        let probe = h_pts[0]
+        let probe = hole_interior_probe(h_pts)
         let best_oi: u64 = 0
         let best_area = std.f64.INFINITY
         let found = false
@@ -803,6 +1069,22 @@ pub fn extrude_sketch2d(loops: [Vec<(f64, f64)>], height: f64) -> PolySolid fail
                 best_area = outer_areas[oi]
                 best_oi = oi
                 found = true
+            }
+        }
+        if !found {
+            // Secondary fallback across remaining vertices if earcut centroid ever lands on boundary.
+            for vi in 0..h_pts.len() {
+                let vp = h_pts[vi]
+                for oi in 0..outers.len() {
+                    if point_in_poly2d(vp.0, vp.1, outers[oi].view_of()) && outer_areas[oi] < best_area {
+                        best_area = outer_areas[oi]
+                        best_oi = oi
+                        found = true
+                    }
+                }
+                if found {
+                    break
+                }
             }
         }
         if found {

@@ -50,8 +50,15 @@ priv fn flac_write_utf8_num(mut out: std.bytes.Writer, n: u64) {
         out.push_u8((0x80 | ((n >> 12) & 0x3F)).to_u8())
         out.push_u8((0x80 | ((n >> 6) & 0x3F)).to_u8())
         out.push_u8((0x80 | (n & 0x3F)).to_u8())
-    } else {
+    } else if n < 0x04000000 {
         out.push_u8((0xF8 | (n >> 24)).to_u8())
+        out.push_u8((0x80 | ((n >> 18) & 0x3F)).to_u8())
+        out.push_u8((0x80 | ((n >> 12) & 0x3F)).to_u8())
+        out.push_u8((0x80 | ((n >> 6) & 0x3F)).to_u8())
+        out.push_u8((0x80 | (n & 0x3F)).to_u8())
+    } else {
+        out.push_u8((0xFC | (n >> 30)).to_u8())
+        out.push_u8((0x80 | ((n >> 24) & 0x3F)).to_u8())
         out.push_u8((0x80 | ((n >> 18) & 0x3F)).to_u8())
         out.push_u8((0x80 | ((n >> 12) & 0x3F)).to_u8())
         out.push_u8((0x80 | ((n >> 6) & 0x3F)).to_u8())
@@ -640,7 +647,6 @@ pub fn decode_flac(bytes: [u8]) -> AudioBuffer fails { Error } {
             if channels != 2 {
                 fail make_error(.BadHeader, "FLAC stereo decorrelation requires 2 channels")
             }
-            fail make_error(.UnsupportedFormat, "FLAC stereo decorrelation channel assignments not supported")
         } else {
             fail make_error(.BadHeader, "reserved FLAC channel assignment")
         }
@@ -669,33 +675,51 @@ pub fn decode_flac(bytes: [u8]) -> AudioBuffer fails { Error } {
 
         let frame_samples: Vec<f32> = Vec.filled(block_size * ch, 0.0)
         let frame_max_val = ((1i64 << (frame_bps.to_i64() - 1)) - 1).to_f32()
+        let decoded_ch: Vec<Vec<i64>> = Vec.with_capacity(ch)
         let br = FlacBitReader { pos, bit_buf: 0, bit_count: 0 }
         for c in 0..ch {
+            // Stereo decorrelation side channel carries +1 bit of dynamic range (RFC 9639 §4.2)
+            let is_side = (ch_assign == 8 && c == 1)
+                || (ch_assign == 9 && c == 0)
+                || (ch_assign == 10 && c == 1)
+            let sub_bps: u32 = if is_side { frame_bps + 1 } else { frame_bps }
+
             let .Some(sub_hdr_u) = flac_br_read_bits(mut br, bytes, 8) else {
                 fail make_error(.Truncated, "truncated FLAC subframe header")
             }
             let sub_hdr = sub_hdr_u.to_u8()
-            if (sub_hdr & 0x80) != 0 || (sub_hdr & 0x01) != 0 {
-                fail make_error(.UnsupportedFormat, "unsupported FLAC subframe padding or wasted bits")
+            if (sub_hdr & 0x80) != 0 {
+                fail make_error(.BadHeader, "non-zero FLAC subframe padding bit")
             }
+            let wasted_bits: u32 = 0
+            if (sub_hdr & 0x01) != 0 {
+                let .Some(w_k) = flac_br_read_unary(mut br, bytes) else {
+                    fail make_error(.Truncated, "truncated FLAC wasted bits count")
+                }
+                wasted_bits = (w_k + 1).to_u32()
+                if wasted_bits >= sub_bps {
+                    fail make_error(.BadHeader, "FLAC wasted bits exceed subframe bit depth")
+                }
+            }
+            let eff_bps = sub_bps - wasted_bits
             let sub_type = (sub_hdr >> 1) & 0x3F
+            let ch_i64: Vec<i64> = Vec.filled(block_size, 0)
+
             if sub_type == 0 {
                 // Constant subframe
-                let .Some(raw_s) = flac_br_read_signed(mut br, bytes, frame_bps) else {
+                let .Some(raw_s) = flac_br_read_signed(mut br, bytes, eff_bps) else {
                     fail make_error(.Truncated, "truncated FLAC constant subframe")
                 }
-                let val = raw_s.to_f32() / frame_max_val
                 for i in 0..block_size {
-                    frame_samples[i * ch + c] = val
+                    ch_i64[i] = raw_s
                 }
             } else if sub_type == 1 {
                 // Verbatim subframe
                 for i in 0..block_size {
-                    let .Some(raw_s) = flac_br_read_signed(mut br, bytes, frame_bps) else {
+                    let .Some(raw_s) = flac_br_read_signed(mut br, bytes, eff_bps) else {
                         fail make_error(.Truncated, "truncated FLAC verbatim subframe")
                     }
-                    let val = raw_s.to_f32() / frame_max_val
-                    frame_samples[i * ch + c] = val
+                    ch_i64[i] = raw_s
                 }
             } else if sub_type >= 8 && sub_type <= 12 {
                 // FIXED predictor subframe (orders 0..4)
@@ -703,9 +727,8 @@ pub fn decode_flac(bytes: [u8]) -> AudioBuffer fails { Error } {
                 if order > block_size {
                     fail make_error(.BadHeader, "FLAC FIXED order exceeds block size")
                 }
-                let ch_i64: Vec<i64> = Vec.filled(block_size, 0)
                 for i in 0..order {
-                    let .Some(w) = flac_br_read_signed(mut br, bytes, frame_bps) else {
+                    let .Some(w) = flac_br_read_signed(mut br, bytes, eff_bps) else {
                         fail make_error(.Truncated, "truncated FLAC FIXED warmup sample")
                     }
                     ch_i64[i] = w
@@ -726,6 +749,9 @@ pub fn decode_flac(bytes: [u8]) -> AudioBuffer fails { Error } {
                     fail make_error(.BadHeader, "FLAC Rice partition count does not divide block size")
                 }
                 let part_len = block_size / parts
+                if part_len < order {
+                    fail make_error(.BadHeader, "FLAC Rice partition length shorter than predictor order")
+                }
                 let write_idx = order
                 for p in 0..parts {
                     let n_res = if p == 0 { part_len - order } else { part_len }
@@ -765,11 +791,145 @@ pub fn decode_flac(bytes: [u8]) -> AudioBuffer fails { Error } {
                         }
                     }
                 }
-                for i in 0..block_size {
-                    frame_samples[i * ch + c] = ch_i64[i].to_f32() / frame_max_val
+            } else if sub_type >= 32 && sub_type <= 63 {
+                // LPC predictor subframe (orders 1..32, RFC 9639 §9.2.6)
+                let order = ((sub_type & 31) + 1).to_u64()
+                if order > block_size {
+                    fail make_error(.BadHeader, "FLAC LPC order exceeds block size")
+                }
+                for i in 0..order {
+                    let .Some(w) = flac_br_read_signed(mut br, bytes, eff_bps) else {
+                        fail make_error(.Truncated, "truncated FLAC LPC warmup sample")
+                    }
+                    ch_i64[i] = w
+                }
+                let .Some(qlp_prec_raw) = flac_br_read_bits(mut br, bytes, 4) else {
+                    fail make_error(.Truncated, "truncated FLAC LPC coefficient precision")
+                }
+                if qlp_prec_raw == 15 {
+                    fail make_error(.BadHeader, "invalid FLAC LPC coefficient precision (15)")
+                }
+                let qlp_prec = (qlp_prec_raw + 1).to_u32()
+                let .Some(qlp_shift) = flac_br_read_signed(mut br, bytes, 5) else {
+                    fail make_error(.Truncated, "truncated FLAC LPC shift")
+                }
+                if qlp_shift < 0 {
+                    fail make_error(.BadHeader, "invalid negative FLAC LPC shift")
+                }
+                let coeffs: [i64; 32] = [0; 32]
+                for j in 0..order {
+                    let .Some(cv) = flac_br_read_signed(mut br, bytes, qlp_prec) else {
+                        fail make_error(.Truncated, "truncated FLAC LPC coefficient")
+                    }
+                    coeffs[j] = cv
+                }
+                let .Some(method) = flac_br_read_bits(mut br, bytes, 2) else {
+                    fail make_error(.Truncated, "truncated FLAC LPC residual coding method")
+                }
+                if method > 1 {
+                    fail make_error(.BadHeader, "invalid FLAC residual coding method")
+                }
+                let param_bits: u32 = if method == 0 { 4 } else { 5 }
+                let escape_val: u64 = if method == 0 { 15 } else { 31 }
+                let .Some(porder) = flac_br_read_bits(mut br, bytes, 4) else {
+                    fail make_error(.Truncated, "truncated FLAC LPC Rice partition order")
+                }
+                let parts = 1u64 << porder.to_u32()
+                if (block_size % parts) != 0 {
+                    fail make_error(.BadHeader, "FLAC Rice partition count does not divide block size")
+                }
+                let part_len = block_size / parts
+                if part_len < order {
+                    fail make_error(.BadHeader, "FLAC Rice partition length shorter than LPC order")
+                }
+                let write_idx = order
+                for p in 0..parts {
+                    let n_res = if p == 0 { part_len - order } else { part_len }
+                    let .Some(k_u) = flac_br_read_bits(mut br, bytes, param_bits) else {
+                        fail make_error(.Truncated, "truncated FLAC LPC Rice parameter")
+                    }
+                    if k_u == escape_val {
+                        let .Some(ebits_u) = flac_br_read_bits(mut br, bytes, 5) else {
+                            fail make_error(.Truncated, "truncated FLAC LPC escaped residual width")
+                        }
+                        let ebits = ebits_u.to_u32()
+                        for _ in 0..n_res {
+                            let r_val: i64 = if ebits == 0 {
+                                0
+                            } else {
+                                let .Some(rv) = flac_br_read_signed(mut br, bytes, ebits) else {
+                                    fail make_error(.Truncated, "truncated FLAC LPC escaped residual")
+                                }
+                                rv
+                            }
+                            let sum: i64 = 0
+                            for j in 0..order {
+                                sum += coeffs[j] * ch_i64[write_idx - 1 - j]
+                            }
+                            ch_i64[write_idx] = r_val + (sum >> qlp_shift)
+                            write_idx += 1
+                        }
+                    } else {
+                        let k = k_u.to_u32()
+                        for _ in 0..n_res {
+                            let .Some(q) = flac_br_read_unary(mut br, bytes) else {
+                                fail make_error(.Truncated, "truncated FLAC LPC Rice quotient")
+                            }
+                            let .Some(rem) = flac_br_read_bits(mut br, bytes, k) else {
+                                fail make_error(.Truncated, "truncated FLAC LPC Rice remainder")
+                            }
+                            let u = (q << k) | rem
+                            let r_val = flac_zigzag_decode(u)
+                            let sum: i64 = 0
+                            for j in 0..order {
+                                sum += coeffs[j] * ch_i64[write_idx - 1 - j]
+                            }
+                            ch_i64[write_idx] = r_val + (sum >> qlp_shift)
+                            write_idx += 1
+                        }
+                    }
                 }
             } else {
                 fail make_error(.UnsupportedFormat, "unsupported FLAC subframe type")
+            }
+
+            if wasted_bits > 0 {
+                let wb_i64 = wasted_bits.to_i64()
+                for i in 0..block_size {
+                    ch_i64[i] = ch_i64[i] << wb_i64
+                }
+            }
+            decoded_ch.push(ch_i64)
+        }
+
+        // Stereo channel decorrelation (RFC 9639 §4.2)
+        if ch_assign == 8 {
+            // Left-side: ch0 = L, ch1 = side = L - R => R = L - side
+            for i in 0..block_size {
+                let left = decoded_ch[0][i]
+                let side = decoded_ch[1][i]
+                decoded_ch[1][i] = left - side
+            }
+        } else if ch_assign == 9 {
+            // Right-side: ch0 = side = L - R, ch1 = R => L = R + side
+            for i in 0..block_size {
+                let side = decoded_ch[0][i]
+                let right = decoded_ch[1][i]
+                decoded_ch[0][i] = right + side
+            }
+        } else if ch_assign == 10 {
+            // Mid-side: mid = (mid << 1) | (side & 1); L = (mid + side) >> 1; R = (mid - side) >> 1
+            for i in 0..block_size {
+                let side = decoded_ch[1][i]
+                let mid = (decoded_ch[0][i] << 1) | (side & 1)
+                decoded_ch[0][i] = (mid + side) >> 1
+                decoded_ch[1][i] = (mid - side) >> 1
+            }
+        }
+
+        for c in 0..ch {
+            for i in 0..block_size {
+                frame_samples[i * ch + c] = decoded_ch[c][i].to_f32() / frame_max_val
             }
         }
         // Align reader back to next byte boundary (discard zero padding bits)

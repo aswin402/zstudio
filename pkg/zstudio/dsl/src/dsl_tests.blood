@@ -2099,3 +2099,144 @@ test "stage2 dsl materialcraft and texturecraft pipes, overrides, channel inspec
     assert eff.materials[hero_mi].pbr_maps.is_some()
     assert eff.materials[hero_mi].baked_maps.is_some()
 }
+
+test "wave1 regression: filtered list comp, short-circuit, eq, steps ease, 59.94fps, multicam seq, grad origin, j/l fps, ik anim" {
+    let src = """
+    nums = [x * 2 for x in [1, 2, 3, 4] if x > 2]
+    sc_and = (0 != 0) && (10 / 0 > 1)
+    sc_or = (1 == 1) || (10 / 0 > 1)
+    eq_dur = (1s == 1s) && (24f != 12f)
+    eq_list = ([1, 2] == [1, 2]) && ([1, 2] != [1, 3])
+    eq_col = (rgb(1.0, 0.0, 0.0) == rgb(1.0, 0.0, 0.0))
+
+    comp "w1" 200x100 @59.94fps 2s {
+      bg("#101010")
+      circle(cx=120, cy=60, r=20, fill="#ff0000", fill_to="#0000ff", name="off_circ")
+      rect(x=100, y=20, w=40, h=30, rx=8, fill="#ff0000", fill_to="#0000ff", name="off_rect")
+      tone(freq=440, dur=0.5s, j_cut=24f, l_cut=12f, name="cue_jl")
+      anim("off_circ", "opacity", from=0 if (!sc_and && sc_or && eq_dur && eq_list && eq_col) else 0.5, to=1 if nums == [6, 8] else 0.2, dur=1s, ease="steps(4)")
+      seq "mc_seg" at(0.5s) 1s {
+        multicam(["comp_a", "comp_b"], cuts=[[0.2s, 1]], name="cam")
+      }
+    }
+    """
+    let cmds = compile_to_commands_with_assets(
+        src,
+        std.OrderedMap.new(),
+        std.OrderedMap.new(),
+        120.0,
+        [],
+        "mm",
+        [],
+        std.OrderedMap.new(),
+    )?
+    let sess = zstudio.ir.TxSession.new(empty_test_doc())
+    let _ = sess.apply_batch(cmds.view_of(), false)?
+    let doc = sess.doc_view()
+    assert doc.comps.len() == 1
+    let c = doc.comps[0]
+    assert c.fps.num == 60000 && c.fps.den == 1001
+
+    // Offset circle and rounded rect gradients use canvas coordinates, not (0, 0).
+    match c.layers[0].fill {
+        .Some(.LinearGradient { x0, y0, .. }) => {
+            assert std.f32.abs(x0 - 100.0) < 1e-3
+            assert std.f32.abs(y0 - 40.0) < 1e-3
+        }
+        _ => assert false,
+    }
+    match c.layers[1].fill {
+        .Some(.LinearGradient { x0, y0, .. }) => {
+            assert std.f32.abs(x0 - 100.0) < 1e-3
+            assert std.f32.abs(y0 - 20.0) < 1e-3
+        }
+        _ => assert false,
+    }
+
+    // j_cut / l_cut frame durations use actual comp.fps (60000/1001), not hardcoded 30.0.
+    assert c.audio_meta.len() == 1
+    let expected_j = 24.0 / c.fps.to_f64()
+    assert std.f64.abs(c.audio_meta[0].j_cut_sec - expected_j) < 1e-4
+
+    // steps(4) easing parsed correctly on off_circ opacity track and expressions evaluated cleanly.
+    assert c.layers[0].tracks.len() >= 1
+    assert c.layers[0].tracks[0].keyframes[0].easing is .Steps(4)
+    assert std.f64.abs(c.layers[0].tracks[0].keyframes[0].value - 0.0) < 1e-6
+    assert std.f64.abs(c.layers[0].tracks[0].keyframes[1].value - 1.0) < 1e-6
+
+    // multicam inside seq gates a single opacity track without clobbering angle switches.
+    let cam0_op_tracks: u64 = 0
+    for li in 0..c.layers.len() {
+        if c.layers[li].name == "cam_a0" {
+            for ti in 0..c.layers[li].tracks.len() {
+                if c.layers[li].tracks[ti].property == "opacity" {
+                    cam0_op_tracks += 1
+                }
+            }
+        }
+    }
+    assert cam0_op_tracks == 1
+}
+
+test "wave2_3: non-ASCII ascii_lower_str, unified easing parser, and layer blend/opacity kwargs" {
+    assert ascii_lower_str("Café-RGB") == "café-rgb"
+
+    let e_in = parse_easing_name("ease-in", 1, 1)?
+    assert e_in is .InCubic
+    let e_sp = parse_easing_name("spring(210, 19)", 1, 1)?
+    match e_sp {
+        .Spring { stiffness, damping, mass } => {
+            assert std.f64.abs(stiffness - 210.0) < 1e-9
+            assert std.f64.abs(damping - 19.0) < 1e-9
+            assert std.f64.abs(mass - 1.0) < 1e-9
+        }
+        _ => assert false,
+    }
+    let e_bz = parse_easing_name("bezier(-0.5, 0.25, 1.5, 0.75)", 1, 1)?
+    match e_bz {
+        .CubicBezier(x1, y1, x2, y2) => {
+            assert std.f64.abs(x1 - 0.0) < 1e-9
+            assert std.f64.abs(y1 - 0.25) < 1e-9
+            assert std.f64.abs(x2 - 1.0) < 1e-9
+            assert std.f64.abs(y2 - 0.75) < 1e-9
+        }
+        _ => assert false,
+    }
+
+    let script = """
+body = box(4, 4, 4)
+comp "blend_ops" 320x180 @30fps 2s {
+    stage3d("body", blend="screen", opacity=0.65, name="s3d")
+    text("Hello", x=10, y=10, blend="multiply", opacity=0.5, name="txt")
+    text_on_path("Curve", path=vcircle(100, 50, 30), blend="overlay", opacity=0.7, name="top")
+    captions(cues=[[0s, 1s, "Hi"]], blend="add", opacity=0.8, name="caps")
+    timecode(x=10, y=20, blend="difference", opacity=0.4, name="tc")
+}
+"""
+    let sess = zstudio.ir.TxSession.new(empty_test_doc())
+    let _delta = eval_into_session(mut sess, script, false)?
+    let doc = sess.doc_view()
+    assert doc.comps.len() == 1
+    let layers = doc.comps[0].layers
+    assert layers.len() == 5
+
+    assert layers[0].name == "s3d"
+    assert layers[0].blend == .Screen
+    assert std.f32.abs(layers[0].opacity - 0.65) < 1e-4
+
+    assert layers[1].name == "txt"
+    assert layers[1].blend == .Multiply
+    assert std.f32.abs(layers[1].opacity - 0.5) < 1e-4
+
+    assert layers[2].name == "top"
+    assert layers[2].blend == .Overlay
+    assert std.f32.abs(layers[2].opacity - 0.7) < 1e-4
+
+    assert layers[3].name == "caps"
+    assert layers[3].blend == .Add
+    assert std.f32.abs(layers[3].opacity - 0.8) < 1e-4
+
+    assert layers[4].name == "tc"
+    assert layers[4].blend == .Difference
+    assert std.f32.abs(layers[4].opacity - 0.4) < 1e-4
+}

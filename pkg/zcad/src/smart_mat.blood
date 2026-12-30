@@ -186,9 +186,14 @@ pub fn synthesize_smart_material(
         let em_g: f32 = 0.0
         let em_b: f32 = 0.0
         if has_base_em && same_sz {
-            em_r = base_tex.emissive[p4].to_f32() * inv
-            em_g = base_tex.emissive[p4 + 1].to_f32() * inv
-            em_b = base_tex.emissive[p4 + 2].to_f32() * inv
+            em_r = srgb_to_linear_f32(base_tex.emissive[p4].to_f32() * inv)
+            em_g = srgb_to_linear_f32(base_tex.emissive[p4 + 1].to_f32() * inv)
+            em_b = srgb_to_linear_f32(base_tex.emissive[p4 + 2].to_f32() * inv)
+        } else if has_base_em {
+            let sem = sample_pbr_emissive(base_tex, u, v)
+            em_r = sem.0
+            em_g = sem.1
+            em_b = sem.2
         }
 
         if is_cov {
@@ -448,7 +453,8 @@ pub fn paint_stroke_3d(
         return 0
     }
 
-    let vd = v3_norm(v3_neg(stroke.view_dir))
+    let has_vd = v3_len_sq(stroke.view_dir) > 1e-12
+    let vd = if has_vd { v3_norm(v3_neg(stroke.view_dir)) } else { Vec3.zero() }
     let vdx = vd.x.to_f32()
     let vdy = vd.y.to_f32()
     let vdz = vd.z.to_f32()
@@ -472,6 +478,7 @@ pub fn paint_stroke_3d(
     let has_met = stroke.paint_metallic && tex.metallic.len() >= n
     let has_hgt = stroke.paint_height && tex.height_map.len() >= n
     let height_touched: Vec<bool> = if has_hgt { Vec.filled(n, false) } else { [] }
+    let delta_h: Vec<f32> = if has_hgt { Vec.filled(n, 0.0) } else { [] }
 
     let painted: u64 = 0
     for i in 0..n {
@@ -482,7 +489,7 @@ pub fn paint_stroke_3d(
         let nx = baked.gbuf_norm[p3]
         let ny = baked.gbuf_norm[p3 + 1]
         let nz = baked.gbuf_norm[p3 + 2]
-        if nx * vdx + ny * vdy + nz * vdz <= 0.05 {
+        if has_vd && (nx * vdx + ny * vdy + nz * vdz <= 0.05) {
             continue
         }
         let dx = baked.gbuf_pos[p3] - cx
@@ -520,7 +527,9 @@ pub fn paint_stroke_3d(
         }
         if has_hgt {
             let cur_h = tex.height_map[i].to_f32() * inv
-            tex.height_map[i] = pbr_f32_to_u8(std.f32.clamp(cur_h + stroke.height_delta * alpha_ch, 0.0, 1.0))
+            let new_h = std.f32.clamp(cur_h + stroke.height_delta * alpha_ch, 0.0, 1.0)
+            tex.height_map[i] = pbr_f32_to_u8(new_h)
+            delta_h[i] = new_h - cur_h
             height_touched[i] = true
         }
         painted += 1
@@ -530,8 +539,8 @@ pub fn paint_stroke_3d(
         return 0
     }
 
-    // Re-derive local tangent normals when height was sculpted.
-    if has_hgt && tex.normal.len() >= n * 4 {
+    // Perturb existing tangent normals via RNM using the sculpted height delta gradient.
+    if has_hgt && std.f32.abs(stroke.height_delta) > 1e-6 && tex.normal.len() >= n * 4 {
         let hi = h.to_i64()
         let wi = w.to_i64()
         for y in 0..hi {
@@ -564,18 +573,28 @@ pub fn paint_stroke_3d(
                 let xp = if x + 1 < wi { (x + 1).to_u64() } else { x.to_u64() }
                 let ym = if y > 0 { (y - 1).to_u64() } else { y.to_u64() }
                 let yp = if y + 1 < hi { (y + 1).to_u64() } else { y.to_u64() }
-                let hc = tex.height_map[idx].to_f32() * inv
-                let hl = if baked.coverage[row + xm] > 0 { tex.height_map[row + xm].to_f32() * inv } else { hc }
-                let hr = if baked.coverage[row + xp] > 0 { tex.height_map[row + xp].to_f32() * inv } else { hc }
-                let hu_v = if baked.coverage[ym * wu + x.to_u64()] > 0 { tex.height_map[ym * wu + x.to_u64()].to_f32() * inv } else { hc }
-                let hd_v = if baked.coverage[yp * wu + x.to_u64()] > 0 { tex.height_map[yp * wu + x.to_u64()].to_f32() * inv } else { hc }
+                let hc = delta_h[idx]
+                let hl = if baked.coverage[row + xm] > 0 { delta_h[row + xm] } else { hc }
+                let hr = if baked.coverage[row + xp] > 0 { delta_h[row + xp] } else { hc }
+                let hu_v = if baked.coverage[ym * wu + x.to_u64()] > 0 { delta_h[ym * wu + x.to_u64()] } else { hc }
+                let hd_v = if baked.coverage[yp * wu + x.to_u64()] > 0 { delta_h[yp * wu + x.to_u64()] } else { hc }
                 let gx = (hr - hl) * 2.5
                 let gy = (hu_v - hd_v) * 2.5
+                if std.f32.abs(gx) <= 1e-6 && std.f32.abs(gy) <= 1e-6 {
+                    continue
+                }
                 let (nx_o, ny_o, nz_o) = pt_f32_norm3(-gx, -gy, 1.0)
                 let p4 = idx * 4
-                tex.normal[p4] = pbr_f32_to_u8(nx_o * 0.5 + 0.5)
-                tex.normal[p4 + 1] = pbr_f32_to_u8(ny_o * 0.5 + 0.5)
-                tex.normal[p4 + 2] = pbr_f32_to_u8(nz_o * 0.5 + 0.5)
+                let base_n = v3_norm(Vec3 {
+                    x: (tex.normal[p4].to_f32() * (2.0 / 255.0) - 1.0).to_f64(),
+                    y: (tex.normal[p4 + 1].to_f32() * (2.0 / 255.0) - 1.0).to_f64(),
+                    z: (tex.normal[p4 + 2].to_f32() * (2.0 / 255.0) - 1.0).to_f64(),
+                })
+                let det_n = Vec3 { x: nx_o.to_f64(), y: ny_o.to_f64(), z: nz_o.to_f64() }
+                let out_n = blend_tangent_normals(base_n, det_n)
+                tex.normal[p4] = pbr_f32_to_u8(out_n.x.to_f32() * 0.5 + 0.5)
+                tex.normal[p4 + 1] = pbr_f32_to_u8(out_n.y.to_f32() * 0.5 + 0.5)
+                tex.normal[p4 + 2] = pbr_f32_to_u8(out_n.z.to_f32() * 0.5 + 0.5)
                 tex.normal[p4 + 3] = 255
             }
         }

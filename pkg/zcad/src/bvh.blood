@@ -1,0 +1,451 @@
+namespace zcad
+
+// Shared 8-bin SAH BVH builder, AABB ray-slab test, Möller–Trumbore ray-triangle
+// intersection, and overflow-safe stack traversal (100% pure Blood, caps: []).
+
+/// Compact 32-byte flat BVH node (`count > 0` => leaf at `left_or_first..left_or_first+count`;
+/// `count == 0` => internal node with children at `left_or_first` and `left_or_first + 1`).
+@derive(Copy)
+pub struct BvhNode {
+    pub min_x: f32,
+    pub min_y: f32,
+    pub min_z: f32,
+    pub max_x: f32,
+    pub max_y: f32,
+    pub max_z: f32,
+    pub left_or_first: u32,
+    pub count: u32,
+}
+
+@derive(Copy)
+priv struct BvhBuildTask {
+    node_idx: u32,
+    start: u32,
+    end: u32,
+}
+
+@derive(Copy)
+priv struct SahBin {
+    min_x: f32,
+    min_y: f32,
+    min_z: f32,
+    max_x: f32,
+    max_y: f32,
+    max_z: f32,
+    count: u32,
+}
+
+priv fn sah_bin_empty() -> SahBin {
+    SahBin {
+        min_x: 1e30,
+        min_y: 1e30,
+        min_z: 1e30,
+        max_x: -1e30,
+        max_y: -1e30,
+        max_z: -1e30,
+        count: 0,
+    }
+}
+
+priv fn bvh_box_area(min_x: f32, min_y: f32, min_z: f32, max_x: f32, max_y: f32, max_z: f32) -> f32 {
+    let sx = max_x - min_x
+    let sy = max_y - min_y
+    let sz = max_z - min_z
+    if sx < 0.0 || sy < 0.0 || sz < 0.0 {
+        0.0
+    } else {
+        2.0 * (sx * sy + sy * sz + sz * sx)
+    }
+}
+
+priv fn bvh_safe_inv(d: f32) -> f32 {
+    if std.f32.abs(d) < 1e-12 {
+        if d >= 0.0 { 1e12 } else { -1e12 }
+    } else {
+        1.0 / d
+    }
+}
+
+/// Build an 8-bin SAH BVH over SOA triangle bounding boxes and centroids.
+/// Returns `(nodes, order)` where `order` maps leaf triangle slots to source triangle indices.
+pub fn build_sah_bvh_nodes(
+    tri_min_x: [f32],
+    tri_min_y: [f32],
+    tri_min_z: [f32],
+    tri_max_x: [f32],
+    tri_max_y: [f32],
+    tri_max_z: [f32],
+    tri_cx: [f32],
+    tri_cy: [f32],
+    tri_cz: [f32],
+) -> (Vec<BvhNode>, Vec<u32>) {
+    let n_tris = tri_min_x.len()
+    let nodes: Vec<BvhNode> = Vec.with_capacity(if n_tris > 0 { n_tris * 2 } else { 1 })
+    let order: Vec<u32> = Vec.with_capacity(n_tris)
+    for i in 0..n_tris {
+        order.push(i.to_u32())
+    }
+    if n_tris == 0 {
+        return (nodes, order)
+    }
+
+    nodes.push(BvhNode {
+        min_x: 0.0, min_y: 0.0, min_z: 0.0,
+        max_x: 0.0, max_y: 0.0, max_z: 0.0,
+        left_or_first: 0, count: 0,
+    })
+    let stack: Vec<BvhBuildTask> = [BvhBuildTask { node_idx: 0, start: 0, end: n_tris.to_u32() }]
+    while !stack.is_empty() {
+        let task = stack.pop() catch { NotFound => break }
+        let start_u = task.start.to_u64()
+        let end_u = task.end.to_u64()
+        let cnt = task.end - task.start
+
+        let bmin_x: f32 = 1e30; let bmin_y: f32 = 1e30; let bmin_z: f32 = 1e30
+        let bmax_x: f32 = -1e30; let bmax_y: f32 = -1e30; let bmax_z: f32 = -1e30
+        let cmin_x: f32 = 1e30; let cmin_y: f32 = 1e30; let cmin_z: f32 = 1e30
+        let cmax_x: f32 = -1e30; let cmax_y: f32 = -1e30; let cmax_z: f32 = -1e30
+        for idx in start_u..end_u {
+            let ti = order[idx].to_u64()
+            bmin_x = std.f32.min(bmin_x, tri_min_x[ti])
+            bmin_y = std.f32.min(bmin_y, tri_min_y[ti])
+            bmin_z = std.f32.min(bmin_z, tri_min_z[ti])
+            bmax_x = std.f32.max(bmax_x, tri_max_x[ti])
+            bmax_y = std.f32.max(bmax_y, tri_max_y[ti])
+            bmax_z = std.f32.max(bmax_z, tri_max_z[ti])
+            cmin_x = std.f32.min(cmin_x, tri_cx[ti])
+            cmin_y = std.f32.min(cmin_y, tri_cy[ti])
+            cmin_z = std.f32.min(cmin_z, tri_cz[ti])
+            cmax_x = std.f32.max(cmax_x, tri_cx[ti])
+            cmax_y = std.f32.max(cmax_y, tri_cy[ti])
+            cmax_z = std.f32.max(cmax_z, tri_cz[ti])
+        }
+
+        if cnt <= 4 {
+            nodes[task.node_idx.to_u64()] = BvhNode {
+                min_x: bmin_x, min_y: bmin_y, min_z: bmin_z,
+                max_x: bmax_x, max_y: bmax_y, max_z: bmax_z,
+                left_or_first: task.start, count: cnt,
+            }
+            continue
+        }
+
+        let best_cost: f32 = 1e30
+        let best_axis: u32 = 0
+        let best_split: f32 = 0.0
+        let found_split = false
+        let cmins: [f32; 3] = [cmin_x, cmin_y, cmin_z]
+        let cmaxs: [f32; 3] = [cmax_x, cmax_y, cmax_z]
+
+        for ax in 0..3u32 {
+            let c_lo = cmins[ax.to_u64()]
+            let c_hi = cmaxs[ax.to_u64()]
+            let extent = c_hi - c_lo
+            if extent < 1e-6 {
+                continue
+            }
+            let bins: [SahBin; 8] = [sah_bin_empty(); 8]
+            let scale = 8.0 / extent
+            for idx in start_u..end_u {
+                let ti = order[idx].to_u64()
+                let c = if ax == 0 { tri_cx[ti] } else if ax == 1 { tri_cy[ti] } else { tri_cz[ti] }
+                let bi = std.num.min(std.f32.max(0.0, (c - c_lo) * scale).to_u64(), 7)
+                let b = bins[bi]
+                b.min_x = std.f32.min(b.min_x, tri_min_x[ti])
+                b.min_y = std.f32.min(b.min_y, tri_min_y[ti])
+                b.min_z = std.f32.min(b.min_z, tri_min_z[ti])
+                b.max_x = std.f32.max(b.max_x, tri_max_x[ti])
+                b.max_y = std.f32.max(b.max_y, tri_max_y[ti])
+                b.max_z = std.f32.max(b.max_z, tri_max_z[ti])
+                b.count += 1
+                bins[bi] = b
+            }
+
+            let left_area: [f32; 7] = [0.0; 7]
+            let left_cnt: [u32; 7] = [0; 7]
+            let lb = sah_bin_empty()
+            for s_i in 0..7u64 {
+                let b = bins[s_i]
+                if b.count > 0 {
+                    lb.min_x = std.f32.min(lb.min_x, b.min_x)
+                    lb.min_y = std.f32.min(lb.min_y, b.min_y)
+                    lb.min_z = std.f32.min(lb.min_z, b.min_z)
+                    lb.max_x = std.f32.max(lb.max_x, b.max_x)
+                    lb.max_y = std.f32.max(lb.max_y, b.max_y)
+                    lb.max_z = std.f32.max(lb.max_z, b.max_z)
+                    lb.count += b.count
+                }
+                left_cnt[s_i] = lb.count
+                left_area[s_i] = if lb.count > 0 {
+                    bvh_box_area(lb.min_x, lb.min_y, lb.min_z, lb.max_x, lb.max_y, lb.max_z)
+                } else {
+                    0.0
+                }
+            }
+
+            let rb = sah_bin_empty()
+            for ri in 0..7u64 {
+                let s_i = 6 - ri
+                let b = bins[s_i + 1]
+                if b.count > 0 {
+                    rb.min_x = std.f32.min(rb.min_x, b.min_x)
+                    rb.min_y = std.f32.min(rb.min_y, b.min_y)
+                    rb.min_z = std.f32.min(rb.min_z, b.min_z)
+                    rb.max_x = std.f32.max(rb.max_x, b.max_x)
+                    rb.max_y = std.f32.max(rb.max_y, b.max_y)
+                    rb.max_z = std.f32.max(rb.max_z, b.max_z)
+                    rb.count += b.count
+                }
+                let lc = left_cnt[s_i]
+                if lc > 0 && rb.count > 0 {
+                    let r_area = bvh_box_area(rb.min_x, rb.min_y, rb.min_z, rb.max_x, rb.max_y, rb.max_z)
+                    let cost = lc.to_f32() * left_area[s_i] + rb.count.to_f32() * r_area
+                    if cost < best_cost {
+                        best_cost = cost
+                        best_axis = ax
+                        best_split = c_lo + (s_i + 1).to_f32() * (extent * 0.125)
+                        found_split = true
+                    }
+                }
+            }
+        }
+
+        let mid_u = start_u
+        if found_split {
+            let i = start_u
+            let j = end_u
+            while i < j {
+                let ti = order[i].to_u64()
+                let c = if best_axis == 0 { tri_cx[ti] } else if best_axis == 1 { tri_cy[ti] } else { tri_cz[ti] }
+                if c < best_split {
+                    i += 1
+                } else {
+                    j -= 1
+                    let tmp = order[i]
+                    order[i] = order[j]
+                    order[j] = tmp
+                }
+            }
+            mid_u = i
+        }
+        if mid_u == start_u || mid_u == end_u {
+            mid_u = start_u + (end_u - start_u) / 2
+        }
+
+        let left_idx = nodes.len().to_u32()
+        nodes.push(BvhNode {
+            min_x: 0.0, min_y: 0.0, min_z: 0.0,
+            max_x: 0.0, max_y: 0.0, max_z: 0.0,
+            left_or_first: 0, count: 0,
+        })
+        nodes.push(BvhNode {
+            min_x: 0.0, min_y: 0.0, min_z: 0.0,
+            max_x: 0.0, max_y: 0.0, max_z: 0.0,
+            left_or_first: 0, count: 0,
+        })
+        nodes[task.node_idx.to_u64()] = BvhNode {
+            min_x: bmin_x, min_y: bmin_y, min_z: bmin_z,
+            max_x: bmax_x, max_y: bmax_y, max_z: bmax_z,
+            left_or_first: left_idx, count: 0,
+        }
+        let mid_u32 = mid_u.to_u32()
+        stack.push(BvhBuildTask { node_idx: left_idx + 1, start: mid_u32, end: task.end })
+        stack.push(BvhBuildTask { node_idx: left_idx, start: task.start, end: mid_u32 })
+    }
+
+    (nodes, order)
+}
+
+/// Ray-AABB slab intersection returning near hit distance `t0`, or `1e30` on miss.
+pub fn ray_aabb_intersect(
+    node: BvhNode,
+    ox: f32, oy: f32, oz: f32,
+    inv_dx: f32, inv_dy: f32, inv_dz: f32,
+    t_min: f32, t_max: f32,
+) -> f32 {
+    let tx0 = (node.min_x - ox) * inv_dx
+    let tx1 = (node.max_x - ox) * inv_dx
+    let t0 = std.f32.max(t_min, std.f32.min(tx0, tx1))
+    let t1 = std.f32.min(t_max, std.f32.max(tx0, tx1))
+
+    let ty0 = (node.min_y - oy) * inv_dy
+    let ty1 = (node.max_y - oy) * inv_dy
+    t0 = std.f32.max(t0, std.f32.min(ty0, ty1))
+    t1 = std.f32.min(t1, std.f32.max(ty0, ty1))
+
+    let tz0 = (node.min_z - oz) * inv_dz
+    let tz1 = (node.max_z - oz) * inv_dz
+    t0 = std.f32.max(t0, std.f32.min(tz0, tz1))
+    t1 = std.f32.min(t1, std.f32.max(tz0, tz1))
+
+    if t1 >= t0 { t0 } else { 1e30 }
+}
+
+/// Möller–Trumbore ray-triangle intersection against packed 9-float `(v0, e1, e2)` layout.
+/// Returns `(hit, t, u, v, det)`.
+pub fn ray_tri_intersect(
+    tri_geo: [f32],
+    tri_idx: u64,
+    ox: f32, oy: f32, oz: f32,
+    dx: f32, dy: f32, dz: f32,
+    t_min: f32, t_max: f32,
+) -> (bool, f32, f32, f32, f32) {
+    let g = tri_idx * 9
+    let v0x = tri_geo[g]; let v0y = tri_geo[g + 1]; let v0z = tri_geo[g + 2]
+    let e1x = tri_geo[g + 3]; let e1y = tri_geo[g + 4]; let e1z = tri_geo[g + 5]
+    let e2x = tri_geo[g + 6]; let e2y = tri_geo[g + 7]; let e2z = tri_geo[g + 8]
+    let px = dy * e2z - dz * e2y
+    let py = dz * e2x - dx * e2z
+    let pz = dx * e2y - dy * e2x
+    let det = e1x * px + e1y * py + e1z * pz
+    if std.f32.abs(det) < 1e-10 {
+        return (false, 0.0, 0.0, 0.0, 0.0)
+    }
+    let inv_det = 1.0 / det
+    let tx = ox - v0x; let ty = oy - v0y; let tz = oz - v0z
+    let u = (tx * px + ty * py + tz * pz) * inv_det
+    if u < 0.0 || u > 1.0 {
+        return (false, 0.0, 0.0, 0.0, 0.0)
+    }
+    let qx = ty * e1z - tz * e1y
+    let qy = tz * e1x - tx * e1z
+    let qz = tx * e1y - ty * e1x
+    let v = (dx * qx + dy * qy + dz * qz) * inv_det
+    if v < 0.0 || u + v > 1.0 {
+        return (false, 0.0, 0.0, 0.0, 0.0)
+    }
+    let t = (e2x * qx + e2y * qy + e2z * qz) * inv_det
+    if t > t_min && t < t_max {
+        (true, t, u, v, det)
+    } else {
+        (false, 0.0, 0.0, 0.0, 0.0)
+    }
+}
+
+/// Overflow-safe stack closest-hit BVH traversal.
+/// Returns `(found, t, u, v, tri_idx)`.
+priv fn bvh_ray_closest_hit(
+    nodes: [BvhNode],
+    tri_geo: [f32],
+    ox: f32, oy: f32, oz: f32,
+    dx: f32, dy: f32, dz: f32,
+    t_min: f32, t_max: f32,
+    has_section: bool,
+    section_z: f32,
+) -> (bool, f32, f32, f32, u64) {
+    let best_t = t_max
+    let best_u: f32 = 0.0
+    let best_v: f32 = 0.0
+    let best_ti: u64 = 0
+    let found = false
+    if nodes.is_empty() {
+        return (false, best_t, 0.0, 0.0, 0)
+    }
+    let inv_dx = bvh_safe_inv(dx)
+    let inv_dy = bvh_safe_inv(dy)
+    let inv_dz = bvh_safe_inv(dz)
+    if ray_aabb_intersect(nodes[0], ox, oy, oz, inv_dx, inv_dy, inv_dz, t_min, best_t) >= 1e29 {
+        return (false, best_t, 0.0, 0.0, 0)
+    }
+    let stack: [u32; 64] = [0; 64]
+    let sp: u64 = 1
+    let overflow: Vec<u32> = []
+    while sp > 0 || !overflow.is_empty() {
+        let node_idx = if !overflow.is_empty() {
+            overflow.pop() catch { NotFound => break }
+        } else {
+            sp -= 1
+            stack[sp]
+        }
+        let node = nodes[node_idx.to_u64()]
+        if node.count > 0 {
+            let first = node.left_or_first.to_u64()
+            let end = first + node.count.to_u64()
+            for ti in first..end {
+                let (hit, t, u, v, _det) = ray_tri_intersect(tri_geo, ti, ox, oy, oz, dx, dy, dz, t_min, best_t)
+                if hit {
+                    if has_section && (oz + dz * t) > section_z {
+                        continue
+                    }
+                    best_t = t
+                    best_u = u
+                    best_v = v
+                    best_ti = ti
+                    found = true
+                }
+            }
+        } else {
+            let li = node.left_or_first
+            let ri = li + 1
+            let ld = ray_aabb_intersect(nodes[li.to_u64()], ox, oy, oz, inv_dx, inv_dy, inv_dz, t_min, best_t)
+            let rd = ray_aabb_intersect(nodes[ri.to_u64()], ox, oy, oz, inv_dx, inv_dy, inv_dz, t_min, best_t)
+            let hl = ld < 1e29
+            let hr = rd < 1e29
+            if hl && hr {
+                if ld < rd {
+                    if sp < 64 { stack[sp] = ri; sp += 1 } else { overflow.push(ri) }
+                    if sp < 64 { stack[sp] = li; sp += 1 } else { overflow.push(li) }
+                } else {
+                    if sp < 64 { stack[sp] = li; sp += 1 } else { overflow.push(li) }
+                    if sp < 64 { stack[sp] = ri; sp += 1 } else { overflow.push(ri) }
+                }
+            } else if hl {
+                if sp < 64 { stack[sp] = li; sp += 1 } else { overflow.push(li) }
+            } else if hr {
+                if sp < 64 { stack[sp] = ri; sp += 1 } else { overflow.push(ri) }
+            }
+        }
+    }
+    (found, best_t, best_u, best_v, best_ti)
+}
+
+/// Overflow-safe stack any-hit occlusion BVH traversal.
+priv fn bvh_ray_any_hit(
+    nodes: [BvhNode],
+    tri_geo: [f32],
+    ox: f32, oy: f32, oz: f32,
+    dx: f32, dy: f32, dz: f32,
+    t_min: f32, t_max: f32,
+) -> bool {
+    if nodes.is_empty() {
+        return false
+    }
+    let inv_dx = bvh_safe_inv(dx)
+    let inv_dy = bvh_safe_inv(dy)
+    let inv_dz = bvh_safe_inv(dz)
+    if ray_aabb_intersect(nodes[0], ox, oy, oz, inv_dx, inv_dy, inv_dz, t_min, t_max) >= 1e29 {
+        return false
+    }
+    let stack: [u32; 64] = [0; 64]
+    let sp: u64 = 1
+    let overflow: Vec<u32> = []
+    while sp > 0 || !overflow.is_empty() {
+        let node_idx = if !overflow.is_empty() {
+            overflow.pop() catch { NotFound => break }
+        } else {
+            sp -= 1
+            stack[sp]
+        }
+        let node = nodes[node_idx.to_u64()]
+        if node.count > 0 {
+            let first = node.left_or_first.to_u64()
+            let end = first + node.count.to_u64()
+            for ti in first..end {
+                let (hit, _t, _u, _v, _det) = ray_tri_intersect(tri_geo, ti, ox, oy, oz, dx, dy, dz, t_min, t_max)
+                if hit {
+                    return true
+                }
+            }
+        } else {
+            let li = node.left_or_first
+            let ri = li + 1
+            if ray_aabb_intersect(nodes[ri.to_u64()], ox, oy, oz, inv_dx, inv_dy, inv_dz, t_min, t_max) < 1e29 {
+                if sp < 64 { stack[sp] = ri; sp += 1 } else { overflow.push(ri) }
+            }
+            if ray_aabb_intersect(nodes[li.to_u64()], ox, oy, oz, inv_dx, inv_dy, inv_dz, t_min, t_max) < 1e29 {
+                if sp < 64 { stack[sp] = li; sp += 1 } else { overflow.push(li) }
+            }
+        }
+    }
+    false
+}

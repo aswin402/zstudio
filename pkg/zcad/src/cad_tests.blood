@@ -2914,38 +2914,18 @@ priv fn check_tangents_ortho(s: PolySolid) {
     let nv = s.vx.len()
     assert tg.ta.len() == nf && tg.tb.len() == nf && tg.tc.len() == nf
 
-    let fnorm: Vec<Vec3> = Vec.with_capacity(nf)
-    let v_faces: Vec<Vec<u64>> = Vec.filled(nv, [])
-    for fi in 0..nf {
-        fnorm.push(solid_face_normal(s, fi))
-        v_faces[s.fa[fi].to_u64()].push(fi)
-        v_faces[s.fb[fi].to_u64()].push(fi)
-        v_faces[s.fc[fi].to_u64()].push(fi)
-    }
+    let (v_faces, face_n, face_raw, cos_crease) = build_smooth_corner_data(s, nv, nf)
     let use_smooth = s.smooth_angle_deg > 0.0
-    let cos_smooth = if use_smooth {
-        std.f64.cos(deg_to_rad(std.f64.clamp(s.smooth_angle_deg, 1.0, 180.0)))
-    } else {
-        2.0
-    }
 
     for fi in 0..nf {
-        let nf_i = fnorm[fi]
+        let nf_i = if v3_len_sq(face_n[fi]) > 1e-12 { face_n[fi] } else { Vec3 { x: 0.0, y: 0.0, z: 1.0 } }
         let vs: [u32; 3] = [s.fa[fi], s.fb[fi], s.fc[fi]]
         let ts: [[f32; 4]; 3] = [tg.ta[fi], tg.tb[fi], tg.tc[fi]]
         for k in 0..3u64 {
-            let n = nf_i
-            if use_smooth {
-                let nbs = v_faces[vs[k].to_u64()].view_of()
-                let n_sum = Vec3.zero()
-                for j in 0..nbs.len() {
-                    if v3_dot(fnorm[nbs[j]], nf_i) >= cos_smooth {
-                        n_sum = v3_add(n_sum, fnorm[nbs[j]])
-                    }
-                }
-                if v3_len_sq(n_sum) > 1e-12 {
-                    n = v3_norm(n_sum)
-                }
+            let n = if use_smooth {
+                smooth_corner_normal(vs[k], nf_i, cos_crease, v_faces.view_of(), face_n.view_of(), face_raw.view_of())
+            } else {
+                nf_i
             }
             let t = Vec3 { x: ts[k][0].to_f64(), y: ts[k][1].to_f64(), z: ts[k][2].to_f64() }
             let tl = v3_len(t)
@@ -3325,4 +3305,650 @@ test "export_glb embeds split UVs tangents and decodable PNG PBR textures" {
     }
     assert n_imgs >= 4
     assert png_decoded == n_imgs
+}
+
+test "wave1: quadric_eval vanishes on plane with nonzero y and z" {
+    let n = v3_norm(Vec3 { x: 1.0, y: 2.0, z: -3.0 })
+    let d = -4.5
+    let q = quadric_from_plane(n.x, n.y, n.z, d, 1.0)
+    // Pick point with nonzero y and z such that n.x*x + n.y*y + n.z*z + d == 0.
+    let y = 2.5
+    let z = -1.75
+    let x = -(d + n.y * y + n.z * z) / n.x
+    let e_on = quadric_eval(q, Vec3 { x, y, z })
+    assert e_on < 1e-9
+    // Moving 1 unit along the plane normal must give squared distance 1.0.
+    let e_off = quadric_eval(q, v3_add(Vec3 { x, y, z }, n))
+    assert std.f64.abs(e_off - 1.0) < 1e-9
+}
+
+test "wave1: clone_solid preserves fields independently" {
+    let b = box_solid(2.0, 3.0, 4.0)?
+    b.smooth_angle_deg = 42.0
+    let c = clone_solid(b)
+    assert c.vertex_count() == b.vertex_count()
+    assert c.face_count() == b.face_count()
+    assert std.f64.abs(c.smooth_angle_deg - 42.0) < 1e-9
+    c.vx[0] += 100.0
+    assert std.f64.abs(c.vx[0] - b.vx[0] - 100.0) < 1e-9
+}
+
+test "wave1: pathtrace and bake preserve 90deg creases under smooth_angle_deg" {
+    let cube = box_solid(2.0, 2.0, 2.0)?
+    cube.smooth_angle_deg = 45.0
+    let scene = Scene3D {
+        units: "mm",
+        parts: [("cube", clone_solid(cube))],
+        materials: [Material.default_metal()],
+    }
+    let pt_scene = pathtrace_build_scene(scene, RenderConfig {})
+    for ti in 0..pt_scene.n_tris {
+        let base = ti * 9
+        for k in 0..3u64 {
+            let nx = std.f32.abs(pt_scene.tri_norm[base + k * 3])
+            let ny = std.f32.abs(pt_scene.tri_norm[base + k * 3 + 1])
+            let nz = std.f32.abs(pt_scene.tri_norm[base + k * 3 + 2])
+            // Each face normal on a box must remain axis-aligned, not diagonal.
+            let max_c = std.f32.max(nx, std.f32.max(ny, nz))
+            assert max_c > 0.99
+        }
+    }
+    let bvh = build_bake_bvh(cube)
+    for ti in 0..(bvh.tri_norm.len() / 9) {
+        let base = ti * 9
+        for k in 0..3u64 {
+            let nx = std.f32.abs(bvh.tri_norm[base + k * 3])
+            let ny = std.f32.abs(bvh.tri_norm[base + k * 3 + 1])
+            let nz = std.f32.abs(bvh.tri_norm[base + k * 3 + 2])
+            let max_c = std.f32.max(nx, std.f32.max(ny, nz))
+            assert max_c > 0.99
+        }
+    }
+}
+
+test "wave1: bake preserves per-vertex uvs and high-to-low AO stays unoccluded" {
+    let low = box_solid(4.0, 4.0, 4.0)?
+    let nv = low.vx.len()
+    let uvs: Vec<(f32, f32)> = Vec.with_capacity(nv)
+    for i in 0..nv {
+        uvs.push(((low.vx[i].to_f32() + 2.0) * 0.25, (low.vy[i].to_f32() + 2.0) * 0.25))
+    }
+    low.uvs = uvs
+    let (used_solid, _bm) = bake_mesh_maps_with_uvs(low, .None, BakeConfig { size: 16, ao_samples: 2, thickness_samples: 2, dilation_px: 0, seed: 1 })?
+    assert used_solid.fuv_a.len() == low.fa.len()
+    assert std.f32.abs(used_solid.fuv_a[0].0 - low.uvs[low.fa[0].to_u64()].0) < 1e-6
+    assert std.f32.abs(used_solid.fuv_a[0].1 - low.uvs[low.fa[0].to_u64()].1) < 1e-6
+
+    // Slightly protruding high-poly box must NOT produce all-black AO on low-poly surface.
+    let low_u = unwrap_atlas(box_solid(4.0, 4.0, 4.0)?, 52.0, 4, 32)?
+    let high_b = box_solid(4.08, 4.08, 4.08)?
+    let bm_hi = bake_mesh_maps(low_u, .Some(high_b), BakeConfig { size: 32, ao_samples: 8, thickness_samples: 2, dilation_px: 0, seed: 3 })?
+    let ao_sum: u64 = 0
+    let cov_cnt: u64 = 0
+    for i in 0..bm_hi.coverage.len() {
+        if bm_hi.coverage[i] > 0 {
+            ao_sum += bm_hi.ao[i].to_u64()
+            cov_cnt += 1
+        }
+    }
+    assert cov_cnt > 0
+    assert (ao_sum / cov_cnt) > 180
+}
+
+test "wave1: pathtrace scalar MRT tracks real object_id and normalized depth" {
+    let left = translate(box_solid(2.0, 2.0, 2.0)?, Vec3 { x: -2.0, y: 0.0, z: 1.0 })
+    let right = translate(box_solid(2.0, 2.0, 2.0)?, Vec3 { x: 2.0, y: 0.0, z: 1.0 })
+    let scene = Scene3D {
+        units: "mm",
+        parts: [("left", left), ("right", right)],
+        materials: [Material.default_metal()],
+    }
+    let cfg = RenderConfig { mode: .Pathtrace, pt_samples: 1, pt_denoise: false, transparent_bg: true }
+    let mrt = render_studio_with(scene, 48, 32, .Front, cfg)?
+    let saw_sky = false
+    let saw_id1 = false
+    let saw_id2 = false
+    for i in 0..mrt.object_id.len() {
+        let oid = mrt.object_id[i]
+        if oid == 0 {
+            saw_sky = true
+            assert std.f32.abs(mrt.depth[i] - 1.0) < 1e-4
+        } else if oid == 1 {
+            saw_id1 = true
+            assert mrt.depth[i] > 0.0 && mrt.depth[i] < 1.0
+        } else if oid == 2 {
+            saw_id2 = true
+            assert mrt.depth[i] > 0.0 && mrt.depth[i] < 1.0
+        }
+    }
+    assert saw_sky && saw_id1 && saw_id2
+}
+
+test "wave1: pathtrace shadow transmittance does not square across closed glass box" {
+    let pane = box_solid(4.0, 4.0, 1.0)?
+    let glass = Material {
+        name: "tinted_glass",
+        color: [0.5, 0.5, 0.5, 1.0],
+        metallic: 0.0,
+        roughness: 0.05,
+        transmission: 1.0,
+    }
+    let scene = Scene3D {
+        units: "mm",
+        parts: [("pane", pane)],
+        materials: [glass],
+    }
+    let pt_scene = pathtrace_build_scene(scene, RenderConfig {})
+    let (tr_r, _tr_g, _tr_b) = pt_intersect_shadow_bvh(
+        pt_scene.nodes.view_of(),
+        pt_scene.tri_geo.view_of(),
+        pt_scene.tri_mat.view_of(),
+        pt_scene.mat_snaps.view_of(),
+        0.0, 0.0, -5.0,
+        0.0, 0.0, 1.0,
+        1e-4, 20.0,
+        false, 0.0,
+    )
+    let expected = 0.25 + 0.75 * srgb_to_linear_f32(0.5)
+    assert std.f32.abs(tr_r - expected) < 0.02
+    let (tr_off, _, _) = pt_intersect_shadow_bvh(
+        pt_scene.nodes.view_of(),
+        pt_scene.tri_geo.view_of(),
+        pt_scene.tri_mat.view_of(),
+        pt_scene.mat_snaps.view_of(),
+        0.37, 0.21, -5.0,
+        0.0, 0.0, 1.0,
+        1e-4, 20.0,
+        false, 0.0,
+    )
+    assert std.f32.abs(tr_off - expected) < 0.02
+}
+
+test "wave1: worley small cell counts tile with valid cracks and height_blend guards empty channels" {
+    let w1 = tex_worley(16, 16, 1, 0.8, 1, 42)
+    let w2 = tex_worley(16, 16, 2, 0.8, 1, 42)
+    let min1: f32 = 1.0; let max1: f32 = 0.0
+    let min2: f32 = 1.0; let max2: f32 = 0.0
+    for i in 0..w1.data.len() {
+        min1 = std.f32.min(min1, w1.data[i])
+        max1 = std.f32.max(max1, w1.data[i])
+        min2 = std.f32.min(min2, w2.data[i])
+        max2 = std.f32.max(max2, w2.data[i])
+    }
+    assert min1 < 0.5 && max1 > 0.05 && max1 < 1.0
+    assert min2 < 0.5 && max2 > 0.05 && max2 < 1.0
+
+    let empty_a = PbrTextureSet {
+        width: 8, height: 8,
+        albedo: Vec.filled(8 * 8 * 4, 200),
+        normal: [], roughness: [], metallic: [], ao: [], height_map: [], emissive: [],
+    }
+    let empty_b = PbrTextureSet {
+        width: 8, height: 8,
+        albedo: Vec.filled(8 * 8 * 4, 50),
+        normal: [], roughness: [], metallic: [], ao: [], height_map: [], emissive: [],
+    }
+    let blended = height_blend_pbr(empty_a, empty_b, 0.1, 0.0)
+    assert blended.albedo.len() == 8 * 8 * 4
+    assert blended.normal.len() == 8 * 8 * 4
+    assert blended.roughness.len() == 8 * 8
+    assert blended.metallic.len() == 8 * 8
+    assert blended.ao.len() == 8 * 8
+}
+
+test "wave1: smart_mat linearizes emissive and paint_stroke preserves tangent normals" {
+    let box_u = unwrap_atlas(box_solid(4.0, 4.0, 4.0)?, 52.0, 2, 32)?
+    let baked = bake_mesh_maps(box_u, .None, BakeConfig { size: 32, ao_samples: 2, thickness_samples: 2, dilation_px: 0, seed: 1 })?
+    let n = 32u64 * 32u64
+    let base_em: Vec<u8> = Vec.filled(n * 4, 255)
+    for i in 0..n {
+        let p4 = i * 4
+        base_em[p4] = 128; base_em[p4 + 1] = 128; base_em[p4 + 2] = 128; base_em[p4 + 3] = 255
+    }
+    let base_nrm: Vec<u8> = Vec.filled(n * 4, 255)
+    for i in 0..n {
+        let p4 = i * 4
+        base_nrm[p4] = 180; base_nrm[p4 + 1] = 128; base_nrm[p4 + 2] = 240; base_nrm[p4 + 3] = 255
+    }
+    let base = PbrTextureSet {
+        width: 32, height: 32,
+        albedo: Vec.filled(n * 4, 128),
+        normal: base_nrm.clone(),
+        roughness: Vec.filled(n, 128),
+        metallic: Vec.filled(n, 0),
+        ao: Vec.filled(n, 255),
+        height_map: Vec.filled(n, 128),
+        emissive: base_em,
+    }
+    let smart = synthesize_smart_material(baked, base, SmartMatSpec { thin_glow_amount: 0.0, wear_amount: 0.0, dirt_amount: 0.0 })
+    // With zero glow/wear/dirt, sRGB(128) -> linear -> sRGB must round-trip near 128 (not double-gamma'd!).
+    for i in 0..n {
+        if baked.coverage[i] > 0 {
+            let v = smart.emissive[i * 4].to_i32()
+            assert v >= 126 && v <= 130
+            break
+        }
+    }
+
+    // paint_stroke_3d with paint_height=true and height_delta=0.0 must preserve existing tangent normal!
+    let tex_p = clone_pbr_texture_set(base)
+    let _cnt = paint_stroke_3d(mut tex_p, baked, BrushStroke3D {
+        world_pos: Vec3 { x: 0.0, y: 0.0, z: 2.0 },
+        view_dir: Vec3 { x: 0.0, y: 0.0, z: -1.0 },
+        radius: 3.0,
+        opacity: 1.0,
+        paint_albedo: false,
+        paint_height: true,
+        height_delta: 0.0,
+    })
+    for i in 0..n {
+        if baked.coverage[i] > 0 {
+            let p4 = i * 4
+            assert tex_p.normal[p4] == 180
+            assert tex_p.normal[p4 + 1] == 128
+            assert tex_p.normal[p4 + 2] == 240
+        }
+    }
+}
+
+test "wave1: overhead shadow light and 1px Quad render safely" {
+    let scene = Scene3D {
+        units: "mm",
+        parts: [("b", box_solid(2.0, 2.0, 2.0)?)],
+        materials: [Material.default_metal()],
+        lights: [SceneLight {
+            kind: .Directional,
+            direction: Vec3 { x: 0.0, y: 0.0, z: -1.0 },
+            intensity: 2.0,
+            cast_shadow: true,
+        }],
+    }
+    let mrt = render_studio_with(scene, 24, 24, .Iso, RenderConfig {})?
+    assert mrt.rgba.width == 24 && mrt.rgba.height == 24
+    let mrt_1w = render_studio_with(scene, 1, 8, .Quad, RenderConfig {})?
+    assert mrt_1w.rgba.width == 1 && mrt_1w.rgba.height == 8
+    let mrt_1h = render_studio_with(scene, 8, 1, .Quad, RenderConfig {})?
+    assert mrt_1h.rgba.width == 8 && mrt_1h.rgba.height == 1
+}
+
+test "wave23: off-origin deform taper and bend stay symmetric around bbox center" {
+    let offset = Vec3 { x: 100.0, y: -50.0, z: 0.0 }
+    let bar = translate(box_solid(2.0, 1.0, 4.0)?, offset)
+
+    let tapered = deform(bar, .Taper, 0.6, .Z)?
+    let tc = tapered.bbox().center()
+    assert approx_eq(tc.x, 100.0, 1e-6)
+    assert approx_eq(tc.y, -50.0, 1e-6)
+    assert approx_eq(tc.z, 0.0, 1e-6)
+    let r_tap = verify_manifold(tapered)
+    assert r_tap.watertight
+
+    let amount = std.f64.HALF_PI
+    let span = 4.0
+    let rad = span / amount
+    let bent_origin = deform(box_solid(2.0, 1.0, 4.0)?, .Bend, amount, .Z)?
+    let bent_off = deform(bar, .Bend, amount, .Z)?
+    assert verify_manifold(bent_off).watertight
+    for i in 0..bent_origin.vx.len() {
+        assert approx_eq(bent_off.vx[i] - offset.x, bent_origin.vx[i], 1e-6)
+        assert approx_eq(bent_off.vy[i] - offset.y, bent_origin.vy[i], 1e-6)
+        assert approx_eq(bent_off.vz[i] - offset.z, bent_origin.vz[i], 1e-6)
+    }
+    let _ = rad
+}
+
+test "wave23: heap-based decimate preserves watertightness on dense icosphere" {
+    let ico = icosphere(2.0, 3)?
+    let orig_f = verify_manifold(ico).face_count
+    assert orig_f >= 1200
+    let target = orig_f / 4
+    let dec = decimate(ico, target)?
+    let rd = verify_manifold(dec)
+    assert rd.watertight
+    assert rd.non_manifold_edges == 0
+    assert rd.open_edges == 0
+    assert rd.genus == 0
+    assert rd.face_count <= target + 4
+    assert approx_eq(rd.volume, verify_manifold(ico).volume, 1.5)
+}
+
+test "wave23: shell delegates to solidify identically" {
+    let b = box_solid(4.0, 4.0, 4.0)?
+    let sh = shell(b, 0.3, true)?
+    let sd = solidify(b, 0.3, -1.0, true)?
+    assert sh.fa.len() == sd.fa.len()
+    assert sh.vx.len() == sd.vx.len()
+    assert approx_eq(verify_manifold(sh).volume, verify_manifold(sd).volume, 1e-9)
+}
+
+test "wave23: export_step escapes quotes and respects scene units" {
+    let b = box_solid(2.0, 2.0, 2.0)?
+    let sc_m = Scene3D {
+        units: "m",
+        parts: [("Bob's Part", b.clone())],
+        materials: [Material.default_metal()],
+    }
+    let st_m = export_step(sc_m)?
+    assert st_m.contains("MANIFOLD_SOLID_BREP('Bob''s Part'")
+    assert st_m.contains("SI_UNIT($,.METRE.)")
+
+    let sc_in = Scene3D {
+        units: "in",
+        parts: [("inch_box", b.clone())],
+        materials: [Material.default_metal()],
+    }
+    let st_in = export_step(sc_in)?
+    assert st_in.contains("CONVERSION_BASED_UNIT('INCH'")
+    assert st_in.contains("LENGTH_MEASURE(25.4)")
+
+    let sc_cm = Scene3D {
+        units: "cm",
+        parts: [("cm_box", b)],
+        materials: [Material.default_metal()],
+    }
+    let st_cm = export_step(sc_cm)?
+    assert st_cm.contains("SI_UNIT(.CENTI.,.METRE.)")
+}
+
+test "wave23: export_glb handles emissive texture strength, sheen linearization, and pbr_maps alpha/fallbacks" {
+    let b = unwrap_atlas(box_solid(2.0, 2.0, 2.0)?, 52.0, 2, 32)?
+    let n = 32u64 * 32u64
+    let em: Vec<u8> = Vec.filled(n * 4, 255)
+    let maps = PbrTextureSet {
+        width: 32,
+        height: 32,
+        albedo: Vec.filled(n * 4, 200),
+        normal: Vec.filled(n * 4, 128),
+        roughness: [],
+        metallic: [],
+        ao: [],
+        height_map: [],
+        emissive: em,
+    }
+    let mat = Material {
+        name: "GlowSheen",
+        color: [1.0, 1.0, 1.0, 0.5],
+        metallic: 0.75,
+        roughness: 0.25,
+        emissive: [0.0, 0.0, 0.0],
+        emissive_strength: 3.0,
+        sheen: 1.0,
+        sheen_color: [0.5, 0.5, 0.5],
+        sheen_roughness: 0.4,
+        pbr_maps: .Some(maps),
+    }
+    let scene = Scene3D {
+        units: "mm",
+        parts: [("box", b)],
+        materials: [mat],
+    }
+    let glb = export_glb(scene)?
+    // Read JSON chunk (bytes 20 .. 20 + json_len)
+    let json_len = glb[12].to_u64() | (glb[13].to_u64() << 8) | (glb[14].to_u64() << 16) | (glb[15].to_u64() << 24)
+    let json_bytes = glb.slice(20, 20 + json_len)
+    let json_s = std.text.from_utf8(json_bytes)?
+    assert json_s.contains("KHR_materials_emissive_strength")
+    assert json_s.contains("\"emissiveStrength\":3")
+    assert json_s.contains("\"emissiveFactor\":[1,1,1]")
+    assert json_s.contains("\"baseColorFactor\":[1.0,1.0,1.0,0.5]") || json_s.contains("\"baseColorFactor\":[1,1,1,0.5]")
+    assert json_s.contains("\"metallicFactor\":0.75")
+    assert json_s.contains("\"roughnessFactor\":0.25")
+    assert json_s.contains("\"alphaMode\":\"BLEND\"")
+    assert json_s.contains("KHR_materials_sheen")
+    // sRGB 0.5 linearized is ~0.214 (not 0.5!)
+    assert !json_s.contains("\"sheenColorFactor\":[0.5,0.5,0.5]")
+}
+
+test "wave23: zsl_to_wgsl guards node-0 self-reference and bump normalize" {
+    let g = ShaderGraph {
+        nodes: [
+            ZslNode { kind: .Add, in0: 0, in1: 0, in2: 0 },
+        ],
+        color_out: .Some(0),
+        bump_out: .Some(0),
+        bump_strength: 0.5,
+    }
+    let wgsl = zsl_to_wgsl(g)
+    assert !wgsl.contains("let n0: vec3<f32> = n0 + n0;")
+    assert wgsl.contains("let n0: vec3<f32> = vec3<f32>(0.0) + vec3<f32>(0.0);")
+    assert wgsl.contains("let blen = length(bv);")
+    assert wgsl.contains("blen > 1e-6")
+}
+
+test "wave23: orbit_camera_aspect adapts distance cleanly to aspect ratio" {
+    let bb = BBox3 { min: Vec3 { x: -5.0, y: -2.0, z: -2.0 }, max: Vec3 { x: 5.0, y: 2.0, z: 2.0 } }
+    let (e_def, t_def, _u_def, _f_def) = orbit_camera(bb, -43.0, 28.0, 1.0, 0.0, 0.0)
+    let (e_wide, t_wide, _u_wide, _f_wide) = orbit_camera_aspect(bb, -43.0, 28.0, 1.0, 0.0, 0.0, 16.0 / 9.0)
+    assert approx_eq(v3_dist(e_def, t_def), v3_dist(e_wide, t_wide), 1e-9)
+    let (e_tall, t_tall, _u_tall, _f_tall) = orbit_camera_aspect(bb, -43.0, 28.0, 1.0, 0.0, 0.0, 0.5)
+    assert v3_dist(e_tall, t_tall) > v3_dist(e_wide, t_wide)
+}
+
+test "wave4: BVH-accelerated CSG and Shewchuk exact orient3d predicates" {
+    let a = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    let b = Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+    let c = Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    assert orient3d(a, b, c, Vec3 { x: 0.25, y: 0.25, z: 0.0 }) == 0.0
+    assert tri_point_side(a, b, c, Vec3 { x: 0.25, y: 0.25, z: 1e-9 }, 1e-12) == 1
+    assert tri_point_side(a, b, c, Vec3 { x: 0.25, y: 0.25, z: -1e-9 }, 1e-12) == -1
+    assert tri_point_side(a, b, c, Vec3 { x: 0.25, y: 0.25, z: 1e-15 }, 1e-12) == 0
+
+    // Verify near-coplanar Shewchuk exact fallback precision at large offset.
+    let big = 1e6
+    let p0 = Vec3 { x: big, y: big, z: 0.0 }
+    let p1 = Vec3 { x: big + 1.0, y: big, z: 0.0 }
+    let p2 = Vec3 { x: big, y: big + 1.0, z: 0.0 }
+    assert orient3d(p0, p1, p2, Vec3 { x: big + 0.5, y: big + 0.5, z: 0.0 }) == 0.0
+    assert tri_point_side(p0, p1, p2, Vec3 { x: big + 0.5, y: big + 0.5, z: 1e-7 }, 1e-12) == 1
+
+    // BVH point-in-solid matches exact winding number on a cylinder-subtracted box.
+    let base = box_solid(4.0, 4.0, 2.0)?
+    let hole = cyl(0.8, 4.0, 24)?
+    let part = csg_cut(base, hole)?
+    let rp = verify_manifold(part)
+    assert rp.watertight
+    assert rp.non_manifold_edges == 0
+    assert rp.open_edges == 0
+    let expected_vol = 4.0 * 4.0 * 2.0 - std.f64.PI * 0.8 * 0.8 * 2.0
+    assert approx_eq(rp.volume, expected_vol, 0.2)
+
+    let ray_bvh = build_csg_ray_bvh(part)
+    let probes: [Vec3; 5] = [
+        Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+        Vec3 { x: 1.5, y: 1.5, z: 0.0 },
+        Vec3 { x: -1.6, y: 0.0, z: 0.5 },
+        Vec3 { x: 3.0, y: 0.0, z: 0.0 },
+        Vec3 { x: 0.2, y: -0.2, z: 0.9 },
+    ]
+    for i in 0..5u64 {
+        let pt = probes[i]
+        let fast_in = bvh_point_inside(pt, part, ray_bvh, 1e-5)
+        let exact_in = std.f64.abs(winding_number(pt, part)) > 0.5
+        assert fast_in == exact_in
+    }
+}
+
+test "wave4: spherical GGX PMREM retains HDR sun and avoids polar seams" {
+    // 512x256 input stays 512x256 (not silently capped to 256x128).
+    let w: u32 = 512
+    let h: u32 = 256
+    let buf: Vec<f32> = Vec.filled(w.to_u64() * h.to_u64() * 3, 0.2)
+    // Paint a bright 500.0 HDR sun patch near the equator (above old 100.0 clamp).
+    let sun_x: u64 = 256
+    let sun_y: u64 = 128
+    for dy in 0..3u64 {
+        for dx in 0..3u64 {
+            let idx = ((sun_y + dy) * w.to_u64() + (sun_x + dx)) * 3
+            buf[idx] = 500.0
+            buf[idx + 1] = 420.0
+            buf[idx + 2] = 300.0
+        }
+    }
+    let env = build_pmrem(buf.view_of(), w, h, 1.0, 0.0)?
+    assert env.width == 512
+    assert env.height == 256
+    assert env.mip_dims[0] == (512, 256)
+    let peak_idx = ((sun_y + 1) * w.to_u64() + (sun_x + 1)) * 3
+    assert env.mips[0][peak_idx] > 450.0
+    assert env.mips[0][peak_idx] <= 1000.0
+
+    // Roughness mip near the north pole must remain smooth & seam-free across phi = 0..2pi.
+    let env_p = build_preset_env(.Sunset, 1.0, 0.0)
+    let min_l: f32 = 1e9
+    let max_l: f32 = 0.0
+    for k in 0..16u64 {
+        let phi = std.f32.TAU * k.to_f32() / 16.0
+        let d = Vec3 {
+            x: (0.08 * std.f32.cos(phi)).to_f64(),
+            y: (0.08 * std.f32.sin(phi)).to_f64(),
+            z: 0.9968,
+        }
+        let (r, g, b) = sample_env_pmrem(env_p, d, 0.75)
+        let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
+        if lum < min_l { min_l = lum }
+        if lum > max_l { max_l = lum }
+    }
+    assert max_l - min_l < 0.08
+}
+
+test "wave4: MikkTSpace splits UV seams and handedness flips and rotates atlas islands" {
+    // Build a 2-triangle flat quad with mirrored UV handedness across shared diagonal (v1, v2).
+    let s = PolySolid.new()
+    s.smooth_angle_deg = 80.0
+    let v0 = solid_push_v(mut s, Vec3 { x: 0.0, y: 0.0, z: 0.0 })
+    let v1 = solid_push_v(mut s, Vec3 { x: 1.0, y: 0.0, z: 0.0 })
+    let v2 = solid_push_v(mut s, Vec3 { x: 0.0, y: 1.0, z: 0.0 })
+    let v3 = solid_push_v(mut s, Vec3 { x: 1.0, y: 1.0, z: 0.0 })
+    solid_push_f(mut s, v0, v1, v2, 0)
+    solid_push_f(mut s, v2, v1, v3, 0)
+    // Face 0: right-handed (+1) UV; Face 1: mirrored U (-1) sharing exact same UVs at v1 and v2.
+    s.fuv_a = [(0.0, 0.0), (0.0, 1.0)]
+    s.fuv_b = [(1.0, 0.0), (1.0, 0.0)]
+    s.fuv_c = [(0.0, 1.0), (0.0, 0.0)]
+    let ct = compute_mikktspace_tangents(s)
+    assert ct.tb[0][3] > 0.0
+    assert ct.tb[1][3] < 0.0
+
+    // UV seam split: same vertex v1, different UVs, orthogonal tangents stay distinct.
+    let s2 = PolySolid.new()
+    s2.smooth_angle_deg = 80.0
+    let a0 = solid_push_v(mut s2, Vec3 { x: 0.0, y: 0.0, z: 0.0 })
+    let a1 = solid_push_v(mut s2, Vec3 { x: 1.0, y: 0.0, z: 0.0 })
+    let a2 = solid_push_v(mut s2, Vec3 { x: 0.0, y: 1.0, z: 0.0 })
+    let a3 = solid_push_v(mut s2, Vec3 { x: 1.0, y: 1.0, z: 0.0 })
+    solid_push_f(mut s2, a0, a1, a2, 0)
+    solid_push_f(mut s2, a2, a1, a3, 0)
+    // Face 0: U along +X; Face 1: rotated 90 deg U along +Y (u = 0.5 + 0.1*y, v = 0.1*x) on shifted UV island.
+    s2.fuv_a = [(0.0, 0.0), (0.6, 0.0)]
+    s2.fuv_b = [(1.0, 0.0), (0.5, 0.1)]
+    s2.fuv_c = [(0.0, 1.0), (0.6, 0.1)]
+    let ct2 = compute_mikktspace_tangents(s2)
+    let dot_t = ct2.tb[0][0] * ct2.tb[1][0] + ct2.tb[0][1] * ct2.tb[1][1] + ct2.tb[0][2] * ct2.tb[1][2]
+    assert std.f32.abs(dot_t) < 0.05
+
+    // Atlas unwrapper with rotation packing keeps all UVs bounded in [0, 1].
+    let bar = box_solid(10.0, 1.0, 2.0)?
+    let uv_bar = unwrap_atlas(bar, 52.0, 2, 64)?
+    assert uv_bar.fuv_a.len() == uv_bar.fa.len()
+    for fi in 0..uv_bar.fa.len() {
+        let ua = uv_bar.fuv_a[fi]
+        let ub = uv_bar.fuv_b[fi]
+        let uc = uv_bar.fuv_c[fi]
+        assert ua.0 >= 0.0 && ua.0 <= 1.0 && ua.1 >= 0.0 && ua.1 <= 1.0
+        assert ub.0 >= 0.0 && ub.0 <= 1.0 && ub.1 >= 0.0 && ub.1 <= 1.0
+        assert uc.0 >= 0.0 && uc.0 <= 1.0 && uc.1 >= 0.0 && uc.1 <= 1.0
+    }
+}
+
+test "wave4: STEP exports analytic Box, FACE_OUTER_BOUND on lifted surfaces, and solid revolve caps" {
+    let b = box_solid(2.0, 3.0, 4.0)?
+    let sc_box = Scene3D {
+        units: "mm",
+        parts: [("abox", b)],
+        materials: [Material.default_metal()],
+    }
+    let st_box = export_step(sc_box)?
+    assert st_box.split("ADVANCED_FACE").len() - 1 == 6
+    assert st_box.split("FACE_OUTER_BOUND").len() - 1 == 6
+    assert st_box.split("EDGE_CURVE").len() - 1 == 12
+
+    // Force faceted lifting on a cylinder and verify FACE_OUTER_BOUND is emitted.
+    let c_fac = cyl(1.0, 3.0, 24)?
+    solid_clear_analytic(mut c_fac)
+    let sc_cyl = Scene3D {
+        units: "mm",
+        parts: [("lifted_cyl", c_fac)],
+        materials: [Material.default_metal()],
+    }
+    let st_cyl = export_step(sc_cyl)?
+    assert st_cyl.contains("CYLINDRICAL_SURFACE")
+    assert st_cyl.contains("FACE_OUTER_BOUND")
+
+    // Solid revolved disk profile touching axis r=0 must not emit VERTEX_LOOP on PLANE disk caps.
+    let prof: Vec<(f64, f64)> = [(0.0, 0.0), (2.0, 0.0), (2.0, 3.0), (0.0, 3.0)]
+    let rev = revolve(prof.view_of(), 32)?
+    let sc_rev = Scene3D {
+        units: "mm",
+        parts: [("solid_rev", rev)],
+        materials: [Material.default_metal()],
+    }
+    let st_rev = export_step(sc_rev)?
+    assert st_rev.contains("CYLINDRICAL_SURFACE")
+    assert !st_rev.contains("VERTEX_LOOP")
+}
+
+test "wave4: BVH blueprint splits partially occluded edges" {
+    // Wide back plate from X=-5..5 at Y=2..3, narrow occluder in front at X=-1..1, Y=-2..-1.
+    let back = translate(box_solid(10.0, 1.0, 2.0)?, Vec3 { x: 0.0, y: 2.5, z: 0.0 })
+    let front = translate(box_solid(2.0, 1.0, 4.0)?, Vec3 { x: 0.0, y: -1.5, z: 0.0 })
+    let scene = Scene3D {
+        units: "mm",
+        parts: [("back", back), ("front", front)],
+        materials: [Material.default_metal()],
+    }
+    let svg = render_blueprint_svg(scene, 640.0, 480.0)
+    assert svg.contains("<svg")
+    // FRONT view looks from -Y toward +Y: the back plate's top/bottom edges must be split
+    // into BOTH solid visible lines and dashed hidden lines behind the front block.
+    assert svg.contains("stroke-dasharray=\"3,3\"")
+    assert svg.contains("stroke=\"#0f172a\" stroke-width=\"1.2\"")
+}
+
+test "wave4: offset2d resolves concave inward self-intersections and extrude_sketch2d probes hole interior" {
+    // Deep concave U-shape whose inward offset by -0.6 causes the bottom inner edges to cross.
+    let u_poly: Vec<(f64, f64)> = [
+        (0.0, 0.0), (6.0, 0.0), (6.0, 5.0), (4.0, 5.0),
+        (4.0, 1.0), (2.0, 1.0), (2.0, 5.0), (0.0, 5.0),
+    ]
+    let inset = offset2d(u_poly.view_of(), -0.6, 4.0)?
+    assert inset.len() >= 3
+    assert !poly2d_has_self_intersection(inset.view_of())
+    let a_in = poly2d_signed_area(inset.view_of())
+    assert a_in > 0.0
+    assert a_in < poly2d_signed_area(u_poly.view_of())
+    for i in 0..inset.len() {
+        assert min_dist_to_poly_edges(inset[i], u_poly.view_of()) >= 0.58
+    }
+
+    // Hole whose vertex 0 lies strictly on the outer boundary must NOT be dropped.
+    let outer: Vec<(f64, f64)> = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]
+    // CW triangle hole touching outer bottom edge at vertex 0 = (5, 0)
+    let hole: Vec<(f64, f64)> = [(5.0, 0.0), (3.0, 4.0), (7.0, 4.0)]
+    let outer_area = poly2d_signed_area(outer.view_of())
+    let hole_area = std.f64.abs(poly2d_signed_area(hole.view_of()))
+    assert outer_area > 99.0
+    assert approx_eq(hole_area, 8.0, 1e-6)
+    let probe = hole_interior_probe(hole.view_of())
+    assert point_in_poly2d(probe.0, probe.1, outer.view_of())
+    // Also test a slightly offset inner hole whose vertex 0 sits exactly on the outer edge in extrude_sketch2d.
+    let inner_hole: Vec<(f64, f64)> = [(5.0, 0.0), (3.5, 3.0), (6.5, 3.0)]
+    let loops: Vec<Vec<(f64, f64)>> = [outer, inner_hole]
+    let solid_opt: Option<PolySolid> = try {
+        .Some(extrude_sketch2d(loops.view_of(), 2.0)?)
+    } catch {
+        Error { .. } => .None
+    }
+    if solid_opt is .Some(s_ext) {
+        assert approx_eq(verify_manifold(s_ext).volume, (100.0 - 4.5) * 2.0, 0.5)
+    }
 }

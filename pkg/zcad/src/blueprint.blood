@@ -31,48 +31,81 @@ priv fn quantize_px_01(v: f64) -> u64 {
     std.f64.clamp(std.f64.round(v * 10.0), 0.0, 65535.0).to_u64()
 }
 
-// True if midpoint `m` is occluded by any solid triangle strictly closer to the camera.
-priv fn is_point_occluded(m: Vec3, scene: Scene3D, to_cam: Vec3, tol: f64) -> bool {
-    let right = v3_ortho(to_cam)
-    let up = v3_norm(v3_cross(to_cam, right))
-    let mx = v3_dot(m, right)
-    let my = v3_dot(m, up)
-    let mz = v3_dot(m, to_cam)
+// Build a shared `bvh.blood` SAH-BVH and leaf-ordered packed triangle array for the scene.
+priv fn build_blueprint_bvh(scene: Scene3D) -> (Vec<BvhNode>, Vec<f32>) {
+    let total_f: u64 = 0
+    for pi in 0..scene.parts.len() {
+        total_f += scene.parts[pi].1.fa.len()
+    }
+    let min_x: Vec<f32> = Vec.with_capacity(total_f)
+    let min_y: Vec<f32> = Vec.with_capacity(total_f)
+    let min_z: Vec<f32> = Vec.with_capacity(total_f)
+    let max_x: Vec<f32> = Vec.with_capacity(total_f)
+    let max_y: Vec<f32> = Vec.with_capacity(total_f)
+    let max_z: Vec<f32> = Vec.with_capacity(total_f)
+    let cx: Vec<f32> = Vec.with_capacity(total_f)
+    let cy: Vec<f32> = Vec.with_capacity(total_f)
+    let cz: Vec<f32> = Vec.with_capacity(total_f)
+    let raw_geo: Vec<f32> = Vec.with_capacity(total_f * 9)
+
     for pi in 0..scene.parts.len() {
         let s = scene.parts[pi].1
         for fi in 0..s.fa.len() {
             let a = solid_v(s, s.fa[fi])
             let b = solid_v(s, s.fb[fi])
             let c = solid_v(s, s.fc[fi])
-            let az = v3_dot(a, to_cam)
-            let bz = v3_dot(b, to_cam)
-            let cz = v3_dot(c, to_cam)
-            let max_z = std.f64.max(az, std.f64.max(bz, cz))
-            if max_z <= mz + tol {
-                continue
-            }
-            let ax = v3_dot(a, right)
-            let ay = v3_dot(a, up)
-            let bx = v3_dot(b, right)
-            let by = v3_dot(b, up)
-            let cx = v3_dot(c, right)
-            let cy = v3_dot(c, up)
-            let area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
-            if std.f64.abs(area) <= 1e-12 {
-                continue
-            }
-            let w0 = ((bx - mx) * (cy - my) - (by - my) * (cx - mx)) / area
-            let w1 = ((cx - mx) * (ay - my) - (cy - my) * (ax - mx)) / area
-            let w2 = 1.0 - w0 - w1
-            if w0 >= -1e-4 && w1 >= -1e-4 && w2 >= -1e-4 {
-                let hit_z = w0 * az + w1 * bz + w2 * cz
-                if hit_z > mz + tol {
-                    return true
-                }
-            }
+            let lo_x = std.f64.min(a.x, std.f64.min(b.x, c.x)).to_f32()
+            let lo_y = std.f64.min(a.y, std.f64.min(b.y, c.y)).to_f32()
+            let lo_z = std.f64.min(a.z, std.f64.min(b.z, c.z)).to_f32()
+            let hi_x = std.f64.max(a.x, std.f64.max(b.x, c.x)).to_f32()
+            let hi_y = std.f64.max(a.y, std.f64.max(b.y, c.y)).to_f32()
+            let hi_z = std.f64.max(a.z, std.f64.max(b.z, c.z)).to_f32()
+            min_x.push(lo_x)
+            min_y.push(lo_y)
+            min_z.push(lo_z)
+            max_x.push(hi_x)
+            max_y.push(hi_y)
+            max_z.push(hi_z)
+            cx.push(0.5 * (lo_x + hi_x))
+            cy.push(0.5 * (lo_y + hi_y))
+            cz.push(0.5 * (lo_z + hi_z))
+            let v0x = a.x.to_f32(); let v0y = a.y.to_f32(); let v0z = a.z.to_f32()
+            raw_geo.push(v0x); raw_geo.push(v0y); raw_geo.push(v0z)
+            raw_geo.push(b.x.to_f32() - v0x); raw_geo.push(b.y.to_f32() - v0y); raw_geo.push(b.z.to_f32() - v0z)
+            raw_geo.push(c.x.to_f32() - v0x); raw_geo.push(c.y.to_f32() - v0y); raw_geo.push(c.z.to_f32() - v0z)
         }
     }
-    false
+    let (nodes, order) = build_sah_bvh_nodes(
+        min_x.view_of(), min_y.view_of(), min_z.view_of(),
+        max_x.view_of(), max_y.view_of(), max_z.view_of(),
+        cx.view_of(), cy.view_of(), cz.view_of(),
+    )
+    let tri_geo: Vec<f32> = Vec.with_capacity(order.len() * 9)
+    for slot in 0..order.len() {
+        let base = order[slot].to_u64() * 9
+        for k in 0..9u64 {
+            tri_geo.push(raw_geo[base + k])
+        }
+    }
+    (nodes, tri_geo)
+}
+
+// BVH-accelerated occlusion test: true if `m` is occluded by any triangle strictly closer along `to_cam`.
+priv fn is_point_occluded_bvh(
+    m: Vec3,
+    nodes: [BvhNode],
+    tri_geo: [f32],
+    to_cam: Vec3,
+    tol: f64,
+) -> bool {
+    bvh_ray_any_hit(
+        nodes,
+        tri_geo,
+        m.x.to_f32(), m.y.to_f32(), m.z.to_f32(),
+        to_cam.x.to_f32(), to_cam.y.to_f32(), to_cam.z.to_f32(),
+        tol.to_f32(),
+        1e30,
+    )
 }
 
 priv fn emit_ortho_view(
@@ -124,6 +157,7 @@ priv fn emit_ortho_view(
     let cu = 0.5 * (min_u + max_u)
     let cv = 0.5 * (min_v + max_v)
     let occ_tol = std.f64.max(1e-3, bb.diagonal() * 0.005)
+    let (bvh_nodes, bvh_tri_geo) = build_blueprint_bvh(scene)
 
     // Viewport frame and label.
     out.push_str("<rect x=\"${fmt_num_2(vx)}\" y=\"${fmt_num_2(vy)}\" width=\"${fmt_num_2(vw)}\" height=\"${fmt_num_2(vh)}\" fill=\"#f8fafc\" stroke=\"#94a3b8\" stroke-width=\"1\" stroke-opacity=\"1\"/>\n")
@@ -180,40 +214,57 @@ priv fn emit_ortho_view(
             if dx * dx + dy * dy < 0.12 {
                 continue
             }
-            let qx1 = quantize_px_01(x1)
-            let qy1 = quantize_px_01(y1)
-            let qx2 = quantize_px_01(x2)
-            let qy2 = quantize_px_01(y2)
-            let swap = qx1 > qx2 || (qx1 == qx2 && qy1 > qy2)
-            let ka = if swap { (qx2 << 16) | qy2 } else { (qx1 << 16) | qy1 }
-            let kb = if swap { (qx1 << 16) | qy1 } else { (qx2 << 16) | qy2 }
-            let ekey = (ka << 32) | kb
-            if seen_edges.get_cloned(ekey) is .Some(idx) && e_vis[idx] {
-                continue
+
+            // Test 4 sub-segments `[0..0.25..0.5..0.75..1]` with BVH occlusion and coalesce
+            // adjacent spans sharing visibility so partially occluded edges split cleanly.
+            let seg_vis: [bool; 4] = [false; 4]
+            for si in 0..4u64 {
+                let t_mid = (si.to_f64() + 0.5) * 0.25
+                seg_vis[si] = !is_point_occluded_bvh(
+                    v3_lerp(pa, pb, t_mid),
+                    bvh_nodes.view_of(),
+                    bvh_tri_geo.view_of(),
+                    to_cam,
+                    occ_tol,
+                )
             }
-            let p50 = v3_lerp(pa, pb, 0.5)
-            let hidden = if is_point_occluded(p50, scene, to_cam, occ_tol) {
-                true
-            } else {
-                let occ_25 = is_point_occluded(v3_lerp(pa, pb, 0.25), scene, to_cam, occ_tol)
-                let occ_75 = is_point_occluded(v3_lerp(pa, pb, 0.75), scene, to_cam, occ_tol)
-                occ_25 && occ_75
-            }
-            let visible = !hidden
-            match seen_edges.get_cloned(ekey) {
-                .Some(idx) => {
-                    if visible {
-                        e_vis[idx] = true
+            let span_start: u64 = 0
+            while span_start < 4 {
+                let v_cur = seg_vis[span_start]
+                let span_end = span_start + 1
+                while span_end < 4 && seg_vis[span_end] == v_cur {
+                    span_end += 1
+                }
+                let t0 = span_start.to_f64() * 0.25
+                let t1 = span_end.to_f64() * 0.25
+                let sx1 = x1 + dx * t0
+                let sy1 = y1 + dy * t0
+                let sx2 = x1 + dx * t1
+                let sy2 = y1 + dy * t1
+                let qx1 = quantize_px_01(sx1)
+                let qy1 = quantize_px_01(sy1)
+                let qx2 = quantize_px_01(sx2)
+                let qy2 = quantize_px_01(sy2)
+                let swap = qx1 > qx2 || (qx1 == qx2 && qy1 > qy2)
+                let ka = if swap { (qx2 << 16) | qy2 } else { (qx1 << 16) | qy1 }
+                let kb = if swap { (qx1 << 16) | qy1 } else { (qx2 << 16) | qy2 }
+                let ekey = (ka << 32) | kb
+                match seen_edges.get_cloned(ekey) {
+                    .Some(idx) => {
+                        if v_cur {
+                            e_vis[idx] = true
+                        }
+                    }
+                    .None => {
+                        seen_edges.insert(ekey, e_x1.len())
+                        e_x1.push(sx1)
+                        e_y1.push(sy1)
+                        e_x2.push(sx2)
+                        e_y2.push(sy2)
+                        e_vis.push(v_cur)
                     }
                 }
-                .None => {
-                    seen_edges.insert(ekey, e_x1.len())
-                    e_x1.push(x1)
-                    e_y1.push(y1)
-                    e_x2.push(x2)
-                    e_y2.push(y2)
-                    e_vis.push(visible)
-                }
+                span_start = span_end
             }
         }
     }

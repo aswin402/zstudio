@@ -111,9 +111,13 @@ priv fn clip_seg_to_tri_2d(
     }
 }
 
-// Compute constraint segments lying on triangle `t` produced by triangle `q`.
+// Compute constraint segments lying on triangle `t` produced by triangle `q`,
+// using Shewchuk adaptive exact `tri_point_side` (`orient3d`) for plane-side classification.
 priv fn collect_tri_inter_segs(
     f: PlaneFrame,
+    t0_3: Vec3,
+    t1_3: Vec3,
+    t2_3: Vec3,
     t0_2: Vec2,
     t1_2: Vec2,
     t2_2: Vec2,
@@ -127,13 +131,15 @@ priv fn collect_tri_inter_segs(
     edge_eps: f64,
     mut out: Vec<(Vec2, Vec2)>,
 ) {
-    let d0 = v3_dot(v3_sub(q0, f.origin), f.n)
-    let d1 = v3_dot(v3_sub(q1, f.origin), f.n)
-    let d2 = v3_dot(v3_sub(q2, f.origin), f.n)
+    let n_raw_len = v3_len(v3_cross(v3_sub(t1_3, t0_3), v3_sub(t2_3, t0_3)))
+    let tol_area_eps = plane_eps * n_raw_len
+    let s0 = tri_point_side(t0_3, t1_3, t2_3, q0, tol_area_eps)
+    let s1 = tri_point_side(t0_3, t1_3, t2_3, q1, tol_area_eps)
+    let s2 = tri_point_side(t0_3, t1_3, t2_3, q2, tol_area_eps)
 
-    let on0 = std.f64.abs(d0) <= plane_eps
-    let on1 = std.f64.abs(d1) <= plane_eps
-    let on2 = std.f64.abs(d2) <= plane_eps
+    let on0 = s0 == 0
+    let on1 = s1 == 0
+    let on2 = s2 == 0
 
     // Case 1: coplanar triangles -> clip only boundary (non-interior) edges of Q against T.
     if on0 && on1 && on2 {
@@ -159,16 +165,19 @@ priv fn collect_tri_inter_segs(
     }
 
     // All strictly on one side -> no intersection.
-    if (d0 > plane_eps && d1 > plane_eps && d2 > plane_eps)
-        || (d0 < -plane_eps && d1 < -plane_eps && d2 < -plane_eps)
-    {
+    if (s0 > 0 && s1 > 0 && s2 > 0) || (s0 < 0 && s1 < 0 && s2 < 0) {
         return ()
     }
+
+    let d0 = v3_dot(v3_sub(q0, f.origin), f.n)
+    let d1 = v3_dot(v3_sub(q1, f.origin), f.n)
+    let d2 = v3_dot(v3_sub(q2, f.origin), f.n)
 
     // Case 2: non-coplanar plane intersection segment of Q with plane of T.
     let pts: Vec<Vec2> = []
     let qv: [Vec3; 3] = [q0, q1, q2]
     let dv: [f64; 3] = [d0, d1, d2]
+    let sv: [i32; 3] = [s0, s1, s2]
     let ov: [bool; 3] = [on0, on1, on2]
     for k in 0..3u64 {
         if ov[k] {
@@ -177,8 +186,13 @@ priv fn collect_tri_inter_segs(
     }
     for k in 0..3u64 {
         let kn = (k + 1) % 3
-        if !ov[k] && !ov[kn] && (dv[k] > 0.0) != (dv[kn] > 0.0) {
-            let t = dv[k] / (dv[k] - dv[kn])
+        if !ov[k] && !ov[kn] && sv[k] != sv[kn] {
+            let denom = dv[k] - dv[kn]
+            let t = if std.f64.abs(denom) > 1e-30 {
+                std.f64.clamp(dv[k] / denom, 0.0, 1.0)
+            } else {
+                0.5
+            }
             let p3 = v3_lerp(qv[k], qv[kn], t)
             pts.push(frame_to_2d(f, p3))
         }
@@ -631,7 +645,7 @@ priv fn split_solid_against(
             let e01 = interior_edges.contains(edge_key_undir(qa, qb))
             let e12 = interior_edges.contains(edge_key_undir(qb, qc))
             let e20 = interior_edges.contains(edge_key_undir(qc, qa))
-            collect_tri_inter_segs(f, t0_2, t1_2, t2_2, q0, q1, q2, e01, e12, e20, plane_eps, edge_eps, mut segs)
+            collect_tri_inter_segs(f, p0, p1, p2, t0_2, t1_2, t2_2, q0, q1, q2, e01, e12, e20, plane_eps, edge_eps, mut segs)
         }
         if segs.len() == 0 {
             let a = solid_push_v(mut out, p0)
@@ -645,12 +659,186 @@ priv fn split_solid_against(
     out
 }
 
+// SAH-BVH wrapper using `bvh.blood` for O(log F) ray-parity point-in-solid classification.
+priv struct CsgRayBvh {
+    nodes: Vec<BvhNode>,
+    order: Vec<u32>,
+}
+
+priv fn build_csg_ray_bvh(s: PolySolid) -> CsgRayBvh {
+    let nf = s.fa.len()
+    let min_x: Vec<f32> = Vec.with_capacity(nf)
+    let min_y: Vec<f32> = Vec.with_capacity(nf)
+    let min_z: Vec<f32> = Vec.with_capacity(nf)
+    let max_x: Vec<f32> = Vec.with_capacity(nf)
+    let max_y: Vec<f32> = Vec.with_capacity(nf)
+    let max_z: Vec<f32> = Vec.with_capacity(nf)
+    let cx: Vec<f32> = Vec.with_capacity(nf)
+    let cy: Vec<f32> = Vec.with_capacity(nf)
+    let cz: Vec<f32> = Vec.with_capacity(nf)
+    let diag_f = std.f64.max(1.0, s.bbox().diagonal()).to_f32()
+    let pad = std.f32.max(1e-5, diag_f * 1e-5)
+
+    for fi in 0..nf {
+        let p0 = solid_v(s, s.fa[fi])
+        let p1 = solid_v(s, s.fb[fi])
+        let p2 = solid_v(s, s.fc[fi])
+        let lo_x = std.f64.min(p0.x, std.f64.min(p1.x, p2.x)).to_f32() - pad
+        let lo_y = std.f64.min(p0.y, std.f64.min(p1.y, p2.y)).to_f32() - pad
+        let lo_z = std.f64.min(p0.z, std.f64.min(p1.z, p2.z)).to_f32() - pad
+        let hi_x = std.f64.max(p0.x, std.f64.max(p1.x, p2.x)).to_f32() + pad
+        let hi_y = std.f64.max(p0.y, std.f64.max(p1.y, p2.y)).to_f32() + pad
+        let hi_z = std.f64.max(p0.z, std.f64.max(p1.z, p2.z)).to_f32() + pad
+        min_x.push(lo_x)
+        min_y.push(lo_y)
+        min_z.push(lo_z)
+        max_x.push(hi_x)
+        max_y.push(hi_y)
+        max_z.push(hi_z)
+        cx.push(0.5 * (lo_x + hi_x))
+        cy.push(0.5 * (lo_y + hi_y))
+        cz.push(0.5 * (lo_z + hi_z))
+    }
+    let (nodes, order) = build_sah_bvh_nodes(
+        min_x.view_of(), min_y.view_of(), min_z.view_of(),
+        max_x.view_of(), max_y.view_of(), max_z.view_of(),
+        cx.view_of(), cy.view_of(), cz.view_of(),
+    )
+    CsgRayBvh { nodes, order }
+}
+
+// Fast O(log F) BVH-accelerated point-in-solid test via exact f64 Möller–Trumbore ray-cast parity
+// with signed-crossing verification; falls back to exact Van Oosterom-Strackee winding number
+// on near-boundary, grazing, or ambiguous rays.
+priv fn bvh_point_inside(
+    p: Vec3,
+    other: PolySolid,
+    ray_bvh: CsgRayBvh,
+    plane_eps: f64,
+) -> bool {
+    let nodes = ray_bvh.nodes.view_of()
+    if nodes.is_empty() {
+        return false
+    }
+    // Normalized skew direction avoids aligning with axis-aligned CAD faces and edges.
+    let dir = Vec3 { x: 0.5773502691896258, y: 0.7071067811865475, z: 0.4082482904638631 }
+    let ox = p.x.to_f32()
+    let oy = p.y.to_f32()
+    let oz = p.z.to_f32()
+    let inv_dx = (1.0 / dir.x).to_f32()
+    let inv_dy = (1.0 / dir.y).to_f32()
+    let inv_dz = (1.0 / dir.z).to_f32()
+    let t_max_f: f32 = 1e30
+
+    if ray_aabb_intersect(nodes[0], ox, oy, oz, inv_dx, inv_dy, inv_dz, 0.0, t_max_f) >= 1e29 {
+        return false
+    }
+
+    let order = ray_bvh.order.view_of()
+    let stack: [u32; 64] = [0; 64]
+    let sp: u64 = 1
+    let overflow: Vec<u32> = []
+    let hits: i32 = 0
+    let signed_wn: i32 = 0
+    let ambiguous = false
+
+    while sp > 0 || !overflow.is_empty() {
+        let node_idx = if !overflow.is_empty() {
+            overflow.pop() catch { NotFound => break }
+        } else {
+            sp -= 1
+            stack[sp]
+        }
+        let node = nodes[node_idx.to_u64()]
+        if node.count > 0 {
+            let first = node.left_or_first.to_u64()
+            let end = first + node.count.to_u64()
+            for slot in first..end {
+                let fi = order[slot].to_u64()
+                let v0 = solid_v(other, other.fa[fi])
+                let v1 = solid_v(other, other.fb[fi])
+                let v2 = solid_v(other, other.fc[fi])
+                let e1 = v3_sub(v1, v0)
+                let e2 = v3_sub(v2, v0)
+                let pv = v3_cross(dir, e2)
+                let det = v3_dot(e1, pv)
+                let n_raw = v3_cross(e1, e2)
+                let n_len = v3_len(n_raw)
+                if n_len <= 1e-18 {
+                    continue
+                }
+                if std.f64.abs(det) < 1e-7 * n_len {
+                    // Check if the ray origin is near the grazing triangle plane/bbox.
+                    let qbb = tri_bbox(v0, v1, v2)
+                    let min_x = qbb.min.x - plane_eps
+                    let max_x = qbb.max.x + plane_eps
+                    let min_y = qbb.min.y - plane_eps
+                    let max_y = qbb.max.y + plane_eps
+                    let min_z = qbb.min.z - plane_eps
+                    let max_z = qbb.max.z + plane_eps
+                    if p.x >= min_x && p.x <= max_x && p.y >= min_y && p.y <= max_y && p.z >= min_z && p.z <= max_z {
+                        ambiguous = true
+                        break
+                    }
+                    continue
+                }
+                let inv_det = 1.0 / det
+                let tv = v3_sub(p, v0)
+                let u = v3_dot(tv, pv) * inv_det
+                if u < -1e-5 || u > 1.0 + 1e-5 {
+                    continue
+                }
+                let qv = v3_cross(tv, e1)
+                let v = v3_dot(dir, qv) * inv_det
+                if v < -1e-5 || u + v > 1.0 + 1e-5 {
+                    continue
+                }
+                let t = v3_dot(e2, qv) * inv_det
+                if t < -plane_eps * 2.0 {
+                    continue
+                }
+                if t <= plane_eps * 2.0 || u <= 1e-5 || v <= 1e-5 || u + v >= 1.0 - 1e-5 {
+                    ambiguous = true
+                    break
+                }
+                hits += 1
+                // det = dot(e1, cross(dir, e2)) = dot(dir, cross(e2, e1)) = -dot(dir, n_raw).
+                // So det < 0 => exiting front face (+1), det > 0 => entering back face (-1).
+                if det < 0.0 {
+                    signed_wn += 1
+                } else {
+                    signed_wn -= 1
+                }
+            }
+            if ambiguous {
+                break
+            }
+        } else {
+            let li = node.left_or_first
+            let ri = li + 1
+            if ray_aabb_intersect(nodes[ri.to_u64()], ox, oy, oz, inv_dx, inv_dy, inv_dz, 0.0, t_max_f) < 1e29 {
+                if sp < 64 { stack[sp] = ri; sp += 1 } else { overflow.push(ri) }
+            }
+            if ray_aabb_intersect(nodes[li.to_u64()], ox, oy, oz, inv_dx, inv_dy, inv_dz, 0.0, t_max_f) < 1e29 {
+                if sp < 64 { stack[sp] = li; sp += 1 } else { overflow.push(li) }
+            }
+        }
+    }
+
+    if ambiguous || ((hits % 2) == 1) != (signed_wn > 0) {
+        let w = winding_number(p, other)
+        return std.f64.abs(w) > 0.5
+    }
+    signed_wn > 0
+}
+
 // Classify a split sub-triangle against closed solid `other`.
 priv fn classify_sub_tri(
     c: Vec3,
     normal: Vec3,
     other: PolySolid,
     other_bvh: TriBvh,
+    other_ray_bvh: CsgRayBvh,
     plane_eps: f64,
 ) -> TriSide {
     let qbb = BBox3 { min: c, max: c }
@@ -667,7 +855,8 @@ priv fn classify_sub_tri(
         let a = solid_v(other, other.fa[fi])
         let b = solid_v(other, other.fb[fi])
         let d = solid_v(other, other.fc[fi])
-        if std.f64.abs(v3_dot(v3_sub(c, a), on)) > plane_eps {
+        let n_raw_len = v3_len(v3_cross(v3_sub(b, a), v3_sub(d, a)))
+        if tri_point_side(a, b, d, c, plane_eps * n_raw_len) != 0 {
             continue
         }
         let cp = closest_pt_tri(c, a, b, d)
@@ -675,8 +864,7 @@ priv fn classify_sub_tri(
             return if align > 0.0 { .CoplanarSame } else { .CoplanarOpp }
         }
     }
-    let w = winding_number(c, other)
-    if std.f64.abs(w) > 0.5 {
+    if bvh_point_inside(c, other, other_ray_bvh, plane_eps) {
         .Inside
     } else {
         .Outside
@@ -847,6 +1035,8 @@ priv fn cancel_dup_faces(mut s: PolySolid) {
 priv fn csg_exec_pass(a: PolySolid, b: PolySolid, op: BoolOp, plane_eps: f64, edge_eps: f64, weld_eps: f64) -> PolySolid {
     let bvh_a = build_tri_bvh(a)
     let bvh_b = build_tri_bvh(b)
+    let ray_bvh_a = build_csg_ray_bvh(a)
+    let ray_bvh_b = build_csg_ray_bvh(b)
     let split_a = split_solid_against(a, b, bvh_b, plane_eps, edge_eps)
     let split_b = split_solid_against(b, a, bvh_a, plane_eps, edge_eps)
 
@@ -861,7 +1051,7 @@ priv fn csg_exec_pass(a: PolySolid, b: PolySolid, op: BoolOp, plane_eps: f64, ed
         if v3_len_sq(n) <= 1e-16 {
             continue
         }
-        let side = classify_sub_tri(c, n, b, bvh_b, plane_eps)
+        let side = classify_sub_tri(c, n, b, bvh_b, ray_bvh_b, plane_eps)
         let keep = match op {
             .Union => side is .Outside || side is .CoplanarSame,
             .Cut => side is .Outside || side is .CoplanarOpp,
@@ -884,7 +1074,7 @@ priv fn csg_exec_pass(a: PolySolid, b: PolySolid, op: BoolOp, plane_eps: f64, ed
         if v3_len_sq(n) <= 1e-16 {
             continue
         }
-        let side = classify_sub_tri(c, n, a, bvh_a, plane_eps)
+        let side = classify_sub_tri(c, n, a, bvh_a, ray_bvh_a, plane_eps)
         let (keep, flip) = match op {
             .Union => (side is .Outside, false),
             .Cut => (side is .Inside, true),

@@ -37,7 +37,10 @@ typedef int (*fn_pa_simple_write)(pa_simple *s, const void *data, size_t bytes, 
 typedef void (*fn_pa_simple_free)(pa_simple *s);
 
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_cv = PTHREAD_COND_INITIALIZER;
 static uint64_t g_gen = 0;
+static int g_worker_started = 0;
+static pthread_t g_worker_thread;
 static int g_probe_done = 0;
 static int g_available = 0;
 static void *g_lib = NULL;
@@ -79,47 +82,71 @@ typedef struct {
     uint32_t channels;
 } audio_job;
 
-static void *audio_worker(void *arg) {
-    audio_job *job = (audio_job *)arg;
-    pa_sample_spec ss;
-    ss.format = PA_SAMPLE_FLOAT32LE_VAL;
-    ss.rate = job->sample_rate;
-    ss.channels = (uint8_t)job->channels;
+static audio_job *g_pending_job = NULL;
 
-    int err = 0;
-    pa_simple *pa = g_pa_new(
-        NULL,
-        "zstudio-ui",
-        PA_STREAM_PLAYBACK_VAL,
-        NULL,
-        "ZStudio Preview",
-        &ss,
-        NULL,
-        NULL,
-        &err
-    );
-    if (pa) {
-        const uint64_t chunk_samples = (uint64_t)job->channels * 1024u;
-        uint64_t off = 0;
-        while (off < job->total_samples) {
-            pthread_mutex_lock(&g_mu);
-            uint64_t cur_gen = g_gen;
-            pthread_mutex_unlock(&g_mu);
-            if (cur_gen != job->gen) {
-                break;
-            }
-            uint64_t rem = job->total_samples - off;
-            uint64_t n = rem < chunk_samples ? rem : chunk_samples;
-            if (g_pa_write(pa, job->pcm + off, (size_t)(n * sizeof(float)), &err) < 0) {
-                break;
-            }
-            off += n;
-        }
-        g_pa_free(pa);
+static void free_job(audio_job *job) {
+    if (job) {
+        free(job->pcm);
+        free(job);
     }
+}
 
-    free(job->pcm);
-    free(job);
+static void *audio_worker(void *arg) {
+    (void)arg;
+    for (;;) {
+        pthread_mutex_lock(&g_mu);
+        while (!g_pending_job) {
+            pthread_cond_wait(&g_cv, &g_mu);
+        }
+        audio_job *job = g_pending_job;
+        g_pending_job = NULL;
+        uint64_t cur_gen = g_gen;
+        pthread_mutex_unlock(&g_mu);
+
+        if (cur_gen != job->gen) {
+            free_job(job);
+            continue;
+        }
+
+        pa_sample_spec ss;
+        ss.format = PA_SAMPLE_FLOAT32LE_VAL;
+        ss.rate = job->sample_rate;
+        ss.channels = (uint8_t)job->channels;
+
+        int err = 0;
+        pa_simple *pa = g_pa_new(
+            NULL,
+            "zstudio-ui",
+            PA_STREAM_PLAYBACK_VAL,
+            NULL,
+            "ZStudio Preview",
+            &ss,
+            NULL,
+            NULL,
+            &err
+        );
+        if (pa) {
+            const uint64_t chunk_samples = (uint64_t)job->channels * 1024u;
+            uint64_t off = 0;
+            while (off < job->total_samples) {
+                pthread_mutex_lock(&g_mu);
+                uint64_t check_gen = g_gen;
+                pthread_mutex_unlock(&g_mu);
+                if (check_gen != job->gen) {
+                    break;
+                }
+                uint64_t rem = job->total_samples - off;
+                uint64_t n = rem < chunk_samples ? rem : chunk_samples;
+                if (g_pa_write(pa, job->pcm + off, (size_t)(n * sizeof(float)), &err) < 0) {
+                    break;
+                }
+                off += n;
+            }
+            g_pa_free(pa);
+        }
+
+        free_job(job);
+    }
     return NULL;
 }
 
@@ -133,7 +160,10 @@ int zstudio_audio_available(void) {
 void zstudio_audio_stop(void) {
     pthread_mutex_lock(&g_mu);
     g_gen++;
+    audio_job *old = g_pending_job;
+    g_pending_job = NULL;
     pthread_mutex_unlock(&g_mu);
+    free_job(old);
 }
 
 int zstudio_audio_play_f32(
@@ -150,18 +180,11 @@ int zstudio_audio_play_f32(
         zstudio_audio_stop();
         return 0;
     }
-    pthread_mutex_lock(&g_mu);
-    if (!ensure_loaded_locked()) {
-        pthread_mutex_unlock(&g_mu);
-        return 0;
-    }
-    uint64_t gen = ++g_gen;
-    pthread_mutex_unlock(&g_mu);
 
     uint64_t play_len = (uint64_t)total_len - start_sample;
-    // Cap single preview playback buffer at 64M floats (~256 MB) to guard memory.
-    if (play_len > 67108864u) {
-        play_len = 67108864u;
+    // Cap single preview playback buffer at 16M floats (~64 MB) to guard memory.
+    if (play_len > 16777216u) {
+        play_len = 16777216u;
     }
     float *copy = (float *)malloc((size_t)(play_len * sizeof(float)));
     if (!copy) {
@@ -174,23 +197,32 @@ int zstudio_audio_play_f32(
         free(copy);
         return 0;
     }
-    job->gen = gen;
     job->pcm = copy;
     job->total_samples = play_len;
     job->sample_rate = sample_rate;
     job->channels = channels;
 
-    pthread_t th;
-    pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    int rc = pthread_create(&th, &attr, audio_worker, job);
-    pthread_attr_destroy(&attr);
-    if (rc != 0) {
-        free(copy);
-        free(job);
+    pthread_mutex_lock(&g_mu);
+    if (!ensure_loaded_locked()) {
+        pthread_mutex_unlock(&g_mu);
+        free_job(job);
         return 0;
     }
+    if (!g_worker_started) {
+        if (pthread_create(&g_worker_thread, NULL, audio_worker, NULL) != 0) {
+            pthread_mutex_unlock(&g_mu);
+            free_job(job);
+            return 0;
+        }
+        g_worker_started = 1;
+    }
+    job->gen = ++g_gen;
+    audio_job *old = g_pending_job;
+    g_pending_job = job;
+    pthread_cond_signal(&g_cv);
+    pthread_mutex_unlock(&g_mu);
+
+    free_job(old);
     return 1;
 }
 

@@ -7,7 +7,7 @@
 [![Stargazers][stars-shield]][stars-url]
 [![Issues][issues-shield]][issues-url]
 [![MIT License][license-shield]][license-url]
-[![Release v0.3.0][release-shield]][release-url]
+[![Release v0.3.1][release-shield]][release-url]
 [![Blood 0.0.24][blood-shield]][blood-url]
 
 <!-- PROJECT LOGO & HERO -->
@@ -22,10 +22,10 @@
   <p align="center">
     A <strong>100% pure-Blood</strong>, zero-external-binary creative studio engine for both <strong>AI agents</strong> and <strong>humans</strong> — unifying MaterialCraft PBR graphs &amp; TextureCraft BVH mesh baking/3D painting, PhotoCraft retouching &amp; layered PSD, FilmCraft optical-flow NLE &amp; FCPXML, watertight 3D CAD, volumetric path tracing, polyphonic music/MIDI synthesis, textured glTF 2.0 GLB &amp; H.264/FLAC/FFV1 export, a native Vulkan desktop Studio UI, and a 5-tool MCP server.
     <br />
-    <a href="CHANGELOG.md"><strong>Release Notes (v0.3.0) »</strong></a>
+    <a href="CHANGELOG.md"><strong>Release Notes (v0.3.1) »</strong></a>
     <br />
     <br />
-    <a href="docs/SHOWCASE.md">Showcase Book (16 Scenes)</a>
+    <a href="docs/SHOWCASE.md">Showcase Book (17 Scenes)</a>
     &middot;
     <a href="docs/MCP_SETUP.md">MCP &amp; AI Agent Setup</a>
     &middot;
@@ -282,12 +282,12 @@ See **[`docs/MCP_SETUP.md`](docs/MCP_SETUP.md)** for drop-in Claude Code, Cursor
 Install any of the 6 foundational pure-Blood (`caps: []`) libraries into your own Blood `0.0.24` project (click any crate for API highlights & quickstarts):
 
 ```sh
-blood pkg add github:aswin402/zstudio@v0.3.0 --path pkg/zcad
-blood pkg add github:aswin402/zstudio@v0.3.0 --path pkg/zvector
-blood pkg add github:aswin402/zstudio@v0.3.0 --path pkg/zmedia
-blood pkg add github:aswin402/zstudio@v0.3.0 --path pkg/zfont
-blood pkg add github:aswin402/zstudio@v0.3.0 --path pkg/zlayout
-blood pkg add github:aswin402/zstudio@v0.3.0 --path pkg/zmotion
+blood pkg add github:aswin402/zstudio@v0.3.1 --path pkg/zcad
+blood pkg add github:aswin402/zstudio@v0.3.1 --path pkg/zvector
+blood pkg add github:aswin402/zstudio@v0.3.1 --path pkg/zmedia
+blood pkg add github:aswin402/zstudio@v0.3.1 --path pkg/zfont
+blood pkg add github:aswin402/zstudio@v0.3.1 --path pkg/zlayout
+blood pkg add github:aswin402/zstudio@v0.3.1 --path pkg/zmotion
 ```
 
 - [`pkg/zcad/README.md`](pkg/zcad/README.md) — Watertight CAD, **MaterialCraft seamless PBR graphs & height blending**, **TextureCraft UV Atlas, 16-core BVH mesh baker, Smart Materials & seam-free 3D painting**, procedural terrain/scatter/Voronoi shatter, PBR rasterizer, volumetric BVH path tracer & **PNG-embedded Textured GLB**
@@ -332,6 +332,9 @@ _Explore the full visual gallery in [`docs/SHOWCASE.md`](docs/SHOWCASE.md), agen
     - [x] Seamless periodic PBR texture graph (`Perlin`, `Worley`, `Brick`, `HexTile`, `Weave`, `Scratches`, `Splatter`, `SlopeBlur`, `DirectionalWarp`, `FloodFill`, `HeightBlend`, Height→Normal/Curvature/AO, 8 presets)
     - [x] Watertight dihedral-angle UV Atlas (`unwrap("atlas")`) + MikkTSpace tangents, 16-core SAH-BVH Mesh Map Baker (`bake`: AO, Curvature, Thickness, World/Tangent Normal + UV dilation), 7 Smart Materials (`smart_mat`) & seam-free 3D surface painting (`paint3d`)
     - [x] UV PBR sampling & 8-mode Channel Inspector (`Shift+C` / `--channel`) across both PBR rasterizer & Path Tracer, real PNG-embedded Textured `.glb` + `gltf`/`unreal`/`unity` texture-set export (`--export-textures`), interactive 3D Paint Brush (`Shift+P`) & Smart Material sliders in `zstudio-ui` + Showcase 16 (`material-texture-studio`)
+- [x] **v0.3.1** — **Full-Engine Hardening, Algorithmic Upgrades & All-Features Suite (`370/370` tests):**
+    - [x] Lossless PBR/baked-map/HDRI journal serialization, spherical solid-angle GGX PMREM convolution, seam/handedness-splitting MikkTSpace tangents, shared `bvh.blood` accelerating CSG/pathtrace/bake/blueprints with live Shewchuk `orient3d` predicates, `O(F log F)` min-heap decimation, and STEP `FACE_OUTER_BOUND` + analytic `Box`
+    - [x] H.264 Clause 8.7 in-loop deblocking + multi-slice decode, full FLAC LPC + Left/Right/Mid-Side stereo decoding, He-Sun-Tang 3×3 RGB Color-Covariance Guided Filter, `LineJoin.Miter`/`Bevel`, PDF Transparency Group XObjects, 4-pass PGS rigid-body physics, `.Rgba16Float` HDR GPU pipeline + Karis area lighting, 16-core parallel MCP + `export_textures`, MCP security hardening, Studio UI scrollable inspector & state fixes, and Showcase 17 (`examples/all-features-demo/`)
 - [ ] **v0.4.0** — Next-Gen GPU Compute & Interactive Studio
     - [ ] Hardware-accelerated WebGPU compute path tracer & real-time volumetric viewport pass in `zstudio.gpu`
     - [ ] Visual node-graph editor for ZSL shaders & MaterialCraft PBR graphs in `zstudio-ui`
@@ -408,7 +411,7 @@ ZStudio was inspired by and designed in conversation with great open-source crea
 [issues-url]: https://github.com/aswin402/zstudio/issues
 [license-shield]: https://img.shields.io/github/license/aswin402/zstudio.svg?style=for-the-badge
 [license-url]: https://github.com/aswin402/zstudio/blob/main/LICENSE
-[release-shield]: https://img.shields.io/badge/version-0.3.0-f59e0b?style=for-the-badge
+[release-shield]: https://img.shields.io/badge/version-0.3.1-f59e0b?style=for-the-badge
 [release-url]: https://github.com/aswin402/zstudio/blob/main/CHANGELOG.md
 [blood-shield]: https://img.shields.io/badge/Blood-0.0.24-dc2626?style=for-the-badge
 [blood-url]: https://github.com/blood-lang

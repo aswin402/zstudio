@@ -5,12 +5,20 @@ namespace zvector
 // Type 2 axial & Type 3 radial gradient shadings, crisp glyph outlines,
 // clip masks, and FlateDecode RGB+SMask image XObjects.
 
+priv struct PdfFormEntry {
+    obj_id: u32,
+    width: u32,
+    height: u32,
+    body: str,
+}
+
 priv struct PdfBuilder {
     objs: Vec<Vec<u8>>, // 0-indexed => PDF object number (idx + 1)
     gs_map: Vec<(u32, u32, u8)>, // (ca_q, CA_q, blend_tag) -> gs index
     gs_objs: Vec<u32>,
     sh_objs: Vec<u32>,
     im_objs: Vec<u32>,
+    fm_objs: Vec<PdfFormEntry>,
 }
 
 priv fn PdfBuilder.new() -> PdfBuilder {
@@ -20,7 +28,15 @@ priv fn PdfBuilder.new() -> PdfBuilder {
         gs_objs: [],
         sh_objs: [],
         im_objs: [],
+        fm_objs: [],
     }
+}
+
+priv fn PdfBuilder.add_form_xobject(mut pb: PdfBuilder, width: u32, height: u32, move body: str) -> u32 {
+    let obj_id = pb.add_obj([])
+    let idx = pb.fm_objs.len().to_u32()
+    pb.fm_objs.push(PdfFormEntry { obj_id, width, height, body })
+    idx
 }
 
 priv fn PdfBuilder.add_obj(mut pb: PdfBuilder, move data: Vec<u8>) -> u32 {
@@ -729,16 +745,24 @@ priv fn emit_pdf_node(
             body.push_str("Q\n")
         }
         .Group { children } => {
-            body.push_str("q\n")
-            push_pdf_matrix(mut body, node.transform)
             if node.opacity < 0.999 || !(node.blend is .Normal) {
+                let group_body = std.text.Builder.new()
+                for i in 0..children.len() {
+                    emit_pdf_node(canvas, children[i], mut pb, mut group_body, depth + 1)
+                }
+                let fm_idx = pb.add_form_xobject(canvas.width, canvas.height, group_body.finish())
                 let gs_idx = pb.ensure_gs(node.opacity, node.opacity, node.blend)
-                body.push_str("/GS$gs_idx gs\n")
+                body.push_str("q\n")
+                push_pdf_matrix(mut body, node.transform)
+                body.push_str("/GS$gs_idx gs\n/Fm$fm_idx Do\nQ\n")
+            } else {
+                body.push_str("q\n")
+                push_pdf_matrix(mut body, node.transform)
+                for i in 0..children.len() {
+                    emit_pdf_node(canvas, children[i], mut pb, mut body, depth + 1)
+                }
+                body.push_str("Q\n")
             }
-            for i in 0..children.len() {
-                emit_pdf_node(canvas, children[i], mut pb, mut body, depth + 1)
-            }
-            body.push_str("Q\n")
         }
         .ClipMask { mask_path, children } => {
             body.push_str("q\n")
@@ -824,12 +848,7 @@ priv fn push_10digit_offset(mut out: std.bytes.Bytes, off: u64) {
     }
 }
 
-priv fn finalize_pdf_document(width: u32, height: u32, mut pb: PdfBuilder, content_stream: str) -> Vec<u8> {
-    // Reserve IDs 1 (Catalog), 2 (Pages), 3 (Page), 4 (Contents) cleanly by shifting existing object refs.
-    // Instead, simpler: build objs list from scratch with exact IDs 1..4 reserved upfront!
-    let total_extra = pb.objs.len()
-    let shift: u32 = 4
-
+priv fn build_pdf_resources(pb: PdfBuilder, shift: u32, max_fm: u64) -> str {
     let resources = std.text.Builder.new()
     resources.push_str("<< /ProcSet [/PDF /ImageC]")
     if !pb.gs_objs.is_empty() {
@@ -846,14 +865,35 @@ priv fn finalize_pdf_document(width: u32, height: u32, mut pb: PdfBuilder, conte
         }
         resources.push_str(" >>")
     }
-    if !pb.im_objs.is_empty() {
+    if !pb.im_objs.is_empty() || max_fm > 0 {
         resources.push_str(" /XObject <<")
         for i in 0..pb.im_objs.len() {
             resources.push_str(" /Im$i ${pb.im_objs[i] + shift} 0 R")
         }
+        for i in 0..max_fm {
+            resources.push_str(" /Fm$i ${pb.fm_objs[i].obj_id + shift} 0 R")
+        }
         resources.push_str(" >>")
     }
     resources.push_str(" >>")
+    resources.finish()
+}
+
+priv fn finalize_pdf_document(width: u32, height: u32, mut pb: PdfBuilder, content_stream: str) -> Vec<u8> {
+    // Reserve IDs 1 (Catalog), 2 (Pages), 3 (Page), 4 (Contents) cleanly by shifting existing object refs.
+    let total_extra = pb.objs.len()
+    let shift: u32 = 4
+
+    // Materialize Transparency Group Form XObjects before serializing (bottom-up order avoids cycles).
+    for fi in 0..pb.fm_objs.len() {
+        let entry = pb.fm_objs[fi]
+        let fm_res = build_pdf_resources(pb, shift, fi)
+        let fm_dict = "/Type /XObject /Subtype /Form /FormType 1 /BBox [0 0 ${entry.width} ${entry.height}] /Group << /S /Transparency /CS /DeviceRGB >> /Resources $fm_res"
+        let fm_bytes = std.bytes.of_str(entry.body)
+        pb.objs[(entry.obj_id - 1).to_u64()] = pdf_stream_obj(fm_dict, fm_bytes.view_of())
+    }
+
+    let resources_str = build_pdf_resources(pb, shift, pb.fm_objs.len())
 
     let content_bytes = std.bytes.of_str(content_stream)
     let content_obj = pdf_stream_obj("", content_bytes.view_of())
@@ -861,7 +901,7 @@ priv fn finalize_pdf_document(width: u32, height: u32, mut pb: PdfBuilder, conte
     let all_objs: Vec<Vec<u8>> = Vec.with_capacity(4 + total_extra)
     all_objs.push(std.bytes.of_str("<< /Type /Catalog /Pages 2 0 R >>"))
     all_objs.push(std.bytes.of_str("<< /Type /Pages /Kids [3 0 R] /Count 1 >>"))
-    all_objs.push(std.bytes.of_str("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 $width $height] /Resources ${resources.finish()} /Contents 4 0 R >>"))
+    all_objs.push(std.bytes.of_str("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 $width $height] /Resources $resources_str /Contents 4 0 R >>"))
     all_objs.push(content_obj)
     // Shift internal /SMask references inside Image XObjects.
     for i in 0..total_extra {

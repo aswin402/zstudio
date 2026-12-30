@@ -11,6 +11,7 @@ priv struct CmapFormat4Seg {
     id_delta: i16,
     id_range_offset: u16,
     range_offset_pos: u64,
+    subtable_end: u64,
 }
 
 @derive(Copy)
@@ -239,6 +240,7 @@ priv fn parse_cmap_format4(
             id_delta,
             id_range_offset,
             range_offset_pos: ro_pos,
+            subtable_end: sub_off + length,
         })
     }
     segs
@@ -312,6 +314,33 @@ priv fn parse_kern(bytes: [u8], span: TableSpan) -> Vec<KernPair> fails { Error 
             }
         }
         cursor += sub_len
+    }
+    // Ensure kern pairs are sorted by (left, right) for binary search.
+    let sorted = true
+    if pairs.len() > 1 {
+        for i in 1u64..pairs.len() {
+            let prev = pairs[i - 1]
+            let cur = pairs[i]
+            let pk = (prev.left.to_u32() << 16) | prev.right.to_u32()
+            let ck = (cur.left.to_u32() << 16) | cur.right.to_u32()
+            if ck < pk {
+                sorted = false
+                break
+            }
+        }
+    }
+    if !sorted {
+        pairs.sort_by { a, b =>
+            let ak = (a.left.to_u32() << 16) | a.right.to_u32()
+            let bk = (b.left.to_u32() << 16) | b.right.to_u32()
+            if ak < bk {
+                .Less
+            } else if ak > bk {
+                .Greater
+            } else {
+                .Equal
+            }
+        }
     }
     pairs
 }
@@ -443,9 +472,28 @@ priv fn parse_ttf_font(bytes: [u8]) -> TtfFont fails { Error } {
     }
 }
 
+priv fn ttf_glyph_advance(ttf: TtfFont, glyph_id: u16, scale: f32) -> f32 {
+    let gid = glyph_id.to_u64()
+    if gid >= ttf.hmetrics.len() {
+        return -1.0
+    }
+    ttf.hmetrics[gid].advance.to_f32() * scale
+}
+
 priv fn ttf_lookup_glyph(ttf: TtfFont, codepoint: u32) -> u16 {
-    // Prefer format 12 for full Unicode range when present.
-    for g in ttf.cmap_format12_groups {
+    // Prefer format 12 for full Unicode range when present (binary search on end_char_code).
+    let g_lo: u64 = 0
+    let g_hi: u64 = ttf.cmap_format12_groups.len()
+    while g_lo < g_hi {
+        let mid = g_lo + (g_hi - g_lo) / 2
+        if ttf.cmap_format12_groups[mid].end_char_code < codepoint {
+            g_lo = mid + 1
+        } else {
+            g_hi = mid
+        }
+    }
+    if g_lo < ttf.cmap_format12_groups.len() {
+        let g = ttf.cmap_format12_groups[g_lo]
         if codepoint >= g.start_char_code && codepoint <= g.end_char_code {
             let delta = codepoint - g.start_char_code
             let gid = g.start_glyph_id.to_u64() + delta.to_u64()
@@ -460,11 +508,20 @@ priv fn ttf_lookup_glyph(ttf: TtfFont, codepoint: u32) -> u16 {
     }
     let cp = codepoint.to_u16()
     let raw = ttf.raw.view_of()
-    for seg in ttf.cmap_format4_segs {
-        if cp <= seg.end_code {
-            if cp < seg.start_code {
-                return 0
-            }
+    // Binary search cmap format 4 segments (sorted by end_code).
+    let lo: u64 = 0
+    let hi: u64 = ttf.cmap_format4_segs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if ttf.cmap_format4_segs[mid].end_code < cp {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo < ttf.cmap_format4_segs.len() {
+        let seg = ttf.cmap_format4_segs[lo]
+        if cp >= seg.start_code && cp <= seg.end_code {
             if seg.id_range_offset == 0 {
                 let gid = std.u16.wrapping_add(cp, seg.id_delta.to_u16())
                 if gid < ttf.num_glyphs {
@@ -475,7 +532,7 @@ priv fn ttf_lookup_glyph(ttf: TtfFont, codepoint: u32) -> u16 {
             let addr = seg.range_offset_pos
                 + seg.id_range_offset.to_u64()
                 + (cp - seg.start_code).to_u64() * 2
-            if addr + 2 > raw.len() {
+            if addr + 2 > seg.subtable_end || addr + 2 > raw.len() {
                 return 0
             }
             let raw_gid = std.bytes.load_u16_be(raw, addr)
@@ -493,8 +550,18 @@ priv fn ttf_lookup_glyph(ttf: TtfFont, codepoint: u32) -> u16 {
 }
 
 priv fn ttf_lookup_kerning(ttf: TtfFont, left: u16, right: u16) -> i16 {
-    for p in ttf.kern_pairs {
-        if p.left == left && p.right == right {
+    let target = (left.to_u32() << 16) | right.to_u32()
+    let lo: u64 = 0
+    let hi: u64 = ttf.kern_pairs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let p = ttf.kern_pairs[mid]
+        let key = (p.left.to_u32() << 16) | p.right.to_u32()
+        if key < target {
+            lo = mid + 1
+        } else if key > target {
+            hi = mid
+        } else {
             return p.value
         }
     }

@@ -27,14 +27,19 @@ priv fn clone_u8_slice(src: [u8]) -> Vec<u8> {
 }
 
 priv fn sample_rgba_bilinear(pixels: [u8], w: u32, h: u32, x: f32, y: f32) -> (f32, f32, f32, f32) {
-    let wf = (w - 1).to_f32()
-    let hf = (h - 1).to_f32()
-    let cx = clamp_f32(x, 0.0, wf)
-    let cy = clamp_f32(y, 0.0, hf)
-    let x0 = std.f32.floor(cx).to_u64()
-    let y0 = std.f32.floor(cy).to_u64()
     let wu = w.to_u64()
     let hu = h.to_u64()
+    if w == 0 || h == 0 || pixels.len() < wu * hu * 4 {
+        return (0.0, 0.0, 0.0, 0.0)
+    }
+    let sx = if x == x { x } else { 0.0 }
+    let sy = if y == y { y } else { 0.0 }
+    let wf = (w - 1).to_f32()
+    let hf = (h - 1).to_f32()
+    let cx = clamp_f32(sx, 0.0, wf)
+    let cy = clamp_f32(sy, 0.0, hf)
+    let x0 = std.f32.floor(cx).to_u64()
+    let y0 = std.f32.floor(cy).to_u64()
     let x1 = if x0 + 1 < wu { x0 + 1 } else { x0 }
     let y1 = if y0 + 1 < hu { y0 + 1 } else { y0 }
     let tx = cx - x0.to_f32()
@@ -387,7 +392,8 @@ priv fn patch_ssd(
             let qidx = qrow + qx.to_u64()
             if is_hole[qidx] != 0 {
                 // Heavily penalize sampling source patch pixels that fall inside the hole.
-                sum += 1.5
+                // Must exceed max valid RGB SSD (3.0) so sharp edges never lose to hole overlap.
+                sum += 10.0
                 wt_sum += 1.0
                 continue
             }
@@ -881,9 +887,10 @@ pub fn select_magic_wand(
     out
 }
 
-// --- 4. He et al. (2013) Guided Image Filter Mask Refinement ---
+// --- 4. He, Sun, Tang (2013) 3x3 Color-Covariance Guided Image Filter ---
 
-/// O(N) box-filtered Guided Image Filter turning coarse/blocky masks into edge-aligned alpha mattes.
+/// O(N) box-filtered 3x3 RGB color-covariance Guided Image Filter turning coarse/blocky masks
+/// into edge-aligned alpha mattes (preserves isoluminant chromatic edges).
 pub fn refine_mask_guided(
     guide_rgba: [u8],
     mask: [u8],
@@ -897,42 +904,112 @@ pub fn refine_mask_guided(
         return clone_u8_slice(mask)
     }
     let inv255: f32 = 1.0 / 255.0
-    let guide: Vec<f32> = Vec.filled(npix, 0.0)
+    let ch_r: Vec<f32> = Vec.filled(npix, 0.0)
+    let ch_g: Vec<f32> = Vec.filled(npix, 0.0)
+    let ch_b: Vec<f32> = Vec.filled(npix, 0.0)
     let p_in: Vec<f32> = Vec.filled(npix, 0.0)
-    let ip: Vec<f32> = Vec.filled(npix, 0.0)
-    let ii: Vec<f32> = Vec.filled(npix, 0.0)
+    let rr_p: Vec<f32> = Vec.filled(npix, 0.0)
+    let rg_p: Vec<f32> = Vec.filled(npix, 0.0)
+    let rb_p: Vec<f32> = Vec.filled(npix, 0.0)
+    let gg_p: Vec<f32> = Vec.filled(npix, 0.0)
+    let gb_p: Vec<f32> = Vec.filled(npix, 0.0)
+    let bb_p: Vec<f32> = Vec.filled(npix, 0.0)
+    let rp_p: Vec<f32> = Vec.filled(npix, 0.0)
+    let gp_p: Vec<f32> = Vec.filled(npix, 0.0)
+    let bp_p: Vec<f32> = Vec.filled(npix, 0.0)
+
     for i in 0..npix {
         let pi = i * 4
-        let luma = (0.2126 * guide_rgba[pi].to_f32() + 0.7152 * guide_rgba[pi + 1].to_f32() + 0.0722 * guide_rgba[pi + 2].to_f32()) * inv255
+        let rv = guide_rgba[pi].to_f32() * inv255
+        let gv = guide_rgba[pi + 1].to_f32() * inv255
+        let bv = guide_rgba[pi + 2].to_f32() * inv255
         let pv = mask[i].to_f32() * inv255
-        guide[i] = luma
+        ch_r[i] = rv
+        ch_g[i] = gv
+        ch_b[i] = bv
         p_in[i] = pv
-        ip[i] = luma * pv
-        ii[i] = luma * luma
+        rr_p[i] = rv * rv
+        rg_p[i] = rv * gv
+        rb_p[i] = rv * bv
+        gg_p[i] = gv * gv
+        gb_p[i] = gv * bv
+        bb_p[i] = bv * bv
+        rp_p[i] = rv * pv
+        gp_p[i] = gv * pv
+        bp_p[i] = bv * pv
     }
 
     let rad = clamp_u32(radius, 1, 32)
-    let mean_i = box_filter_f32(guide.view_of(), w, h, rad)
+    let mean_r = box_filter_f32(ch_r.view_of(), w, h, rad)
+    let mean_g = box_filter_f32(ch_g.view_of(), w, h, rad)
+    let mean_b = box_filter_f32(ch_b.view_of(), w, h, rad)
     let mean_p = box_filter_f32(p_in.view_of(), w, h, rad)
-    let mean_ip = box_filter_f32(ip.view_of(), w, h, rad)
-    let mean_ii = box_filter_f32(ii.view_of(), w, h, rad)
 
-    let reg = max_f32(eps, 1e-6)
-    let a: Vec<f32> = Vec.filled(npix, 0.0)
-    let b: Vec<f32> = Vec.filled(npix, 0.0)
+    let mean_rr = box_filter_f32(rr_p.view_of(), w, h, rad)
+    let mean_rg = box_filter_f32(rg_p.view_of(), w, h, rad)
+    let mean_rb = box_filter_f32(rb_p.view_of(), w, h, rad)
+    let mean_gg = box_filter_f32(gg_p.view_of(), w, h, rad)
+    let mean_gb = box_filter_f32(gb_p.view_of(), w, h, rad)
+    let mean_bb = box_filter_f32(bb_p.view_of(), w, h, rad)
+
+    let mean_rp = box_filter_f32(rp_p.view_of(), w, h, rad)
+    let mean_gp = box_filter_f32(gp_p.view_of(), w, h, rad)
+    let mean_bp = box_filter_f32(bp_p.view_of(), w, h, rad)
+
+    let reg = max_f32(eps, 1e-6).to_f64()
+    let a_r: Vec<f32> = Vec.filled(npix, 0.0)
+    let a_g: Vec<f32> = Vec.filled(npix, 0.0)
+    let a_b: Vec<f32> = Vec.filled(npix, 0.0)
+    let b_k: Vec<f32> = Vec.filled(npix, 0.0)
+
     for i in 0..npix {
-        let cov_ip = mean_ip[i] - mean_i[i] * mean_p[i]
-        let var_i = mean_ii[i] - mean_i[i] * mean_i[i]
-        let av = cov_ip / (var_i + reg)
-        a[i] = av
-        b[i] = mean_p[i] - av * mean_i[i]
+        let mr = mean_r[i].to_f64()
+        let mg = mean_g[i].to_f64()
+        let mb = mean_b[i].to_f64()
+        let mp = mean_p[i].to_f64()
+
+        // Symmetric 3x3 covariance matrix (Sigma_k + eps * I)
+        let s_rr = (mean_rr[i].to_f64() - mr * mr) + reg
+        let s_rg = mean_rg[i].to_f64() - mr * mg
+        let s_rb = mean_rb[i].to_f64() - mr * mb
+        let s_gg = (mean_gg[i].to_f64() - mg * mg) + reg
+        let s_gb = mean_gb[i].to_f64() - mg * mb
+        let s_bb = (mean_bb[i].to_f64() - mb * mb) + reg
+
+        let cov_rp = mean_rp[i].to_f64() - mr * mp
+        let cov_gp = mean_gp[i].to_f64() - mg * mp
+        let cov_bp = mean_bp[i].to_f64() - mb * mp
+
+        // Closed-form 3x3 symmetric cofactor inversion
+        let c00 = s_gg * s_bb - s_gb * s_gb
+        let c01 = s_rb * s_gb - s_rg * s_bb
+        let c02 = s_rg * s_gb - s_rb * s_gg
+        let c11 = s_rr * s_bb - s_rb * s_rb
+        let c12 = s_rg * s_rb - s_rr * s_gb
+        let c22 = s_rr * s_gg - s_rg * s_rg
+
+        let det = s_rr * c00 + s_rg * c01 + s_rb * c02
+        let inv_det = if det > 1e-18 { 1.0 / det } else { 0.0 }
+
+        let ar = (c00 * cov_rp + c01 * cov_gp + c02 * cov_bp) * inv_det
+        let ag = (c01 * cov_rp + c11 * cov_gp + c12 * cov_bp) * inv_det
+        let ab = (c02 * cov_rp + c12 * cov_gp + c22 * cov_bp) * inv_det
+
+        a_r[i] = ar.to_f32()
+        a_g[i] = ag.to_f32()
+        a_b[i] = ab.to_f32()
+        b_k[i] = (mp - (ar * mr + ag * mg + ab * mb)).to_f32()
     }
-    let mean_a = box_filter_f32(a.view_of(), w, h, rad)
-    let mean_b = box_filter_f32(b.view_of(), w, h, rad)
+
+    let mean_ar = box_filter_f32(a_r.view_of(), w, h, rad)
+    let mean_ag = box_filter_f32(a_g.view_of(), w, h, rad)
+    let mean_ab = box_filter_f32(a_b.view_of(), w, h, rad)
+    let mean_bk = box_filter_f32(b_k.view_of(), w, h, rad)
 
     let out: Vec<u8> = Vec.filled(npix, 0)
     for i in 0..npix {
-        out[i] = f32_to_u8(clamp_f32(mean_a[i] * guide[i] + mean_b[i], 0.0, 1.0))
+        let q = mean_ar[i] * ch_r[i] + mean_ag[i] * ch_g[i] + mean_ab[i] * ch_b[i] + mean_bk[i]
+        out[i] = f32_to_u8(clamp_f32(q, 0.0, 1.0))
     }
     out
 }
@@ -957,6 +1034,7 @@ priv fn mls_inverse_similarity(vx: f32, vy: f32, pins: [PuppetPin], alpha: f32) 
         return (vx + (pins[0].src_x - pins[0].dst_x), vy + (pins[0].src_y - pins[0].dst_y))
     }
     let exp_p = clamp_f32(alpha, 0.25, 4.0)
+    let weights: Vec<f32> = Vec.with_capacity(n)
     let qx_s: f32 = 0.0
     let qy_s: f32 = 0.0
     let px_s: f32 = 0.0
@@ -972,6 +1050,7 @@ priv fn mls_inverse_similarity(vx: f32, vy: f32, pins: [PuppetPin], alpha: f32) 
             return (pin.src_x, pin.src_y)
         }
         let wi = 1.0 / std.f32.pow(d2, exp_p)
+        weights.push(wi)
         qx_s += wi * pin.dst_x
         qy_s += wi * pin.dst_y
         px_s += wi * pin.src_x
@@ -993,10 +1072,7 @@ priv fn mls_inverse_similarity(vx: f32, vy: f32, pins: [PuppetPin], alpha: f32) 
     let mu_s: f32 = 0.0
     for i in 0..n {
         let pin = pins[i]
-        let dx = vx - pin.dst_x
-        let dy = vy - pin.dst_y
-        let d2 = dx * dx + dy * dy
-        let wi = 1.0 / std.f32.pow(d2, exp_p)
+        let wi = weights[i]
         let qhx = pin.dst_x - qsx
         let qhy = pin.dst_y - qsy
         let phx = pin.src_x - psx

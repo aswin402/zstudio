@@ -195,13 +195,14 @@ priv fn point_segment_dist_sq(px: f32, py: f32, s: Segment) -> f32 {
     ex * ex + ey * ey
 }
 
-// Analytical area-coverage accumulator (4 sub-scanlines per pixel row with exact horizontal clip).
+// Analytical area-coverage accumulator with O(1) tail prefix-sum delta array.
 priv fn accumulate_segment_row(
     s: Segment,
     y_min: f32,
     y_max: f32,
     width: u64,
     mut cov: Vec<f32>,
+    mut tail: Vec<f32>,
 ) {
     let sy0 = s.y0
     let sy1 = s.y1
@@ -238,7 +239,7 @@ priv fn accumulate_segment_row(
     let ix1 = std.f32.floor(xr).to_i64()
     let w_i64 = width.to_i64()
 
-    // Distribute signed winding contribution across crossed pixels and tail pixels to the right.
+    // Distribute signed winding contribution across crossed pixels; record tail via O(1) prefix delta.
     let signed_h = h * dir
     if ix0 == ix1 {
         let fx = (x_mid - ix0.to_f32())
@@ -248,9 +249,7 @@ priv fn accumulate_segment_row(
         }
         let start = if ix0 + 1 < 0 { 0i64 } else { ix0 + 1 }
         if start < w_i64 {
-            for xi in start..w_i64 {
-                cov[xi.to_u64()] += signed_h
-            }
+            tail[start.to_u64()] += signed_h
         }
     } else {
         let span_x = xr - xl
@@ -270,26 +269,30 @@ priv fn accumulate_segment_row(
         // Full signed height for every pixel strictly to the right of ix1.
         let past = if ix1 + 1 < 0 { 0i64 } else { ix1 + 1 }
         if past < w_i64 {
-            for xj in past..w_i64 {
-                cov[xj.to_u64()] += signed_h
-            }
+            tail[past.to_u64()] += signed_h
         }
     }
 }
 
-priv fn rasterize_outline_alpha(outline: GlyphOutline) -> GlyphBitmap {
+priv struct GlyphRasterFrame {
+    width: u32,
+    height: u32,
+    offset_x: i32,
+    offset_y: i32,
+    segs: Vec<Segment>,
+}
+
+priv fn prepare_glyph_raster_frame(outline: GlyphOutline, pad: i32, channels: u8) -> Result<GlyphRasterFrame, GlyphBitmap> {
     if outline.commands.is_empty() {
-        return GlyphBitmap {
+        return .Err(GlyphBitmap {
             width: 0,
             height: 0,
-            channels: 1,
+            channels,
             offset_x: 0,
             offset_y: 0,
             pixels: [],
-        }
+        })
     }
-    // 1 px guaranteed transparent border around the glyph bounding box.
-    let pad: i32 = 1
     let min_xi = std.f32.floor(outline.min_x).to_i32() - pad
     let max_xi = std.f32.ceil(outline.max_x).to_i32() + pad
     let min_yi = std.f32.floor(outline.min_y).to_i32() - pad
@@ -297,32 +300,56 @@ priv fn rasterize_outline_alpha(outline: GlyphOutline) -> GlyphBitmap {
     let w_i = max_xi - min_xi
     let h_i = max_yi - min_yi
     if w_i <= 0 || h_i <= 0 {
-        return GlyphBitmap {
+        return .Err(GlyphBitmap {
             width: 0,
             height: 0,
-            channels: 1,
+            channels,
             offset_x: min_xi,
             offset_y: max_yi,
             pixels: [],
-        }
+        })
     }
-    let width = w_i.to_u32()
-    let height = h_i.to_u32()
-    let w_u64 = width.to_u64()
-    let h_u64 = height.to_u64()
-
     let origin_x = min_xi.to_f32()
     let top_y = max_yi.to_f32()
     let segs = flatten_outline(outline, origin_x, top_y)
+    .Ok(GlyphRasterFrame {
+        width: w_i.to_u32(),
+        height: h_i.to_u32(),
+        offset_x: min_xi,
+        offset_y: max_yi,
+        segs,
+    })
+}
+
+priv fn rasterize_outline_alpha(outline: GlyphOutline) -> GlyphBitmap {
+    // 1 px guaranteed transparent border around the glyph bounding box.
+    let frame = match prepare_glyph_raster_frame(outline, 1, 1) {
+        .Ok(f) => f,
+        .Err(empty) => return empty,
+    }
+    let width = frame.width
+    let height = frame.height
+    let w_u64 = width.to_u64()
+    let h_u64 = height.to_u64()
+    let segs = frame.segs
     let pixels = Vec.filled<u8>(w_u64 * h_u64, 0)
+    let cov = Vec.filled<f32>(w_u64, 0.0)
+    let tail = Vec.filled<f32>(w_u64, 0.0)
 
     for row in 0u64..h_u64 {
-        let cov = Vec.filled<f32>(w_u64, 0.0)
-        for s in segs {
-            accumulate_segment_row(s, row.to_f32(), (row + 1).to_f32(), w_u64, mut cov)
-        }
         for col in 0u64..w_u64 {
-            let v = std.f32.abs(cov[col])
+            cov[col] = 0.0
+            tail[col] = 0.0
+        }
+        let y_min = row.to_f32()
+        let y_max = (row + 1).to_f32()
+        for s in segs {
+            accumulate_segment_row(s, y_min, y_max, w_u64, mut cov, mut tail)
+        }
+        let running: f32 = 0.0
+        for col in 0u64..w_u64 {
+            running += tail[col]
+            let v = std.f32.abs(cov[col] + running)
             let clamped = clamp_f32(v, 0.0, 1.0)
             // Guarantee zero on outer 1px border.
             if row == 0 || row + 1 == h_u64 || col == 0 || col + 1 == w_u64 {
@@ -337,49 +364,24 @@ priv fn rasterize_outline_alpha(outline: GlyphOutline) -> GlyphBitmap {
         width,
         height,
         channels: 1,
-        offset_x: min_xi,
-        offset_y: max_yi,
+        offset_x: frame.offset_x,
+        offset_y: frame.offset_y,
         pixels,
     }
 }
 
 priv fn rasterize_outline_sdf(outline: GlyphOutline, spread_px: f32) -> GlyphBitmap {
-    if outline.commands.is_empty() {
-        return GlyphBitmap {
-            width: 0,
-            height: 0,
-            channels: 1,
-            offset_x: 0,
-            offset_y: 0,
-            pixels: [],
-        }
-    }
     let spread = if spread_px > 0.5 { spread_px } else { 1.0 }
     let pad = std.f32.ceil(spread).to_i32()
-    let min_xi = std.f32.floor(outline.min_x).to_i32() - pad
-    let max_xi = std.f32.ceil(outline.max_x).to_i32() + pad
-    let min_yi = std.f32.floor(outline.min_y).to_i32() - pad
-    let max_yi = std.f32.ceil(outline.max_y).to_i32() + pad
-    let w_i = max_xi - min_xi
-    let h_i = max_yi - min_yi
-    if w_i <= 0 || h_i <= 0 {
-        return GlyphBitmap {
-            width: 0,
-            height: 0,
-            channels: 1,
-            offset_x: min_xi,
-            offset_y: max_yi,
-            pixels: [],
-        }
+    let frame = match prepare_glyph_raster_frame(outline, pad, 1) {
+        .Ok(f) => f,
+        .Err(empty) => return empty,
     }
-    let width = w_i.to_u32()
-    let height = h_i.to_u32()
+    let width = frame.width
+    let height = frame.height
     let w_u64 = width.to_u64()
     let h_u64 = height.to_u64()
-
-    let origin_x = min_xi.to_f32()
-    let top_y = max_yi.to_f32()
-    let segs = flatten_outline(outline, origin_x, top_y)
+    let segs = frame.segs
     let pixels = Vec.filled<u8>(w_u64 * h_u64, 0)
 
     for row in 0u64..h_u64 {
@@ -405,8 +407,8 @@ priv fn rasterize_outline_sdf(outline: GlyphOutline, spread_px: f32) -> GlyphBit
         width,
         height,
         channels: 1,
-        offset_x: min_xi,
-        offset_y: max_yi,
+        offset_x: frame.offset_x,
+        offset_y: frame.offset_y,
         pixels,
     }
 }

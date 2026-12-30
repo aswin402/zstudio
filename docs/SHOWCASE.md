@@ -1,4 +1,4 @@
-# ZStudio Showcase Book (`v0.3.0`)
+# ZStudio Showcase Book (`v0.3.1`)
 
 Every scene in [`examples/`](../examples) is authored in a single declarative `.zs` script and rendered, synthesized, and exported using **100% pure native Blood (`0.0.24`)** — zero FFmpeg, zero Chromium, zero Blender, zero Node/Python runtime dependencies.
 
@@ -6,7 +6,20 @@ Every scene in [`examples/`](../examples) is authored in a single declarative `.
 
 ---
 
-## Flagship Showcases (`v0.0.1` – `v0.3.0`)
+## Flagship Showcases (`v0.0.1` – `v0.3.1`)
+
+### 17. All-Features Comparison Suite — *v0.3.1 Flagship* (`examples/all-features-demo/`)
+
+- **Highlights:** One-command end-to-end showcase uniting every ZStudio modality in two strict-linted scenes ([`poster_2d.zs`](../examples/all-features-demo/poster_2d.zs) & [`master_studio.zs`](../examples/all-features-demo/master_studio.zs)) plus [`run_all_comparisons.sh`](../examples/all-features-demo/run_all_comparisons.sh) generating 60 verified outputs across 2D Image/Vector/Print/PSD/Lottie/APNG, 3D Shaded/Volumetric Path-Traced/Clay/Wireframe/Section/Quad/Baked Channels, Watertight CAD/Textured `.glb`/`.step`/Blueprints + Packed PBR Maps, H.264+FLAC `.mp4` / FFV1 `.mkv` / `.gif`, `.wav`/`.flac` music, and `.fcpxml`/`.otio`/`.edl`/`.srt`/`.vtt`.
+- **Try it:**
+  ```sh
+  ./examples/all-features-demo/run_all_comparisons.sh
+  ./target/zstudio-ui examples/all-features-demo/master_studio.zs --gizmo paint
+  ./target/zstudio-ui examples/all-features-demo/master_studio.zs --mixer --dopesheet
+  ./target/zstudio-ui examples/all-features-demo/poster_2d.zs
+  ```
+
+---
 
 ### 16. Material + Texture Forge — *v0.3.0 Flagship* (`examples/material-texture-studio/forge.zs`)
 

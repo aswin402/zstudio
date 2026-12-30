@@ -343,7 +343,13 @@ test "mcp raw byte framing splits multibyte utf8 and isolates malformed line" {
     c1.push_str("{\"msg\":\"")
     c1.push_byte(0xF0)
     c1.push_byte(0x9F)
-    let r1 = feed_chunk_lines(mut pending, c1.view_of())
+    let r1: Vec<FramedLine> = match feed_chunk_lines(mut pending, c1.view_of()) {
+        .Some(v) => v,
+        .None => {
+            assert(false)
+            []
+        }
+    }
     assert(r1.len() == 0)
 
     // Chunk 2: last 2 bytes + closing JSON + newline + malformed line + newline + valid tail (no newline)
@@ -355,7 +361,13 @@ test "mcp raw byte framing splits multibyte utf8 and isolates malformed line" {
     c2.push_byte(0xFE)
     c2.push_byte(10)
     c2.push_str("{\"ok\":true}")
-    let r2 = feed_chunk_lines(mut pending, c2.view_of())
+    let r2: Vec<FramedLine> = match feed_chunk_lines(mut pending, c2.view_of()) {
+        .Some(v) => v,
+        .None => {
+            assert(false)
+            []
+        }
+    }
     assert(r2.len() == 2)
     match r2[0] {
         .Ok(line) => {
@@ -1027,5 +1039,143 @@ test "mcp pbr channel inspect and textured glb export within schema budget" {
             assert(glb_b.len() > 200)
             assert(mcp_bytes_contain_ascii(glb_b.view_of(), "\"mimeType\":\"image/png\""))
         }
+    }
+}
+
+test "mcp wave1 regressions version audit3d security bounds and line cap" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let srv = McpServer.new(.None)
+
+        // 1) Server version updated to 0.3.1 and empty_doc defaults match CLI/UI
+        let .Some(init_resp) = call_msg(
+            mut srv,
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}",
+        ) else { assert(false); return () }
+        assert(init_resp.contains("\"version\":\"0.3.1\""))
+        let ed = empty_doc()
+        assert(ed.brand.name == "default")
+        assert(ed.brand.safe_margin_px == 32.0)
+
+        // 2) inspect audit succeeds on 3D-only CAD scene (no comp)
+        let .Some(ev_3d) = call_msg(
+            mut srv,
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"eval\",\"arguments\":{\"code\":\"part = box(12, 10, 8) | mat(\\\"steel\\\", metallic=0.8, roughness=0.3)\"}}}",
+        ) else { assert(false); return () }
+        assert(!resp_is_tool_error(ev_3d))
+        let .Some(aud_resp) = call_msg(
+            mut srv,
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"inspect\",\"arguments\":{\"topic\":\"audit\"}}}",
+        ) else { assert(false); return () }
+        assert(!resp_is_tool_error(aud_resp))
+        assert(first_content_text(aud_resp).contains("\"lint_errors\":0"))
+
+        // 3) parse_export_opts clamps dimensions/samples/bounces without wraparound
+        let parsed = std.json.Doc.parse("{\"width\":999999999999,\"height\":10000,\"samples\":99999,\"bounces\":999}") catch {
+            std.json.Bad { .. } => { assert(false); return () }
+        }
+        let eopts = parse_export_opts(parsed.root())
+        assert(eopts.width == 8192)
+        assert(eopts.height == 8192)
+        assert(eopts.render_cfg.pt_samples == 10000)
+        assert(eopts.render_cfg.pt_bounces == 64)
+
+        // 4) validate_mcp_path rejects traversal across eval, tx, export, lint, inspect
+        let .Some(r_trav_eval) = call_msg(
+            mut srv,
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"eval\",\"arguments\":{\"file\":\"../secret.zs\"}}}",
+        ) else { assert(false); return () }
+        assert(r_trav_eval.contains("-32602"))
+        let .Some(r_trav_out) = call_msg(
+            mut srv,
+            "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"eval\",\"arguments\":{\"code\":\"x = box(2,2,2)\",\"out\":[\"/tmp/../escape.png\"]}}}",
+        ) else { assert(false); return () }
+        assert(r_trav_out.contains("-32602"))
+        let .Some(r_trav_tx) = call_msg(
+            mut srv,
+            "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"tx\",\"arguments\":{\"action\":\"checkpoint\",\"tag\":\"a\",\"journal\":\"../bad.journal\"}}}",
+        ) else { assert(false); return () }
+        assert(r_trav_tx.contains("-32602"))
+        let .Some(r_trav_exp) = call_msg(
+            mut srv,
+            "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"export\",\"arguments\":{\"path\":\"sub/../../bad.png\"}}}",
+        ) else { assert(false); return () }
+        assert(r_trav_exp.contains("-32602"))
+        let .Some(r_trav_lint) = call_msg(
+            mut srv,
+            "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"lint\",\"arguments\":{\"overrides\":\"../ov.json\"}}}",
+        ) else { assert(false); return () }
+        assert(r_trav_lint.contains("-32602"))
+        let .Some(r_trav_diff) = call_msg(
+            mut srv,
+            "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"inspect\",\"arguments\":{\"topic\":\"diff\",\"a\":\"../a.png\",\"b\":\"b.png\"}}}",
+        ) else { assert(false); return () }
+        assert(r_trav_diff.contains("-32602"))
+
+        // 5) feed_chunk_lines rejects pending buffer > 16 MiB
+        let pending = std.bytes.Bytes.new()
+        let big = std.bytes.Bytes.with_capacity(MAX_PENDING_BYTES + 1)
+        for _ in 0..(MAX_PENDING_BYTES + 1) {
+            big.push_byte(65u8)
+        }
+        assert(feed_chunk_lines(mut pending, big.view_of()).is_none())
+        assert(pending.len() == 0)
+
+        // 6) PDF export forwards channel_inspect
+        let td = std.r#test.TempDir.with_prefix("zstudio_mcp_w1_")?
+        defer { let _ = try td.close() }
+        let out_pdf = std.path.join(td.path(), "ao.pdf")
+        let .Some(pdf_ev) = call_msg(
+            mut srv,
+            "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"eval\",\"arguments\":{\"code\":\"hero = box(8,8,8) | unwrap(\\\"atlas\\\", size=64, margin=1) | smart_mat(\\\"worn_titanium\\\", size=64, scale=2, ao_samples=2)\\ncomp \\\"c\\\" 32x24 @10fps 0.2s { stage3d([\\\"hero\\\"], view=\\\"iso\\\") }\"}}}",
+        ) else { assert(false); return () }
+        assert(!resp_is_tool_error(pdf_ev))
+        let .Some(pdf_exp) = call_msg(
+            mut srv,
+            "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"export\",\"arguments\":{\"path\":${json_esc(out_pdf)},\"channel\":\"ao\",\"width\":32,\"height\":24}}}",
+        ) else { assert(false); return () }
+        assert(!resp_is_tool_error(pdf_exp))
+        assert(std.sys.Fs.exists(out_pdf)?)
+    }
+}
+
+test "mcp wave23 export_textures and texture_preset support" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("zstudio_mcp_w23_")?
+        defer { let _ = try td.close() }
+        let tex_dir = std.path.join(td.path(), "tex_out")
+        let srv = McpServer.new(.None)
+
+        // Schema advertises export_textures and texture_preset
+        let .Some(list_resp) = call_msg(mut srv, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}") else {
+            assert(false); return ()
+        }
+        assert(list_resp.contains("export_textures"))
+        assert(list_resp.contains("texture_preset"))
+
+        // Invalid texture_preset returns -32602
+        let .Some(bad_preset) = call_msg(
+            mut srv,
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"export\",\"arguments\":{\"export_textures\":${json_esc(tex_dir)},\"texture_preset\":\"bogus\"}}}",
+        ) else { assert(false); return () }
+        assert(bad_preset.contains("-32602"))
+
+        // Build solid with smart_mat so baked_maps/pbr_maps exist
+        let .Some(ev_resp) = call_msg(
+            mut srv,
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"eval\",\"arguments\":{\"code\":\"plate = box(10,10,4) | unwrap(\\\"atlas\\\", size=64, margin=1) | smart_mat(\\\"worn_titanium\\\", size=64, scale=2, ao_samples=2)\"}}}",
+        ) else { assert(false); return () }
+        assert(!resp_is_tool_error(ev_resp))
+
+        // Export packed textures directly via export tool with unreal preset
+        let .Some(tex_resp) = call_msg(
+            mut srv,
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"export\",\"arguments\":{\"export_textures\":${json_esc(tex_dir)},\"texture_preset\":\"unreal\",\"part\":\"plate\"}}}",
+        ) else { assert(false); return () }
+        assert(!resp_is_tool_error(tex_resp))
+        let txt = first_content_text(tex_resp)
+        assert(txt.contains("plate_"))
+        assert(std.sys.Fs.exists(tex_dir)?)
+        let entries = std.sys.Fs.list(tex_dir)?
+        assert(entries.len() >= 2)
     }
 }

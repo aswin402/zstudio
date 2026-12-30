@@ -24,7 +24,24 @@ priv fn push_finding(mut out: Vec<LintFinding>, code: str, severity: Severity, p
     })
 }
 
+priv fn cad_unit_scale(units: str) -> f64 {
+    let u = ascii_lower(units.trim())
+    if u == "cm" {
+        0.1
+    } else if u == "m" {
+        0.001
+    } else if u == "in" {
+        1.0 / 25.4
+    } else {
+        1.0
+    }
+}
+
 priv fn lint_solids(doc: Document, mut out: Vec<LintFinding>) {
+    let unit_scale = cad_unit_scale(doc.solids.units)
+    let thin_min = 0.05 * unit_scale
+    let thin_max = 5.0 * unit_scale
+    let contact_tol = 0.25 * unit_scale
     for i in 0..doc.solids.parts.len() {
         let name = doc.solids.parts[i].0
         let report = zcad.verify_manifold(doc.solids.parts[i].1)
@@ -53,7 +70,7 @@ priv fn lint_solids(doc: Document, mut out: Vec<LintFinding>) {
             let sz = report.bbox.size()
             let min_axis = std.f64.min(sz.x, std.f64.min(sz.y, sz.z))
             let max_axis = std.f64.max(sz.x, std.f64.max(sz.y, sz.z))
-            if min_axis < 0.05 && max_axis > 5.0 {
+            if min_axis < thin_min && max_axis > thin_max {
                 push_finding(
                     mut out,
                     "THIN_FEATURE",
@@ -65,7 +82,7 @@ priv fn lint_solids(doc: Document, mut out: Vec<LintFinding>) {
         }
     }
 
-    let contacts = zcad.contact_graph_detailed(doc.solids, 0.25)
+    let contacts = zcad.contact_graph_detailed(doc.solids, contact_tol)
     for i in 0..contacts.len() {
         if contacts[i].kind == .Intersecting {
             let a_name = contacts[i].part_a
@@ -93,6 +110,35 @@ priv fn lint_overrides(doc: Document, mut out: Vec<LintFinding>) {
     }
 }
 
+priv fn precomp_reaches_dfs(
+    doc: Document,
+    cur_idx: u64,
+    goal_name: str,
+    mut visiting: Vec<bool>,
+) -> bool {
+    if cur_idx >= doc.comps.len() {
+        return false
+    }
+    if doc.comps[cur_idx].name == goal_name {
+        return true
+    }
+    if visiting[cur_idx] {
+        return false
+    }
+    visiting[cur_idx] = true
+    let cur = doc.comps[cur_idx]
+    for li in 0..cur.layers.len() {
+        if cur.layers[li].kind is .Precomp { comp_name: next_name, .. } {
+            if find_comp_index(doc, next_name) is .Some(ni) {
+                if precomp_reaches_dfs(doc, ni, goal_name, mut visiting) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
 priv fn lint_comp_timeline(doc: Document, brand: zmotion.BrandKit, comp: Composition, mut out: Vec<LintFinding>) {
     let cpath = "comp(${comp.name})"
     if comp.width == 0 || comp.height == 0 {
@@ -115,7 +161,12 @@ priv fn lint_comp_timeline(doc: Document, brand: zmotion.BrandKit, comp: Composi
         if l.kind is .Precomp { comp_name: target_comp, .. } {
             if target_comp == comp.name {
                 push_finding(mut out, "PRECOMP_CYCLE", .Error, lpath, "Precomp references itself ('$target_comp')")
-            } else if find_comp_index(doc, target_comp) is .None {
+            } else if find_comp_index(doc, target_comp) is .Some(ti) {
+                let visiting: Vec<bool> = Vec.filled(doc.comps.len(), false)
+                if precomp_reaches_dfs(doc, ti, comp.name, mut visiting) {
+                    push_finding(mut out, "PRECOMP_CYCLE", .Error, lpath, "Precomp creates a cycle back to '${comp.name}' via '$target_comp'")
+                }
+            } else {
                 push_finding(mut out, "UNKNOWN_PRECOMP_REF", .Error, lpath, "Precomp references unknown composition '$target_comp'")
             }
         }
@@ -364,7 +415,7 @@ priv struct AudioSpan {
     end: u64,
 }
 
-priv fn lint_comp_audio(comp: Composition, mut out: Vec<LintFinding>) {
+priv fn lint_comp_audio(doc: Document, comp: Composition, mut out: Vec<LintFinding>) {
     if comp.audio_tracks.is_empty() {
         return ()
     }
@@ -395,8 +446,7 @@ priv fn lint_comp_audio(comp: Composition, mut out: Vec<LintFinding>) {
         push_finding(mut out, "AUDIO_INVALID", .Error, cpath, "audio sample_rate must be > 0")
         return ()
     }
-    // Validate track metadata and collect scaled [start, end) spans in destination sample rate.
-    let raw_spans: Vec<AudioSpan> = []
+    // Validate track metadata before applying overrides/J-L cuts/automation.
     for i in 0..comp.audio_tracks.len() {
         let t = comp.audio_tracks[i]
         let t_sr = t.buffer.sample_rate
@@ -405,8 +455,36 @@ priv fn lint_comp_audio(comp: Composition, mut out: Vec<LintFinding>) {
             push_finding(mut out, "AUDIO_INVALID", .Error, cpath, "audio track has invalid sample_rate, channels, or buffer length")
             return ()
         }
+    }
+
+    // Apply mixer overrides, J/L cuts, and gain/pan automation to mirror render_audio.
+    let eff_tracks: Vec<zmedia.AudioTrack> = Vec.with_capacity(comp.audio_tracks.len())
+    for i in 0..comp.audio_tracks.len() {
+        eff_tracks.push(clone_audio_track(comp.audio_tracks[i]))
+    }
+    apply_audio_mixer_overrides(doc, comp.name, comp.audio_meta.view_of(), mut eff_tracks)
+    let prep_comp = Composition {
+        name: comp.name.clone(),
+        width: comp.width,
+        height: comp.height,
+        fps: comp.fps,
+        duration_ticks: comp.duration_ticks,
+        background: comp.background,
+        sequences: [],
+        layers: [],
+        audio_tracks: eff_tracks,
+        audio_meta: clone_audio_meta_vec(comp.audio_meta.view_of()),
+        audio_fx: clone_opt_audio_fx(comp.audio_fx),
+    }
+    let prepped_tracks = prepare_audio_tracks_with_auto_and_jl(prep_comp)
+
+    // Collect scaled [start, end) spans in destination sample rate.
+    let raw_spans: Vec<AudioSpan> = []
+    for i in 0..prepped_tracks.len() {
+        let t = prepped_tracks[i]
+        let ch = t.buffer.channels.to_u64()
         let frames = t.buffer.samples.len() / ch
-        let scaled_frames = std.f64.ceil(frames.to_f64() * (sr.to_f64() / t_sr.to_f64())).to_u64()
+        let scaled_frames = std.f64.ceil(frames.to_f64() * (sr.to_f64() / t.buffer.sample_rate.to_f64())).to_u64()
         if scaled_frames > 0 {
             raw_spans.push(AudioSpan { start: t.start_sample, end: t.start_sample + scaled_frames })
         }
@@ -454,8 +532,9 @@ priv fn lint_comp_audio(comp: Composition, mut out: Vec<LintFinding>) {
             continue
         }
         let seg_tracks: Vec<zmedia.AudioTrack> = []
-        for i in 0..comp.audio_tracks.len() {
-            let t = comp.audio_tracks[i]
+        let seg_meta: Vec<AudioTrackMeta> = []
+        for i in 0..prepped_tracks.len() {
+            let t = prepped_tracks[i]
             let ch = t.buffer.channels.to_u64()
             let frames = t.buffer.samples.len() / ch
             let scaled_frames = std.f64.ceil(frames.to_f64() * (sr.to_f64() / t.buffer.sample_rate.to_f64())).to_u64()
@@ -464,15 +543,42 @@ priv fn lint_comp_audio(comp: Composition, mut out: Vec<LintFinding>) {
                 let shifted = clone_audio_track(t)
                 shifted.start_sample = t.start_sample - seg.start
                 seg_tracks.push(shifted)
+                if i < comp.audio_meta.len() {
+                    let m = comp.audio_meta[i]
+                    seg_meta.push(AudioTrackMeta {
+                        name: m.name.clone(),
+                        duck_by: m.duck_by.clone(),
+                        duck_threshold_db: m.duck_threshold_db,
+                        duck_depth_db: m.duck_depth_db,
+                        duck_attack_s: m.duck_attack_s,
+                        duck_release_s: m.duck_release_s,
+                    })
+                } else {
+                    seg_meta.push(AudioTrackMeta {})
+                }
             }
         }
-        let mixed = zmedia.mix_tracks(seg_tracks.view_of(), sr, seg_len) catch {
-            zmedia.Error { detail, .. } => {
+        let seg_comp = Composition {
+            name: comp.name.clone(),
+            width: comp.width,
+            height: comp.height,
+            fps: comp.fps,
+            duration_ticks: comp.duration_ticks,
+            background: comp.background,
+            sequences: [],
+            layers: [],
+            audio_tracks: seg_tracks,
+            audio_meta: seg_meta,
+            audio_fx: clone_opt_audio_fx(comp.audio_fx),
+        }
+        let mixed = mix_comp_audio_with_ducking(seg_comp, sr, seg_len) catch {
+            Error { detail, .. } => {
                 push_finding(mut out, "AUDIO_INVALID", .Error, cpath, detail)
                 return ()
             }
         }
-        let report = zmedia.measure_loudness(mixed) catch {
+        let mastered = apply_audio_master_fx(move mixed, comp.audio_fx)
+        let report = zmedia.measure_loudness(mastered) catch {
             zmedia.Error { detail, .. } => {
                 push_finding(mut out, "AUDIO_INVALID", .Error, cpath, detail)
                 return ()
@@ -599,7 +705,7 @@ pub fn lint_document(doc: Document) -> Vec<LintFinding> {
         lint_comp_timeline(doc, eff_brand, eff_comp, mut out)
         lint_comp_rig_ik_physics(doc, eff_comp, mut out)
         lint_comp_layout(doc, eff_comp, mut out)
-        lint_comp_audio(eff_comp, mut out)
+        lint_comp_audio(doc, eff_comp, mut out)
     }
     out
 }
