@@ -4412,3 +4412,288 @@ test "cycle11 cad mods v3 color wheels lift gamma gain and vkgrade hud round-tri
     assert hud_txt.contains("VK-G")
     step_headless_studio(st)
 }
+
+test "cycle12: live Vulkan CompFx2D v2 (bilateral, smart_sharpen, turbulent_displace) matches CPU parity" {
+    provide { std.tasks.PoolTasks } {
+        provide { GpuShim } {
+            defer gpu_vk_shutdown()
+            if !gpu_vk_available() {
+                return ()
+            }
+
+            let w: u32 = 256u32
+            let h: u32 = 256u32
+            let base = build_cycle10_test_image(w, h)
+            let px: Vec<u8> = Vec.with_capacity(base.pixels.len())
+            for i in 0..base.pixels.len() {
+                px.push(base.pixels[i])
+            }
+            // Carve transparent border cutout (alpha == 0) to prove smart_sharpen/bilateral preserve verbatim alpha.
+            for y in 0..h {
+                for x in 0..w {
+                    if x < 24u32 || y < 24u32 || x >= (w - 24u32) || y >= (h - 24u32) {
+                        let off = (y.to_u64() * w.to_u64() + x.to_u64()) * 4u64
+                        px[off] = 17u8
+                        px[off + 1u64] = 91u8
+                        px[off + 2u64] = 173u8
+                        px[off + 3u64] = 0u8
+                    }
+                }
+            }
+            let src = zmedia.ImageRgba { width: w, height: h, pixels: px }
+
+            // 1) Bilateral blur
+            let bil_cpu_px = zvector.apply_bilateral_blur_parallel(src.pixels.view_of(), w, h, 3u32, 2.5f32, 0.18f32)
+            let bil_cpu = zmedia.ImageRgba { width: w, height: h, pixels: bil_cpu_px }
+            let .Some(bil_gpu) = try_bilateral_vulkan_rgba(src, 3u32, 2.5f32, 0.18f32) else {
+                assert false
+                return ()
+            }
+            let (bmm, brr, baa) = measure_rgba_parity(bil_cpu, bil_gpu)
+            provide { std.sys.Host } {
+                std.sys.Stdio.eprintln("[cycle12 compfx2 parity] Bilateral: mean_abs=${bmm}, max_rgb=${brr}, max_alpha=${baa}")
+            }
+            assert bmm <= 1.5 && brr <= 5u32 && baa == 0u32
+
+            // 2) Smart Sharpen (with transparent pixels preserved verbatim)
+            let shp_cpu_px = zvector.apply_smart_sharpen_parallel(src.pixels.view_of(), w, h, 0.45f32, 1.4f32, 0.02f32, 2u32)
+            let shp_cpu = zmedia.ImageRgba { width: w, height: h, pixels: shp_cpu_px }
+            let .Some(shp_gpu) = try_smart_sharpen_vulkan_rgba(src, 0.45f32, 1.4f32, 0.02f32, 2u32) else {
+                assert false
+                return ()
+            }
+            let (smm, srr, saa) = measure_rgba_parity(shp_cpu, shp_gpu)
+            // Verify transparent corner pixel preserved verbatim on GPU.
+            assert shp_gpu.pixels[0u64] == 17u8
+            assert shp_gpu.pixels[1u64] == 91u8
+            assert shp_gpu.pixels[2u64] == 173u8
+            assert shp_gpu.pixels[3u64] == 0u8
+            provide { std.sys.Host } {
+                std.sys.Stdio.eprintln("[cycle12 compfx2 parity] SmartSharpen: mean_abs=${smm}, max_rgb=${srr}, max_alpha=${saa}")
+            }
+            assert smm <= 1.5 && srr <= 5u32 && saa == 0u32
+
+            // 3) Turbulent Displace
+            let td_params = zvector.TurbulentDisplaceParams {
+                amount: 14.0f32,
+                size: 36.0f32,
+                evolution: 0.5f32,
+                octaves: 3u32,
+                seed: 7u32,
+            }
+            let td_cpu = zvector.apply_turbulent_displace_parallel(src, td_params)
+            let .Some(td_gpu) = try_turbulent_displace_vulkan_rgba(src, td_params) else {
+                assert false
+                return ()
+            }
+            let (tmm, trr, taa) = measure_rgba_parity(td_cpu, td_gpu)
+            provide { std.sys.Host } {
+                std.sys.Stdio.eprintln("[cycle12 compfx2 parity] TurbulentDisplace: mean_abs=${tmm}, max_rgb=${trr}, max_alpha=${taa}")
+            }
+            assert tmm <= 1.5 && trr <= 5u32 && taa <= 5u32
+        }
+    }
+}
+
+test "cycle12: live Vulkan VK-PT v4 DOF and chromatic glass dispersion render cleanly" {
+    provide { std.tasks.PoolTasks } {
+        provide { GpuShim } {
+            defer gpu_vk_shutdown()
+            if !gpu_vk_available() {
+                return ()
+            }
+
+            let b_glass = zcad.sphere(7.0, 20u32, 14u32) catch {
+                zcad.Error { .. } => return (),
+            }
+            let b_back = zcad.box_solid(36.0, 6.0, 24.0) catch {
+                zcad.Error { .. } => return (),
+            }
+            let b_back = zcad.translate(b_back, zcad.Vec3 { x: -18.0, y: 18.0, z: -12.0 })
+            let fmat0: Vec<u32> = Vec.filled(b_glass.fa.len(), 0u32)
+            b_glass.fmat = fmat0
+            let fmat1: Vec<u32> = Vec.filled(b_back.fa.len(), 1u32)
+            b_back.fmat = fmat1
+
+            let mat_glass_disp = zcad.Material {
+                name: "crystal",
+                color: [0.96f32, 0.98f32, 1.0f32, 1.0f32],
+                metallic: 0.0f32,
+                roughness: 0.04f32,
+                transmission: 0.92f32,
+                ior: 1.55f32,
+                dispersion: 0.65f32,
+            }
+            let mat_glass_nodisp = zcad.Material {
+                name: "crystal",
+                color: [0.96f32, 0.98f32, 1.0f32, 1.0f32],
+                metallic: 0.0f32,
+                roughness: 0.04f32,
+                transmission: 0.92f32,
+                ior: 1.55f32,
+                dispersion: 0.0f32,
+            }
+            let mat_back = zcad.Material {
+                name: "checker",
+                color: [0.85f32, 0.25f32, 0.15f32, 1.0f32],
+                metallic: 0.1f32,
+                roughness: 0.7f32,
+            }
+            let lights: Vec<zcad.SceneLight> = [
+                zcad.SceneLight {
+                    kind: .Point,
+                    position: zcad.Vec3 { x: 24.0, y: -20.0, z: 30.0 },
+                    color: [1.0f32, 0.96f32, 0.90f32],
+                    intensity: 4.5f32,
+                },
+            ]
+            let b_glass2 = zcad.sphere(7.0, 20u32, 14u32) catch {
+                zcad.Error { .. } => return (),
+            }
+            let b_back2 = zcad.box_solid(36.0, 6.0, 24.0) catch {
+                zcad.Error { .. } => return (),
+            }
+            let b_back2 = zcad.translate(b_back2, zcad.Vec3 { x: -18.0, y: 18.0, z: -12.0 })
+            let fmat0b: Vec<u32> = Vec.filled(b_glass2.fa.len(), 0u32)
+            b_glass2.fmat = fmat0b
+            let fmat1b: Vec<u32> = Vec.filled(b_back2.fa.len(), 1u32)
+            b_back2.fmat = fmat1b
+            let mat_back2 = zcad.Material {
+                name: "checker",
+                color: [0.85f32, 0.25f32, 0.15f32, 1.0f32],
+                metallic: 0.1f32,
+                roughness: 0.7f32,
+            }
+            let lights2: Vec<zcad.SceneLight> = [
+                zcad.SceneLight {
+                    kind: .Point,
+                    position: zcad.Vec3 { x: 24.0, y: -20.0, z: 30.0 },
+                    color: [1.0f32, 0.96f32, 0.90f32],
+                    intensity: 4.5f32,
+                },
+            ]
+            let scene_disp = zcad.Scene3D {
+                units: "mm",
+                parts: [("glass_crystal", b_glass), ("backdrop", b_back)],
+                materials: [mat_glass_disp, mat_back],
+                lights,
+            }
+            let scene_nodisp = zcad.Scene3D {
+                units: "mm",
+                parts: [("glass_crystal", b_glass2), ("backdrop", b_back2)],
+                materials: [mat_glass_nodisp, mat_back2],
+                lights: lights2,
+            }
+            let eye = zcad.Vec3 { x: 0.0, y: -28.0, z: 6.0 }
+            let target = zcad.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+            let up = zcad.Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+            let fov = 42.0
+
+            let (env_bytes, env_w, env_h) = zstudio.gpu.pack_env_rgba16f(scene_disp)
+            let packed_disp = zstudio.gpu.pack_pt_scene_for_gpu(scene_disp)
+            let packed_nodisp = zstudio.gpu.pack_pt_scene_for_gpu(scene_nodisp)
+
+            let cfg_sharp = zcad.RenderConfig { mode: .Pathtrace, pt_samples: 8u32, pt_bounces: 6u32, pt_denoise: false, dof_strength: 0.0f32, dof_focus_dist: 0.0f32 }
+            let cfg_dof = zcad.RenderConfig { mode: .Pathtrace, pt_samples: 8u32, pt_bounces: 6u32, pt_denoise: false, dof_strength: 0.6f32, dof_focus_dist: 28.0f32 }
+
+            let .Some(img_disp) = try_pathtrace_vulkan_3d(packed_disp, env_bytes.view_of(), env_w, env_h, scene_disp, eye, target, up, fov, cfg_sharp, 160u32, 120u32, 0u32, 8u32) else {
+                assert false
+                return ()
+            }
+            let .Some(img_nodisp) = try_pathtrace_vulkan_3d(packed_nodisp, env_bytes.view_of(), env_w, env_h, scene_nodisp, eye, target, up, fov, cfg_sharp, 160u32, 120u32, 0u32, 8u32) else {
+                assert false
+                return ()
+            }
+            let .Some(img_dof) = try_pathtrace_vulkan_3d(packed_disp, env_bytes.view_of(), env_w, env_h, scene_disp, eye, target, up, fov, cfg_dof, 160u32, 120u32, 0u32, 8u32) else {
+                assert false
+                return ()
+            }
+
+            let (_mm_disp, max_diff_disp, _aa_disp) = measure_rgba_parity(img_nodisp, img_disp)
+            let (_mm_dof, max_diff_dof, _aa_dof) = measure_rgba_parity(img_disp, img_dof)
+            provide { std.sys.Host } {
+                std.sys.Stdio.eprintln("[cycle12 vk-pt v4] disp max_diff=${max_diff_disp}, dof max_diff=${max_diff_dof}")
+            }
+            assert img_disp.width == 160u32 && img_disp.height == 120u32
+            assert max_diff_disp > 5u32
+            assert max_diff_dof > 5u32
+        }
+    }
+}
+
+test "cycle12: 8-Band HSL Mixer, Camera DOF Pick, Decimate and Dispersion UI round-trip" {
+    let src = """
+    units("mm")
+    prism = box(16, 16, 16) | mat("glass", metallic=0.0, roughness=0.1)
+    comp "c12_ui" 320x180 @15fps 1s {
+      bg("#0b1120")
+      seq "main" 1.0s {
+        stage3d("prism", view="iso", z=0)
+        rect(name="panel", x=16, y=16, w=120, h=80, fill="#06b6d4", z=4)
+      }
+    }
+    """
+    let st = open_from_source(src, .None, false)
+    st.viewport_mode = .Iso
+    st.outliner_kind = .Solids
+    st.selected_solid = 0
+    st.cad_mods_open = true
+    st.camera_dof_open = true
+
+    // 1) 8-Band HSL Mixer round-trip + .Vec3 trap isolation (must NOT touch lift/gamma/gain wheels!)
+    st.active_tab = .Color
+    apply_msg(mut st, .SetHslBand(4u8)) // Aqua
+    assert st.active_hsl_band == 4u8
+    apply_msg(mut st, .SetHslBandField(0u8, 22.0f32))
+    apply_msg(mut st, .SetHslBandField(1u8, 0.5f32))
+    apply_msg(mut st, .SetHslBandField(2u8, -0.2f32))
+    let hb = active_hsl_band_value(st, 4u8)
+    assert std.f32.abs(hb.hue_deg - 22.0f32) < 0.05f32
+    assert std.f32.abs(hb.sat - 0.5f32) < 0.01f32
+    assert std.f32.abs(hb.luma + 0.2f32) < 0.01f32
+    let g_check = active_comp_grade(st)
+    assert std.f32.abs(g_check.lift.sat) < 0.001f32
+    assert std.f32.abs(g_check.gamma.sat) < 0.001f32
+    assert std.f32.abs(g_check.gain.sat) < 0.001f32
+    step_headless_studio(st)
+
+    apply_msg(mut st, .ResetActiveHslBand)
+    let hb_rst = active_hsl_band_value(st, 4u8)
+    assert std.f32.abs(hb_rst.hue_deg) < 0.001f32 && std.f32.abs(hb_rst.sat) < 0.001f32 && std.f32.abs(hb_rst.luma) < 0.001f32
+
+    // Also confirm ResetGrade clears active hsl_* overrides
+    apply_msg(mut st, .SetHslBandField(1u8, 0.4f32))
+    assert std.f32.abs(active_hsl_band_value(st, 4u8).sat - 0.4f32) < 0.01f32
+    apply_msg(mut st, .ResetGrade)
+    assert std.f32.abs(active_hsl_band_value(st, 4u8).sat) < 0.001f32
+
+    // 2) Camera & DOF sliders + PickDofFocusAt raycast + ResetDof
+    st.active_tab = .Inspector
+    apply_msg(mut st, .SetDofStrength(0.65f32))
+    apply_msg(mut st, .SetDofFocusDist(12.5f32))
+    assert std.f32.abs(st.dof_strength - 0.65f32) < 0.01f32
+    assert std.f32.abs(st.dof_focus_dist - 12.5f32) < 0.01f32
+    apply_msg(mut st, .ResetDof)
+    assert std.f32.abs(st.dof_strength) < 0.001f32
+    assert std.f32.abs(st.dof_focus_dist) < 0.001f32
+
+    apply_msg(mut st, .ToggleDofPickMode)
+    assert st.dof_pick_mode
+    apply_msg(mut st, .PickDofFocusAt(320.0f32, 180.0f32, 640.0f32, 360.0f32))
+    assert !st.dof_pick_mode
+    assert std.f32.is_finite(st.dof_focus_dist) && st.dof_focus_dist > 0.0f32
+    assert st.dof_strength > 0.0f32
+    step_headless_studio(st)
+
+    // 3) Decimate & Dispersion non-destructive sliders + ResetSolidCadMods
+    apply_msg(mut st, .SetSolidDecimateRatio(0.5f32))
+    assert std.f32.abs(active_solid_decimate_ratio(st.session.doc_view(), "prism") - 0.5f32) < 0.01f32
+    assert solid_has_cad_mods(st.session.doc_view(), "prism")
+    apply_msg(mut st, .ResetSolidCadMods)
+    assert !solid_has_cad_mods(st.session.doc_view(), "prism")
+    assert std.f32.abs(active_solid_decimate_ratio(st.session.doc_view(), "prism") - 1.0f32) < 0.01f32
+
+    apply_msg(mut st, .SetSolidDispersion(0.45f32))
+    assert std.f32.abs(active_solid_dispersion(st) - 0.45f32) < 0.01f32
+    step_headless_studio(st)
+}

@@ -5420,6 +5420,29 @@ priv layer MockIrGpuCompFx2D: zvector.GpuCompFx2D {
     ) -> Option<zmedia.ImageRgba> {
         .None
     }
+    fn bilateral_rgba(
+        img: zmedia.ImageRgba,
+        _radius: u32,
+        _sigma_space: f32,
+        _sigma_range: f32,
+    ) -> Option<zmedia.ImageRgba> {
+        .Some(make_solid_color_img(img.width, img.height, 41, 82, 211, 255))
+    }
+    fn smart_sharpen_rgba(
+        img: zmedia.ImageRgba,
+        _amount: f32,
+        _radius: f32,
+        _threshold: f32,
+        _iterations: u32,
+    ) -> Option<zmedia.ImageRgba> {
+        .Some(make_solid_color_img(img.width, img.height, 233, 144, 55, 255))
+    }
+    fn turbulent_displace_rgba(
+        img: zmedia.ImageRgba,
+        _params: zvector.TurbulentDisplaceParams,
+    ) -> Option<zmedia.ImageRgba> {
+        .Some(make_solid_color_img(img.width, img.height, 99, 244, 128, 255))
+    }
 }
 
 test "cycle11: CAD modifiers v3 (shell, subsurf, radial_count, radial_radius) stay watertight and lint clean" {
@@ -5729,5 +5752,377 @@ test "cycle11: GpuCompFx2D intercepts transition, vfx, and large blur inside ren
     assert blur_mock.rgba.pixels[ctr_idx + 2] == 73
     assert blur_mock.rgba.pixels[ctr_idx + 3] == 255
     assert pixels_equal(blur_cpu_gpu.rgba.pixels.view_of(), blur_ref.rgba.pixels.view_of())
+}
+
+priv layer MockIrGpuStage3DDofProbe: GpuStage3D {
+    fn render_studio(
+        _scene: zcad.Scene3D, width: u32, height: u32,
+        _view: zcad.ViewPreset, config: zcad.RenderConfig,
+    ) -> Option<zmedia.ImageRgba> {
+        let r = std.num.clamp(std.f32.round(config.dof_strength * 100.0).to_i64(), 0, 255).to_u8()
+        let g = std.num.clamp(std.f32.round(config.dof_focus_dist * 10.0).to_i64(), 0, 255).to_u8()
+        .Some(make_solid_color_img(width, height, r, g, 90, 255))
+    }
+    fn render_camera(
+        _scene: zcad.Scene3D, width: u32, height: u32,
+        _eye: zcad.Vec3, _target: zcad.Vec3, _up: zcad.Vec3,
+        _fov_deg: f64, config: zcad.RenderConfig,
+    ) -> Option<zmedia.ImageRgba> {
+        let r = std.num.clamp(std.f32.round(config.dof_strength * 100.0).to_i64(), 0, 255).to_u8()
+        let g = std.num.clamp(std.f32.round(config.dof_focus_dist * 10.0).to_i64(), 0, 255).to_u8()
+        .Some(make_solid_color_img(width, height, r, g, 90, 255))
+    }
+}
+
+test "cycle12: comp grade hsl_red..hsl_magenta Vec3 overrides lint clean and replace base bands without double-summing" {
+    let props = [
+        "hsl_red",
+        "hsl_orange",
+        "hsl_yellow",
+        "hsl_green",
+        "hsl_aqua",
+        "hsl_blue",
+        "hsl_purple",
+        "hsl_magenta",
+    ]
+    for i in 0..props.len() {
+        assert hsl_band_idx_for_prop(props[i]) is .Some(bi) && bi == i.to_u8()
+        assert is_known_comp_grade_prop(props[i])
+    }
+    assert hsl_band_idx_for_prop("hsl_cyan").is_none()
+
+    let doc = make_hybrid_doc()
+    doc.comps[0].grade = .Some(zvector.ColorGrade {
+        hsl_bands: [
+            (0, zvector.HslBand { hue_deg: 20.0, sat: 0.25, luma: 0.1 }),
+            (5, zvector.HslBand { hue_deg: -15.0, sat: -0.3, luma: 0.05 }),
+        ],
+    })
+    for i in 0..props.len() {
+        assert validate_override_path(doc, "comp(main).grade.${props[i]}").is_none()
+    }
+
+    let sess = TxSession.new(doc)
+    // Replace band 0 (red) with out-of-range values to verify clamping AND no double-summing.
+    let _ = sess.apply(.SetOverride { path: "comp(main).grade.hsl_red", value: .Vec3(zcad.Vec3.new(250.0, 1.5, -1.5)) }, false)?
+    let _ = sess.apply(.SetOverride { path: "comp(main).grade.hsl_orange", value: .Vec3(zcad.Vec3.new(12.0, 0.2, 0.1)) }, false)?
+    let _ = sess.apply(.SetOverride { path: "comp(main).grade.hsl_yellow", value: .Vec3(zcad.Vec3.new(-8.0, 0.15, -0.05)) }, false)?
+    let _ = sess.apply(.SetOverride { path: "comp(main).grade.hsl_green", value: .Vec3(zcad.Vec3.new(18.0, -0.25, 0.08)) }, false)?
+    let _ = sess.apply(.SetOverride { path: "comp(main).grade.hsl_aqua", value: .Vec3(zcad.Vec3.new(-22.0, 0.3, -0.1)) }, false)?
+    let _ = sess.apply(.SetOverride { path: "comp(main).grade.hsl_purple", value: .Vec3(zcad.Vec3.new(30.0, 0.1, 0.04)) }, false)?
+    let _ = sess.apply(.SetOverride { path: "comp(main).grade.hsl_magenta", value: .Vec3(zcad.Vec3.new(-220.0, -1.8, 1.4)) }, false)?
+
+    let findings = lint_document(sess.doc_view())
+    assert count_errors(findings) == 0
+    assert !has_code_any(findings, "STALE_OVERRIDE_PATH")
+
+    let tick = zmotion.Tick { value: 0 }
+    let .Some(eff) = resolve_effective_comp_grade_for_frame(sess.doc_view(), "main", tick) else {
+        assert false
+        return ()
+    }
+    assert eff.hsl_bands.len() == 8
+    let red_count: u64 = 0
+    let found_blue = false
+    let found_mag = false
+    for i in 0..eff.hsl_bands.len() {
+        let (bi, band) = eff.hsl_bands[i]
+        if bi == 0 {
+            red_count += 1
+            // Replaced (NOT 20.0 + 180.0), clamped to [-180, 180], [-1, 1], [-1, 1].
+            assert std.f32.abs(band.hue_deg - 180.0) < 1e-4
+            assert std.f32.abs(band.sat - 1.0) < 1e-5
+            assert std.f32.abs(band.luma - (-1.0)) < 1e-5
+        } else if bi == 5 {
+            found_blue = true
+            assert std.f32.abs(band.hue_deg - (-15.0)) < 1e-4
+            assert std.f32.abs(band.sat - (-0.3)) < 1e-5
+            assert std.f32.abs(band.luma - 0.05) < 1e-5
+        } else if bi == 7 {
+            found_mag = true
+            assert std.f32.abs(band.hue_deg - (-180.0)) < 1e-4
+            assert std.f32.abs(band.sat - (-1.0)) < 1e-5
+            assert std.f32.abs(band.luma - 1.0) < 1e-5
+        }
+    }
+    assert red_count == 1
+    assert found_blue
+    assert found_mag
+
+    // Setting hsl_red to zero removes its entry rather than leaving a zero/base duplicate.
+    let _ = sess.apply(.SetOverride { path: "comp(main).grade.hsl_red", value: .Vec3(zcad.Vec3.new(0.0, 0.0, 0.0)) }, false)?
+    let .Some(eff2) = resolve_effective_comp_grade_for_frame(sess.doc_view(), "main", tick) else {
+        assert false
+        return ()
+    }
+    assert eff2.hsl_bands.len() == 7
+    for i in 0..eff2.hsl_bands.len() {
+        assert eff2.hsl_bands[i].0 != 0
+    }
+}
+
+test "cycle12: solid decimate_ratio and dispersion overrides lint clean, stay watertight, and update material" {
+    assert is_known_solid_prop("decimate_ratio")
+    assert is_known_solid_prop("dispersion")
+
+    let base_box = zcad.subsurf(zcad.box_solid(10.0, 10.0, 10.0)?, 2u32, 60.0)
+    let base_nf = base_box.fa.len()
+    assert base_nf > 12
+    let base_rm = zcad.verify_manifold(base_box)
+    assert base_rm.watertight
+
+    let doc = Document {
+        brand: empty_brand(),
+        params: std.OrderedMap.new(),
+        solids: zcad.Scene3D {
+            units: "mm",
+            parts: [("box", base_box)],
+            materials: [zcad.Material.matte("glassy", 0.85, 0.9, 0.95)],
+        },
+        comps: [],
+        overrides: OverridePatch.new(),
+        revision: 0,
+    }
+    assert validate_override_path(doc, "solid(box).decimate_ratio").is_none()
+    assert validate_override_path(doc, "solid(box).dispersion").is_none()
+
+    let sess = TxSession.new(doc)
+    let _ = sess.apply(.SetOverride { path: "solid(box).decimate_ratio", value: .Number(0.5) }, false)?
+    let _ = sess.apply(.SetOverride { path: "solid(box).dispersion", value: .Number(0.45) }, false)?
+
+    let findings = lint_document(sess.doc_view())
+    assert count_errors(findings) == 0
+    assert !has_code_any(findings, "STALE_OVERRIDE_PATH")
+
+    let eff_scene = resolve_effective_scene(sess.doc_view())?
+    let eff_part = eff_scene.parts[0].1
+    assert eff_part.fa.len() < base_nf
+    let rm = zcad.verify_manifold(eff_part)
+    assert rm.watertight
+    assert rm.open_edges == 0
+    assert rm.non_manifold_edges == 0
+    assert rm.volume > 0.0
+
+    let mat_idx = eff_part.fmat[0].to_u64()
+    assert std.f32.abs(eff_scene.materials[mat_idx].dispersion - 0.45) < 1e-5
+
+    // Base doc remains completely untouched.
+    assert sess.doc_view().solids.parts[0].1.fa.len() == base_nf
+    assert std.f32.abs(sess.doc_view().solids.materials[0].dispersion) < 1e-6
+}
+
+test "cycle12: GpuCompFx2D v2 intercepts smart_sharpen, bilateral_blur, and turbulent_displace inside render_frame_parallel_gpu" {
+    let t0 = zmotion.Tick { value: 0 }
+    let t_1s = zmotion.Tick.from_seconds(1.0).value
+    let opts = FrameRenderOptions {}
+
+    // 1. bilateral_blur interception (>= 256x256) + CpuOnly byte-for-byte fallback.
+    let bil_doc = Document {
+        brand: empty_brand(),
+        params: std.OrderedMap.new(),
+        solids: zcad.Scene3D { units: "mm", parts: [], materials: [] },
+        comps: [
+            Composition {
+                name: "bil_main",
+                width: 256,
+                height: 256,
+                fps: zmotion.FrameRate.fps_30(),
+                duration_ticks: t_1s,
+                background: zvector.Color.rgb(0.1, 0.1, 0.12),
+                sequences: [],
+                layers: [
+                    Layer {
+                        name: "bil_layer",
+                        layout: zlayout.Style { position: .Absolute, width: .Px(256.0), height: .Px(256.0) },
+                        kind: .Box,
+                        fill: .Some(.Solid(zvector.Color.rgb(0.8, 0.25, 0.25))),
+                        stroke: .None,
+                        bilateral_radius: 2,
+                        bilateral_sigma: 0.15,
+                        tracks: [],
+                        children: [],
+                    },
+                ],
+                audio_tracks: [],
+            },
+        ],
+        overrides: OverridePatch.new(),
+        revision: 1,
+    }
+    let bil_mock = provide { std.tasks.PoolTasks, GpuStage3D.CpuOnly, GpuPostGrade.CpuOnly, MockIrGpuCompFx2D } {
+        render_frame_parallel_gpu(bil_doc, "bil_main", t0, opts)?
+    }
+    let bil_cpu = provide { std.tasks.PoolTasks, GpuStage3D.CpuOnly, GpuPostGrade.CpuOnly, zvector.GpuCompFx2D.CpuOnly } {
+        render_frame_parallel_gpu(bil_doc, "bil_main", t0, opts)?
+    }
+    let bil_ref = provide { std.tasks.PoolTasks } {
+        render_frame_parallel(bil_doc, "bil_main", t0, opts)?
+    }
+    let ctr: u64 = (128u64 * 256u64 + 128u64) * 4u64
+    assert bil_mock.rgba.pixels[ctr] == 41
+    assert bil_mock.rgba.pixels[ctr + 1] == 82
+    assert bil_mock.rgba.pixels[ctr + 2] == 211
+    assert bil_mock.rgba.pixels[ctr + 3] == 255
+    assert pixels_equal(bil_cpu.rgba.pixels.view_of(), bil_ref.rgba.pixels.view_of())
+
+    // 2. smart_sharpen interception (>= 256x256) + CpuOnly byte-for-byte fallback.
+    let shp_doc = Document {
+        brand: empty_brand(),
+        params: std.OrderedMap.new(),
+        solids: zcad.Scene3D { units: "mm", parts: [], materials: [] },
+        comps: [
+            Composition {
+                name: "shp_main",
+                width: 256,
+                height: 256,
+                fps: zmotion.FrameRate.fps_30(),
+                duration_ticks: t_1s,
+                background: zvector.Color.rgb(0.1, 0.1, 0.12),
+                sequences: [],
+                layers: [
+                    Layer {
+                        name: "shp_layer",
+                        layout: zlayout.Style { position: .Absolute, width: .Px(256.0), height: .Px(256.0) },
+                        kind: .Box,
+                        fill: .Some(.Solid(zvector.Color.rgb(0.25, 0.75, 0.35))),
+                        stroke: .None,
+                        sharpen_amount: 1.2,
+                        sharpen_radius: 1.5,
+                        tracks: [],
+                        children: [],
+                    },
+                ],
+                audio_tracks: [],
+            },
+        ],
+        overrides: OverridePatch.new(),
+        revision: 1,
+    }
+    let shp_mock = provide { std.tasks.PoolTasks, GpuStage3D.CpuOnly, GpuPostGrade.CpuOnly, MockIrGpuCompFx2D } {
+        render_frame_parallel_gpu(shp_doc, "shp_main", t0, opts)?
+    }
+    let shp_cpu = provide { std.tasks.PoolTasks, GpuStage3D.CpuOnly, GpuPostGrade.CpuOnly, zvector.GpuCompFx2D.CpuOnly } {
+        render_frame_parallel_gpu(shp_doc, "shp_main", t0, opts)?
+    }
+    let shp_ref = provide { std.tasks.PoolTasks } {
+        render_frame_parallel(shp_doc, "shp_main", t0, opts)?
+    }
+    assert shp_mock.rgba.pixels[ctr] == 233
+    assert shp_mock.rgba.pixels[ctr + 1] == 144
+    assert shp_mock.rgba.pixels[ctr + 2] == 55
+    assert shp_mock.rgba.pixels[ctr + 3] == 255
+    assert pixels_equal(shp_cpu.rgba.pixels.view_of(), shp_ref.rgba.pixels.view_of())
+
+    // 3. turbulent_displace interception (>= 256x256) + CpuOnly byte-for-byte fallback.
+    let td_doc = Document {
+        brand: empty_brand(),
+        params: std.OrderedMap.new(),
+        solids: zcad.Scene3D { units: "mm", parts: [], materials: [] },
+        comps: [
+            Composition {
+                name: "td_main",
+                width: 256,
+                height: 256,
+                fps: zmotion.FrameRate.fps_30(),
+                duration_ticks: t_1s,
+                background: zvector.Color.rgb(0.1, 0.1, 0.12),
+                sequences: [],
+                layers: [
+                    Layer {
+                        name: "td_layer",
+                        layout: zlayout.Style { position: .Absolute, width: .Px(256.0), height: .Px(256.0) },
+                        kind: .Box,
+                        fill: .Some(.Solid(zvector.Color.rgb(0.3, 0.4, 0.9))),
+                        stroke: .None,
+                        displace: .Some(zvector.TurbulentDisplaceParams {
+                            amount: 12.0,
+                            size: 24.0,
+                            evolution: 0.5,
+                            octaves: 2,
+                            seed: 7,
+                        }),
+                        tracks: [],
+                        children: [],
+                    },
+                ],
+                audio_tracks: [],
+            },
+        ],
+        overrides: OverridePatch.new(),
+        revision: 1,
+    }
+    let td_mock = provide { std.tasks.PoolTasks, GpuStage3D.CpuOnly, GpuPostGrade.CpuOnly, MockIrGpuCompFx2D } {
+        render_frame_parallel_gpu(td_doc, "td_main", t0, opts)?
+    }
+    let td_cpu = provide { std.tasks.PoolTasks, GpuStage3D.CpuOnly, GpuPostGrade.CpuOnly, zvector.GpuCompFx2D.CpuOnly } {
+        render_frame_parallel_gpu(td_doc, "td_main", t0, opts)?
+    }
+    let td_ref = provide { std.tasks.PoolTasks } {
+        render_frame_parallel(td_doc, "td_main", t0, opts)?
+    }
+    assert td_mock.rgba.pixels[ctr] == 99
+    assert td_mock.rgba.pixels[ctr + 1] == 244
+    assert td_mock.rgba.pixels[ctr + 2] == 128
+    assert td_mock.rgba.pixels[ctr + 3] == 255
+    assert pixels_equal(td_cpu.rgba.pixels.view_of(), td_ref.rgba.pixels.view_of())
+
+    // 4. FrameRenderOptions.dof_strength & dof_focus_dist pass-through to Stage3D + sub-opts helpers.
+    let dof_opts = FrameRenderOptions { dof_strength: 0.75, dof_focus_dist: 12.5 }
+    let pre_opts = make_precomp_sub_opts(dof_opts)
+    assert std.f32.abs(pre_opts.dof_strength - 0.75) < 1e-5
+    assert std.f32.abs(pre_opts.dof_focus_dist - 12.5) < 1e-5
+    let tmp_opts = make_temporal_sub_opts(dof_opts, false)
+    assert std.f32.abs(tmp_opts.dof_strength - 0.75) < 1e-5
+    assert std.f32.abs(tmp_opts.dof_focus_dist - 12.5) < 1e-5
+
+    let stage_doc = Document {
+        brand: empty_brand(),
+        params: std.OrderedMap.new(),
+        solids: zcad.Scene3D {
+            units: "mm",
+            parts: [("box", zcad.box_solid(10.0, 10.0, 10.0)?)],
+            materials: [zcad.Material.matte("clay", 0.7, 0.72, 0.75)],
+        },
+        comps: [
+            Composition {
+                name: "dof_stage",
+                width: 64,
+                height: 64,
+                fps: zmotion.FrameRate.fps_30(),
+                duration_ticks: t_1s,
+                background: zvector.Color.rgb(0.0, 0.0, 0.0),
+                sequences: [],
+                layers: [
+                    Layer {
+                        name: "stage",
+                        layout: zlayout.Style { position: .Absolute, width: .Px(64.0), height: .Px(64.0) },
+                        kind: .Stage3D {
+                            solid_names: ["box"],
+                            camera_eye: zcad.Vec3.new(8.0, -8.0, 6.0),
+                            camera_target: zcad.Vec3.zero(),
+                            fov_deg: 38.0,
+                            view: .Some(.Iso),
+                            transparent: false,
+                            mode: .Shaded,
+                        },
+                        fill: .None,
+                        stroke: .None,
+                        tracks: [],
+                        children: [],
+                    },
+                ],
+                audio_tracks: [],
+            },
+        ],
+        overrides: OverridePatch.new(),
+        revision: 1,
+    }
+    let dof_res = provide { std.tasks.PoolTasks, MockIrGpuStage3DDofProbe, GpuPostGrade.CpuOnly, zvector.GpuCompFx2D.CpuOnly } {
+        render_frame_parallel_gpu(stage_doc, "dof_stage", t0, dof_opts)?
+    }
+    assert dof_res.rgba.pixels[0] == 75
+    assert dof_res.rgba.pixels[1] == 125
+    assert dof_res.rgba.pixels[2] == 90
+    assert dof_res.rgba.pixels[3] == 255
 }
 

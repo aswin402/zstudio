@@ -90,6 +90,8 @@ pub fn compute_cache_sig(state: StudioState) -> u64 {
     h = hash_mix(h, state.pt_target_spp.to_u64())
     h = hash_mix(h, state.pt_bounces.to_u64())
     h = hash_mix(h, if state.pt_denoise { 1u64 } else { 0u64 })
+    h = hash_mix(h, quant_i64(state.dof_strength.to_f64(), 100.0))
+    h = hash_mix(h, quant_i64(state.dof_focus_dist.to_f64(), 10.0))
     h
 }
 
@@ -147,6 +149,8 @@ priv fn compute_pt_cam_sig(
     }
     h = hash_mix(h, state.pt_bounces.to_u64())
     h = hash_mix(h, if state.pt_denoise { 1u64 } else { 0u64 })
+    h = hash_mix(h, quant_i64(state.dof_strength.to_f64(), 100.0))
+    h = hash_mix(h, quant_i64(state.dof_focus_dist.to_f64(), 10.0))
     h = hash_mix(h, channel_inspect_index(state.channel_inspect))
     h = hash_mix(h, state.pt_scene_rev)
     h
@@ -855,17 +859,24 @@ priv fn active_solid_factor(state: StudioState, prop: u8, fallback: f32, lo: f32
         "solid(${sname}).metallic"
     } else if prop == 1 {
         "solid(${sname}).roughness"
-    } else {
+    } else if prop == 2 {
         "solid(${sname}).clearcoat"
+    } else {
+        "solid(${sname}).dispersion"
     }
     match find_override_number(doc, path) {
         .Some(v) => std.f32.clamp(v, lo, 1.0),
         .None => {
-            if prop == 2 {
+            if prop == 2 || prop == 3 {
                 let fmat = doc.solids.parts[idx].1.fmat.view_of()
                 let mat_idx: u64 = if fmat.len() > 0 { fmat[0].to_u64() } else { 0 }
                 if mat_idx < doc.solids.materials.len() {
-                    std.f32.clamp(doc.solids.materials[mat_idx].clearcoat, lo, 1.0)
+                    let raw = if prop == 2 {
+                        doc.solids.materials[mat_idx].clearcoat
+                    } else {
+                        doc.solids.materials[mat_idx].dispersion
+                    }
+                    std.f32.clamp(raw, lo, 1.0)
                 } else {
                     fallback
                 }
@@ -895,6 +906,11 @@ pub fn active_solid_roughness(state: StudioState) -> f32 {
 /// Effective clearcoat factor of the currently selected 3D solid.
 pub fn active_solid_clearcoat(state: StudioState) -> f32 {
     active_solid_factor(state, 2, 0.0, 0.0)
+}
+
+/// Effective chromatic glass dispersion factor of the currently selected 3D solid.
+pub fn active_solid_dispersion(state: StudioState) -> f32 {
+    active_solid_factor(state, 3, 0.0, 0.0)
 }
 
 priv fn clone_smart_mat_spec_ui(spec: zcad.SmartMatSpec) -> zcad.SmartMatSpec {
@@ -1226,6 +1242,15 @@ pub fn active_solid_radial_radius(doc: zstudio.ir.Document, solid_name: str) -> 
     0.0
 }
 
+/// Effective non-destructive mesh decimation target ratio (`0.1..1.0`, default `1.0`).
+pub fn active_solid_decimate_ratio(doc: zstudio.ir.Document, solid_name: str) -> f32 {
+    let path = "solid(${solid_name}).decimate_ratio"
+    if find_override_number(doc, path) is .Some(v) {
+        return std.f32.clamp(v, 0.1, 1.0)
+    }
+    1.0
+}
+
 /// Effective non-destructive mirror axis (`""`, `"x"`, `"y"`, or `"z"`).
 pub fn active_solid_mirror_axis(doc: zstudio.ir.Document, solid_name: str) -> str {
     let path = "solid(${solid_name}).mirror_axis"
@@ -1259,6 +1284,7 @@ pub fn solid_has_cad_mods(doc: zstudio.ir.Document, solid_name: str) -> bool {
             || path == "${prefix}shell"
             || path == "${prefix}radial_count"
             || path == "${prefix}radial_radius"
+            || path == "${prefix}decimate_ratio"
             || path == "${prefix}mirror_axis"
         {
             return true
@@ -1803,14 +1829,33 @@ priv fn apply_grade_override_entry(mut g: zvector.ColorGrade, field: str, val: z
             }
         }
     } else if val is .Vec3(vec) {
-        let w = zvector.ColorWheel {
-            hue_deg: if std.f64.is_finite(vec.x) { vec.x.to_f32() } else { 0.0f32 },
-            sat: if std.f64.is_finite(vec.y) { std.f32.clamp(vec.y.to_f32(), 0.0f32, 1.0f32) } else { 0.0f32 },
-            luma: if std.f64.is_finite(vec.z) { std.f32.clamp(vec.z.to_f32(), -0.5f32, 0.5f32) } else { 0.0f32 },
+        if field == "lift" || field == "gamma" || field == "gain" {
+            let w = zvector.ColorWheel {
+                hue_deg: if std.f64.is_finite(vec.x) { vec.x.to_f32() } else { 0.0f32 },
+                sat: if std.f64.is_finite(vec.y) { std.f32.clamp(vec.y.to_f32(), 0.0f32, 1.0f32) } else { 0.0f32 },
+                luma: if std.f64.is_finite(vec.z) { std.f32.clamp(vec.z.to_f32(), -0.5f32, 0.5f32) } else { 0.0f32 },
+            }
+            if field == "lift" { g.lift = w }
+            else if field == "gamma" { g.gamma = w }
+            else { g.gain = w }
+        } else if zstudio.ir.hsl_band_idx_for_prop(field) is .Some(bi) {
+            let band = zvector.HslBand {
+                hue_deg: if std.f64.is_finite(vec.x) { std.f32.clamp(vec.x.to_f32(), -180.0f32, 180.0f32) } else { 0.0f32 },
+                sat: if std.f64.is_finite(vec.y) { std.f32.clamp(vec.y.to_f32(), -1.0f32, 1.0f32) } else { 0.0f32 },
+                luma: if std.f64.is_finite(vec.z) { std.f32.clamp(vec.z.to_f32(), -1.0f32, 1.0f32) } else { 0.0f32 },
+            }
+            let updated = false
+            for i in 0..g.hsl_bands.len() {
+                let (eb, _) = g.hsl_bands[i]
+                if eb == bi {
+                    g.hsl_bands[i] = (bi, band)
+                    updated = true
+                }
+            }
+            if !updated {
+                g.hsl_bands.push((bi, band))
+            }
         }
-        if field == "lift" { g.lift = w }
-        else if field == "gamma" { g.gamma = w }
-        else if field == "gain" { g.gain = w }
     } else if val is .Number(n) && std.f64.is_finite(n) {
         let f = n.to_f32()
         if field == "exposure" { g.exposure = f }
@@ -1869,6 +1914,97 @@ priv fn color_wheel_zone_label(zone: u8) -> str {
         "Gain"
     } else {
         "Lift"
+    }
+}
+
+priv fn hsl_band_field_name(bi: u8) -> str {
+    if bi == 1u8 { "hsl_orange" }
+    else if bi == 2u8 { "hsl_yellow" }
+    else if bi == 3u8 { "hsl_green" }
+    else if bi == 4u8 { "hsl_aqua" }
+    else if bi == 5u8 { "hsl_blue" }
+    else if bi == 6u8 { "hsl_purple" }
+    else if bi == 7u8 { "hsl_magenta" }
+    else { "hsl_red" }
+}
+
+priv fn hsl_band_label(bi: u8) -> str {
+    if bi == 1u8 { "Orange" }
+    else if bi == 2u8 { "Yellow" }
+    else if bi == 3u8 { "Green" }
+    else if bi == 4u8 { "Aqua" }
+    else if bi == 5u8 { "Blue" }
+    else if bi == 6u8 { "Purple" }
+    else if bi == 7u8 { "Magenta" }
+    else { "Red" }
+}
+
+/// Read the active composition's effective 8-band HSL mixer value (`0=Red..7=Magenta`).
+pub fn active_hsl_band_value(state: StudioState, bi: u8) -> zvector.HslBand {
+    let g = active_comp_grade(state)
+    let out = zvector.HslBand {}
+    for i in 0..g.hsl_bands.len() {
+        let (eb, bv) = g.hsl_bands[i]
+        if eb == bi {
+            out = bv
+        }
+    }
+    out
+}
+
+priv fn apply_hsl_band_value(
+    mut state: StudioState,
+    bi: u8,
+    hue_deg: f32,
+    sat: f32,
+    luma: f32,
+) -> bool {
+    let doc = state.session.doc_view()
+    if doc.comps.is_empty() {
+        return false
+    }
+    let cname = doc.comps[0].name.clone()
+    let fname = hsl_band_field_name(bi)
+    let path = "comp(${cname}).grade.${fname}"
+    let ch = std.f32.clamp(if std.f32.is_finite(hue_deg) { hue_deg } else { 0.0f32 }, -180.0f32, 180.0f32)
+    let cs = std.f32.clamp(if std.f32.is_finite(sat) { sat } else { 0.0f32 }, -1.0f32, 1.0f32)
+    let cl = std.f32.clamp(if std.f32.is_finite(luma) { luma } else { 0.0f32 }, -1.0f32, 1.0f32)
+    let is_zero = std.f32.abs(ch) < 1e-4f32 && std.f32.abs(cs) < 1e-4f32 && std.f32.abs(cl) < 1e-4f32
+    let cmd = if is_zero {
+        let base_nz = match doc.comps[0].grade {
+            .Some(bg) => {
+                let nz = false
+                for i in 0..bg.hsl_bands.len() {
+                    let (eb, bv) = bg.hsl_bands[i]
+                    if eb == bi && (std.f32.abs(bv.hue_deg) >= 1e-4f32 || std.f32.abs(bv.sat) >= 1e-4f32 || std.f32.abs(bv.luma) >= 1e-4f32) {
+                        nz = true
+                    }
+                }
+                nz
+            }
+            .None => false,
+        }
+        if base_nz {
+            zstudio.ir.Command.SetOverride {
+                path,
+                value: .Vec3(zcad.Vec3 { x: 0.0, y: 0.0, z: 0.0 }),
+            }
+        } else if doc.overrides.entries.get_view(path).is_some() {
+            zstudio.ir.Command.ClearOverride { path }
+        } else {
+            return false
+        }
+    } else {
+        zstudio.ir.Command.SetOverride {
+            path,
+            value: .Vec3(zcad.Vec3 { x: ch.to_f64(), y: cs.to_f64(), z: cl.to_f64() }),
+        }
+    }
+    if apply_override_cmds_batch(mut state, [cmd], false) {
+        state.status_text = "HSL ${hsl_band_label(bi)} H:${format_fixed1(ch.to_f64())}° S:${format_fixed2(cs.to_f64())} L:${format_fixed2(cl.to_f64())}"
+        true
+    } else {
+        false
     }
 }
 
@@ -3144,6 +3280,8 @@ pub fn pt_step_once_parallel(mut state: StudioState) -> bool needs { std.tasks.T
         transparent_bg: false,
         fast_preview: false,
         section_z: .None,
+        dof_strength: state.dof_strength,
+        dof_focus_dist: state.dof_focus_dist,
         pt_samples: state.pt_target_spp,
         pt_bounces: state.pt_bounces,
         pt_denoise: state.pt_denoise,
@@ -3277,6 +3415,8 @@ priv fn make_frame_render_options(
         isolate_part: solid_name_opt(doc, state.isolated_solid),
         focus_part: solid_name_opt(doc, state.focus_solid),
         skip_comp_grade,
+        dof_strength: state.dof_strength,
+        dof_focus_dist: state.dof_focus_dist,
         pt_samples: pt_spp,
         pt_bounces: state.pt_bounces,
         pt_denoise: state.pt_denoise,
@@ -3395,6 +3535,8 @@ priv fn build_3d_render_params(
         transparent_bg: false,
         fast_preview: eff_fast,
         section_z: sec_z,
+        dof_strength: state.dof_strength,
+        dof_focus_dist: state.dof_focus_dist,
         pt_samples: pt_spp,
         pt_bounces: state.pt_bounces,
         pt_denoise: state.pt_denoise,
@@ -3513,6 +3655,9 @@ pub fn try_render_viewport_vulkan(mut state: StudioState, force_fast: bool) -> b
     }
     let t0 = std.perf.now_ns()
     let (fast, eff_fast, foc_name) = prepare_render_pass(mut state, force_fast)
+    if !eff_fast && state.dof_strength > 0.001f32 {
+        return false
+    }
     let vk_key = compute_vk_scene_key(state, doc)
     let eff_scene_opt: Option<zcad.Scene3D> = state.cached_eff_scene
     if eff_scene_opt is .Some(eff_scene) {
@@ -3839,6 +3984,8 @@ pub fn compute_comp_ungraded_sig(
     h = hash_mix(h, state.pt_target_spp.to_u64())
     h = hash_mix(h, state.pt_bounces.to_u64())
     h = hash_mix(h, if state.pt_denoise { 1u64 } else { 0u64 })
+    h = hash_mix(h, quant_i64(state.dof_strength.to_f64(), 100.0))
+    h = hash_mix(h, quant_i64(state.dof_focus_dist.to_f64(), 10.0))
     let grade_prefix = "comp(${comp_name}).grade."
     let entries = doc.overrides.entries
     for i in 0..entries.len() {
@@ -8058,6 +8205,19 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
             let path = "solid(${doc.solids.parts[si].0}).clearcoat"
             apply_single_override(mut state, path, clamped.to_f64(), "Override error", "Clearcoat -> ${format_fixed2(clamped.to_f64())}", 160)
         }
+        .SetSolidDispersion(val) => {
+            if state.read_only {
+                return ()
+            }
+            let clamped = std.f32.clamp(if std.f32.is_finite(val) { val } else { 0.0 }, 0.0, 1.0)
+            let doc = state.session.doc_view()
+            if doc.solids.parts.is_empty() {
+                return ()
+            }
+            let si = if state.selected_solid < doc.solids.parts.len() { state.selected_solid } else { 0 }
+            let path = "solid(${doc.solids.parts[si].0}).dispersion"
+            apply_single_override(mut state, path, clamped.to_f64(), "Override error", "Dispersion -> ${format_fixed2(clamped.to_f64())}", 160)
+        }
         .SetSolidSmartField(field_idx, val) => {
             if state.read_only {
                 return ()
@@ -8728,6 +8888,144 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
                 state.status_text = "Mirror -> ${lbl}"
             }
         }
+        .SetSolidDecimateRatio(val) => {
+            if state.read_only {
+                return ()
+            }
+            let clamped = std.f32.clamp(if std.f32.is_finite(val) { val } else { 1.0 }, 0.1, 1.0)
+            let doc = state.session.doc_view()
+            if doc.solids.parts.is_empty() {
+                return ()
+            }
+            let si = if state.selected_solid < doc.solids.parts.len() { state.selected_solid } else { 0 }
+            let sname = doc.solids.parts[si].0.clone()
+            let path = "solid(${sname}).decimate_ratio"
+            let cmd = if clamped >= 0.995 {
+                if doc.overrides.entries.get_view(path).is_none() {
+                    return ()
+                }
+                zstudio.ir.Command.ClearOverride { path }
+            } else {
+                zstudio.ir.Command.SetOverride {
+                    path,
+                    value: .Number(clamped.to_f64()),
+                }
+            }
+            if apply_override_cmds_batch(mut state, [cmd], false) {
+                state.cached_vk_scene_key = 0u64
+                state.cached_vk_pt_key = 0u64
+                state.status_text = if clamped >= 0.995 {
+                    "Decimate -> Off"
+                } else {
+                    "Decimate -> ${format_fixed2(clamped.to_f64())}"
+                }
+            }
+        }
+        .ToggleCameraDof => {
+            state.camera_dof_open = !state.camera_dof_open
+        }
+        .SetDofStrength(val) => {
+            let clamped = std.f32.clamp(if std.f32.is_finite(val) { val } else { 0.0 }, 0.0, 2.5)
+            state.dof_strength = clamped
+            reset_pt_accumulation(mut state)
+            schedule_interactive_render(mut state, 140)
+            state.status_text = if clamped <= 0.001 {
+                "DOF Aperture -> Off"
+            } else {
+                "DOF Aperture -> ${format_fixed2(clamped.to_f64())}"
+            }
+        }
+        .SetDofFocusDist(val) => {
+            let clamped = std.f32.clamp(if std.f32.is_finite(val) { val } else { 0.0 }, 0.0, 1000.0)
+            state.dof_focus_dist = clamped
+            reset_pt_accumulation(mut state)
+            schedule_interactive_render(mut state, 140)
+            state.status_text = if clamped <= 0.001 {
+                "DOF Focus -> Auto"
+            } else {
+                "DOF Focus -> ${format_fixed1(clamped.to_f64())}"
+            }
+        }
+        .ToggleDofPickMode => {
+            state.dof_pick_mode = !state.dof_pick_mode
+            state.status_text = if state.dof_pick_mode {
+                "Click a 3D surface to set DOF focus"
+            } else {
+                "Focus pick cancelled"
+            }
+        }
+        .PickDofFocusAt(disp_x, disp_y, disp_w, disp_h) => {
+            ensure_render_caches(mut state)
+            let pick_x = disp_x
+            let pick_y = disp_y
+            let pick_w = disp_w
+            let pick_h = disp_h
+            if state.viewport_mode == .Comp2D {
+                if state.viewport_stage_rect is .Some((sx, sy, sw, sh)) && sw > 1.0 && sh > 1.0 {
+                    let cw = state.viewport_rgba.width.to_f32()
+                    let ch = state.viewport_rgba.height.to_f32()
+                    if cw > 1.0 && ch > 1.0 && disp_w > 1.0 && disp_h > 1.0 {
+                        let cx = disp_x / disp_w * cw
+                        let cy = disp_y / disp_h * ch
+                        if cx < sx || cx > sx + sw || cy < sy || cy > sy + sh {
+                            state.dof_pick_mode = false
+                            state.toast_text = .Some("No 3D surface under cursor")
+                            state.status_text = "DOF focus pick missed"
+                            return ()
+                        }
+                        pick_x = cx - sx
+                        pick_y = cy - sy
+                        pick_w = sw
+                        pick_h = sh
+                    }
+                }
+            }
+            let .Some((_hit_idx, hit_name, hit_pos, _hit_normal, _ray_dir)) = pick_solid_surface_hit_with_normal(state, pick_x, pick_y, pick_w, pick_h) else {
+                state.dof_pick_mode = false
+                state.toast_text = .Some("No 3D surface under cursor")
+                state.status_text = "DOF focus pick missed"
+                return ()
+            }
+            let doc = state.session.doc_view()
+            let eff_scene = match state.cached_eff_scene {
+                .Some(sc) => sc,
+                .None => doc.solids,
+            }
+            let foc_name = solid_name_opt(doc, state.focus_solid)
+            let (eye, target, _up, _fov) = active_3d_camera_for(state, eff_scene, foc_name)
+            let fx = target.x - eye.x
+            let fy = target.y - eye.y
+            let fz = target.z - eye.z
+            let flen = std.f64.sqrt(fx * fx + fy * fy + fz * fz)
+            let raw_d = if flen > 1e-8 {
+                ((hit_pos.x - eye.x) * fx + (hit_pos.y - eye.y) * fy + (hit_pos.z - eye.z) * fz) / flen
+            } else {
+                let dx = hit_pos.x - eye.x
+                let dy = hit_pos.y - eye.y
+                let dz = hit_pos.z - eye.z
+                std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+            }
+            let focus_d = std.f64.max(0.1, raw_d).to_f32()
+            state.dof_focus_dist = focus_d
+            state.dof_pick_mode = false
+            if state.dof_strength <= 0.001 {
+                state.dof_strength = 0.35
+            }
+            let msg_txt = "Focus -> ${hit_name} (${format_fixed1(focus_d.to_f64())})"
+            state.toast_text = .Some(msg_txt.clone())
+            state.status_text = msg_txt
+            reset_pt_accumulation(mut state)
+            schedule_hd_render(mut state)
+        }
+        .ResetDof => {
+            state.dof_strength = 0.0
+            state.dof_focus_dist = 0.0
+            state.dof_pick_mode = false
+            reset_pt_accumulation(mut state)
+            schedule_hd_render(mut state)
+            state.toast_text = .Some("DOF reset")
+            state.status_text = "DOF reset"
+        }
         .ResetSolidCadMods => {
             if state.read_only {
                 return ()
@@ -8755,6 +9053,7 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
                     || path == "${prefix}shell"
                     || path == "${prefix}radial_count"
                     || path == "${prefix}radial_radius"
+                    || path == "${prefix}decimate_ratio"
                     || path == "${prefix}mirror_axis"
                 {
                     cmds.push(.ClearOverride { path: path.to_owned() })
@@ -8916,6 +9215,25 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
                 cmds.push(.SetOverride { path: "comp(${cname}).grade.lift", value: .Vec3(zcad.Vec3 { x: 0.0, y: 0.0, z: 0.0 }) })
                 cmds.push(.SetOverride { path: "comp(${cname}).grade.gamma", value: .Vec3(zcad.Vec3 { x: 0.0, y: 0.0, z: 0.0 }) })
                 cmds.push(.SetOverride { path: "comp(${cname}).grade.gain", value: .Vec3(zcad.Vec3 { x: 0.0, y: 0.0, z: 0.0 }) })
+                for hi in 0..8u8 {
+                    let hname = hsl_band_field_name(hi)
+                    let base_nz = match doc.comps[0].grade {
+                        .Some(bg) => {
+                            let nz = false
+                            for bi in 0..bg.hsl_bands.len() {
+                                let (bidx, bv) = bg.hsl_bands[bi]
+                                if bidx == hi && (std.f32.abs(bv.hue_deg) >= 1e-4f32 || std.f32.abs(bv.sat) >= 1e-4f32 || std.f32.abs(bv.luma) >= 1e-4f32) {
+                                    nz = true
+                                }
+                            }
+                            nz
+                        }
+                        .None => false,
+                    }
+                    if base_nz {
+                        cmds.push(.SetOverride { path: "comp(${cname}).grade.${hname}", value: .Vec3(zcad.Vec3 { x: 0.0, y: 0.0, z: 0.0 }) })
+                    }
+                }
             } else {
                 return ()
             }
@@ -9021,6 +9339,40 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
                 let lbl = color_wheel_zone_label(zone)
                 state.toast_text = .Some("${lbl} wheel reset")
                 state.status_text = "${lbl} wheel reset"
+            }
+        }
+        .SetHslBand(bi) => {
+            state.active_hsl_band = if bi <= 7u8 { bi } else { 0u8 }
+            state.status_text = "HSL -> ${hsl_band_label(state.active_hsl_band)}"
+        }
+        .SetHslBandField(field_idx, val) => {
+            if state.read_only {
+                return ()
+            }
+            if state.session.doc_view().comps.is_empty() {
+                return ()
+            }
+            let bi = state.active_hsl_band
+            let cur = active_hsl_band_value(state, bi)
+            let nh = if field_idx == 0u8 { val } else { cur.hue_deg }
+            let ns = if field_idx == 1u8 { val } else { cur.sat }
+            let nl = if field_idx == 2u8 { val } else { cur.luma }
+            let _ = apply_hsl_band_value(mut state, bi, nh, ns, nl)
+        }
+        .ResetActiveHslBand => {
+            if state.read_only {
+                return ()
+            }
+            let doc = state.session.doc_view()
+            if doc.comps.is_empty() {
+                return ()
+            }
+            let bi = state.active_hsl_band
+            if apply_hsl_band_value(mut state, bi, 0.0f32, 0.0f32, 0.0f32) {
+                schedule_hd_render(mut state)
+                let lbl = hsl_band_label(bi)
+                state.toast_text = .Some("HSL ${lbl} reset")
+                state.status_text = "HSL ${lbl} reset"
             }
         }
         .SetCurveChannel(ch) => {

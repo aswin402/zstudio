@@ -5,7 +5,7 @@ Pure-Blood, zero-FFI (`caps: []`) broadcast rational timeline engine, anchored D
 ## Install
 
 ```sh
-blood pkg add github:aswin402/zstudio@v0.9.2 --path pkg/zmotion
+blood pkg add github:aswin402/zstudio@v0.9.3 --path pkg/zmotion
 ```
 
 Zero runtime capabilities (`caps: []`), zero C/C++ FFI, 100% deterministic across scrubbing and parallel rendering.

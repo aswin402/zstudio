@@ -3,7 +3,7 @@ name: zstudio
 description: Author, lint, inspect, render, and export unified 2D motion graphics, PhotoCraft retouching/warps/layered PSD, FilmCraft NLE optical-flow/multicam/FCPXML, watertight 3D CAD & procedural worlds, volumetric path tracing, polyphonic music/MIDI synthesis, and hybrid 2D+3D videos from a single declarative `.zs` script using ZStudio (pure Blood, zero external binaries). Use for kinetic typography, UI/diagram promos, mechanical CAD parts, procedural worlds, blueprints, `.png`/`.apng`/`.gif`/`.exr`/`.svg`/`.pdf`/`.psd`/`.lottie.json`/`.wav`/`.flac`/`.ffv1`/`.h264`/`.mkv`/`.mp4`/`.otio`/`.edl`/`.fcpxml`/`.srt`/`.vtt` renders, `.glb`/`.step`/`.3mf`/`.stl`/`.obj` exports, and live previews in `zstudio-ui`.
 ---
 
-# ZStudio — Unified 2D, PhotoCraft, FilmCraft, MaterialCraft, TextureCraft, 3D CAD, Music & Motion Studio (`v0.9.2`)
+# ZStudio — Unified 2D, PhotoCraft, FilmCraft, MaterialCraft, TextureCraft, 3D CAD, Music & Motion Studio (`v0.9.3`)
 
 ZStudio is a headless, pure-Blood creative and CAD studio engine with zero external binaries (no ffmpeg, no Node, no GPU required; optional hardware Vulkan compute acceleration via `--gpu` and live `zstudio-ui` GPU viewport with automatic CPU fallback). One declarative `.zs` language drives vector layout, typography, kinetic timelines, color grading, optical tracking, polyphonic music/MIDI synthesis, broadcast audio mixing, watertight 3D polyhedral CAD, procedural terrain/scatter/shatter, and pure-Blood / Vulkan `VK-PT` v3 volumetric BVH path tracing with transactional strict linting.
 
@@ -49,7 +49,7 @@ zstudio bench scene.zs --frames 0..12 --gpu --json
 zstudio diff a.png b.png --heatmap hm.png --threshold 0.98 --json
 zstudio eval --strict --out preview.png --out part.glb --export-textures out/maps --texture-preset gltf --view iso --channel final scene.zs
 zstudio render scene.zs --comp main --frames 0..30 --gpu --codec h264 --audio-codec flac --gop 24 --qp 24 --out clip.mp4
-zstudio render scene.zs --part flange --view iso --mode pathtrace --gpu --samples 32 --out flange.png
+zstudio render scene.zs --part flange --view iso --mode pathtrace --gpu --dof 0.8 --dof-focus 36 --samples 32 --out flange.png
 zstudio inspect scene.zs --part flange --clearance flange,pin --section flange,0
 zstudio tx checkpoint baseline
 ```
@@ -83,7 +83,7 @@ zstudio-ui scene.zs --view iso --at 0 --screenshot out/preview.png
 
 ---
 
-## 3. `.zs` Language Quick Reference (`v0.9.2`)
+## 3. `.zs` Language Quick Reference (`v0.9.3`)
 
 Matches `zstudio.dsl.core_spec()` (`<= 2,400` chars; full details via `inspect(topic="2d"|"3d"|"motion"|"shaders"|"recipes"|"audio"|"color"|"gbnf")`):
 
@@ -113,7 +113,7 @@ Matches `zstudio.dsl.core_spec()` (`<= 2,400` chars; full details via `inspect(t
 
 ## 4. Non-Destructive Overrides, `BRAND.md` & `SHOTBOOK`
 
-- `.zs.overrides.json` scopes: `comp(<c>).<prop>`, `comp(<c>).grade.{lift,gamma,gain,curve_r,curve_g,curve_b,levels_*}`, `comp(<c>).layer(<l>).<prop>` (including `path_d`, `puppet_pins`), `comp(<c>).track(<target>.<prop>)`, `comp(<c>).audio(<name_or_index>).gain|pan|mute|solo`, `comp(<c>).seq(<s>).start|dur`, `comp(<c>).markers`, `solid(<s>).<prop>` (including `pbr_mat`, `wear`, `dirt`, `dust`, `thin_glow`, `paint_strokes`, `sculpt_strokes`, `shell`, `subsurf`, `taper`, `twist`, `bend`, `mirror_axis`, `radial_count`, `radial_radius`, `taubin_iters`, `smooth_angle`), `param(<k>)`, `brand.<prop>`.
+- `.zs.overrides.json` scopes: `comp(<c>).<prop>`, `comp(<c>).grade.{lift,gamma,gain,hsl_red..hsl_magenta,curve_r,curve_g,curve_b,levels_*}`, `comp(<c>).layer(<l>).<prop>` (including `path_d`, `puppet_pins`), `comp(<c>).track(<target>.<prop>)`, `comp(<c>).audio(<name_or_index>).gain|pan|mute|solo`, `comp(<c>).seq(<s>).start|dur`, `comp(<c>).markers`, `solid(<s>).<prop>` (including `pbr_mat`, `dispersion`, `wear`, `dirt`, `dust`, `thin_glow`, `paint_strokes`, `sculpt_strokes`, `shell`, `subsurf`, `taper`, `twist`, `bend`, `mirror_axis`, `radial_count`, `radial_radius`, `taubin_iters`, `decimate_ratio`, `smooth_angle`), `param(<k>)`, `brand.<prop>`.
 - `BRAND.md`: shared palette, fonts, easings, BPM, and safe margins.
 - 16 built-in `SHOTBOOK` recipes via `recipe("<id>", key=val)`:
   `title_kinetic`, `ui_deck_flyin`, `ui_25d_tilt`, `callout_pointer`, `split_compare`, `cad_turntable`, `cad_exploded_view`, `diagram_reveal`, `lower_third`, `outro_cta`, `stagger_grid_reveal`, `svg_line_draw`, `svg_shape_morph`, `beat_flash`, `metric_counter`, `chapter_card`.

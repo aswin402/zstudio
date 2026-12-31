@@ -1902,4 +1902,176 @@ test "cycle11: CLI CAD Modifiers v3 (shell, subsurf, radial_count, radial_radius
     }
 }
 
+test "cycle12: CliGpuCompFx2D v2 (bilateral, smart_sharpen, turbulent_displace) and VK-PT v4 DOF+dispersion live Vulkan parity" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let td = std.r#test.TempDir.with_prefix("zstudio_cli_c12_gpu_")?
+            defer td.close_quiet()
+
+            let zs_sharp = std.path.join(td.path(), "sharp.zs")
+            let sharp_src = "comp \"main\" 320x256 @24fps 1s { bg(\"#141923\") rect(x=40, y=30, w=180, h=140, fill=\"#38bdf8\", sharpen=0.35, sharpen_radius=1.2) }\n"
+            std.sys.Fs.write_atomic(zs_sharp, std.bytes.of_str(sharp_src).view_of())?
+
+            let zs_pt = std.path.join(td.path(), "prism.zs")
+            let pt_src = "units(\"mm\")\nprism = cyl(8.0, 18.0, 3) | mat(\"glass\", transmission=0.92, ior=1.52, dispersion=0.55)\nbackplate = box(40.0, 4.0, 28.0) | move(0.0, 24.0, 0.0) | mat(\"matte\", color=\"#f97316\", roughness=0.7)\n"
+            std.sys.Fs.write_atomic(zs_pt, std.bytes.of_str(pt_src).view_of())?
+            let out_pt_png = std.path.join(td.path(), "pt_dof.png")
+
+            let pat_a = make_test_pattern_rgba(320u32, 256u32, 3u32)
+            let td_params = zvector.TurbulentDisplaceParams {
+                amount: 8.0f32,
+                size: 32.0f32,
+                evolution: 0.3f32,
+                octaves: 3u32,
+                seed: 7u32,
+            }
+
+            let cpu_bil_px = zvector.apply_bilateral_blur_parallel(pat_a.pixels.view_of(), 320u32, 256u32, 3u32, 3.0f32, 0.12f32)
+            let cpu_bil = zmedia.ImageRgba { width: 320u32, height: 256u32, pixels: cpu_bil_px }
+            let cpu_sharp_px = zvector.apply_smart_sharpen_parallel(pat_a.pixels.view_of(), 320u32, 256u32, 0.6f32, 1.2f32, 0.02f32, 2u32)
+            let cpu_sharp = zmedia.ImageRgba { width: 320u32, height: 256u32, pixels: cpu_sharp_px }
+            let cpu_td = zvector.apply_turbulent_displace_parallel(pat_a, td_params)
+
+            // 1) CpuOnly returns .None and falls back byte-for-byte on all v2 CompFx2D ops
+            provide { CliGpu.CpuOnly } {
+                provide { CliGpuStage3D, CliGpuPostGrade, CliGpuCompFx2D } {
+                    assert zvector.GpuCompFx2D.bilateral_rgba(pat_a, 3u32, 3.0f32, 0.12f32).is_none()
+                    assert zvector.GpuCompFx2D.smart_sharpen_rgba(pat_a, 0.6f32, 1.2f32, 0.02f32, 2u32).is_none()
+                    assert zvector.GpuCompFx2D.turbulent_displace_rgba(pat_a, td_params).is_none()
+
+                    let fb_bil = zvector.apply_bilateral_blur_parallel_gpu(pat_a, 3u32, 3.0f32, 0.12f32)
+                    let fb_sharp = zvector.apply_smart_sharpen_parallel_gpu(pat_a, 0.6f32, 1.2f32, 0.02f32, 2u32)
+                    let fb_td = zvector.apply_turbulent_displace_parallel_gpu(pat_a, td_params)
+                    for pi in 0..cpu_bil.pixels.len() {
+                        assert fb_bil.pixels[pi] == cpu_bil.pixels[pi]
+                        assert fb_sharp.pixels[pi] == cpu_sharp.pixels[pi]
+                        assert fb_td.pixels[pi] == cpu_td.pixels[pi]
+                    }
+                }
+            }
+
+            let r_bench_cpu = run_cli(["bench", zs_sharp.clone(), "--gpu", "--at", "0.0", "--json"], "")
+            assert r_bench_cpu.exit_code == 0
+            assert r_bench_cpu.stdout.contains("\"backend\":\"cpu\"")
+
+            // 2) Live Vulkan parity when Vulkan is available
+            provide { GpuShim } {
+                defer GpuShim.shutdown()
+                if GpuShim.available() != 0 {
+                    provide { CliGpu.Vulkan } {
+                        // Shaded HD with DOF > 0.001 falls back to CPU raster
+                        let (sess_pt, _d) = load_source_and_prepare_session(.Some(zs_pt.clone()), "", std.path.join(td.path(), "pt.journal"), false, [], false) catch {
+                            CliError { .. } => { assert false; return () }
+                        }
+                        let shaded_dof_cfg = zcad.RenderConfig { mode: .Shaded, fast_preview: false, dof_strength: 0.6f32, dof_focus_dist: 35.0f32 }
+                        assert CliGpu.render_3d(sess_pt.doc_view().solids, 160u32, 120u32, .Iso, shaded_dof_cfg).is_none()
+
+                        provide { CliGpuStage3D, CliGpuPostGrade, CliGpuCompFx2D } {
+                            let npix = 320u64 * 256u64
+
+                            let .Some(vk_bil) = zvector.GpuCompFx2D.bilateral_rgba(pat_a, 3u32, 3.0f32, 0.12f32) else {
+                                assert false; return ()
+                            }
+                            for pi in 0..npix {
+                                let a_idx = pi * 4u64 + 3u64
+                                assert vk_bil.pixels[a_idx] == cpu_bil.pixels[a_idx]
+                            }
+                            assert image_mean_abs_diff_rgb(vk_bil, cpu_bil) <= 2.0
+
+                            let .Some(vk_sharp) = zvector.GpuCompFx2D.smart_sharpen_rgba(pat_a, 0.6f32, 1.2f32, 0.02f32, 2u32) else {
+                                assert false; return ()
+                            }
+                            for pi in 0..npix {
+                                let a_idx = pi * 4u64 + 3u64
+                                assert vk_sharp.pixels[a_idx] == cpu_sharp.pixels[a_idx]
+                            }
+                            assert image_mean_abs_diff_rgb(vk_sharp, cpu_sharp) <= 2.0
+
+                            let .Some(vk_td) = zvector.GpuCompFx2D.turbulent_displace_rgba(pat_a, td_params) else {
+                                assert false; return ()
+                            }
+                            assert image_mean_abs_diff_rgb(vk_td, cpu_td) <= 2.0
+                        }
+
+                        let r_bench_fx = run_cli_with_gpu(["bench", zs_sharp, "--gpu", "--at", "0.0", "--json"], "")
+                        assert r_bench_fx.exit_code == 0
+                        assert r_bench_fx.stdout.contains("\"backend\":\"vulkan_comp_fx\"")
+
+                        let r_pt = run_cli_with_gpu(
+                            ["render", zs_pt, "--mode", "pathtrace", "--gpu", "--dof", "0.6", "--dof-focus", "35", "--samples", "4", "--bounces", "4", "--size", "160x120", "--out", out_pt_png.clone()],
+                            "",
+                        )
+                        assert r_pt.exit_code == 0
+                        let pt_bytes = std.sys.Fs.read(out_pt_png)?
+                        assert pt_bytes.len() > 200
+                        let pt_img = zmedia.decode_png(pt_bytes.view_of()) catch {
+                            zmedia.Error { .. } => { assert false; return () }
+                        }
+                        assert pt_img.width == 160u32 && pt_img.height == 120u32
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "cycle12: CLI decimate_ratio and dispersion overrides export watertight STL" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let td = std.r#test.TempDir.with_prefix("zstudio_cli_c12_mods_")?
+            defer td.close_quiet()
+            let zs_path = std.path.join(td.path(), "prism_c12.zs")
+            let ov_path = "$zs_path.overrides.json"
+            let base_stl = std.path.join(td.path(), "base_subsurf.stl")
+            let dec_stl = std.path.join(td.path(), "decimated.stl")
+            let src = "units(\"mm\")\npart = box(8.0, 8.0, 14.0) | mat(\"glass\", transmission=0.85, ior=1.52)\n"
+            std.sys.Fs.write_atomic(zs_path, std.bytes.of_str(src).view_of())?
+
+            // Baseline subsurf=2 without decimation
+            let base_patch = zstudio.ir.OverridePatch.new()
+            base_patch.entries.insert("solid(part).subsurf", .Number(2.0))
+            std.sys.Fs.write_atomic(ov_path, std.bytes.of_str(base_patch.to_json()).view_of())?
+            let r_base = run_cli(["render", zs_path.clone(), "--part", "part", "--out", base_stl.clone()], "")
+            assert r_base.exit_code == 0
+            let base_bytes = std.sys.Fs.read(base_stl)?
+            let (base_tris, _base_vol) = stl_signed_volume(base_bytes.view_of())
+            assert base_tris > 12u32
+
+            // Apply decimate_ratio=0.5 and dispersion=0.45
+            let patch = zstudio.ir.OverridePatch.new()
+            patch.entries.insert("solid(part).subsurf", .Number(2.0))
+            patch.entries.insert("solid(part).decimate_ratio", .Number(0.5))
+            patch.entries.insert("solid(part).dispersion", .Number(0.45))
+            std.sys.Fs.write_atomic(ov_path, std.bytes.of_str(patch.to_json()).view_of())?
+
+            let r_lint = run_cli(["lint", zs_path.clone(), "--strict", "--json"], "")
+            assert r_lint.exit_code == 0
+            assert r_lint.stdout.contains("\"errors\":0")
+            assert r_lint.stdout.contains("\"warnings\":0")
+
+            let r_exp = run_cli(["render", zs_path.clone(), "--part", "part", "--out", dec_stl.clone()], "")
+            assert r_exp.exit_code == 0
+
+            let (sess, _d) = load_source_and_prepare_session(.Some(zs_path), "", std.path.join(td.path(), "tx.journal"), false, [], false) catch {
+                CliError { .. } => { assert false; return () }
+            }
+            let eff_scene = select_scene_for_export(sess.doc_view(), .Some("part")) catch {
+                CliError { .. } => { assert false; return () }
+            }
+            let rep = zcad.verify_manifold(eff_scene.parts[0].1)
+            assert rep.watertight
+            assert rep.non_manifold_edges == 0
+            assert eff_scene.parts[0].1.fmat.len() > 0
+            let midx = eff_scene.parts[0].1.fmat[0].to_u64()
+            assert std.f32.abs(eff_scene.materials[midx].dispersion - 0.45f32) < 1e-3f32
+
+            let dec_bytes = std.sys.Fs.read(dec_stl)?
+            let (dec_tris, dec_vol) = stl_signed_volume(dec_bytes.view_of())
+            assert dec_tris == eff_scene.parts[0].1.fa.len().to_u32()
+            assert dec_tris < base_tris
+            assert dec_vol > 0.0
+        }
+    }
+}
+
 

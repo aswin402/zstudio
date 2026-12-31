@@ -6,6 +6,41 @@ The format follows user-facing release notes organized by capability, highlighti
 
 ---
 
+## [0.9.3] — 2026-12-31
+
+**Hardware Vulkan `GpuCompFx2D` v2 (Bilateral Blur, Damped Richardson–Lucy Smart Sharpen & 3D fBM Turbulent Displace), Hardware Vulkan `VK-PT` v4 (Shirley–Chiu Thin-Lens DOF Bokeh & Hero-Wavelength Chromatic Glass Dispersion), Interactive 8-Band HSL Color Mixer, Click-to-Focus Camera DOF Raycast, and Non-Destructive `Decimate` & `Dispersion` Overrides** — Cycle 12 studio milestone (`503/503` passing tests, `0` warnings, `0` new lint advice, `22/22` strict example lint clean, `0` external runtime binaries, `caps: []` across all 9 `pkg/` libraries).
+
+### ✨ New Features
+
+- **Hardware Vulkan `GpuCompFx2D` v2 (`pkg/zvector/src/gpu_fx.blood`, `pkg/zstudio/gpu/src/comp_fx_wgsl.blood`, `pkg/zstudio/ir/src/eval.blood`, `apps/zstudio-ui/src/gpu_shim.c`, `apps/zstudio-cli`):**
+  - Added 3 GPU-accelerated PhotoCraft/compositing operations (`bilateral_rgba`, `smart_sharpen_rgba`, `turbulent_displace_rgba`) + 9 WGSL compute entry points (`cs_bilateral`, 7-stage damped Richardson–Lucy + edge-aware USM `cs_rl_*`, `cs_turb_displace`) using `7/8` storage buffers (`@binding(6..7)` `work2_f32`/`work3_f32`, `< 128 MiB` per buffer even at 4K UHD, unchanged `160 B` UBO, zero C11 warnings in Vulkan & `-U__linux__` stub modes).
+  - Verified **bit-for-bit (`0.0` MAE, `0` max RGB, `0` max alpha)** live Vulkan vs CPU parity across `Bilateral`, `SmartSharpen` (including transparent pixel preservation), and `TurbulentDisplace`.
+- **Hardware Vulkan `VK-PT` v4 — Thin-Lens Physical DOF Bokeh & Chromatic Glass Dispersion (`pkg/zstudio/gpu/src/pt_wgsl.blood`, `apps/zstudio-cli`, `apps/zstudio-ui`, `apps/zstudio-mcp`):**
+  - Added Shirley–Chiu `sample_concentric_disk`, flat focal-plane projection (`focus_dist / max(dot(rd, fwd), 0.1)`), and CPU-calibrated `dof_aperture = dof_strength * focus_dist * 0.045`.
+  - Added hero-wavelength RGB Cauchy glass dispersion via `mat.glass_ior.z` (`ior_eff = ior ± dispersion * 0.6`, persistent across glass entry/exit faces, zero overhead when `dispersion == 0`) with TDR-safe `max_batch` caps (`2`/`4` spp) for high-bounce dispersive glass.
+  - Added `--dof-focus <f32>` CLI flag, `--dof`/`--dof-focus` UI CLI flags, MCP `dof`/`dof_focus` properties on `eval`/`export` (`3,738 <= 4,400` chars), and forwarded `FrameRenderOptions.{dof_strength, dof_focus_dist}` into `Comp2D` `.Stage3D` renders.
+- **Interactive 8-Band HSL Color Mixer, Camera DOF Focus Pick & `Decimate`/`Dispersion` Overrides (`pkg/zstudio/ir/src/overrides.blood`, `apps/zstudio-ui`, `apps/zstudio-mcp`):**
+  - Added `comp(<c>).grade.{hsl_red..hsl_magenta}` `.Vec3` overrides (replacing duplicate band entries cleanly) and an 8-swatch `HSL Mixer` (`R O Y G A B P M` + `Hue °` / `Sat` / `Lum` + `Reset`) in the Studio UI Color Tab running live on Vulkan `VK-G`.
+  - Added collapsible `Camera & DOF` Inspector card (`Aperture`, `Focus`/`Auto`, `Pick Focus` pill + `Alt+Click` 3D surface raycast focus pull across all 4 render backends).
+  - Added non-destructive `solid(<name>).decimate_ratio` (`0.1..1.0`, QEM manifold-guarded `<= 24k` faces, `target >= 12`) in `CAD Modifiers` and `solid(<name>).dispersion` (`0.0..1.0`) in Material Inspector + CLI/MCP exports.
+
+### 🔧 Measured Performance & Parity (`v0.9.2` → `v0.9.3`)
+
+| Benchmark / Parity Check | `16-Core CPU` | `v0.9.3` Vulkan GPU (`--gpu`) | Speedup / Parity |
+|---|---:|---:|---:|
+| **`1920×1080` 24f Retouch MP4 (`SmartSharpen` + `Bilateral` + `TurbulentDisplace` + `KodakPortra` + `hsl_aqua`)** | `13,979.9 ms` render (`16,181.6 ms` total) | **`3,853.0 ms` render (`6,502.6 ms` total)** | **`3.63×` faster render (`2.49×` total)**, **`SSIM = 0.999996`**, `PSNR = 81.53 dB`, `MAE = 0.00045` |
+| **`photocraft-filmcraft-studio/studio_pro.zs` (12f `SmartSharpen` + Grade MP4)** | `4,276.1 ms` render (`5,046.8 ms` total) | **`3,427.5 ms` render (`3,879.3 ms` total)** | **`1.25×` faster render (`1.30×` total)**, **`SSIM = 0.99986`**, `PSNR = 62.09 dB` |
+| **`CompFx2D` v2 Unit Parity (`Bilateral`, `SmartSharpen`, `TurbulentDisplace`, `256×256`)** | Reference | Live Vulkan Compute | **`mean_abs = 0.0`, `max_rgb = 0`, `max_alpha = 0`** (bit-exact!) |
+
+### 🐛 Bug Fixes
+
+- Fixed `VK-PT` DOF aperture calibration mismatch (`dof_strength * focus_dist * 0.045` + flat focal plane) and AMDGPU 2.0s compute TDR on high-bounce dispersive glass (`max_batch = 2/4`).
+- Fixed CLI dropping `--dof` on `Comp2D` `.Stage3D` renders by forwarding `FrameRenderOptions.{dof_strength, dof_focus_dist}` and bypassing `VK-PBR` raster on HD `.Shaded` DOF renders so CPU macro-DOF renders cleanly.
+- Fixed unguarded `.Vec3` branch in `zstudio-ui` `apply_grade_override_entry` so 8-band `hsl_*` overrides keep full `[-1, 1]` saturation/luminance range cleanly separate from `lift`/`gamma`/`gain` wheels.
+- Expanded the pure-Blood automated test suite from `491` to **`503 / 503` passing tests** (`+12` tests covering `GpuCompFx2D` v2, bit-exact live Vulkan `Bilateral`/`SmartSharpen`/`TurbulentDisplace` parity, `VK-PT` v4 DOF + dispersion, 8-band HSL overrides, Click-to-Focus DOF, and watertight `decimate_ratio` STL/MCP export).
+
+---
+
 ## [0.9.2] — 2026-12-31
 
 **Hardware Vulkan `GpuPostGrade` v2 (`.cube` 3D LUT + Composable `local_masks`), Hardware Vulkan 2D Compositor & Post-FX Compute (`GpuCompFx2D`: Blur, 12 Transitions, 5 VFX Passes & 29 PSD Blends), Non-Destructive CAD Modifiers v3 (`Shell`, `Subsurf`, `Radial Array`), Interactive 2D Polar OkLCh Color Wheels (`Lift`/`Gamma`/`Gain`), and `Comp2D` `VK-G` HUD Fixes** — Cycle 11 studio milestone (`491/491` passing tests, `0` warnings, `0` new lint advice, `22/22` strict example lint clean, `0` external runtime binaries, `caps: []` across all 9 `pkg/` libraries).
