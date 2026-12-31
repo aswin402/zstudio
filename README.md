@@ -306,6 +306,27 @@ blood pkg add github:aswin402/zstudio@v0.6.0 --path pkg/zmotion
 </details>
 
 <details>
+<summary><strong>Brand Emblem &amp; Visual Identity Assets</strong></summary>
+<br />
+
+<div align="center">
+  <img src="./assets/logo.png" alt="ZStudio Japanese Neo-Traditional Ink and Watercolor Emblem Logo" width="240" />
+  <br />
+  <sub>Official ZStudio Emblem (<a href="./assets/logo.png"><code>assets/logo.png</code></a>, 1024x1024) — Sculptural faceted Sumi-e <strong>Z</strong> monogram with dual precision vertex anchor medallions, optical prism burst, CAD gear / aperture / polyhedron / audio-waveform crest, and Ukiyo-e waves.</sub>
+</div>
+
+| Asset | Purpose | Dimensions |
+| :--- | :--- | :---: |
+| [`assets/logo.png`](./assets/logo.png) | Standalone Japanese Neo-Traditional ZStudio emblem logo | `1024x1024` |
+| [`docs/images/logo.png`](./docs/images/logo.png) | Compact documentation &amp; showcase logo mark | `512x512` |
+| [`assets/hero-dark.jpg`](./assets/hero-dark.jpg) | Kurohi Obsidian dark-mode README hero banner | `1280x488` |
+| [`assets/hero-light.jpg`](./assets/hero-light.jpg) | Kurohi Washi light-mode README hero banner | `1280x488` |
+| [`assets/footer-kurohi-sumie-waves-dark.png`](./assets/footer-kurohi-sumie-waves-dark.png) | Transparent-top Sumi-e wave dark footer | Adaptive |
+| [`assets/footer-kurohi-sumie-waves-light.png`](./assets/footer-kurohi-sumie-waves-light.png) | Transparent-top Sumi-e wave light footer | Adaptive |
+
+</details>
+
+<details>
 <summary><strong>Roadmap, Contributing &amp; Acknowledgments</strong></summary>
 <br />
 
