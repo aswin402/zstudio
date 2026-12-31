@@ -1151,3 +1151,214 @@ test "cycle8 smooth normal full-smooth fast path and crease csr parity" {
     let nlen = std.f32.sqrt(nx * nx + ny * ny + nz * nz)
     assert std.f32.abs(nlen - 1.0f32) < 1e-4f32
 }
+
+priv fn make_strip_solid(count: u64, spacing: f64, size: f64, scramble: bool) -> zcad.PolySolid {
+    let vx: Vec<f64> = Vec.with_capacity(count * 3u64)
+    let vy: Vec<f64> = Vec.with_capacity(count * 3u64)
+    let vz: Vec<f64> = Vec.with_capacity(count * 3u64)
+    let fa: Vec<u32> = Vec.with_capacity(count)
+    let fb: Vec<u32> = Vec.with_capacity(count)
+    let fc: Vec<u32> = Vec.with_capacity(count)
+    let fmat: Vec<u32> = Vec.with_capacity(count)
+    let max_x = (count - 1u64).to_f64() * spacing
+    for i in 0..count {
+        let base_x = if scramble {
+            if i % 2u64 == 0u64 { 0.0 } else { max_x }
+        } else {
+            i.to_f64() * spacing
+        }
+        let base_v = (i * 3u64).to_u32()
+        vx.push(base_x)
+        vy.push(0.0)
+        vz.push(0.0)
+        vx.push(base_x + size)
+        vy.push(0.0)
+        vz.push(0.0)
+        vx.push(base_x)
+        vy.push(size)
+        vz.push(if scramble { (i % 3u64).to_f64() * size } else { 0.0 })
+        fa.push(base_v)
+        fb.push(base_v + 1u32)
+        fc.push(base_v + 2u32)
+        fmat.push(0u32)
+    }
+    zcad.PolySolid {
+        vx,
+        vy,
+        vz,
+        fa,
+        fb,
+        fc,
+        fmat,
+        analytic: .Faceted,
+        extrude_spec: .None,
+        revolve_spec: .None,
+        smooth_angle_deg: 0.0,
+        uvs: [],
+        vcolors: [],
+        fuv_a: [],
+        fuv_b: [],
+        fuv_c: [],
+    }
+}
+
+test "cycle9 pack_pt_scene_with_refit matches pack_pt_scene_for_gpu byte for byte" {
+    let empty_scene = zcad.Scene3D { units: "mm", parts: [], materials: [] }
+    let e_ref = pack_pt_scene_for_gpu(empty_scene)
+    let (e_packed, e_state) = pack_pt_scene_with_refit(empty_scene)
+    assert e_packed.n_nodes == e_ref.n_nodes
+    assert e_packed.n_tris == e_ref.n_tris
+    assert e_packed.scene_hash == e_ref.scene_hash
+    assert e_packed.bvh_bytes.len() == e_ref.bvh_bytes.len()
+    assert e_packed.tri_bytes.len() == e_ref.tri_bytes.len()
+    assert e_state.nodes.is_empty()
+    assert e_state.order.is_empty()
+
+    let scene = make_test_scene()
+    let pt_ref = pack_pt_scene_for_gpu(scene)
+    let (pt_packed, refit) = pack_pt_scene_with_refit(scene)
+    assert pt_packed.n_nodes == pt_ref.n_nodes
+    assert pt_packed.n_tris == pt_ref.n_tris
+    assert pt_packed.n_mats == pt_ref.n_mats
+    assert pt_packed.n_lights == pt_ref.n_lights
+    assert pt_packed.n_emissive == pt_ref.n_emissive
+    assert pt_packed.n_std_lights == pt_ref.n_std_lights
+    assert pt_packed.scene_hash == pt_ref.scene_hash
+    assert pt_packed.bvh_bytes.len() == pt_ref.bvh_bytes.len()
+    assert pt_packed.tri_bytes.len() == pt_ref.tri_bytes.len()
+    assert pt_packed.mat_bytes.len() == pt_ref.mat_bytes.len()
+    assert pt_packed.light_bytes.len() == pt_ref.light_bytes.len()
+    for i in 0..pt_ref.bvh_bytes.len() {
+        assert pt_packed.bvh_bytes[i] == pt_ref.bvh_bytes[i]
+    }
+    for i in 0..pt_ref.tri_bytes.len() {
+        assert pt_packed.tri_bytes[i] == pt_ref.tri_bytes[i]
+    }
+    for i in 0..pt_ref.mat_bytes.len() {
+        assert pt_packed.mat_bytes[i] == pt_ref.mat_bytes[i]
+    }
+    for i in 0..pt_ref.light_bytes.len() {
+        assert pt_packed.light_bytes[i] == pt_ref.light_bytes[i]
+    }
+    assert refit.nodes.len() == pt_packed.n_nodes.to_u64()
+    assert refit.order.len() == pt_packed.n_tris.to_u64()
+    assert refit.init_sah_cost > 0.0f32
+    assert refit.part_tri_counts.len() == 1u64
+    assert refit.part_tri_counts[0] == pt_packed.n_tris
+    assert refit.mat_count == 1u32
+}
+
+test "cycle9 refit_pt_scene_for_gpu updates rigid and sculpted bounds in place" {
+    let base_sphere = zcad.sphere(2.0, 12, 8) catch { zcad.Error { .. } => zcad.PolySolid.new() }
+    let scene0 = zcad.Scene3D {
+        units: "mm",
+        parts: [("orb", base_sphere)],
+        materials: [zcad.Material.matte("clay", 0.7f32, 0.5f32, 0.4f32)],
+    }
+    let (packed0, refit) = pack_pt_scene_with_refit(scene0)
+    let orig_nodes = packed0.n_nodes
+    let orig_tris = packed0.n_tris
+    let orig_hash = packed0.scene_hash
+    let orig_bvh = packed0.bvh_bytes.slice(0u64, packed0.bvh_bytes.len())
+    let orig_tri = packed0.tri_bytes.slice(0u64, packed0.tri_bytes.len())
+
+    // Rigid translation + gentle smooth sculpting deformation
+    let deformed = zcad.sphere(2.0, 12, 8) catch { zcad.Error { .. } => zcad.PolySolid.new() }
+    let expect_min_x: f32 = 1e30f32
+    let expect_min_y: f32 = 1e30f32
+    let expect_min_z: f32 = 1e30f32
+    let expect_max_x: f32 = -1e30f32
+    let expect_max_y: f32 = -1e30f32
+    let expect_max_z: f32 = -1e30f32
+    for vi in 0..deformed.vx.len() {
+        let wave = 0.08 * std.f64.sin(deformed.vz[vi] * 1.5)
+        let nx = deformed.vx[vi] + 5.0 + wave
+        let ny = deformed.vy[vi] - 3.0
+        let nz = deformed.vz[vi] + 1.25
+        deformed.vx[vi] = nx
+        deformed.vy[vi] = ny
+        deformed.vz[vi] = nz
+        let fx = nx.to_f32()
+        let fy = ny.to_f32()
+        let fz = nz.to_f32()
+        if fx < expect_min_x { expect_min_x = fx }
+        if fy < expect_min_y { expect_min_y = fy }
+        if fz < expect_min_z { expect_min_z = fz }
+        if fx > expect_max_x { expect_max_x = fx }
+        if fy > expect_max_y { expect_max_y = fy }
+        if fz > expect_max_z { expect_max_z = fz }
+    }
+    let scene1 = zcad.Scene3D {
+        units: "mm",
+        parts: [("orb", deformed)],
+        materials: [zcad.Material.matte("clay", 0.7f32, 0.5f32, 0.4f32)],
+    }
+
+    let refit_res = refit_pt_scene_for_gpu(scene1, move packed0, mut refit)
+    let .Some(updated) = refit_res else {
+        assert false
+        return
+    }
+    assert updated.n_nodes == orig_nodes
+    assert updated.n_tris == orig_tris
+    assert updated.scene_hash != orig_hash
+    assert updated.bvh_bytes.len() == orig_bvh.len()
+    assert updated.tri_bytes.len() == orig_tri.len()
+    let bvh_changed = for i in 0..orig_bvh.len() {
+        if updated.bvh_bytes[i] != orig_bvh[i] { break true }
+    } else { false }
+    let tri_changed = for i in 0..orig_tri.len() {
+        if updated.tri_bytes[i] != orig_tri[i] { break true }
+    } else { false }
+    assert bvh_changed
+    assert tri_changed
+
+    // Root node AABB in packed bvh_bytes: [min_x, min_y, min_z, left, max_x, max_y, max_z, count]
+    let bv = updated.bvh_bytes.view_of()
+    assert std.f32.abs(read_f32_le(bv, 0u64) - expect_min_x) < 1e-4f32
+    assert std.f32.abs(read_f32_le(bv, 4u64) - expect_min_y) < 1e-4f32
+    assert std.f32.abs(read_f32_le(bv, 8u64) - expect_min_z) < 1e-4f32
+    assert std.f32.abs(read_f32_le(bv, 16u64) - expect_max_x) < 1e-4f32
+    assert std.f32.abs(read_f32_le(bv, 20u64) - expect_max_y) < 1e-4f32
+    assert std.f32.abs(read_f32_le(bv, 24u64) - expect_max_z) < 1e-4f32
+}
+
+test "cycle9 refit_pt_scene_for_gpu rejects topology change and extreme sah drift" {
+    // 1. Adding a part invalidates refit
+    let base_scene = make_test_scene()
+    let (packed_a, refit_a) = pack_pt_scene_with_refit(base_scene)
+    let extra_box = zcad.box_solid(1.0, 1.0, 1.0) catch { zcad.Error { .. } => zcad.PolySolid.new() }
+    let cube_copy = zcad.box_solid(2.0, 2.0, 2.0) catch { zcad.Error { .. } => zcad.PolySolid.new() }
+    let added_scene = zcad.Scene3D {
+        units: "mm",
+        parts: [("cube", cube_copy), ("extra", extra_box)],
+        materials: [zcad.Material.matte("studio_slate", 0.35, 0.62, 0.88)],
+    }
+    assert refit_pt_scene_for_gpu(added_scene, move packed_a, mut refit_a).is_none()
+
+    // 2. Changing triangle count inside a single part invalidates refit
+    let (packed_b, refit_b) = pack_pt_scene_with_refit(base_scene)
+    let orb = zcad.sphere(1.5, 10, 6) catch { zcad.Error { .. } => zcad.PolySolid.new() }
+    let changed_tri_scene = zcad.Scene3D {
+        units: "mm",
+        parts: [("cube", orb)],
+        materials: [zcad.Material.matte("studio_slate", 0.35, 0.62, 0.88)],
+    }
+    assert refit_pt_scene_for_gpu(changed_tri_scene, move packed_b, mut refit_b).is_none()
+
+    // 3. Extreme scrambled geometry exceeding 1.35x SAH cost drift returns .None
+    let tidy = make_strip_solid(24u64, 4.0, 0.25, false)
+    let scene_tidy = zcad.Scene3D {
+        units: "mm",
+        parts: [("strip", tidy)],
+        materials: [zcad.Material.default_metal()],
+    }
+    let (packed_c, refit_c) = pack_pt_scene_with_refit(scene_tidy)
+    let scrambled = make_strip_solid(24u64, 4.0, 0.25, true)
+    let scene_scrambled = zcad.Scene3D {
+        units: "mm",
+        parts: [("strip", scrambled)],
+        materials: [zcad.Material.default_metal()],
+    }
+    assert refit_pt_scene_for_gpu(scene_scrambled, move packed_c, mut refit_c).is_none()
+}

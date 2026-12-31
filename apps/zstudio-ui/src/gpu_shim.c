@@ -142,6 +142,7 @@ typedef struct {
     uint64_t cached_lights_len;
     uint32_t cached_env_w;
     uint32_t cached_env_h;
+    uint64_t cached_env_hash;
     WGPUBuffer vbo;
     uint64_t vbo_cap;
     WGPUBuffer ibo;
@@ -215,6 +216,7 @@ typedef struct {
     uint64_t pt_cached_light_len;
     uint32_t pt_cached_env_w;
     uint32_t pt_cached_env_h;
+    uint64_t pt_cached_env_hash;
     WGPUBuffer pt_bvh_ssbo;
     uint64_t pt_bvh_cap;
     WGPUBuffer pt_tri_ssbo;
@@ -256,6 +258,23 @@ static uint64_t align_up_u64(uint64_t v, uint64_t align) {
 static uint64_t fnv1a_mix(uint64_t h, const uint8_t *data, uint64_t len) {
     for (uint64_t i = 0; i < len; ++i) {
         h ^= (uint64_t)data[i];
+        h *= UINT64_C(1099511628211);
+    }
+    return h;
+}
+
+static uint64_t hash_bytes_strided(const uint8_t *p, uint64_t n) {
+    uint64_t h = UINT64_C(14695981039346656037);
+    for (uint64_t b = 0; b < 8u; ++b) {
+        h ^= (n >> (b * 8u)) & 0xFFu;
+        h *= UINT64_C(1099511628211);
+    }
+    if (p && n > 0u) {
+        for (uint64_t i = 0; i < n; i += 16u) {
+            h ^= (uint64_t)p[i];
+            h *= UINT64_C(1099511628211);
+        }
+        h ^= (uint64_t)p[n - 1u];
         h *= UINT64_C(1099511628211);
     }
     return h;
@@ -635,6 +654,7 @@ static void release_mesh_locked(void) {
     g_st.cached_lights_len = 0;
     g_st.cached_env_w = 0;
     g_st.cached_env_h = 0;
+    g_st.cached_env_hash = 0;
     g_st.mesh_valid = 0;
     g_st.mesh_hash = 0;
 }
@@ -802,6 +822,7 @@ static void release_pt_scene_locked(void) {
     g_st.pt_cached_light_len = 0;
     g_st.pt_cached_env_w = 0;
     g_st.pt_cached_env_h = 0;
+    g_st.pt_cached_env_hash = 0;
     g_st.pt_scene_valid = 0;
     g_st.pt_scene_hash = 0;
 }
@@ -1797,10 +1818,15 @@ static int upload_env_rgba16f_texture(
     WGPUTextureView *view,
     uint32_t *cached_w,
     uint32_t *cached_h,
+    uint64_t *cached_hash,
+    int *recreated_out,
     const uint8_t *env_rgba16f,
     uint32_t env_w,
     uint32_t env_h
 ) {
+    if (recreated_out) {
+        *recreated_out = 0;
+    }
     uint32_t ew = env_w > 0 ? env_w : 1u;
     uint32_t eh = env_h > 0 ? env_h : 1u;
     uint64_t expected_env_bytes = (uint64_t)ew * (uint64_t)eh * 8u;
@@ -1808,6 +1834,7 @@ static int upload_env_rgba16f_texture(
         return 0;
     }
 
+    int recreated = 0;
     if (!*tex || !*view || *cached_w != ew || *cached_h != eh) {
         if (*view) {
             g_st.fn.textureViewRelease(*view);
@@ -1828,6 +1855,9 @@ static int upload_env_rgba16f_texture(
         env_desc.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst;
         *tex = g_st.fn.deviceCreateTexture(g_st.device, &env_desc);
         if (!*tex) {
+            if (cached_hash) {
+                *cached_hash = 0;
+            }
             return 0;
         }
         WGPUTextureViewDescriptor env_vd = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
@@ -1840,10 +1870,22 @@ static int upload_env_rgba16f_texture(
         if (!*view) {
             g_st.fn.textureRelease(*tex);
             *tex = NULL;
+            if (cached_hash) {
+                *cached_hash = 0;
+            }
             return 0;
         }
         *cached_w = ew;
         *cached_h = eh;
+        recreated = 1;
+        if (recreated_out) {
+            *recreated_out = 1;
+        }
+    }
+
+    uint64_t h = hash_bytes_strided(env_rgba16f, expected_env_bytes);
+    if (!recreated && cached_hash && *cached_hash == h && h != 0) {
+        return 1;
     }
 
     WGPUTexelCopyTextureInfo dst = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
@@ -1869,6 +1911,9 @@ static int upload_env_rgba16f_texture(
         &layout,
         &extent
     );
+    if (cached_hash) {
+        *cached_hash = h;
+    }
     return 1;
 }
 
@@ -1899,16 +1944,7 @@ static int ensure_mesh_locked(
         return 1;
     }
 
-    if (g_st.geo_bg) {
-        g_st.fn.bindGroupRelease(g_st.geo_bg);
-        g_st.geo_bg = NULL;
-    }
-    g_st.geo_bg_valid = 0;
-    if (g_st.geo_bg_v2) {
-        g_st.fn.bindGroupRelease(g_st.geo_bg_v2);
-        g_st.geo_bg_v2 = NULL;
-    }
-    g_st.geo_bg_v2_valid = 0;
+    int bg_kept = 1;
 
     uint64_t vbo_need = vbo_len < 64u ? 64u : vbo_len;
     uint64_t ibo_need = ibo_len < 64u ? 64u : ibo_len;
@@ -1920,9 +1956,9 @@ static int ensure_mesh_locked(
         !ensure_uniform_buffer(&g_st.ibo, &g_st.ibo_cap, ibo_need,
             WGPUBufferUsage_Index | WGPUBufferUsage_CopyDst, NULL) ||
         !ensure_uniform_buffer(&g_st.mat_ssbo, &g_st.mat_cap, mat_need,
-            WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst, &g_st.geo_bg_valid) ||
+            WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst, &bg_kept) ||
         !ensure_uniform_buffer(&g_st.light_ssbo, &g_st.light_cap, lgt_need,
-            WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst, &g_st.geo_bg_valid)) {
+            WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst, &bg_kept)) {
         release_mesh_locked();
         return 0;
     }
@@ -1935,9 +1971,11 @@ static int ensure_mesh_locked(
         return 0;
     }
 
+    int env_recreated = 0;
     if (!upload_env_rgba16f_texture(
             &g_st.env_tex, &g_st.env_view,
             &g_st.cached_env_w, &g_st.cached_env_h,
+            &g_st.cached_env_hash, &env_recreated,
             env_rgba16f, env_w, env_h)) {
         release_mesh_locked();
         return 0;
@@ -1949,8 +1987,10 @@ static int ensure_mesh_locked(
     g_st.cached_ibo_len = ibo_len;
     g_st.cached_mats_len = mats_len;
     g_st.cached_lights_len = lights_len;
-    g_st.geo_bg_valid = 0;
-    g_st.geo_bg_v2_valid = 0;
+    if (!bg_kept || env_recreated) {
+        g_st.geo_bg_valid = 0;
+        g_st.geo_bg_v2_valid = 0;
+    }
     return 1;
 }
 
@@ -2057,7 +2097,9 @@ static int ensure_pbr_arrays_locked(
         return 1;
     }
 
-    int recreate = (g_st.cached_pbr_size != sz || g_st.cached_pbr_layers != ly);
+    int recreate = (g_st.cached_pbr_size != sz || g_st.cached_pbr_layers != ly ||
+                    !g_st.pbr_albedo_view || !g_st.pbr_normal_view ||
+                    !g_st.pbr_orm_view || !g_st.pbr_emissive_view);
     if (recreate) {
         if (g_st.geo_ext_bg_v2) {
             g_st.fn.bindGroupRelease(g_st.geo_ext_bg_v2);
@@ -2068,8 +2110,8 @@ static int ensure_pbr_arrays_locked(
             g_st.fn.bindGroupRelease(g_st.pt_bg);
             g_st.pt_bg = NULL;
         }
+        g_st.pt_bg_valid = 0;
     }
-    g_st.pt_bg_valid = 0;
     g_st.pt_history_valid = 0;
 
     if (!create_or_upload_pbr_array_tex(&g_st.pbr_albedo_tex, &g_st.pbr_albedo_view, recreate, pbr_albedo, sz, ly) ||
@@ -2098,8 +2140,6 @@ static int ensure_pbr_arrays_locked(
     g_st.pbr_hash = pbr_hash;
     g_st.cached_pbr_size = sz;
     g_st.cached_pbr_layers = ly;
-    g_st.geo_ext_bg_v2_valid = 0;
-    g_st.pt_bg_valid = 0;
     return 1;
 }
 
@@ -2456,12 +2496,17 @@ static int ensure_pt_scene_locked(
         return 0;
     }
 
+    int env_recreated = 0;
     if (!upload_env_rgba16f_texture(
             &g_st.pt_env_tex, &g_st.pt_env_view,
             &g_st.pt_cached_env_w, &g_st.pt_cached_env_h,
+            &g_st.pt_cached_env_hash, &env_recreated,
             env_rgba16f, env_w, env_h)) {
         release_pt_scene_locked();
         return 0;
+    }
+    if (env_recreated) {
+        g_st.pt_bg_valid = 0;
     }
 
     g_st.pt_scene_valid = 1;
@@ -2470,7 +2515,6 @@ static int ensure_pt_scene_locked(
     g_st.pt_cached_tri_len = tris_len;
     g_st.pt_cached_mat_len = mats_len;
     g_st.pt_cached_light_len = lights_len;
-    g_st.pt_bg_valid = 0;
     g_st.pt_history_valid = 0;
     return 1;
 }

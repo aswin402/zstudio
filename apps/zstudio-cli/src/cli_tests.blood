@@ -1291,4 +1291,199 @@ comp "main" 64x48 @24fps 1s {
     }
 }
 
+priv fn image_rgb_sum(img: zmedia.ImageRgba) -> u64 {
+    let sum: u64 = 0u64
+    let i: u64 = 0u64
+    while i + 3u64 < img.pixels.len() {
+        sum += img.pixels[i].to_u64() + img.pixels[i + 1u64].to_u64() + img.pixels[i + 2u64].to_u64()
+        i += 4u64
+    }
+    sum
+}
+
+test "cycle9 CliGpuCache key helpers CAD modifiers export parity and live Vulkan refit" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            // 1) Cache key invariants
+            let box_a = zcad.box_solid(10.0, 8.0, 6.0)?
+            let mat_a = zcad.Material {
+                name: "steel",
+                color: [0.78, 0.82, 0.88, 1.0],
+                metallic: 0.88,
+                roughness: 0.24,
+            }
+            let scene_base = zcad.Scene3D {
+                units: "mm",
+                parts: [("block", box_a)],
+                materials: [mat_a],
+                env_preset: .Studio,
+                env_intensity: 1.0f32,
+                env_rotation_deg: 0.0f32,
+                time_sec: 0.0f32,
+            }
+            let pbr_k0 = compute_pbr_key(scene_base)
+            let env_k0 = compute_env_key(scene_base)
+            let zsl_k0 = compute_zsl_key(scene_base)
+            let geo_k0 = compute_scene_geo_key(scene_base, pbr_k0)
+
+            // Env key ignores env_rotation_deg / env_intensity; detects env_preset / custom_env
+            let scene_ubo_only = zcad.Scene3D {
+                units: "mm",
+                parts: [("block", zcad.clone_solid(scene_base.parts[0].1))],
+                materials: [zcad.clone_material(scene_base.materials[0])],
+                env_preset: .Studio,
+                env_intensity: 2.5f32,
+                env_rotation_deg: 137.0f32,
+                fog: zcad.SceneFog { enabled: true, density: 0.05f32 },
+                time_sec: 4.25f32,
+            }
+            assert compute_env_key(scene_ubo_only) == env_k0
+            assert compute_scene_geo_key(scene_ubo_only, pbr_k0) == geo_k0
+
+            let scene_env_preset = zcad.Scene3D {
+                units: "mm",
+                parts: [("block", zcad.clone_solid(scene_base.parts[0].1))],
+                materials: [zcad.clone_material(scene_base.materials[0])],
+                env_preset: .Sunset,
+            }
+            assert compute_env_key(scene_env_preset) != env_k0
+
+            // Geometry key detects vertex edits and light edits
+            let moved_solid = zcad.clone_solid(scene_base.parts[0].1)
+            moved_solid.vz[0] += 0.25
+            let scene_moved = zcad.Scene3D {
+                units: "mm",
+                parts: [("block", moved_solid)],
+                materials: [zcad.clone_material(scene_base.materials[0])],
+            }
+            assert compute_scene_geo_key(scene_moved, pbr_k0) != geo_k0
+
+            let scene_lit = zcad.Scene3D {
+                units: "mm",
+                parts: [("block", zcad.clone_solid(scene_base.parts[0].1))],
+                materials: [zcad.clone_material(scene_base.materials[0])],
+                lights: [zcad.SceneLight { kind: .Point, intensity: 5.0f32 }],
+            }
+            assert compute_scene_geo_key(scene_lit, pbr_k0) != geo_k0
+
+            // PBR key detects pbr_maps presence and pixel edits
+            let pbr_mat = zcad.clone_material(scene_base.materials[0])
+            pbr_mat.pbr_maps = .Some(zcad.PbrTextureSet {
+                width: 2u32,
+                height: 2u32,
+                albedo: Vec.filled(16u64, 180u8),
+                normal: Vec.filled(16u64, 128u8),
+                roughness: Vec.filled(4u64, 64u8),
+                metallic: Vec.filled(4u64, 220u8),
+                ao: Vec.filled(4u64, 255u8),
+                height_map: Vec.filled(4u64, 128u8),
+                emissive: Vec.filled(16u64, 0u8),
+            })
+            let scene_pbr = zcad.Scene3D {
+                units: "mm",
+                parts: [("block", zcad.clone_solid(scene_base.parts[0].1))],
+                materials: [pbr_mat],
+            }
+            let pbr_k1 = compute_pbr_key(scene_pbr)
+            assert pbr_k1 != pbr_k0
+            assert compute_scene_geo_key(scene_pbr, pbr_k1) != geo_k0
+
+            // ZSL key detects shader graph changes
+            let zsl_mat = zcad.clone_material(scene_base.materials[0])
+            zsl_mat.shader = .Some(zcad.ShaderGraph {
+                nodes: [zcad.ZslNode { kind: .ConstScalar, a: 0.7f32 }],
+                roughness_out: .Some(0u32),
+            })
+            let scene_zsl = zcad.Scene3D {
+                units: "mm",
+                parts: [("block", zcad.clone_solid(scene_base.parts[0].1))],
+                materials: [zsl_mat],
+            }
+            assert compute_zsl_key(scene_zsl) != zsl_k0
+
+            // 2) select_scene_for_export honors Cycle 9 CAD modifiers while staying watertight
+            let td = std.r#test.TempDir.with_prefix("zstudio_cli_c9_")?
+            defer td.close_quiet()
+            let zs_path = std.path.join(td.path(), "mods.zs")
+            let src = "units(\"mm\")\norb = sphere(4.0, 12, 8) | mat(\"steel\", color=[0.75, 0.78, 0.84], metallic=0.85, roughness=0.25)\n"
+            std.sys.Fs.write_atomic(zs_path, std.bytes.of_str(src).view_of())?
+            let (sess, _d) = load_source_and_prepare_session(.Some(zs_path), "", std.path.join(td.path(), "tx.journal"), false, [], false) catch {
+                CliError { .. } => { assert false; return () }
+            }
+            let base_exp = select_scene_for_export(sess.doc_view(), .Some("orb")) catch {
+                CliError { .. } => { assert false; return () }
+            }
+            let _ = sess.apply(.SetOverride { path: "solid(orb).taper", value: .Number(0.3) }, false) catch {
+                zstudio.ir.Error { .. } => { assert false; return () }
+            }
+            let _ = sess.apply(.SetOverride { path: "solid(orb).twist", value: .Number(40.0) }, false) catch {
+                zstudio.ir.Error { .. } => { assert false; return () }
+            }
+            let _ = sess.apply(.SetOverride { path: "solid(orb).taubin_iters", value: .Number(4.0) }, false) catch {
+                zstudio.ir.Error { .. } => { assert false; return () }
+            }
+            let _ = sess.apply(.SetOverride { path: "solid(orb).smooth_angle", value: .Number(60.0) }, false) catch {
+                zstudio.ir.Error { .. } => { assert false; return () }
+            }
+            let mod_exp = select_scene_for_export(sess.doc_view(), .Some("orb")) catch {
+                CliError { .. } => { assert false; return () }
+            }
+            assert std.f64.abs(mod_exp.parts[0].1.smooth_angle_deg - 60.0) < 1e-9
+            assert zcad.verify_manifold(mod_exp.parts[0].1).watertight
+            let moved_v = false
+            for vi in 0..base_exp.parts[0].1.vx.len() {
+                if std.f64.abs(base_exp.parts[0].1.vx[vi] - mod_exp.parts[0].1.vx[vi]) > 1e-4
+                    || std.f64.abs(base_exp.parts[0].1.vy[vi] - mod_exp.parts[0].1.vy[vi]) > 1e-4
+                    || std.f64.abs(base_exp.parts[0].1.vz[vi] - mod_exp.parts[0].1.vz[vi]) > 1e-4
+                {
+                    moved_v = true
+                    break
+                }
+            }
+            assert moved_v
+
+            // 3) Live CliGpu.Vulkan multi-frame cache hit + BVH refit hit
+            provide { GpuShim } {
+                defer GpuShim.shutdown()
+                if GpuShim.available() != 0 {
+                    provide { CliGpu.Vulkan } {
+                        let up = zcad.Vec3.new(0.0, 0.0, 1.0)
+                        let tgt = zcad.Vec3.new(0.0, 0.0, 0.0)
+                        let eye0 = zcad.Vec3.new(22.0, -22.0, 16.0)
+                        let eye1 = zcad.Vec3.new(18.0, -25.0, 17.0)
+                        let r_cfg = zcad.RenderConfig { mode: .Shaded }
+                        let pt_cfg = zcad.RenderConfig { mode: .Pathtrace, pt_samples: 4, pt_bounces: 2, pt_denoise: true }
+
+                        // Camera-motion cache hits (raster + pathtrace)
+                        let .Some(r0) = CliGpu.render_3d_camera(scene_base, 96, 64, eye0, tgt, up, 38.0, r_cfg) else {
+                            assert false; return ()
+                        }
+                        let .Some(r1) = CliGpu.render_3d_camera(scene_base, 96, 64, eye1, tgt, up, 38.0, r_cfg) else {
+                            assert false; return ()
+                        }
+                        assert image_rgb_sum(r0) > 0u64
+                        assert image_rgb_sum(r1) > 0u64
+
+                        let .Some(p0) = CliGpu.pathtrace_3d_camera(scene_base, 96, 64, eye0, tgt, up, 38.0, pt_cfg) else {
+                            assert false; return ()
+                        }
+                        let .Some(p1) = CliGpu.pathtrace_3d_camera(scene_base, 96, 64, eye1, tgt, up, 38.0, pt_cfg) else {
+                            assert false; return ()
+                        }
+                        assert image_rgb_sum(p0) > 0u64
+                        assert image_rgb_sum(p1) > 0u64
+
+                        // Same-topology vertex motion -> BVH refit path
+                        let .Some(p2) = CliGpu.pathtrace_3d_camera(scene_moved, 96, 64, eye1, tgt, up, 38.0, pt_cfg) else {
+                            assert false; return ()
+                        }
+                        assert p2.width == 96 && p2.height == 64
+                        assert image_rgb_sum(p2) > 0u64
+                    }
+                }
+            }
+        }
+    }
+}
+
 

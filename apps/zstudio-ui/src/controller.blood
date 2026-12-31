@@ -1138,6 +1138,64 @@ priv fn solid_has_pbr_ov(doc: zstudio.ir.Document, solid_name: str) -> bool {
     false
 }
 
+/// Effective non-destructive smooth shading angle override (`0..180°`), falling back to the base solid's angle.
+pub fn active_solid_smooth_angle(doc: zstudio.ir.Document, solid_name: str) -> f32 {
+    let path = "solid(${solid_name}).smooth_angle"
+    if find_override_number(doc, path) is .Some(v) {
+        return std.f32.clamp(v, 0.0, 180.0)
+    }
+    for i in 0..doc.solids.parts.len() {
+        if doc.solids.parts[i].0 == solid_name {
+            return std.f32.clamp(doc.solids.parts[i].1.smooth_angle_deg.to_f32(), 0.0, 180.0)
+        }
+    }
+    0.0
+}
+
+/// Effective non-destructive Taubin smoothing iteration count (`0..16`, default `0`).
+pub fn active_solid_taubin_iters(doc: zstudio.ir.Document, solid_name: str) -> f32 {
+    let path = "solid(${solid_name}).taubin_iters"
+    if find_override_number(doc, path) is .Some(v) {
+        return std.f32.clamp(v, 0.0, 16.0)
+    }
+    0.0
+}
+
+/// Effective non-destructive Z-axis taper factor (`-0.6..0.6`, default `0`).
+pub fn active_solid_taper(doc: zstudio.ir.Document, solid_name: str) -> f32 {
+    let path = "solid(${solid_name}).taper"
+    if find_override_number(doc, path) is .Some(v) {
+        return std.f32.clamp(v, -0.6, 0.6)
+    }
+    0.0
+}
+
+/// Effective non-destructive Z-axis twist angle in degrees (`-90..90`, default `0`).
+pub fn active_solid_twist(doc: zstudio.ir.Document, solid_name: str) -> f32 {
+    let path = "solid(${solid_name}).twist"
+    if find_override_number(doc, path) is .Some(v) {
+        return std.f32.clamp(v, -90.0, 90.0)
+    }
+    0.0
+}
+
+/// Whether `solid_name` has any active non-destructive CAD modifier override.
+pub fn solid_has_cad_mods(doc: zstudio.ir.Document, solid_name: str) -> bool {
+    let prefix = "solid(${solid_name})."
+    let entries = doc.overrides.entries
+    for i in 0..entries.len() {
+        let .Some(path) = entries.key_view_at(i) else { continue }
+        if path == "${prefix}smooth_angle"
+            || path == "${prefix}taubin_iters"
+            || path == "${prefix}taper"
+            || path == "${prefix}twist"
+        {
+            return true
+        }
+    }
+    false
+}
+
 /// Parse persisted 3D paint strokes for `solid_name` from `solid(<name>).paint_strokes`.
 pub fn active_solid_paint_strokes(doc: zstudio.ir.Document, solid_name: str) -> Vec<zcad.BrushStroke3D> {
     let path = "solid(${solid_name}).paint_strokes"
@@ -1540,10 +1598,31 @@ priv fn stamp_sculpt_dab(
     } else {
         state.selected_solid = hit_idx
         state.outliner_kind = .Solids
+        if state.sculpt_brush == .Grab {
+            state.sculpt_drag_solid_name = .Some(hit_name.clone())
+            state.sculpt_last_hit = .Some(hit_pos)
+            return true
+        }
         hit_name.clone()
     }
+    let dab_center = hit_pos
+    let dab_normal = hit_normal
     if is_drag_move {
-        if state.sculpt_last_hit is .Some(prev) {
+        if state.sculpt_brush == .Grab {
+            let .Some(prev) = state.sculpt_last_hit else {
+                state.sculpt_last_hit = .Some(hit_pos)
+                return false
+            }
+            let dx = hit_pos.x - prev.x
+            let dy = hit_pos.y - prev.y
+            let dz = hit_pos.z - prev.z
+            let min_step = std.f64.max(0.15, state.sculpt_radius.to_f64() * 0.2)
+            if dx * dx + dy * dy + dz * dz < min_step * min_step {
+                return false
+            }
+            dab_center = prev
+            dab_normal = zcad.Vec3 { x: dx, y: dy, z: dz }
+        } else if state.sculpt_last_hit is .Some(prev) {
             let dx = hit_pos.x - prev.x
             let dy = hit_pos.y - prev.y
             let dz = hit_pos.z - prev.z
@@ -1557,8 +1636,8 @@ priv fn stamp_sculpt_dab(
     let strokes = active_solid_sculpt_strokes(doc, target_name)
     let dab = zcad.SculptStroke3D {
         kind: state.sculpt_brush,
-        center: hit_pos,
-        normal: hit_normal,
+        center: dab_center,
+        normal: dab_normal,
         radius: state.sculpt_radius.to_f64(),
         strength: state.sculpt_strength.to_f64(),
         symmetry_x: state.sculpt_symmetry_x,
@@ -3359,8 +3438,28 @@ priv fn try_pathtrace_viewport_vulkan_ex(mut state: StudioState, spp_batch: u32,
         }
         let pt_rebuilt = false
         if pt_key != state.cached_vk_pt_key || state.cached_vk_pt_packed.is_none() {
-            let packed_pt = zstudio.gpu.pack_pt_scene_for_gpu(eff_scene)
-            state.cached_vk_pt_packed = .Some(packed_pt)
+            let prev_packed_opt = std.mem.replace(mut state.cached_vk_pt_packed, .None)
+            let prev_refit_opt = std.mem.replace(mut state.cached_vk_pt_refit, .None)
+            match (prev_packed_opt, prev_refit_opt) {
+                (.Some(prev_p), .Some(refit_st)) => {
+                    match zstudio.gpu.refit_pt_scene_for_gpu(eff_scene, move prev_p, mut refit_st) {
+                        .Some(updated) => {
+                            state.cached_vk_pt_packed = .Some(updated)
+                            state.cached_vk_pt_refit = .Some(refit_st)
+                        }
+                        .None => {
+                            let (packed_pt, refit_pt) = zstudio.gpu.pack_pt_scene_with_refit(eff_scene)
+                            state.cached_vk_pt_packed = .Some(packed_pt)
+                            state.cached_vk_pt_refit = .Some(refit_pt)
+                        }
+                    }
+                }
+                _ => {
+                    let (packed_pt, refit_pt) = zstudio.gpu.pack_pt_scene_with_refit(eff_scene)
+                    state.cached_vk_pt_packed = .Some(packed_pt)
+                    state.cached_vk_pt_refit = .Some(refit_pt)
+                }
+            }
             state.cached_vk_pt_wgsl = zstudio.gpu.build_scene_pt_wgsl(eff_scene)
             state.cached_vk_pt_key = pt_key
             state.pt_current_spp = 0
@@ -3480,6 +3579,7 @@ priv fn try_pathtrace_viewport_vulkan_ex(mut state: StudioState, spp_batch: u32,
         if rendered_img is .Some(img) {
             state.pt_current_spp = start_spp + eff_batch
             state.pt_cam_sig = cam_sig
+            state.pt_last_temporal_reproj = temporal_reproj
             if run_denoise {
                 state.pt_prev_vp = zstudio.gpu.compute_pt_view_proj_f32(eye, target, up, fov, rw, rh)
                 state.pt_prev_w = rw
@@ -4346,6 +4446,10 @@ priv fn commit_reloaded_session(
     state.pt_buf = .None
     reset_pt_accumulation(mut state)
     state.pt_prev_valid = false
+    state.cached_vk_pt_packed = .None
+    state.cached_vk_pt_refit = .None
+    state.cached_vk_pt_key = 0u64
+    state.pt_last_temporal_reproj = false
     state.cached_scopes = .None
     state.cached_scopes_rev = std.u64.MAX
     state.viewport_raw_rgba = .None
@@ -7922,6 +8026,128 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
                 state.toast_text = .Some("Cleared sculpt on ${sname}")
                 state.status_text = "Cleared sculpt on ${sname}"
                 schedule_hd_render(mut state)
+            }
+        }
+        .ToggleCadMods => {
+            state.cad_mods_open = !state.cad_mods_open
+        }
+        .SetSolidSmoothAngle(val) => {
+            if state.read_only {
+                return ()
+            }
+            let clamped = std.f32.clamp(if std.f32.is_finite(val) { val } else { 0.0 }, 0.0, 180.0)
+            let doc = state.session.doc_view()
+            if doc.solids.parts.is_empty() {
+                return ()
+            }
+            let si = if state.selected_solid < doc.solids.parts.len() { state.selected_solid } else { 0 }
+            let sname = doc.solids.parts[si].0.clone()
+            let cmd = zstudio.ir.Command.SetOverride {
+                path: "solid(${sname}).smooth_angle",
+                value: .Number(clamped.to_f64()),
+            }
+            if apply_override_cmds_batch(mut state, [cmd], false) {
+                state.cached_vk_scene_key = 0u64
+                state.cached_vk_pt_key = 0u64
+                state.status_text = "Smooth angle -> ${format_fixed1(clamped.to_f64())}°"
+            }
+        }
+        .SetSolidTaubinIters(val) => {
+            if state.read_only {
+                return ()
+            }
+            let clamped = std.f32.clamp(if std.f32.is_finite(val) { val } else { 0.0 }, 0.0, 16.0)
+            let snapped = std.f32.round(clamped).to_f64()
+            let doc = state.session.doc_view()
+            if doc.solids.parts.is_empty() {
+                return ()
+            }
+            let si = if state.selected_solid < doc.solids.parts.len() { state.selected_solid } else { 0 }
+            let sname = doc.solids.parts[si].0.clone()
+            let cmd = zstudio.ir.Command.SetOverride {
+                path: "solid(${sname}).taubin_iters",
+                value: .Number(snapped),
+            }
+            if apply_override_cmds_batch(mut state, [cmd], false) {
+                state.cached_vk_scene_key = 0u64
+                state.cached_vk_pt_key = 0u64
+                state.status_text = "Taubin iters -> ${snapped.to_u64()}"
+            }
+        }
+        .SetSolidTaper(val) => {
+            if state.read_only {
+                return ()
+            }
+            let clamped = std.f32.clamp(if std.f32.is_finite(val) { val } else { 0.0 }, -0.6, 0.6)
+            let doc = state.session.doc_view()
+            if doc.solids.parts.is_empty() {
+                return ()
+            }
+            let si = if state.selected_solid < doc.solids.parts.len() { state.selected_solid } else { 0 }
+            let sname = doc.solids.parts[si].0.clone()
+            let cmd = zstudio.ir.Command.SetOverride {
+                path: "solid(${sname}).taper",
+                value: .Number(clamped.to_f64()),
+            }
+            if apply_override_cmds_batch(mut state, [cmd], false) {
+                state.cached_vk_scene_key = 0u64
+                state.cached_vk_pt_key = 0u64
+                state.status_text = "Taper -> ${format_fixed2(clamped.to_f64())}"
+            }
+        }
+        .SetSolidTwist(val) => {
+            if state.read_only {
+                return ()
+            }
+            let clamped = std.f32.clamp(if std.f32.is_finite(val) { val } else { 0.0 }, -90.0, 90.0)
+            let doc = state.session.doc_view()
+            if doc.solids.parts.is_empty() {
+                return ()
+            }
+            let si = if state.selected_solid < doc.solids.parts.len() { state.selected_solid } else { 0 }
+            let sname = doc.solids.parts[si].0.clone()
+            let cmd = zstudio.ir.Command.SetOverride {
+                path: "solid(${sname}).twist",
+                value: .Number(clamped.to_f64()),
+            }
+            if apply_override_cmds_batch(mut state, [cmd], false) {
+                state.cached_vk_scene_key = 0u64
+                state.cached_vk_pt_key = 0u64
+                state.status_text = "Twist -> ${format_fixed1(clamped.to_f64())}°"
+            }
+        }
+        .ResetSolidCadMods => {
+            if state.read_only {
+                return ()
+            }
+            let doc = state.session.doc_view()
+            if doc.solids.parts.is_empty() {
+                return ()
+            }
+            let si = if state.selected_solid < doc.solids.parts.len() { state.selected_solid } else { 0 }
+            let sname = doc.solids.parts[si].0
+            if !solid_has_cad_mods(doc, sname) {
+                return ()
+            }
+            let prefix = "solid(${sname})."
+            let cmds: Vec<zstudio.ir.Command> = []
+            let entries = doc.overrides.entries
+            for i in 0..entries.len() {
+                let .Some(path) = entries.key_view_at(i) else { continue }
+                if path == "${prefix}smooth_angle"
+                    || path == "${prefix}taubin_iters"
+                    || path == "${prefix}taper"
+                    || path == "${prefix}twist"
+                {
+                    cmds.push(.ClearOverride { path: path.to_owned() })
+                }
+            }
+            if !cmds.is_empty() && apply_override_cmds_batch(mut state, cmds.view_of(), false) {
+                state.cached_vk_scene_key = 0u64
+                state.cached_vk_pt_key = 0u64
+                schedule_hd_render(mut state)
+                state.toast_text = .Some("CAD modifiers reset")
+                state.status_text = "CAD modifiers reset"
             }
         }
         .SetParamNumber(param_idx, val) => {

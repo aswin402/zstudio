@@ -16,6 +16,16 @@ pub struct PackedPtGpuScene {
     pub n_std_lights: u32 = 0u32,
 }
 
+/// Persistent SAH-BVH refit state paired with a `PackedPtGpuScene` for O(N) bottom-up updates
+/// during rigid transforms and smooth vertex sculpting.
+pub struct PtBvhRefitState {
+    pub nodes: Vec<zcad.BvhNode>,
+    pub order: Vec<u32>,
+    pub init_sah_cost: f32,
+    pub part_tri_counts: Vec<u32>,
+    pub mat_count: u32,
+}
+
 @derive(Copy)
 priv struct PtEmissiveTri {
     ti: u32,
@@ -58,6 +68,20 @@ priv struct PtSrcTri {
     mat_idx: u32,
     obj_id: u32,
     flags: u32,
+}
+
+priv struct PtExtractedTris {
+    src_tris: Vec<PtSrcTri>,
+    tri_min_x: Vec<f32>,
+    tri_min_y: Vec<f32>,
+    tri_min_z: Vec<f32>,
+    tri_max_x: Vec<f32>,
+    tri_max_y: Vec<f32>,
+    tri_max_z: Vec<f32>,
+    tri_cx: Vec<f32>,
+    tri_cy: Vec<f32>,
+    tri_cz: Vec<f32>,
+    part_tri_counts: Vec<u32>,
 }
 
 priv fn pack_pt_material_entry(mut dst: Vec<u8>, m: zcad.Material, pbr_layer: f32) {
@@ -131,14 +155,17 @@ priv fn pack_pt_tri_112(mut dst: Vec<u8>, t: PtSrcTri, flags: u32) {
     push_f32_le(mut dst, t.has_uv)
 }
 
-/// Extracts all scene triangles with angle-respecting smooth normals, builds an 8-bin SAH-BVH
-/// via `zcad.build_sah_bvh_nodes`, reorders triangles by BVH leaf order, and packs all GPU buffers.
-pub fn pack_pt_scene_for_gpu(scene: zcad.Scene3D) -> PackedPtGpuScene {
+priv fn extract_pt_src_tris(scene: zcad.Scene3D, need_centroids: bool) -> PtExtractedTris {
     let total_nf: u64 = 0u64
+    let part_tri_counts: Vec<u32> = Vec.with_capacity(scene.parts.len())
     for pi in 0..scene.parts.len() {
         let s = scene.parts[pi].1
         if s.vx.len() > 0 && s.fa.len() > 0 {
-            total_nf += s.fa.len()
+            let nf = s.fa.len()
+            total_nf += nf
+            part_tri_counts.push(nf.to_u32())
+        } else {
+            part_tri_counts.push(0u32)
         }
     }
     let src_tris: Vec<PtSrcTri> = Vec.with_capacity(total_nf)
@@ -148,9 +175,9 @@ pub fn pack_pt_scene_for_gpu(scene: zcad.Scene3D) -> PackedPtGpuScene {
     let tri_max_x: Vec<f32> = Vec.with_capacity(total_nf)
     let tri_max_y: Vec<f32> = Vec.with_capacity(total_nf)
     let tri_max_z: Vec<f32> = Vec.with_capacity(total_nf)
-    let tri_cx: Vec<f32> = Vec.with_capacity(total_nf)
-    let tri_cy: Vec<f32> = Vec.with_capacity(total_nf)
-    let tri_cz: Vec<f32> = Vec.with_capacity(total_nf)
+    let tri_cx: Vec<f32> = if need_centroids { Vec.with_capacity(total_nf) } else { [] }
+    let tri_cy: Vec<f32> = if need_centroids { Vec.with_capacity(total_nf) } else { [] }
+    let tri_cz: Vec<f32> = if need_centroids { Vec.with_capacity(total_nf) } else { [] }
     let n_scene_mats = scene.materials.len()
 
     for pi in 0..scene.parts.len() {
@@ -293,37 +320,60 @@ pub fn pack_pt_scene_for_gpu(scene: zcad.Scene3D) -> PackedPtGpuScene {
             tri_max_x.push(std.f32.max(p0x, std.f32.max(p1x, p2x)))
             tri_max_y.push(std.f32.max(p0y, std.f32.max(p1y, p2y)))
             tri_max_z.push(std.f32.max(p0z, std.f32.max(p1z, p2z)))
-            tri_cx.push((p0x + p1x + p2x) * (1.0f32 / 3.0f32))
-            tri_cy.push((p0y + p1y + p2y) * (1.0f32 / 3.0f32))
-            tri_cz.push((p0z + p1z + p2z) * (1.0f32 / 3.0f32))
+            if need_centroids {
+                tri_cx.push((p0x + p1x + p2x) * (1.0f32 / 3.0f32))
+                tri_cy.push((p0y + p1y + p2y) * (1.0f32 / 3.0f32))
+                tri_cz.push((p0z + p1z + p2z) * (1.0f32 / 3.0f32))
+            }
         }
     }
 
+    PtExtractedTris {
+        src_tris,
+        tri_min_x,
+        tri_min_y,
+        tri_min_z,
+        tri_max_x,
+        tri_max_y,
+        tri_max_z,
+        tri_cx,
+        tri_cy,
+        tri_cz,
+        part_tri_counts,
+    }
+}
+
+priv fn pack_pt_buffers_into(
+    scene: zcad.Scene3D,
+    nodes: [zcad.BvhNode],
+    order: [u32],
+    src_tris: [PtSrcTri],
+    move bvh_bytes: Vec<u8>,
+    move tri_bytes: Vec<u8>,
+    move mat_bytes: Vec<u8>,
+    move light_bytes: Vec<u8>,
+) -> PackedPtGpuScene {
+    bvh_bytes.clear()
+    tri_bytes.clear()
+    mat_bytes.clear()
+    light_bytes.clear()
+
+    let n_scene_mats = scene.materials.len()
     let n_tris = src_tris.len().to_u32()
-    let bvh_bytes: Vec<u8> = []
-    let tri_bytes: Vec<u8> = []
     let n_nodes: u32 = 0u32
     let em_tris: Vec<PtEmissiveTri> = []
     let total_em_power: f64 = 0.0
 
     if n_tris == 0u32 {
         // Guarantee non-empty storage buffers for WebGPU while keeping n_nodes == 0 and n_tris == 0.
-        bvh_bytes = Vec.filled(32u64, 0u8)
-        tri_bytes = Vec.filled(112u64, 0u8)
+        for _ in 0..32u64 {
+            bvh_bytes.push(0u8)
+        }
+        for _ in 0..112u64 {
+            tri_bytes.push(0u8)
+        }
     } else {
-        let (nodes, order) = zcad.build_sah_bvh_nodes(
-            tri_min_x.view_of(),
-            tri_min_y.view_of(),
-            tri_min_z.view_of(),
-            tri_max_x.view_of(),
-            tri_max_y.view_of(),
-            tri_max_z.view_of(),
-            tri_cx.view_of(),
-            tri_cy.view_of(),
-            tri_cz.view_of(),
-        )
         n_nodes = nodes.len().to_u32()
-        bvh_bytes = Vec.with_capacity(nodes.len() * 32u64)
         for ni in 0..nodes.len() {
             let nd = nodes[ni]
             push_f32_le(mut bvh_bytes, nd.min_x)
@@ -337,7 +387,6 @@ pub fn pack_pt_scene_for_gpu(scene: zcad.Scene3D) -> PackedPtGpuScene {
         }
 
         // Single-pass scan in BVH leaf order: collect emissive emitters, stamp reverse slot, stream 112B PtTri.
-        tri_bytes = Vec.with_capacity(order.len() * 112u64)
         for ti in 0..order.len() {
             let t = src_tris[order[ti].to_u64()]
             let tri_flags = t.flags
@@ -379,7 +428,6 @@ pub fn pack_pt_scene_for_gpu(scene: zcad.Scene3D) -> PackedPtGpuScene {
         }
     }
 
-    let mat_bytes: Vec<u8> = []
     let n_mats: u32 = 0u32
     if scene.materials.is_empty() {
         pack_pt_material_entry(mut mat_bytes, zcad.Material.default_metal(), -1.0f32)
@@ -400,7 +448,6 @@ pub fn pack_pt_scene_for_gpu(scene: zcad.Scene3D) -> PackedPtGpuScene {
         n_mats = scene.materials.len().to_u32()
     }
 
-    let light_bytes: Vec<u8> = []
     let n_std_lights: u32 = 0u32
     if scene.lights.is_empty() {
         pack_light_entry(mut light_bytes, zcad.SceneLight {
@@ -489,6 +536,116 @@ pub fn pack_pt_scene_for_gpu(scene: zcad.Scene3D) -> PackedPtGpuScene {
         n_emissive,
         n_std_lights,
     }
+}
+
+/// Extracts all scene triangles with angle-respecting smooth normals, builds an 8-bin SAH-BVH
+/// via `zcad.build_sah_bvh_nodes`, reorders triangles by BVH leaf order, and packs all GPU buffers
+/// along with persistent `PtBvhRefitState` for subsequent O(N) bottom-up refits.
+pub fn pack_pt_scene_with_refit(scene: zcad.Scene3D) -> (PackedPtGpuScene, PtBvhRefitState) {
+    let extracted = extract_pt_src_tris(scene, true)
+    let nodes: Vec<zcad.BvhNode> = []
+    let order: Vec<u32> = []
+    let init_sah_cost: f32 = 0.0f32
+    if !extracted.src_tris.is_empty() {
+        let (built_nodes, built_order) = zcad.build_sah_bvh_nodes(
+            extracted.tri_min_x.view_of(),
+            extracted.tri_min_y.view_of(),
+            extracted.tri_min_z.view_of(),
+            extracted.tri_max_x.view_of(),
+            extracted.tri_max_y.view_of(),
+            extracted.tri_max_z.view_of(),
+            extracted.tri_cx.view_of(),
+            extracted.tri_cy.view_of(),
+            extracted.tri_cz.view_of(),
+        )
+        init_sah_cost = zcad.compute_bvh_sah_cost(built_nodes.view_of())
+        nodes = built_nodes
+        order = built_order
+    }
+    let bvh_cap: u64 = if nodes.is_empty() { 32u64 } else { nodes.len() * 32u64 }
+    let tri_cap: u64 = if order.is_empty() { 112u64 } else { order.len() * 112u64 }
+    let mat_cap: u64 = if scene.materials.is_empty() { 96u64 } else { scene.materials.len() * 96u64 }
+    let light_cap: u64 = (if scene.lights.is_empty() { 3u64 } else { scene.lights.len() }) * 64u64
+    let packed = pack_pt_buffers_into(
+        scene,
+        nodes.view_of(),
+        order.view_of(),
+        extracted.src_tris.view_of(),
+        move Vec.with_capacity(bvh_cap),
+        move Vec.with_capacity(tri_cap),
+        move Vec.with_capacity(mat_cap),
+        move Vec.with_capacity(light_cap),
+    )
+    let state = PtBvhRefitState {
+        nodes,
+        order,
+        init_sah_cost,
+        part_tri_counts: extracted.part_tri_counts,
+        mat_count: scene.materials.len().to_u32(),
+    }
+    (packed, state)
+}
+
+/// Extracts all scene triangles with angle-respecting smooth normals, builds an 8-bin SAH-BVH
+/// via `zcad.build_sah_bvh_nodes`, reorders triangles by BVH leaf order, and packs all GPU buffers.
+pub fn pack_pt_scene_for_gpu(scene: zcad.Scene3D) -> PackedPtGpuScene {
+    pack_pt_scene_with_refit(scene).0
+}
+
+/// Refits an existing SAH-BVH in O(N) bottom-up order when scene topology matches `refit`
+/// and SAH cost drift stays within `1.35x`. Reuses `prev_packed` byte buffer capacities.
+/// Returns `.None` when topology changed or tree drift requires a full rebuild.
+pub fn refit_pt_scene_for_gpu(
+    scene: zcad.Scene3D,
+    move prev_packed: PackedPtGpuScene,
+    mut refit: PtBvhRefitState,
+) -> Option<PackedPtGpuScene> {
+    if refit.nodes.is_empty() || scene.parts.len() != refit.part_tri_counts.len() {
+        return .None
+    }
+    let total_tris: u64 = 0u64
+    for pi in 0..scene.parts.len() {
+        let s = scene.parts[pi].1
+        let eff_nf: u32 = if s.vx.len() > 0 && s.fa.len() > 0 { s.fa.len().to_u32() } else { 0u32 }
+        if eff_nf != refit.part_tri_counts[pi] {
+            return .None
+        }
+        total_tris += eff_nf.to_u64()
+    }
+    if total_tris != refit.order.len() || total_tris.to_u32() != prev_packed.n_tris {
+        return .None
+    }
+
+    let extracted = extract_pt_src_tris(scene, false)
+    let new_cost = zcad.refit_sah_bvh_nodes(
+        mut refit.nodes,
+        refit.order.view_of(),
+        extracted.tri_min_x.view_of(),
+        extracted.tri_min_y.view_of(),
+        extracted.tri_min_z.view_of(),
+        extracted.tri_max_x.view_of(),
+        extracted.tri_max_y.view_of(),
+        extracted.tri_max_z.view_of(),
+    )
+    if refit.init_sah_cost > 1e-6f32 && new_cost > refit.init_sah_cost * 1.35f32 {
+        return .None
+    }
+    if refit.init_sah_cost <= 1e-6f32 && new_cost > 1e-3f32 {
+        return .None
+    }
+    refit.mat_count = scene.materials.len().to_u32()
+
+    let updated = pack_pt_buffers_into(
+        scene,
+        refit.nodes.view_of(),
+        refit.order.view_of(),
+        extracted.src_tris.view_of(),
+        move prev_packed.bvh_bytes,
+        move prev_packed.tri_bytes,
+        move prev_packed.mat_bytes,
+        move prev_packed.light_bytes,
+    )
+    .Some(updated)
 }
 
 priv fn vec3_cross(a: zcad.Vec3, b: zcad.Vec3) -> zcad.Vec3 {

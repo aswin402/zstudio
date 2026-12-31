@@ -6,6 +6,43 @@ The format follows user-facing release notes organized by capability, highlighti
 
 ---
 
+## [0.9.0] — 2026-12-31
+
+**`O(N)` Bottom-Up SAH-BVH Refit, Zero-Realloc Vulkan Buffer & Bind-Group Retention, Persistent CLI Multi-Frame `CliGpuCache`, 7-Brush Sculpt v2 (`Grab` / `Pinch` / `ClayStrips`), and Non-Destructive CAD Modifiers (`Taper` / `Twist` / `Taubin` / `Smooth °`)** — Cycle 9 studio milestone (`465/465` passing tests, `0` warnings, `0` new lint advice, `0` external runtime binaries, `caps: []` across all 9 `pkg/` libraries).
+
+### ✨ New Features
+
+- **Kopta/Wald `O(N)` Bottom-Up SAH-BVH Refit & Scale-Invariant SAH Drift Guard (`pkg/zcad/src/bvh.blood`, `pkg/zstudio/gpu/src/pt_wgsl.blood`, `apps/zstudio-ui`):**
+  - Added root-area-normalized `zcad.compute_bvh_sah_cost` and single-pass reverse-order `zcad.refit_sah_bvh_nodes` (zero recursion, zero heap allocations).
+  - Added `PtBvhRefitState`, `pack_pt_scene_with_refit`, and `refit_pt_scene_for_gpu` reusing `bvh_bytes`/`tri_bytes`/`mat_bytes`/`light_bytes` in-place via `.clear()` with automatic `> 1.35×` SAH drift rebuild fallback, wired into both `zstudio-ui` (`StudioState.cached_vk_pt_refit`) and `zstudio-cli`.
+- **Persistent Multi-Frame `CliGpuCache` inside `CliGpu.Vulkan` (`apps/zstudio-cli/src/{gpu_vk,main}.blood`):**
+  - Added Blood-native `Mutex<CliGpuCache>` inside `CliGpu.Vulkan` (zero service signature changes) caching `PackedPbrArrays`, `env_bytes`, `geo_wgsl_bytes`, `pt_wgsl_bytes`, `PackedGpuScene`, and `PackedPtGpuScene` + `PtBvhRefitState` across multi-frame `--gpu` sequences, lifting `provide { CliGpuStage3D }` outside the `render_frames_seq` loop.
+- **Sculpt v2 — 7 Manifold-Preserving Brushes (`pkg/zcad/src/sculpt.blood`, `apps/zstudio-ui`):**
+  - Added **`Grab`** (raw drag-delta translation with automatic X-symmetry `(-dx, dy, dz)` and zero-delta pointer-down capture), **`Pinch`** (tangent-plane ridge sharpening), and **`ClayStrips`** (flat-topped sculptural plateau buildup) with zero JSON override schema change, presented in a flush 2-row 7-brush Inspector grid (`Inflate | Flatten | Smooth | Crease` + `Grab | Pinch | Clay`).
+- **Non-Destructive CAD Modifiers (`pkg/zcad/src/ops.blood`, `pkg/zstudio/ir/src/overrides.blood`, `apps/zstudio-ui`, `apps/zstudio-mcp`):**
+  - Added 4 non-destructive CAD Modifier IR overrides (`solid(<name>).{smooth_angle, taubin_iters, taper, twist}`) persisted in `.zs.overrides.json`, applied across UI, CLI, and MCP exports (`taper`/`twist` -> transforms -> `sculpt_strokes` -> `taubin_iters` -> `smooth_angle` -> PBR/bake/paint).
+  - Added collapsible `CAD Modifiers` Inspector card (`Smooth °`, `Taubin`, `Taper`, `Twist °`, `Reset` in 1 undo step) and updated MCP `eval` override hints (total schema stays `<= 4,400` chars).
+
+### 🔧 Measured Performance Improvements (`v0.8.0` → `v0.9.0`)
+
+- **Zero-Realloc Vulkan Buffer & Bind-Group Retention (`apps/zstudio-ui/src/gpu_shim.c`):**
+  - Eliminated unconditional `pt_bg_valid` / `geo_bg_v2_valid` / `geo_ext_bg_v2_valid` bind-group invalidation on in-place `queueWriteBuffer` updates when buffer capacity fits, plus added strided env-hash caching (`cached_env_hash` / `pt_cached_env_hash`) to skip redundant HDRI uploads (`0` C11 warnings under `-Wall -Wextra -Werror` in Vulkan & CI stub modes).
+
+| Benchmark (`zstudio bench --json`) | `16-Core CPU` | `v0.8.0` Vulkan GPU | `v0.9.0` Vulkan GPU | Speedup / Gain |
+|---|---:|---:|---:|---:|
+| **`world.zs` 4f Path-Traced Volumetric MP4 (`1280×720`, 8 spp)** | `36,914.9 ms` render | `9,305.7 ms` render | **`8,201.2 ms` render (`8,457.0 ms` total)** | **`4.50×` faster vs CPU (`-12.8%` vs `v0.8.0`)** |
+| **`cyber.zs` 4f Path-Traced ZSL + Glass MP4 (`1280×720`, 8 spp)** | `14,747.2 ms` render | — | **`4,862.9 ms` render (`5,035.8 ms` total)** | **`3.03×` faster render (`2.96×` end-to-end)** |
+| **`forge.zs` 12f Shaded UV-PBR MP4** | `2,943.0 ms` render | `2,358.6 ms` render | **`2,564.8 ms` render (`3,262.5 ms` total)** | **`1.15×` faster render** vs CPU on same run |
+| **`sculpt.zs` Studio UI Cold Render (`31.3k` tris, `VK`)** | — | `188.4 ms` | **`173.5 ms`** | Fast cold Vulkan pack + retained bind groups |
+
+### 🐛 Bug Fixes
+
+- Centered `zcad.deform(.Twist)` around bounding-box center `(bc.x, bc.y, bc.z)` across all 3 axes (matching `.Taper` and `.Bend`) so off-origin solids twist cleanly in place without swinging around world origin.
+- Added live hardware Vulkan tests verifying consecutive orbit angles (`orbit_yaw += 4°`) trigger Temporal SVGF reprojection (`pt_last_temporal_reproj`), live `refit_pt_scene_for_gpu` across deformations, and multi-frame `CliGpuCache` hits + refits.
+- Expanded the pure-Blood automated test suite from `453` to **`465 / 465` passing tests** (`+12` tests covering BVH refit & SAH drift, 7-brush Sculpt v2, off-origin `.Twist`, CAD modifier IR/UI/CLI/MCP parity, `CliGpuCache`, and live Vulkan Temporal SVGF orbit + BVH refit).
+
+---
+
 ## [0.8.0] — 2026-12-31
 
 **`VK-PT` v3 (GPU UV PBR Texture Arrays, Analytic Triangle Tangents & Zero-Race Temporal SVGF Reprojection), CLI `--gpu` Multi-Frame `.Stage3D` Video Acceleration, Interactive 3D Sculpt Brush (`Shift+S`) & Non-Destructive `sculpt_strokes` IR** — Cycle 8 studio milestone (`453/453` passing tests, `0` warnings, `0` new lint advice, `0` external runtime binaries, `caps: []` across all 9 `pkg/` libraries).

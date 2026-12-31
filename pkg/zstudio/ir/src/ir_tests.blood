@@ -4983,3 +4983,156 @@ test "cycle8: cached parallel render matches uncached pixel-for-pixel on animate
     }
 }
 
+test "cycle9: non-destructive CAD modifiers (taper, twist, taubin_iters, smooth_angle) and Sculpt v2 strokes" {
+    let part = zcad.icosphere(3.0, 2)?
+    assert part.analytic is .Sphere { .. }
+    let base_vx = part.vx.clone()
+    let base_vy = part.vy.clone()
+    let base_vz = part.vz.clone()
+    let base_smooth_angle = part.smooth_angle_deg
+
+    let doc = Document {
+        brand: empty_brand(),
+        params: std.OrderedMap.new(),
+        solids: zcad.Scene3D {
+            units: "mm",
+            parts: [("part", part)],
+            materials: [zcad.Material.matte("clay", 0.72, 0.74, 0.78)],
+        },
+        comps: [],
+        overrides: OverridePatch.new(),
+        revision: 0,
+    }
+
+    // 1. Validate & apply all 4 CAD modifier overrides.
+    assert validate_override_path(doc, "solid(part).taper").is_none()
+    assert validate_override_path(doc, "solid(part).twist").is_none()
+    assert validate_override_path(doc, "solid(part).taubin_iters").is_none()
+    assert validate_override_path(doc, "solid(part).smooth_angle").is_none()
+
+    let session = TxSession.new(doc)
+    let _ = session.apply(.SetOverride { path: "solid(part).taper", value: .Number(0.35) }, true)?
+    let _ = session.apply(.SetOverride { path: "solid(part).twist", value: .Number(45.0) }, true)?
+    let _ = session.apply(.SetOverride { path: "solid(part).taubin_iters", value: .Number(6.0) }, true)?
+    let _ = session.apply(.SetOverride { path: "solid(part).smooth_angle", value: .Number(62.5) }, true)?
+
+    let findings = lint_document(session.doc_view())
+    assert count_errors(findings) == 0
+    assert !has_code_any(findings, "STALE_OVERRIDE_PATH")
+
+    // Persist through OverridePatch JSON round-trip.
+    let ov_json = OverridePatch.to_json(session.doc_view().overrides)
+    let ov_rt = OverridePatch.from_json(ov_json)?
+    assert ov_rt.entries.len() == 4
+    match ov_rt.entries.get_cloned("solid(part).taper") {
+        .Some(.Number(n)) => assert std.f64.abs(n - 0.35) < 1e-9
+        _ => assert false
+    }
+    match ov_rt.entries.get_cloned("solid(part).twist") {
+        .Some(.Number(n)) => assert std.f64.abs(n - 45.0) < 1e-9
+        _ => assert false
+    }
+    match ov_rt.entries.get_cloned("solid(part).taubin_iters") {
+        .Some(.Number(n)) => assert std.f64.abs(n - 6.0) < 1e-9
+        _ => assert false
+    }
+    match ov_rt.entries.get_cloned("solid(part).smooth_angle") {
+        .Some(.Number(n)) => assert std.f64.abs(n - 62.5) < 1e-9
+        _ => assert false
+    }
+
+    // Resolve effective scene: modifiers deform/smooth/update smooth_angle_deg while staying watertight.
+    let eff_scene = resolve_effective_scene(session.doc_view())?
+    let eff_part = eff_scene.parts[0].1
+    assert eff_part.analytic is .Faceted
+    assert std.f64.abs(eff_part.smooth_angle_deg - 62.5) < 1e-9
+    let rm = zcad.verify_manifold(eff_part)
+    assert rm.watertight
+    assert rm.open_edges == 0
+    assert rm.non_manifold_edges == 0
+    assert rm.genus == 0
+
+    let moved: u64 = 0
+    for i in 0..base_vx.len() {
+        if std.f64.abs(eff_part.vx[i] - base_vx[i]) > 1e-5
+            || std.f64.abs(eff_part.vy[i] - base_vy[i]) > 1e-5
+            || std.f64.abs(eff_part.vz[i] - base_vz[i]) > 1e-5
+        {
+            moved += 1
+        }
+    }
+    assert moved > 0
+
+    // Base doc.solids MUST remain untouched (non-destructive).
+    let base_after = session.doc_view().solids.parts[0].1
+    assert base_after.analytic is .Sphere { .. }
+    assert std.f64.abs(base_after.smooth_angle_deg - base_smooth_angle) < 1e-9
+    for i in 0..base_vx.len() {
+        assert base_after.vx[i] == base_vx[i]
+        assert base_after.vy[i] == base_vy[i]
+        assert base_after.vz[i] == base_vz[i]
+    }
+
+    // Verify smooth_angle clamps cleanly to [0.0, 180.0].
+    let _ = session.apply(.SetOverride { path: "solid(part).smooth_angle", value: .Number(250.0) }, false)?
+    let clamped_scene = resolve_effective_scene(session.doc_view())?
+    assert std.f64.abs(clamped_scene.parts[0].1.smooth_angle_deg - 180.0) < 1e-9
+
+    // 2. Sculpt v2 (Grab, Pinch, ClayStrips) strokes round-trip and deform cleanly via solid(part).sculpt_strokes.
+    let v2_strokes: [zcad.SculptStroke3D; 3] = [
+        zcad.SculptStroke3D {
+            kind: .Grab,
+            center: zcad.Vec3 { x: 0.0, y: 0.0, z: 3.0 },
+            normal: zcad.Vec3 { x: 0.35, y: -0.2, z: 0.4 },
+            radius: 2.0,
+            strength: 0.8,
+            symmetry_x: true,
+        },
+        zcad.SculptStroke3D {
+            kind: .Pinch,
+            center: zcad.Vec3 { x: 0.0, y: 3.0, z: 0.0 },
+            normal: zcad.Vec3 { x: 0.0, y: 1.0, z: 0.0 },
+            radius: 1.8,
+            strength: 0.6,
+            symmetry_x: false,
+        },
+        zcad.SculptStroke3D {
+            kind: .ClayStrips,
+            center: zcad.Vec3 { x: 3.0, y: 0.0, z: 0.0 },
+            normal: zcad.Vec3 { x: 1.0, y: 0.0, z: 0.0 },
+            radius: 2.2,
+            strength: 0.65,
+            symmetry_x: true,
+        },
+    ]
+    let v2_json = encode_sculpt_strokes_json(v2_strokes)
+    let v2_dec = parse_sculpt_strokes_json(v2_json)
+    assert v2_dec.len() == 3
+    assert v2_dec[0].kind == .Grab && v2_dec[0].symmetry_x
+    assert v2_dec[1].kind == .Pinch && !v2_dec[1].symmetry_x
+    assert v2_dec[2].kind == .ClayStrips && v2_dec[2].symmetry_x
+
+    let sc_doc = Document {
+        brand: empty_brand(),
+        params: std.OrderedMap.new(),
+        solids: zcad.Scene3D {
+            units: "mm",
+            parts: [("part", zcad.icosphere(3.0, 2)?)],
+            materials: [zcad.Material.matte("clay", 0.72, 0.74, 0.78)],
+        },
+        comps: [],
+        overrides: OverridePatch.new(),
+        revision: 0,
+    }
+    let sc_sess = TxSession.new(sc_doc)
+    let _ = sc_sess.apply(
+        .SetOverride { path: "solid(part).sculpt_strokes", value: .Text(v2_json) },
+        true,
+    )?
+    let sc_eff = resolve_effective_scene(sc_sess.doc_view())?.parts[0].1
+    assert sc_eff.analytic is .Faceted
+    let sc_rm = zcad.verify_manifold(sc_eff)
+    assert sc_rm.watertight && sc_rm.open_edges == 0 && sc_rm.non_manifold_edges == 0 && sc_rm.genus == 0
+    assert sc_sess.doc_view().solids.parts[0].1.analytic is .Sphere { .. }
+}
+
