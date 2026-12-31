@@ -320,6 +320,184 @@ priv fn pt_eval_light_sample(
     }
 }
 
+priv fn pt_eval_sss_backlit_sample(
+    l: PtLightPrep,
+    hx: f32, hy: f32, hz: f32,
+    n_x: f32, n_y: f32, n_z: f32,
+    su: f32, sv: f32,
+    ref_d: f32,
+) -> PtLightSample {
+    let invalid = PtLightSample { valid: false, ldx: 0.0, ldy: 0.0, ldz: 1.0, dist: 0.0, lr: 0.0, lg: 0.0, lb: 0.0 }
+    if l.intensity <= 0.0001 {
+        return invalid
+    }
+    match l.kind {
+        .Directional => {
+            if n_x * l.dx + n_y * l.dy + n_z * l.dz >= 0.0 {
+                return invalid
+            }
+            PtLightSample {
+                valid: true,
+                ldx: l.dx, ldy: l.dy, ldz: l.dz,
+                dist: 1e20,
+                lr: l.lr, lg: l.lg, lb: l.lb,
+            }
+        }
+        .Point => {
+            let tx = l.px - hx
+            let ty = l.py - hy
+            let tz = l.pz - hz
+            let dist = std.f32.sqrt(tx * tx + ty * ty + tz * tz)
+            if dist <= 1e-4 { return invalid }
+            let inv_d = 1.0 / dist
+            let ldx = tx * inv_d; let ldy = ty * inv_d; let ldz = tz * inv_d
+            if n_x * ldx + n_y * ldy + n_z * ldz >= 0.0 { return invalid }
+            let att = light_distance_atten(dist, l.range, ref_d)
+            if att <= 0.0001 { return invalid }
+            PtLightSample {
+                valid: true,
+                ldx, ldy, ldz, dist,
+                lr: l.lr * att, lg: l.lg * att, lb: l.lb * att,
+            }
+        }
+        .Spot => {
+            let tx = l.px - hx
+            let ty = l.py - hy
+            let tz = l.pz - hz
+            let dist = std.f32.sqrt(tx * tx + ty * ty + tz * tz)
+            if dist <= 1e-4 { return invalid }
+            let inv_d = 1.0 / dist
+            let ldx = tx * inv_d; let ldy = ty * inv_d; let ldz = tz * inv_d
+            if n_x * ldx + n_y * ldy + n_z * ldz >= 0.0 { return invalid }
+            let cos_th = -ldx * l.dx - ldy * l.dy - ldz * l.dz
+            let ct = std.f32.clamp((cos_th - l.cos_outer) * l.inv_cone_span, 0.0, 1.0)
+            let cone = ct * ct * (3.0 - 2.0 * ct)
+            let att = light_distance_atten(dist, l.range, ref_d) * cone
+            if att <= 0.0001 { return invalid }
+            PtLightSample {
+                valid: true,
+                ldx, ldy, ldz, dist,
+                lr: l.lr * att, lg: l.lg * att, lb: l.lb * att,
+            }
+        }
+        .RectArea => {
+            let ru = (su - 0.5) * l.width
+            let rv = (sv - 0.5) * l.height
+            let sx = l.px + l.rx * ru + l.ux * rv
+            let sy = l.py + l.ry * ru + l.uy * rv
+            let sz = l.pz + l.rz * ru + l.uz * rv
+            let tx = sx - hx; let ty = sy - hy; let tz = sz - hz
+            let dist = std.f32.sqrt(tx * tx + ty * ty + tz * tz)
+            if dist <= 1e-4 { return invalid }
+            let inv_d = 1.0 / dist
+            let ldx = tx * inv_d; let ldy = ty * inv_d; let ldz = tz * inv_d
+            if n_x * ldx + n_y * ldy + n_z * ldz >= 0.0 { return invalid }
+            let emit_face = -(ldx * l.dx + ldy * l.dy + ldz * l.dz)
+            if emit_face <= 0.0 { return invalid }
+            let att = light_distance_atten(dist, l.range, ref_d) * (0.30 + 0.70 * emit_face)
+            if att <= 0.0001 { return invalid }
+            let scale = att * 1.35
+            PtLightSample {
+                valid: true,
+                ldx, ldy, ldz, dist,
+                lr: l.lr * scale, lg: l.lg * scale, lb: l.lb * scale,
+            }
+        }
+    }
+}
+
+/// Apply energy-conserving front-lit wrap diffuse and subsurface color tint to direct lighting.
+priv fn pt_apply_sss_front_wrap(
+    c: (f32, f32, f32),
+    n_x: f32, n_y: f32, n_z: f32,
+    vx: f32, vy: f32, vz: f32,
+    ldx: f32, ldy: f32, ldz: f32,
+    lrgb: (f32, f32, f32),
+    base_r: f32, base_g: f32, base_b: f32,
+    metallic: f32,
+    sss: f32,
+    sss_cr: f32, sss_cg: f32, sss_cb: f32,
+    cc_atten: f32,
+) -> (f32, f32, f32) {
+    let ndl = std.f32.clamp(n_x * ldx + n_y * ldy + n_z * ldz, 0.0, 1.0)
+    if ndl <= 0.0 {
+        return c
+    }
+    let (h_x, h_y, h_z) = pt_f32_norm3(vx + ldx, vy + ldy, vz + ldz)
+    let vdh = std.f32.clamp(vx * h_x + vy * h_y + vz * h_z, 0.0, 1.0)
+    let omv = 1.0 - vdh
+    let omv2 = omv * omv
+    let fres = omv2 * omv2 * omv
+    let f0_r = 0.04 * (1.0 - metallic) + base_r * metallic
+    let f0_g = 0.04 * (1.0 - metallic) + base_g * metallic
+    let f0_b = 0.04 * (1.0 - metallic) + base_b * metallic
+    let fr = f0_r + (1.0 - f0_r) * fres
+    let fg = f0_g + (1.0 - f0_g) * fres
+    let fb = f0_b + (1.0 - f0_b) * fres
+    let one_m = (1.0 - metallic) * std.f32.INV_PI * cc_atten
+    let kd_r = (1.0 - fr) * one_m
+    let kd_g = (1.0 - fg) * one_m
+    let kd_b = (1.0 - fb) * one_m
+    let wrap = 0.5 * sss
+    let inv_w2 = 1.0 / ((1.0 + wrap) * (1.0 + wrap))
+    let ndl_wrap = std.f32.clamp((ndl + wrap) * inv_w2, 0.0, 1.0)
+    let mix_t = 0.5 * sss
+    let tr_r = base_r * (1.0 - mix_t + mix_t * sss_cr)
+    let tr_g = base_g * (1.0 - mix_t + mix_t * sss_cg)
+    let tr_b = base_b * (1.0 - mix_t + mix_t * sss_cb)
+    let dr = (kd_r * (tr_r * ndl_wrap - base_r * ndl)) * sss * lrgb.0
+    let dg = (kd_g * (tr_g * ndl_wrap - base_g * ndl)) * sss * lrgb.1
+    let db = (kd_b * (tr_b * ndl_wrap - base_b * ndl)) * sss * lrgb.2
+    (
+        std.f32.max(c.0 + dr, 0.0),
+        std.f32.max(c.1 + dg, 0.0),
+        std.f32.max(c.2 + db, 0.0),
+    )
+}
+
+/// Evaluate backlit thin-slab shadow transmittance starting just behind the hit face.
+/// Allows exiting the same solid SSS slab (`tri_mat[occ_ti] == ms_idx`, `det < 0`) so closed
+/// thin slabs transmit light while opaque objects behind the slab still cast shadows.
+priv fn pt_intersect_sss_back_shadow(
+    nodes: [BvhNode],
+    tri_geo: [f32],
+    tri_mat: [u32],
+    tri_is_glass: [u8],
+    mat_glass_tint: [(f32, f32, f32)],
+    scene_has_glass: bool,
+    ms_idx: u64,
+    ox: f32, oy: f32, oz: f32,
+    dx: f32, dy: f32, dz: f32,
+    eps: f32, t_max: f32,
+    has_section: bool,
+    section_z: f32,
+) -> (f32, f32, f32) {
+    let (sr, sg, sb, occ_ti) = pt_intersect_shadow_bvh_occ(
+        nodes, tri_geo, tri_mat, tri_is_glass, mat_glass_tint, scene_has_glass,
+        ox, oy, oz, dx, dy, dz, eps, t_max, has_section, section_z,
+    )
+    if (sr > 0.001 || sg > 0.001 || sb > 0.001) || occ_ti == std.u64.MAX {
+        return (sr, sg, sb)
+    }
+    if occ_ti >= tri_mat.len() || tri_mat[occ_ti].to_u64() != ms_idx {
+        return (0.0, 0.0, 0.0)
+    }
+    let (hit, t_exit, _u, _v, det) = ray_tri_intersect(tri_geo, occ_ti, ox, oy, oz, dx, dy, dz, eps, t_max)
+    if !hit || det >= 0.0 {
+        return (0.0, 0.0, 0.0)
+    }
+    let step = t_exit + eps * 2.0
+    if step >= t_max {
+        return (1.0, 1.0, 1.0)
+    }
+    let (sr2, sg2, sb2, _occ2) = pt_intersect_shadow_bvh_occ(
+        nodes, tri_geo, tri_mat, tri_is_glass, mat_glass_tint, scene_has_glass,
+        ox + dx * step, oy + dy * step, oz + dz * step, dx, dy, dz,
+        eps, t_max - step, has_section, section_z,
+    )
+    (sr2, sg2, sb2)
+}
+
 priv fn pt_build_light_cdf(prep_lights: [PtLightPrep], rad: f32) -> (Vec<f32>, f32) {
     let n = prep_lights.len()
     if n == 0 {
@@ -2331,6 +2509,9 @@ priv fn pt_trace_sample(
     let prev_was_delta = true
     let prev_bsdf_pdf: f32 = 1.0
     let hero_disp_ch: i32 = -1
+    let inside_att_r: f32 = 1.0
+    let inside_att_g: f32 = 1.0
+    let inside_att_b: f32 = 1.0
     let max_b = if ctx.max_bounces < 1 { 1 } else { ctx.max_bounces }
     let has_env_cdf = ctx.cdf_w > 0 && ctx.cdf_h > 0 && ctx.cdf_total > 1e-6 && ctx.env_intensity > 1e-4
     let is_inspect = ctx.channel_inspect != .Final
@@ -2406,6 +2587,7 @@ priv fn pt_trace_sample(
         let transmission: f32 = 0.0
         let ior: f32 = 1.5
         let dispersion: f32 = 0.0
+        let subsurface: f32 = 0.0
         let thickness: f32 = 1.0
         let att_r: f32 = 1.0; let att_g: f32 = 1.0; let att_b: f32 = 1.0
         let sheen: f32 = 0.0
@@ -2476,6 +2658,7 @@ priv fn pt_trace_sample(
             transmission = std.f32.clamp(ms.transmission, 0.0, 1.0)
             ior = std.f32.max(ms.ior, 1.02)
             dispersion = std.f32.max(ms.dispersion, 0.0)
+            subsurface = std.f32.clamp(ms.subsurface, 0.0, 1.0)
             thickness = std.f32.max(ms.thickness, 0.05)
             att_r = srgb_to_linear_f32(ms.attenuation_color[0])
             att_g = srgb_to_linear_f32(ms.attenuation_color[1])
@@ -2720,6 +2903,22 @@ priv fn pt_trace_sample(
             let sh_ox = hx + n_x * ctx.eps
             let sh_oy = hy + n_y * ctx.eps
             let sh_oz = hz + n_z * ctx.eps
+            let gn_x = if front_face { ng_x } else { -ng_x }
+            let gn_y = if front_face { ng_y } else { -ng_y }
+            let gn_z = if front_face { ng_z } else { -ng_z }
+            let has_sss = !is_floor && subsurface > 0.001 && metallic < 0.99
+            let sss_cr = std.f32.clamp(att_r, 0.01, 1.0)
+            let sss_cg = std.f32.clamp(att_g, 0.01, 1.0)
+            let sss_cb = std.f32.clamp(att_b, 0.01, 1.0)
+            if !front_face && (inside_att_r < 0.999 || inside_att_g < 0.999 || inside_att_b < 0.999) {
+                inside_att_r = 1.0; inside_att_g = 1.0; inside_att_b = 1.0
+            }
+            let cc_atten_sss: f32 = if clearcoat > 0.001 {
+                let ndv_cc = std.f32.clamp(n_x * vx + n_y * vy + n_z * vz, 0.0, 1.0)
+                1.0 - clearcoat * pt_schlick_fresnel_f32(ndv_cc, 0.04)
+            } else {
+                1.0
+            }
 
             let use_qmc = bounce < 4 && ctx.qmc_seed != 0
             let qmc_base = 2u32 + bounce * 6u32
@@ -2778,12 +2977,59 @@ priv fn pt_trace_sample(
                             let wf = res.w_final
                             let lrgb = (win_ls.lr * sr * wf, win_ls.lg * sg * wf, win_ls.lb * sb * wf)
                             let ld_v = Vec3 { x: win_ls.ldx.to_f64(), y: win_ls.ldy.to_f64(), z: win_ls.ldz.to_f64() }
-                            let c = if has_phys_ext {
+                            let c0 = if has_phys_ext {
                                 eval_pbr_physical(n_v3, v_v3, ld_v, lrgb, base_tup, mat_eval, roughness, aniso_rot_delta, .Some(metallic))
                             } else {
                                 eval_pbr_ggx(n_v3, v_v3, ld_v, lrgb, base_tup, metallic, roughness)
                             }
+                            let c = if has_sss {
+                                pt_apply_sss_front_wrap(
+                                    c0, n_x, n_y, n_z, vx, vy, vz, win_ls.ldx, win_ls.ldy, win_ls.ldz,
+                                    lrgb, base_r, base_g, base_b, metallic, subsurface, sss_cr, sss_cg, sss_cb, cc_atten_sss,
+                                )
+                            } else {
+                                c0
+                            }
                             rad_r += th_r * c.0; rad_g += th_g * c.1; rad_b += th_b * c.2
+                        }
+                    }
+                }
+                if has_sss {
+                    let sh_bx = hx - gn_x * ctx.eps
+                    let sh_by = hy - gn_y * ctx.eps
+                    let sh_bz = hz - gn_z * ctx.eps
+                    let slab_r = std.f32.exp(-(1.0 - sss_cr) * thickness)
+                    let slab_g = std.f32.exp(-(1.0 - sss_cg) * thickness)
+                    let slab_b = std.f32.exp(-(1.0 - sss_cb) * thickness)
+                    let ndv_s = std.f32.clamp(n_x * vx + n_y * vy + n_z * vz, 0.0, 1.0)
+                    let f0_sr = 0.04 * (1.0 - metallic) + base_r * metallic
+                    let f0_sg = 0.04 * (1.0 - metallic) + base_g * metallic
+                    let f0_sb = 0.04 * (1.0 - metallic) + base_b * metallic
+                    let kd_sr = (1.0 - pt_schlick_fresnel_f32(ndv_s, f0_sr)) * (1.0 - metallic) * base_r * sss_cr * slab_r * cc_atten_sss
+                    let kd_sg = (1.0 - pt_schlick_fresnel_f32(ndv_s, f0_sg)) * (1.0 - metallic) * base_g * sss_cg * slab_g * cc_atten_sss
+                    let kd_sb = (1.0 - pt_schlick_fresnel_f32(ndv_s, f0_sb)) * (1.0 - metallic) * base_b * sss_cb * slab_b * cc_atten_sss
+                    for li in 0..n_lights {
+                        let (qru, qrv): (f32, f32) = if prep_lights[li].kind == .RectArea {
+                            (pt_rand(mut rng), pt_rand(mut rng))
+                        } else {
+                            (0.0, 0.0)
+                        }
+                        let bls = pt_eval_sss_backlit_sample(prep_lights[li], hx, hy, hz, n_x, n_y, n_z, qru, qrv, ref_d)
+                        if !bls.valid {
+                            continue
+                        }
+                        let back_ndl = std.f32.clamp(-(n_x * bls.ldx + n_y * bls.ldy + n_z * bls.ldz), 0.0, 1.0)
+                        let sh_t_max = if bls.dist >= 1e19 { 1e20 } else { bls.dist - ctx.eps * 2.0 }
+                        let (sr, sg, sb) = pt_intersect_sss_back_shadow(
+                            nodes, tri_geo, tri_mat, tri_is_glass, mat_glass_tint, ctx.scene_has_glass,
+                            ms_idx, sh_bx, sh_by, sh_bz, bls.ldx, bls.ldy, bls.ldz,
+                            ctx.eps, sh_t_max, ctx.has_section, ctx.section_z,
+                        )
+                        if sr > 0.001 || sg > 0.001 || sb > 0.001 {
+                            let tr = subsurface * back_ndl * std.f32.INV_PI
+                            rad_r += th_r * kd_sr * tr * bls.lr * sr
+                            rad_g += th_g * kd_sg * tr * bls.lg * sg
+                            rad_b += th_b * kd_sb * tr * bls.lb * sb
                         }
                     }
                 }
@@ -2800,6 +3046,34 @@ priv fn pt_trace_sample(
                     }
                     let ls = pt_eval_light_sample(prep_lights[li], hx, hy, hz, n_x, n_y, n_z, qru, qrv, ref_d)
                     if !ls.valid {
+                        if has_sss {
+                            let bls = pt_eval_sss_backlit_sample(prep_lights[li], hx, hy, hz, n_x, n_y, n_z, qru, qrv, ref_d)
+                            if bls.valid {
+                                let back_ndl = std.f32.clamp(-(n_x * bls.ldx + n_y * bls.ldy + n_z * bls.ldz), 0.0, 1.0)
+                                let sh_bx = hx - gn_x * ctx.eps
+                                let sh_by = hy - gn_y * ctx.eps
+                                let sh_bz = hz - gn_z * ctx.eps
+                                let sh_t_max = if bls.dist >= 1e19 { 1e20 } else { bls.dist - ctx.eps * 2.0 }
+                                let (sr, sg, sb) = pt_intersect_sss_back_shadow(
+                                    nodes, tri_geo, tri_mat, tri_is_glass, mat_glass_tint, ctx.scene_has_glass,
+                                    ms_idx, sh_bx, sh_by, sh_bz, bls.ldx, bls.ldy, bls.ldz,
+                                    ctx.eps, sh_t_max, ctx.has_section, ctx.section_z,
+                                )
+                                if sr > 0.001 || sg > 0.001 || sb > 0.001 {
+                                    let slab_r = std.f32.exp(-(1.0 - sss_cr) * thickness)
+                                    let slab_g = std.f32.exp(-(1.0 - sss_cg) * thickness)
+                                    let slab_b = std.f32.exp(-(1.0 - sss_cb) * thickness)
+                                    let ndv_s = std.f32.clamp(n_x * vx + n_y * vy + n_z * vz, 0.0, 1.0)
+                                    let f0_sr = 0.04 * (1.0 - metallic) + base_r * metallic
+                                    let f0_sg = 0.04 * (1.0 - metallic) + base_g * metallic
+                                    let f0_sb = 0.04 * (1.0 - metallic) + base_b * metallic
+                                    let tr = subsurface * back_ndl * std.f32.INV_PI * cc_atten_sss
+                                    rad_r += th_r * (1.0 - pt_schlick_fresnel_f32(ndv_s, f0_sr)) * (1.0 - metallic) * base_r * sss_cr * slab_r * tr * bls.lr * sr
+                                    rad_g += th_g * (1.0 - pt_schlick_fresnel_f32(ndv_s, f0_sg)) * (1.0 - metallic) * base_g * sss_cg * slab_g * tr * bls.lg * sg
+                                    rad_b += th_b * (1.0 - pt_schlick_fresnel_f32(ndv_s, f0_sb)) * (1.0 - metallic) * base_b * sss_cb * slab_b * tr * bls.lb * sb
+                                }
+                            }
+                        }
                         continue
                     }
                     let sh_t_max = if ls.dist >= 1e19 { 1e20 } else { ls.dist - ctx.eps * 2.0 }
@@ -2811,10 +3085,18 @@ priv fn pt_trace_sample(
                     if sr > 0.001 || sg > 0.001 || sb > 0.001 {
                         let lrgb = (ls.lr * sr, ls.lg * sg, ls.lb * sb)
                         let ld_v = Vec3 { x: ls.ldx.to_f64(), y: ls.ldy.to_f64(), z: ls.ldz.to_f64() }
-                        let c = if has_phys_ext {
+                        let c0 = if has_phys_ext {
                             eval_pbr_physical(n_v3, v_v3, ld_v, lrgb, base_tup, mat_eval, roughness, aniso_rot_delta, .Some(metallic))
                         } else {
                             eval_pbr_ggx(n_v3, v_v3, ld_v, lrgb, base_tup, metallic, roughness)
+                        }
+                        let c = if has_sss {
+                            pt_apply_sss_front_wrap(
+                                c0, n_x, n_y, n_z, vx, vy, vz, ls.ldx, ls.ldy, ls.ldz,
+                                lrgb, base_r, base_g, base_b, metallic, subsurface, sss_cr, sss_cg, sss_cb, cc_atten_sss,
+                            )
+                        } else {
+                            c0
                         }
                         rad_r += th_r * c.0; rad_g += th_g * c.1; rad_b += th_b * c.2
                     }
@@ -2970,6 +3252,7 @@ priv fn pt_trace_sample(
             }
             let ndv = std.f32.max(n_x * vx + n_y * vy + n_z * vz, 1e-4)
             let new_dx: f32 = 0.0; let new_dy: f32 = 0.0; let new_dz: f32 = 1.0
+            let next_ox = sh_ox; let next_oy = sh_oy; let next_oz = sh_oz
 
             if u_lobe < p_coat {
                 // Clearcoat sharp GGX reflection lobe via Bounded VNDF
@@ -3019,9 +3302,7 @@ priv fn pt_trace_sample(
                     prev_was_delta = roughness < 0.06
                     prev_bsdf_pdf = pt_eval_bsdf_pdf(n_x, n_y, n_z, vx, vy, vz, rx, ry, rz, metallic, roughness, p_spec) * (1.0 - p_coat)
                 } else {
-                    // Cosine-weighted Lambertian diffuse bounce (+ subtle sheen lift)
-                    let (rx, ry, rz) = pt_sample_cosine_hemi(n_x, n_y, n_z, bsdf_u1, bsdf_u2)
-                    let ndl = std.f32.max(n_x * rx + n_y * ry + n_z * rz, 1e-4)
+                    // Cosine-weighted Lambertian diffuse bounce (+ subtle sheen lift, + stochastic thin-slab SSS)
                     let omv = 1.0 - ndv
                     let omv2 = omv * omv
                     let fres = omv2 * omv2 * omv
@@ -3029,18 +3310,42 @@ priv fn pt_trace_sample(
                     let kd_r = (1.0 - (f0_r + (1.0 - f0_r) * fres)) * (1.0 - metallic) * base_r
                     let kd_g = (1.0 - (f0_g + (1.0 - f0_g) * fres)) * (1.0 - metallic) * base_g
                     let kd_b = (1.0 - (f0_b + (1.0 - f0_b) * fres)) * (1.0 - metallic) * base_b
-                    let sh_add = if sheen > 0.01 { sheen * std.f32.pow(omv, 2.2 - sheen_rough * 1.2) * 0.25 } else { 0.0 }
-                    th_r *= (kd_r + sh_add * sheen_r) * inv_p
-                    th_g *= (kd_g + sh_add * sheen_g) * inv_p
-                    th_b *= (kd_b + sh_add * sheen_b) * inv_p
-                    new_dx = rx; new_dy = ry; new_dz = rz
-                    prev_was_delta = false
-                    prev_bsdf_pdf = pt_eval_bsdf_pdf(n_x, n_y, n_z, vx, vy, vz, rx, ry, rz, metallic, roughness, p_spec) * (1.0 - p_coat)
-                    let _ndl = ndl
+                    let p_sss: f32 = if has_sss { std.f32.clamp(subsurface * 0.5, 0.0, 0.5) } else { 0.0 }
+                    if p_sss > 0.0 && pt_rand(mut rng) < p_sss {
+                        // Transmit into opposite hemisphere with thin-slab SSS attenuation
+                        let (rx, ry, rz) = pt_sample_cosine_hemi(-n_x, -n_y, -n_z, bsdf_u1, bsdf_u2)
+                        let back_ndl = std.f32.max(-(n_x * rx + n_y * ry + n_z * rz), 1e-4)
+                        inside_att_r = sss_cr
+                        inside_att_g = sss_cg
+                        inside_att_b = sss_cb
+                        let slab_r = std.f32.exp(-(1.0 - sss_cr) * thickness * 0.35)
+                        let slab_g = std.f32.exp(-(1.0 - sss_cg) * thickness * 0.35)
+                        let slab_b = std.f32.exp(-(1.0 - sss_cb) * thickness * 0.35)
+                        th_r *= kd_r * sss_cr * slab_r * inv_p
+                        th_g *= kd_g * sss_cg * slab_g * inv_p
+                        th_b *= kd_b * sss_cb * slab_b * inv_p
+                        next_ox = hx - gn_x * ctx.eps
+                        next_oy = hy - gn_y * ctx.eps
+                        next_oz = hz - gn_z * ctx.eps
+                        new_dx = rx; new_dy = ry; new_dz = rz
+                        prev_was_delta = false
+                        prev_bsdf_pdf = back_ndl * std.f32.INV_PI * p_sss * (1.0 - p_spec) * (1.0 - p_coat)
+                    } else {
+                        let (rx, ry, rz) = pt_sample_cosine_hemi(n_x, n_y, n_z, bsdf_u1, bsdf_u2)
+                        let ndl = std.f32.max(n_x * rx + n_y * ry + n_z * rz, 1e-4)
+                        let sh_add = if sheen > 0.01 { sheen * std.f32.pow(omv, 2.2 - sheen_rough * 1.2) * 0.25 } else { 0.0 }
+                        th_r *= (kd_r + sh_add * sheen_r) * inv_p
+                        th_g *= (kd_g + sh_add * sheen_g) * inv_p
+                        th_b *= (kd_b + sh_add * sheen_b) * inv_p
+                        new_dx = rx; new_dy = ry; new_dz = rz
+                        prev_was_delta = false
+                        prev_bsdf_pdf = pt_eval_bsdf_pdf(n_x, n_y, n_z, vx, vy, vz, rx, ry, rz, metallic, roughness, p_spec) * (1.0 - p_coat)
+                        let _ndl = ndl
+                    }
                 }
             }
 
-            ox = sh_ox; oy = sh_oy; oz = sh_oz
+            ox = next_ox; oy = next_oy; oz = next_oz
             dx = new_dx; dy = new_dy; dz = new_dz
         }
 

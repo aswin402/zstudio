@@ -5443,6 +5443,33 @@ priv layer MockIrGpuCompFx2D: zvector.GpuCompFx2D {
     ) -> Option<zmedia.ImageRgba> {
         .Some(make_solid_color_img(img.width, img.height, 99, 244, 128, 255))
     }
+    fn puppet_warp_rgba(
+        img: zmedia.ImageRgba,
+        _pins: [zvector.PuppetPin],
+        _alpha: f32,
+    ) -> Option<zmedia.ImageRgba> {
+        .Some(make_solid_color_img(img.width, img.height, 140, 60, 220, 255))
+    }
+    fn liquify_rgba(
+        img: zmedia.ImageRgba,
+        _strokes: [zvector.LiquifyStroke],
+    ) -> Option<zmedia.ImageRgba> {
+        .Some(make_solid_color_img(img.width, img.height, 25, 200, 175, 255))
+    }
+    fn corner_pin_rgba(
+        img: zmedia.ImageRgba,
+        _out_w: u32,
+        _out_h: u32,
+        _pin: zvector.CornerPinParams,
+    ) -> Option<zmedia.ImageRgba> {
+        .Some(make_solid_color_img(img.width, img.height, 210, 90, 40, 255))
+    }
+    fn chroma_key_rgba(
+        img: zmedia.ImageRgba,
+        _params: zvector.ChromaKeyParams,
+    ) -> Option<zmedia.ImageRgba> {
+        .Some(make_solid_color_img(img.width, img.height, 80, 180, 250, 255))
+    }
 }
 
 test "cycle11: CAD modifiers v3 (shell, subsurf, radial_count, radial_radius) stay watertight and lint clean" {
@@ -6124,5 +6151,426 @@ test "cycle12: GpuCompFx2D v2 intercepts smart_sharpen, bilateral_blur, and turb
     assert dof_res.rgba.pixels[1] == 125
     assert dof_res.rgba.pixels[2] == 90
     assert dof_res.rgba.pixels[3] == 255
+}
+
+test "cycle13: solid ior, transmission, anisotropy, subsurface overrides and doc JSON round-trip" {
+    assert is_known_solid_prop("ior")
+    assert is_known_solid_prop("transmission")
+    assert is_known_solid_prop("anisotropy")
+    assert is_known_solid_prop("subsurface")
+
+    let doc = make_cycle11_box_doc()?
+    assert validate_override_path(doc, "solid(box).ior").is_none()
+    assert validate_override_path(doc, "solid(box).transmission").is_none()
+    assert validate_override_path(doc, "solid(box).anisotropy").is_none()
+    assert validate_override_path(doc, "solid(box).subsurface").is_none()
+
+    // 1. Overrides clamp properly, set double_sided=true when transmission > 0.01, and lint clean.
+    let sess = TxSession.new(doc)
+    let _ = sess.apply(.SetOverride { path: "solid(box).ior", value: .Number(1.62) }, false)?
+    let _ = sess.apply(.SetOverride { path: "solid(box).transmission", value: .Number(0.85) }, false)?
+    let _ = sess.apply(.SetOverride { path: "solid(box).anisotropy", value: .Number(-1.5) }, false)?
+    let _ = sess.apply(.SetOverride { path: "solid(box).subsurface", value: .Number(0.45) }, false)?
+
+    let findings = lint_document(sess.doc_view())
+    assert count_errors(findings) == 0
+    assert !has_code_any(findings, "STALE_OVERRIDE_PATH")
+
+    let eff = resolve_effective_scene(sess.doc_view())?
+    let mi = eff.parts[0].1.fmat[0].to_u64()
+    let mat = eff.materials[mi]
+    assert std.f32.abs(mat.ior - 1.62) < 1e-4
+    assert std.f32.abs(mat.transmission - 0.85) < 1e-4
+    assert mat.double_sided
+    assert std.f32.abs(mat.anisotropy - (-0.95)) < 1e-4
+    assert std.f32.abs(mat.subsurface - 0.45) < 1e-4
+
+    // Low transmission (<= 0.01) leaves double_sided unchanged (false).
+    let sess_low = TxSession.new(make_cycle11_box_doc()?)
+    let _ = sess_low.apply(.SetOverride { path: "solid(box).transmission", value: .Number(0.01) }, false)?
+    let _ = sess_low.apply(.SetOverride { path: "solid(box).ior", value: .Number(3.5) }, false)?
+    let eff_low = resolve_effective_scene(sess_low.doc_view())?
+    let mat_low = eff_low.materials[eff_low.parts[0].1.fmat[0].to_u64()]
+    assert std.f32.abs(mat_low.ior - 2.5) < 1e-4
+    assert !mat_low.double_sided
+
+    // 2. Document JSON round-trip preserves Material.subsurface and defaults absent field to 0.0.
+    let sss_mat = zcad.Material.matte("wax", 0.9, 0.85, 0.78)
+    sss_mat.subsurface = 0.72
+    let rt_doc = Document {
+        brand: empty_brand(),
+        params: std.OrderedMap.new(),
+        solids: zcad.Scene3D {
+            units: "mm",
+            parts: [("box", zcad.box_solid(10.0, 10.0, 10.0)?)],
+            materials: [sss_mat],
+        },
+        comps: [],
+        overrides: OverridePatch.new(),
+        revision: 1,
+    }
+    let w_sss = std.json.Writer.new()
+    write_document(mut w_sss, rt_doc)
+    let json = w_sss.finish()
+    assert json.contains("\"subsurface\"")
+    let parsed_doc = std.json.Doc.parse(json) catch { std.json.Bad { .. } => fail make_error(.EvalFailed, "bad sss json") }
+    let parsed = read_document(parsed_doc.root())?
+    assert parsed.solids.materials.len() == 1
+    assert std.f32.abs(parsed.solids.materials[0].subsurface - 0.72) < 1e-4
+
+    // Zero subsurface omits field (backwards compatible) and loads back as 0.0.
+    let zero_doc = make_cycle11_box_doc()?
+    let w_zero = std.json.Writer.new()
+    write_document(mut w_zero, zero_doc)
+    let zero_json = w_zero.finish()
+    assert !zero_json.contains("\"subsurface\"")
+    let zero_parsed_doc = std.json.Doc.parse(zero_json) catch { std.json.Bad { .. } => fail make_error(.EvalFailed, "bad zero json") }
+    let zero_parsed = read_document(zero_parsed_doc.root())?
+    assert std.f32.abs(zero_parsed.solids.materials[0].subsurface) < 1e-6
+}
+
+test "cycle13: comp grade mask_* overrides and camera.bookmark_1..4 lint clean and round-trip" {
+    let props = [
+        "mask_cx",
+        "mask_cy",
+        "mask_rx",
+        "mask_ry",
+        "mask_feather",
+        "mask_invert",
+        "mask_exposure",
+        "mask_temp",
+        "mask_sat",
+    ]
+    for i in 0..props.len() {
+        assert is_known_comp_grade_prop(props[i])
+    }
+
+    // 1. Default radial mask created when comp has no local_masks yet.
+    let doc_empty = make_hybrid_doc()
+    let tick = zmotion.Tick { value: 0 }
+    for i in 0..props.len() {
+        assert validate_override_path(doc_empty, "comp(main).grade.${props[i]}").is_none()
+    }
+    let sess = TxSession.new(doc_empty)
+    let _ = sess.apply(.SetOverride { path: "comp(main).grade.mask_cx", value: .Number(0.25) }, false)?
+    let _ = sess.apply(.SetOverride { path: "comp(main).grade.mask_cy", value: .Number(1.4) }, false)?
+    let _ = sess.apply(.SetOverride { path: "comp(main).grade.mask_rx", value: .Number(0.01) }, false)?
+    let _ = sess.apply(.SetOverride { path: "comp(main).grade.mask_ry", value: .Number(0.6) }, false)?
+    let _ = sess.apply(.SetOverride { path: "comp(main).grade.mask_feather", value: .Number(0.0) }, false)?
+    let _ = sess.apply(.SetOverride { path: "comp(main).grade.mask_invert", value: .Bool(true) }, false)?
+    let _ = sess.apply(.SetOverride { path: "comp(main).grade.mask_exposure", value: .Number(3.5) }, false)?
+    let _ = sess.apply(.SetOverride { path: "comp(main).grade.mask_temp", value: .Number(-0.4) }, false)?
+    let _ = sess.apply(.SetOverride { path: "comp(main).grade.mask_sat", value: .Number(1.8) }, false)?
+
+    let f_mask = lint_document(sess.doc_view())
+    assert count_errors(f_mask) == 0
+    assert !has_code_any(f_mask, "STALE_OVERRIDE_PATH")
+
+    let g_eff = resolve_effective_comp_grade_for_frame(sess.doc_view(), "main", tick)
+    assert g_eff is .Some(_)
+    if g_eff is .Some(g) {
+        assert g.local_masks.len() == 1
+        assert g.local_masks[0].shapes.len() == 1
+        if g.local_masks[0].shapes[0].1 is .Radial { cx, cy, rx, ry, feather, invert } {
+            assert std.f32.abs(cx - 0.25) < 1e-4
+            assert std.f32.abs(cy - 1.0) < 1e-4
+            assert std.f32.abs(rx - 0.05) < 1e-4
+            assert std.f32.abs(ry - 0.6) < 1e-4
+            assert std.f32.abs(feather - 0.01) < 1e-4
+            assert invert
+        } else {
+            assert false
+        }
+        assert std.f32.abs(g.local_masks[0].grade.exposure - 2.0) < 1e-4
+        assert std.f32.abs(g.local_masks[0].grade.temp - (-0.4)) < 1e-4
+        assert std.f32.abs(g.local_masks[0].grade.saturation - 1.0) < 1e-4
+    }
+
+    // 2. Existing radial mask is mutated in-place (preserving non-radial leading mask).
+    let doc_exist = make_hybrid_doc()
+    doc_exist.comps[0].grade = .Some(zvector.ColorGrade {
+        local_masks: [
+            zvector.LocalMask {
+                shapes: [(.Add, .Linear { x0: 0.0, y0: 0.0, x1: 1.0, y1: 0.0 })],
+                grade: zvector.ColorGrade { exposure: 0.5 },
+                opacity: 1.0,
+            },
+            zvector.LocalMask {
+                shapes: [(.Add, .Radial { cx: 0.4, cy: 0.4, rx: 0.3, ry: 0.3, feather: 0.2, invert: false })],
+                grade: zvector.ColorGrade { exposure: -0.25 },
+                opacity: 0.8,
+            },
+        ],
+    })
+    let sess_ex = TxSession.new(doc_exist)
+    let _ = sess_ex.apply(.SetOverride { path: "comp(main).grade.mask_cx", value: .Number(0.75) }, false)?
+    let _ = sess_ex.apply(.SetOverride { path: "comp(main).grade.mask_invert", value: .Number(1.0) }, false)?
+    let g_ex_opt = resolve_effective_comp_grade_for_frame(sess_ex.doc_view(), "main", tick)
+    assert g_ex_opt is .Some(_)
+    if g_ex_opt is .Some(g_ex) {
+        assert g_ex.local_masks.len() == 2
+        assert std.f32.abs(g_ex.local_masks[0].grade.exposure - 0.5) < 1e-4
+        assert std.f32.abs(g_ex.local_masks[1].opacity - 0.8) < 1e-4
+        assert std.f32.abs(g_ex.local_masks[1].grade.exposure - (-0.25)) < 1e-4
+        if g_ex.local_masks[1].shapes[0].1 is .Radial { cx, cy, invert, .. } {
+            assert std.f32.abs(cx - 0.75) < 1e-4
+            assert std.f32.abs(cy - 0.4) < 1e-4
+            assert invert
+        } else {
+            assert false
+        }
+    }
+
+    // 3. camera.bookmark_1..4 validate, lint clean, SetOverride/ClearOverride work, and CSV round-trips.
+    assert is_known_camera_prop("bookmark_1")
+    assert is_known_camera_prop("bookmark_2")
+    assert is_known_camera_prop("bookmark_3")
+    assert is_known_camera_prop("bookmark_4")
+    assert !is_known_camera_prop("bookmark_5")
+
+    let enc = encode_camera_bookmark(0.75, -0.35, 2.5, 1.25, -0.5)
+    let dec = decode_camera_bookmark(enc)
+    assert dec is .Some(_)
+    if dec is .Some((yaw, pitch, zoom, px, py)) {
+        assert std.f64.abs(yaw - 0.75) < 1e-9
+        assert std.f64.abs(pitch - (-0.35)) < 1e-9
+        assert std.f64.abs(zoom - 2.5) < 1e-9
+        assert std.f64.abs(px - 1.25) < 1e-9
+        assert std.f64.abs(py - (-0.5)) < 1e-9
+    }
+    if decode_camera_bookmark("0,0,0.01,0,0") is .Some((_, _, z_lo, _, _)) {
+        assert std.f64.abs(z_lo - 0.15) < 1e-9
+    } else {
+        assert false
+    }
+    if decode_camera_bookmark("0,0,99.0,0,0") is .Some((_, _, z_hi, _, _)) {
+        assert std.f64.abs(z_hi - 12.0) < 1e-9
+    } else {
+        assert false
+    }
+    assert decode_camera_bookmark("1,2,3,4").is_none()
+    assert decode_camera_bookmark("1,nan,2,0,0").is_none()
+
+    let sess_cam = TxSession.new(make_hybrid_doc())
+    let _ = sess_cam.apply(.SetOverride { path: "camera.bookmark_1", value: .Text(enc.clone()) }, false)?
+    let _ = sess_cam.apply(.SetOverride { path: "camera.bookmark_2", value: .Text(enc.clone()) }, false)?
+    let _ = sess_cam.apply(.SetOverride { path: "camera.bookmark_3", value: .Text(enc.clone()) }, false)?
+    let _ = sess_cam.apply(.SetOverride { path: "camera.bookmark_4", value: .Text(enc) }, false)?
+    let f_cam = lint_document(sess_cam.doc_view())
+    assert count_errors(f_cam) == 0
+    assert !has_code_any(f_cam, "STALE_OVERRIDE_PATH")
+    assert validate_override_path(sess_cam.doc_view(), "camera.bookmark_9").is_some()
+    let _ = sess_cam.apply(.ClearOverride { path: "camera.bookmark_4" }, false)?
+    assert !sess_cam.doc_view().overrides.entries.contains("camera.bookmark_4")
+}
+
+test "cycle13: GpuCompFx2D v3 intercepts puppet_warp, liquify, corner_pin, and chroma_key inside render_frame_parallel_gpu" {
+    let t0 = zmotion.Tick { value: 0 }
+    let t_1s = zmotion.TICKS_PER_SEC
+    let opts = FrameRenderOptions {}
+    let ctr: u64 = (128u64 * 256u64 + 128u64) * 4u64
+
+    // 1. puppet_warp interception (>= 256x256) + CpuOnly byte-for-byte fallback.
+    let pw_doc = Document {
+        brand: empty_brand(),
+        params: std.OrderedMap.new(),
+        solids: zcad.Scene3D { units: "mm", parts: [], materials: [] },
+        comps: [
+            Composition {
+                name: "pw_main",
+                width: 256,
+                height: 256,
+                fps: zmotion.FrameRate.fps_30(),
+                duration_ticks: t_1s,
+                background: zvector.Color.rgb(0.1, 0.1, 0.12),
+                sequences: [],
+                layers: [
+                    Layer {
+                        name: "pw_layer",
+                        layout: zlayout.Style { position: .Absolute, width: .Px(256.0), height: .Px(256.0) },
+                        kind: .Box,
+                        fill: .Some(.Solid(zvector.Color.rgb(0.4, 0.5, 0.8))),
+                        stroke: .None,
+                        puppet_pins: [
+                            zvector.PuppetPin { src_x: 64.0, src_y: 64.0, dst_x: 72.0, dst_y: 68.0 },
+                            zvector.PuppetPin { src_x: 192.0, src_y: 192.0, dst_x: 184.0, dst_y: 196.0 },
+                        ],
+                        tracks: [],
+                        children: [],
+                    },
+                ],
+                audio_tracks: [],
+            },
+        ],
+        overrides: OverridePatch.new(),
+        revision: 1,
+    }
+    let pw_mock = provide { std.tasks.PoolTasks, GpuStage3D.CpuOnly, GpuPostGrade.CpuOnly, MockIrGpuCompFx2D } {
+        render_frame_parallel_gpu(pw_doc, "pw_main", t0, opts)?
+    }
+    let pw_cpu = provide { std.tasks.PoolTasks, GpuStage3D.CpuOnly, GpuPostGrade.CpuOnly, zvector.GpuCompFx2D.CpuOnly } {
+        render_frame_parallel_gpu(pw_doc, "pw_main", t0, opts)?
+    }
+    let pw_ref = provide { std.tasks.PoolTasks } {
+        render_frame_parallel(pw_doc, "pw_main", t0, opts)?
+    }
+    assert pw_mock.rgba.pixels[ctr] == 140
+    assert pw_mock.rgba.pixels[ctr + 1] == 60
+    assert pw_mock.rgba.pixels[ctr + 2] == 220
+    assert pw_mock.rgba.pixels[ctr + 3] == 255
+    assert pixels_equal(pw_cpu.rgba.pixels.view_of(), pw_ref.rgba.pixels.view_of())
+
+    // 2. liquify interception (>= 256x256) + CpuOnly byte-for-byte fallback.
+    let lq_doc = Document {
+        brand: empty_brand(),
+        params: std.OrderedMap.new(),
+        solids: zcad.Scene3D { units: "mm", parts: [], materials: [] },
+        comps: [
+            Composition {
+                name: "lq_main",
+                width: 256,
+                height: 256,
+                fps: zmotion.FrameRate.fps_30(),
+                duration_ticks: t_1s,
+                background: zvector.Color.rgb(0.1, 0.1, 0.12),
+                sequences: [],
+                layers: [
+                    Layer {
+                        name: "lq_layer",
+                        layout: zlayout.Style { position: .Absolute, width: .Px(256.0), height: .Px(256.0) },
+                        kind: .Box,
+                        fill: .Some(.Solid(zvector.Color.rgb(0.3, 0.7, 0.5))),
+                        stroke: .None,
+                        liquify_strokes: [
+                            zvector.LiquifyStroke { kind: .Push, x: 128.0, y: 128.0, dx: 18.0, dy: -10.0, radius: 48.0, strength: 0.6 },
+                        ],
+                        tracks: [],
+                        children: [],
+                    },
+                ],
+                audio_tracks: [],
+            },
+        ],
+        overrides: OverridePatch.new(),
+        revision: 1,
+    }
+    let lq_mock = provide { std.tasks.PoolTasks, GpuStage3D.CpuOnly, GpuPostGrade.CpuOnly, MockIrGpuCompFx2D } {
+        render_frame_parallel_gpu(lq_doc, "lq_main", t0, opts)?
+    }
+    let lq_cpu = provide { std.tasks.PoolTasks, GpuStage3D.CpuOnly, GpuPostGrade.CpuOnly, zvector.GpuCompFx2D.CpuOnly } {
+        render_frame_parallel_gpu(lq_doc, "lq_main", t0, opts)?
+    }
+    let lq_ref = provide { std.tasks.PoolTasks } {
+        render_frame_parallel(lq_doc, "lq_main", t0, opts)?
+    }
+    assert lq_mock.rgba.pixels[ctr] == 25
+    assert lq_mock.rgba.pixels[ctr + 1] == 200
+    assert lq_mock.rgba.pixels[ctr + 2] == 175
+    assert lq_mock.rgba.pixels[ctr + 3] == 255
+    assert pixels_equal(lq_cpu.rgba.pixels.view_of(), lq_ref.rgba.pixels.view_of())
+
+    // 3. corner_pin interception (>= 256x256) + CpuOnly byte-for-byte fallback.
+    let cp_doc = Document {
+        brand: empty_brand(),
+        params: std.OrderedMap.new(),
+        solids: zcad.Scene3D { units: "mm", parts: [], materials: [] },
+        comps: [
+            Composition {
+                name: "cp_main",
+                width: 256,
+                height: 256,
+                fps: zmotion.FrameRate.fps_30(),
+                duration_ticks: t_1s,
+                background: zvector.Color.rgb(0.1, 0.1, 0.12),
+                sequences: [],
+                layers: [
+                    Layer {
+                        name: "cp_layer",
+                        layout: zlayout.Style { position: .Absolute, width: .Px(256.0), height: .Px(256.0) },
+                        kind: .Box,
+                        fill: .Some(.Solid(zvector.Color.rgb(0.8, 0.5, 0.2))),
+                        stroke: .None,
+                        corner_pin: .Some(zvector.CornerPinParams {
+                            tl_x: 16.0, tl_y: 12.0,
+                            tr_x: 240.0, tr_y: 20.0,
+                            br_x: 244.0, br_y: 240.0,
+                            bl_x: 12.0, bl_y: 236.0,
+                        }),
+                        tracks: [],
+                        children: [],
+                    },
+                ],
+                audio_tracks: [],
+            },
+        ],
+        overrides: OverridePatch.new(),
+        revision: 1,
+    }
+    let cp_mock = provide { std.tasks.PoolTasks, GpuStage3D.CpuOnly, GpuPostGrade.CpuOnly, MockIrGpuCompFx2D } {
+        render_frame_parallel_gpu(cp_doc, "cp_main", t0, opts)?
+    }
+    let cp_cpu = provide { std.tasks.PoolTasks, GpuStage3D.CpuOnly, GpuPostGrade.CpuOnly, zvector.GpuCompFx2D.CpuOnly } {
+        render_frame_parallel_gpu(cp_doc, "cp_main", t0, opts)?
+    }
+    let cp_ref = provide { std.tasks.PoolTasks } {
+        render_frame_parallel(cp_doc, "cp_main", t0, opts)?
+    }
+    assert cp_mock.rgba.pixels[ctr] == 210
+    assert cp_mock.rgba.pixels[ctr + 1] == 90
+    assert cp_mock.rgba.pixels[ctr + 2] == 40
+    assert cp_mock.rgba.pixels[ctr + 3] == 255
+    assert pixels_equal(cp_cpu.rgba.pixels.view_of(), cp_ref.rgba.pixels.view_of())
+
+    // 4. chroma_key interception (>= 256x256) + CpuOnly byte-for-byte fallback.
+    let ck_doc = Document {
+        brand: empty_brand(),
+        params: std.OrderedMap.new(),
+        solids: zcad.Scene3D { units: "mm", parts: [], materials: [] },
+        comps: [
+            Composition {
+                name: "ck_main",
+                width: 256,
+                height: 256,
+                fps: zmotion.FrameRate.fps_30(),
+                duration_ticks: t_1s,
+                background: zvector.Color.rgb(0.1, 0.1, 0.12),
+                sequences: [],
+                layers: [
+                    Layer {
+                        name: "ck_layer",
+                        layout: zlayout.Style { position: .Absolute, width: .Px(256.0), height: .Px(256.0) },
+                        kind: .Box,
+                        fill: .Some(.Solid(zvector.Color.rgb(0.1, 0.85, 0.2))),
+                        stroke: .None,
+                        chroma_key: .Some(zvector.ChromaKeyParams {
+                            key_color: zvector.Color.rgb(0.0, 0.8, 0.0),
+                            tolerance: 0.25,
+                            softness: 0.12,
+                            spill: 0.65,
+                        }),
+                        tracks: [],
+                        children: [],
+                    },
+                ],
+                audio_tracks: [],
+            },
+        ],
+        overrides: OverridePatch.new(),
+        revision: 1,
+    }
+    let ck_mock = provide { std.tasks.PoolTasks, GpuStage3D.CpuOnly, GpuPostGrade.CpuOnly, MockIrGpuCompFx2D } {
+        render_frame_parallel_gpu(ck_doc, "ck_main", t0, opts)?
+    }
+    let ck_cpu = provide { std.tasks.PoolTasks, GpuStage3D.CpuOnly, GpuPostGrade.CpuOnly, zvector.GpuCompFx2D.CpuOnly } {
+        render_frame_parallel_gpu(ck_doc, "ck_main", t0, opts)?
+    }
+    let ck_ref = provide { std.tasks.PoolTasks } {
+        render_frame_parallel(ck_doc, "ck_main", t0, opts)?
+    }
+    assert ck_mock.rgba.pixels[ctr] == 80
+    assert ck_mock.rgba.pixels[ctr + 1] == 180
+    assert ck_mock.rgba.pixels[ctr + 2] == 250
+    assert ck_mock.rgba.pixels[ctr + 3] == 255
+    assert pixels_equal(ck_cpu.rgba.pixels.view_of(), ck_ref.rgba.pixels.view_of())
 }
 

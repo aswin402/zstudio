@@ -2074,4 +2074,200 @@ test "cycle12: CLI decimate_ratio and dispersion overrides export watertight STL
     }
 }
 
+priv fn make_chroma_pattern_rgba(w: u32, h: u32) -> zmedia.ImageRgba {
+    let npix = w.to_u64() * h.to_u64()
+    let px: Vec<u8> = Vec.with_capacity(npix * 4u64)
+    for y in 0..h {
+        for x in 0..w {
+            if x >= w / 4u32 && x < (w * 3u32) / 4u32 && y >= h / 4u32 && y < (h * 3u32) / 4u32 {
+                // Foreground subject with subtle green spill on borders
+                let r = (180u32 + (x % 64u32)).to_u8()
+                let g = if x < w / 4u32 + 12u32 { 190u8 } else { 90u8 }
+                let b = (60u32 + (y % 96u32)).to_u8()
+                px.push(r)
+                px.push(g)
+                px.push(b)
+                px.push(255u8)
+            } else {
+                // Green screen backdrop
+                px.push(18u8)
+                px.push(210u8)
+                px.push(24u8)
+                px.push(255u8)
+            }
+        }
+    }
+    zmedia.ImageRgba { width: w, height: h, pixels: px }
+}
+
+test "cycle13: CliGpuCompFx2D v3 (puppet_warp, liquify, corner_pin, chroma_key) and VK-PT v5 (clearcoat/anisotropy/subsurface) live Vulkan parity" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let td = std.r#test.TempDir.with_prefix("zstudio_cli_c13_gpu_")?
+            defer td.close_quiet()
+
+            let zs_ck = std.path.join(td.path(), "chroma.zs")
+            let ck_src = "comp \"main\" 320x256 @24fps 1s { bg(\"#121826\") rect(x=24, y=24, w=240, h=180, fill=\"#12d218\", chroma_key=\"#12d218\", key_tol=0.28) }\n"
+            std.sys.Fs.write_atomic(zs_ck, std.bytes.of_str(ck_src).view_of())?
+
+            let zs_pw = std.path.join(td.path(), "puppet.zs")
+            let pw_src = "comp \"main\" 320x256 @24fps 1s { bg(\"#121826\") rect(x=40, y=32, w=200, h=160, fill=\"#38bdf8\", puppet_pins=[[60,60,72,54],[220,60,214,68],[140,180,152,172]]) }\n"
+            std.sys.Fs.write_atomic(zs_pw, std.bytes.of_str(pw_src).view_of())?
+
+            let zs_pt = std.path.join(td.path(), "v5_scene.zs")
+            let pt_src = """
+units("mm")
+jade_slab = box(16.0, 4.0, 14.0) | mat("jade", color="#2dd4bf", roughness=0.28, subsurface=0.85, attenuation="#10b981")
+brushed_cyl = cyl(5.0, 12.0, 24) | move(-18.0, 0.0, 0.0) | mat("steel", metallic=0.92, roughness=0.25, anisotropy=0.8, anisotropy_rot=0.4)
+coated_orb = sphere(5.5, 20, 14) | move(18.0, 0.0, 0.0) | mat("paint", color="#ef4444", metallic=0.1, roughness=0.35, clearcoat=1.0, clearcoat_roughness=0.05)
+light("point", pos=[0.0, 20.0, 8.0], color="#fff4d6", intensity=8.0)
+"""
+            std.sys.Fs.write_atomic(zs_pt, std.bytes.of_str(pt_src).view_of())?
+            let out_pt_png = std.path.join(td.path(), "pt_v5.png")
+
+            // Verify doc_uses_comp_fx_2d detects chroma_key and puppet_pins comps
+            let (sess_ck, _dc) = load_source_and_prepare_session(.Some(zs_ck.clone()), "", std.path.join(td.path(), "ck.journal"), false, [], false) catch {
+                CliError { .. } => { assert false; return () }
+            }
+            let (sess_pw, _dp) = load_source_and_prepare_session(.Some(zs_pw.clone()), "", std.path.join(td.path(), "pw.journal"), false, [], false) catch {
+                CliError { .. } => { assert false; return () }
+            }
+            assert doc_uses_comp_fx_2d(sess_ck.doc_view(), "main")
+            assert doc_uses_comp_fx_2d(sess_pw.doc_view(), "main")
+
+            // Verify Material.subsurface participates in compute_scene_geo_key
+            let (sess_pt, _dpt) = load_source_and_prepare_session(.Some(zs_pt.clone()), "", std.path.join(td.path(), "pt.journal"), false, [], false) catch {
+                CliError { .. } => { assert false; return () }
+            }
+            let s_a = zstudio.ir.resolve_effective_scene(sess_pt.doc_view()) catch {
+                zstudio.ir.Error { .. } => { assert false; return () }
+            }
+            let s_b = zstudio.ir.resolve_effective_scene(sess_pt.doc_view()) catch {
+                zstudio.ir.Error { .. } => { assert false; return () }
+            }
+            s_b.materials[0].subsurface = 0.0f32
+            let pk_a = compute_pbr_key(s_a)
+            assert compute_scene_geo_key(s_a, pk_a) != compute_scene_geo_key(s_b, pk_a)
+
+            let pat_a = make_test_pattern_rgba(320u32, 256u32, 11u32)
+            let pat_ck = make_chroma_pattern_rgba(320u32, 256u32)
+            let pins: [zvector.PuppetPin] = [
+                zvector.PuppetPin { src_x: 60.0f32, src_y: 60.0f32, dst_x: 74.0f32, dst_y: 52.0f32 },
+                zvector.PuppetPin { src_x: 260.0f32, src_y: 60.0f32, dst_x: 248.0f32, dst_y: 72.0f32 },
+                zvector.PuppetPin { src_x: 160.0f32, src_y: 200.0f32, dst_x: 170.0f32, dst_y: 190.0f32 },
+            ]
+            let strokes: [zvector.LiquifyStroke] = [
+                zvector.LiquifyStroke { kind: .Push, x: 110.0f32, y: 120.0f32, dx: 12.0f32, dy: -8.0f32, radius: 52.0f32, strength: 0.7f32 },
+                zvector.LiquifyStroke { kind: .Bloat, x: 200.0f32, y: 96.0f32, radius: 44.0f32, strength: 0.55f32 },
+                zvector.LiquifyStroke { kind: .Pinch, x: 190.0f32, y: 180.0f32, radius: 38.0f32, strength: 0.45f32 },
+                zvector.LiquifyStroke { kind: .Twirl, x: 120.0f32, y: 180.0f32, radius: 42.0f32, strength: 0.9f32 },
+            ]
+            let cpin = zvector.CornerPinParams {
+                tl_x: 14.0f32, tl_y: 10.0f32,
+                tr_x: 306.0f32, tr_y: 22.0f32,
+                br_x: 312.0f32, br_y: 246.0f32,
+                bl_x: 8.0f32, bl_y: 234.0f32,
+            }
+            let ck_params = zvector.ChromaKeyParams {
+                key_color: zvector.Color { r: 0.07f32, g: 0.82f32, b: 0.09f32, a: 1.0f32 },
+                tolerance: 0.25f32,
+                softness: 0.12f32,
+                spill: 0.7f32,
+            }
+
+            let cpu_pw_px = zvector.apply_puppet_warp_parallel(pat_a.pixels.view_of(), 320u32, 256u32, pins, 1.5f32)
+            let cpu_pw = zmedia.ImageRgba { width: 320u32, height: 256u32, pixels: cpu_pw_px }
+            let cpu_lq_px = zvector.apply_liquify_parallel(pat_a.pixels.view_of(), 320u32, 256u32, strokes)
+            let cpu_lq = zmedia.ImageRgba { width: 320u32, height: 256u32, pixels: cpu_lq_px }
+            let cpu_cp = zvector.apply_corner_pin_parallel(pat_a, 320u32, 256u32, cpin)
+            let cpu_ck = zvector.apply_chroma_key_parallel(pat_ck, ck_params)
+
+            // 1) CpuOnly returns .None and falls back byte-for-byte on all v3 CompFx2D ops
+            provide { CliGpu.CpuOnly } {
+                provide { CliGpuStage3D, CliGpuPostGrade, CliGpuCompFx2D } {
+                    assert zvector.GpuCompFx2D.puppet_warp_rgba(pat_a, pins, 1.5f32).is_none()
+                    assert zvector.GpuCompFx2D.liquify_rgba(pat_a, strokes).is_none()
+                    assert zvector.GpuCompFx2D.corner_pin_rgba(pat_a, 320u32, 256u32, cpin).is_none()
+                    assert zvector.GpuCompFx2D.chroma_key_rgba(pat_ck, ck_params).is_none()
+
+                    let fb_pw = zvector.apply_puppet_warp_parallel_gpu(pat_a, pins, 1.5f32)
+                    let fb_lq = zvector.apply_liquify_parallel_gpu(pat_a, strokes)
+                    let fb_cp = zvector.apply_corner_pin_parallel_gpu(pat_a, 320u32, 256u32, cpin)
+                    let fb_ck = zvector.apply_chroma_key_parallel_gpu(pat_ck, ck_params)
+                    for pi in 0..cpu_pw.pixels.len() {
+                        assert fb_pw.pixels[pi] == cpu_pw.pixels[pi]
+                        assert fb_lq.pixels[pi] == cpu_lq.pixels[pi]
+                        assert fb_cp.pixels[pi] == cpu_cp.pixels[pi]
+                        assert fb_ck.pixels[pi] == cpu_ck.pixels[pi]
+                    }
+                }
+            }
+
+            let r_bench_cpu = run_cli(["bench", zs_ck.clone(), "--gpu", "--at", "0.0", "--json"], "")
+            assert r_bench_cpu.exit_code == 0
+            assert r_bench_cpu.stdout.contains("\"backend\":\"cpu\"")
+
+            // 2) Live Vulkan parity when Vulkan is available
+            provide { GpuShim } {
+                defer GpuShim.shutdown()
+                if GpuShim.available() != 0 {
+                    provide { CliGpu.Vulkan } {
+                        provide { CliGpuStage3D, CliGpuPostGrade, CliGpuCompFx2D } {
+                            let .Some(vk_pw) = zvector.GpuCompFx2D.puppet_warp_rgba(pat_a, pins, 1.5f32) else {
+                                assert false; return ()
+                            }
+                            assert image_mean_abs_diff_rgb(vk_pw, cpu_pw) <= 2.0
+
+                            let .Some(vk_lq) = zvector.GpuCompFx2D.liquify_rgba(pat_a, strokes) else {
+                                assert false; return ()
+                            }
+                            assert image_mean_abs_diff_rgb(vk_lq, cpu_lq) <= 2.0
+
+                            let .Some(vk_cp) = zvector.GpuCompFx2D.corner_pin_rgba(pat_a, 320u32, 256u32, cpin) else {
+                                assert false; return ()
+                            }
+                            assert image_mean_abs_diff_rgb(vk_cp, cpu_cp) <= 2.0
+
+                            let .Some(vk_ck) = zvector.GpuCompFx2D.chroma_key_rgba(pat_ck, ck_params) else {
+                                assert false; return ()
+                            }
+                            assert image_mean_abs_diff_rgb(vk_ck, cpu_ck) <= 2.0
+                            let npix = 320u64 * 256u64
+                            let alpha_abs: u64 = 0u64
+                            for pi in 0..npix {
+                                let a_idx = pi * 4u64 + 3u64
+                                let av = vk_ck.pixels[a_idx].to_i64()
+                                let bv = cpu_ck.pixels[a_idx].to_i64()
+                                alpha_abs += (if av >= bv { av - bv } else { bv - av }).to_u64()
+                            }
+                            assert (alpha_abs.to_f64() / npix.to_f64()) <= 2.0
+                        }
+
+                        let r_bench_ck = run_cli_with_gpu(["bench", zs_ck, "--gpu", "--at", "0.0", "--json"], "")
+                        assert r_bench_ck.exit_code == 0
+                        assert r_bench_ck.stdout.contains("\"backend\":\"vulkan_comp_fx\"")
+
+                        let r_bench_pw = run_cli_with_gpu(["bench", zs_pw, "--gpu", "--at", "0.0", "--json"], "")
+                        assert r_bench_pw.exit_code == 0
+                        assert r_bench_pw.stdout.contains("\"backend\":\"vulkan_comp_fx\"")
+
+                        // Live VK-PT v5 render with subsurface=0.85 jade slab, anisotropy=0.8 metal, clearcoat=1.0
+                        let r_pt = run_cli_with_gpu(
+                            ["render", zs_pt, "--mode", "pathtrace", "--gpu", "--samples", "4", "--bounces", "4", "--size", "160x120", "--out", out_pt_png.clone()],
+                            "",
+                        )
+                        assert r_pt.exit_code == 0
+                        let pt_bytes = std.sys.Fs.read(out_pt_png)?
+                        assert pt_bytes.len() > 200
+                        let pt_img = zmedia.decode_png(pt_bytes.view_of()) catch {
+                            zmedia.Error { .. } => { assert false; return () }
+                        }
+                        assert pt_img.width == 160u32 && pt_img.height == 120u32
+                    }
+                }
+            }
+        }
+    }
+}
+
 

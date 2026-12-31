@@ -296,6 +296,10 @@ typedef struct {
     WGPUComputePipeline comp_fx_rl_blur_h_orig_pipe;
     WGPUComputePipeline comp_fx_rl_finish_pipe;
     WGPUComputePipeline comp_fx_turb_displace_pipe;
+    WGPUComputePipeline comp_fx_puppet_warp_pipe;
+    WGPUComputePipeline comp_fx_liquify_pipe;
+    WGPUComputePipeline comp_fx_corner_pin_pipe;
+    WGPUComputePipeline comp_fx_chroma_key_pipe;
 
     WGPUBuffer comp_fx_ubo;
     uint64_t comp_fx_ubo_cap;
@@ -1055,7 +1059,11 @@ static void release_comp_fx_pipeline_locked(void) {
     }
     g_st.comp_fx_bg_valid = 0;
     if (g_st.fn.computePipelineRelease) {
-        WGPUComputePipeline *pipes[18] = {
+        WGPUComputePipeline *pipes[22] = {
+            &g_st.comp_fx_chroma_key_pipe,
+            &g_st.comp_fx_corner_pin_pipe,
+            &g_st.comp_fx_liquify_pipe,
+            &g_st.comp_fx_puppet_warp_pipe,
             &g_st.comp_fx_turb_displace_pipe,
             &g_st.comp_fx_rl_finish_pipe,
             &g_st.comp_fx_rl_blur_h_orig_pipe,
@@ -1075,13 +1083,17 @@ static void release_comp_fx_pipeline_locked(void) {
             &g_st.comp_fx_blur_v_pipe,
             &g_st.comp_fx_blur_h_pipe,
         };
-        for (int i = 0; i < 18; ++i) {
+        for (int i = 0; i < 22; ++i) {
             if (*pipes[i]) {
                 g_st.fn.computePipelineRelease(*pipes[i]);
                 *pipes[i] = NULL;
             }
         }
     } else {
+        g_st.comp_fx_chroma_key_pipe = NULL;
+        g_st.comp_fx_corner_pin_pipe = NULL;
+        g_st.comp_fx_liquify_pipe = NULL;
+        g_st.comp_fx_puppet_warp_pipe = NULL;
         g_st.comp_fx_turb_displace_pipe = NULL;
         g_st.comp_fx_rl_finish_pipe = NULL;
         g_st.comp_fx_rl_blur_h_orig_pipe = NULL;
@@ -2044,6 +2056,10 @@ static int ensure_comp_fx_pipeline_locked(const uint8_t *wgsl, uint64_t wgsl_len
         g_st.comp_fx_rl_blur_h_orig_pipe &&
         g_st.comp_fx_rl_finish_pipe &&
         g_st.comp_fx_turb_displace_pipe &&
+        g_st.comp_fx_puppet_warp_pipe &&
+        g_st.comp_fx_liquify_pipe &&
+        g_st.comp_fx_corner_pin_pipe &&
+        g_st.comp_fx_chroma_key_pipe &&
         g_st.comp_fx_shader_hash == sh) {
         return 1;
     }
@@ -2110,7 +2126,7 @@ static int ensure_comp_fx_pipeline_locked(const uint8_t *wgsl, uint64_t wgsl_len
         WGPUComputePipeline *out;
         const char *entry;
         size_t entry_len;
-    } specs[18] = {
+    } specs[22] = {
         { &g_st.comp_fx_blur_h_pipe,          "cs_blur_h",          9u  },
         { &g_st.comp_fx_blur_v_pipe,          "cs_blur_v",          9u  },
         { &g_st.comp_fx_transition_pipe,      "cs_transition",      13u },
@@ -2129,10 +2145,14 @@ static int ensure_comp_fx_pipeline_locked(const uint8_t *wgsl, uint64_t wgsl_len
         { &g_st.comp_fx_rl_blur_h_orig_pipe,  "cs_rl_blur_h_orig",  17u },
         { &g_st.comp_fx_rl_finish_pipe,       "cs_rl_finish",       12u },
         { &g_st.comp_fx_turb_displace_pipe,   "cs_turb_displace",   16u },
+        { &g_st.comp_fx_puppet_warp_pipe,     "cs_puppet_warp",     14u },
+        { &g_st.comp_fx_liquify_pipe,         "cs_liquify",         10u },
+        { &g_st.comp_fx_corner_pin_pipe,      "cs_corner_pin",      13u },
+        { &g_st.comp_fx_chroma_key_pipe,      "cs_chroma_key",      13u },
     };
 
     int all_ok = 1;
-    for (int i = 0; i < 18; ++i) {
+    for (int i = 0; i < 22; ++i) {
         WGPUComputePipelineDescriptor cp_desc = WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
         cp_desc.layout = g_st.comp_fx_pl;
         cp_desc.compute.module = mod;
@@ -4222,7 +4242,7 @@ static int ensure_comp_fx_targets_locked(uint32_t width, uint32_t height) {
     if (npix == 0u || npix > UINT64_MAX / 16u) {
         return 0;
     }
-    uint64_t cap_pix = npix < 4u ? 4u : npix;
+    uint64_t cap_pix = npix < 512u ? 512u : npix;
     if (g_st.comp_fx_target_cap_pix >= cap_pix &&
         g_st.comp_fx_in_a_ssbo && g_st.comp_fx_in_b_ssbo &&
         g_st.comp_fx_work_f32_ssbo && g_st.comp_fx_ping_ssbo &&
@@ -4407,7 +4427,7 @@ int32_t zstudio_gpu_comp_fx_2d(
         !in_a || !out_rgba ||
         width == 0u || height == 0u ||
         width > 16384u || height > 16384u ||
-        op_mode > 6u) {
+        op_mode > 10u) {
         return 0;
     }
     uint64_t npix = (uint64_t)width * (uint64_t)height;
@@ -4416,6 +4436,10 @@ int32_t zstudio_gpu_comp_fx_2d(
         return 0;
     }
     if ((op_mode == 1u || op_mode == 3u) && (!in_b || in_b_len < rgba_bytes)) {
+        return 0;
+    }
+    if ((op_mode == 7u || op_mode == 8u) &&
+        (!in_b || in_b_len < 16u || in_b_len > 2048u || (in_b_len & 3u) != 0u)) {
         return 0;
     }
 
@@ -4444,6 +4468,12 @@ int32_t zstudio_gpu_comp_fx_2d(
     }
     if (op_mode == 1u || op_mode == 3u) {
         if (!upload_buffer_bytes(g_st.comp_fx_in_b_ssbo, rgba_cap, in_b, rgba_bytes)) {
+            pthread_mutex_unlock(&g_mu);
+            return 0;
+        }
+    } else if (op_mode == 7u || op_mode == 8u) {
+        if (in_b_len > rgba_cap ||
+            !upload_buffer_bytes(g_st.comp_fx_in_b_ssbo, rgba_cap, in_b, in_b_len)) {
             pthread_mutex_unlock(&g_mu);
             return 0;
         }
@@ -4630,6 +4660,66 @@ int32_t zstudio_gpu_comp_fx_2d(
                 return 0;
             }
             g_st.fn.computePassEncoderSetPipeline(cp, g_st.comp_fx_turb_displace_pipe);
+            g_st.fn.computePassEncoderSetBindGroup(cp, 0, g_st.comp_fx_bg, 0, NULL);
+            g_st.fn.computePassEncoderDispatchWorkgroups(cp, wg_x, wg_y, 1u);
+            g_st.fn.computePassEncoderEnd(cp);
+            g_st.fn.computePassEncoderRelease(cp);
+            break;
+        }
+        case 7u: {
+            WGPUComputePassDescriptor cp_desc = WGPU_COMPUTE_PASS_DESCRIPTOR_INIT;
+            WGPUComputePassEncoder cp = g_st.fn.commandEncoderBeginComputePass(enc, &cp_desc);
+            if (!cp) {
+                g_st.fn.commandEncoderRelease(enc);
+                pthread_mutex_unlock(&g_mu);
+                return 0;
+            }
+            g_st.fn.computePassEncoderSetPipeline(cp, g_st.comp_fx_puppet_warp_pipe);
+            g_st.fn.computePassEncoderSetBindGroup(cp, 0, g_st.comp_fx_bg, 0, NULL);
+            g_st.fn.computePassEncoderDispatchWorkgroups(cp, wg_x, wg_y, 1u);
+            g_st.fn.computePassEncoderEnd(cp);
+            g_st.fn.computePassEncoderRelease(cp);
+            break;
+        }
+        case 8u: {
+            WGPUComputePassDescriptor cp_desc = WGPU_COMPUTE_PASS_DESCRIPTOR_INIT;
+            WGPUComputePassEncoder cp = g_st.fn.commandEncoderBeginComputePass(enc, &cp_desc);
+            if (!cp) {
+                g_st.fn.commandEncoderRelease(enc);
+                pthread_mutex_unlock(&g_mu);
+                return 0;
+            }
+            g_st.fn.computePassEncoderSetPipeline(cp, g_st.comp_fx_liquify_pipe);
+            g_st.fn.computePassEncoderSetBindGroup(cp, 0, g_st.comp_fx_bg, 0, NULL);
+            g_st.fn.computePassEncoderDispatchWorkgroups(cp, wg_x, wg_y, 1u);
+            g_st.fn.computePassEncoderEnd(cp);
+            g_st.fn.computePassEncoderRelease(cp);
+            break;
+        }
+        case 9u: {
+            WGPUComputePassDescriptor cp_desc = WGPU_COMPUTE_PASS_DESCRIPTOR_INIT;
+            WGPUComputePassEncoder cp = g_st.fn.commandEncoderBeginComputePass(enc, &cp_desc);
+            if (!cp) {
+                g_st.fn.commandEncoderRelease(enc);
+                pthread_mutex_unlock(&g_mu);
+                return 0;
+            }
+            g_st.fn.computePassEncoderSetPipeline(cp, g_st.comp_fx_corner_pin_pipe);
+            g_st.fn.computePassEncoderSetBindGroup(cp, 0, g_st.comp_fx_bg, 0, NULL);
+            g_st.fn.computePassEncoderDispatchWorkgroups(cp, wg_x, wg_y, 1u);
+            g_st.fn.computePassEncoderEnd(cp);
+            g_st.fn.computePassEncoderRelease(cp);
+            break;
+        }
+        case 10u: {
+            WGPUComputePassDescriptor cp_desc = WGPU_COMPUTE_PASS_DESCRIPTOR_INIT;
+            WGPUComputePassEncoder cp = g_st.fn.commandEncoderBeginComputePass(enc, &cp_desc);
+            if (!cp) {
+                g_st.fn.commandEncoderRelease(enc);
+                pthread_mutex_unlock(&g_mu);
+                return 0;
+            }
+            g_st.fn.computePassEncoderSetPipeline(cp, g_st.comp_fx_chroma_key_pipe);
             g_st.fn.computePassEncoderSetBindGroup(cp, 0, g_st.comp_fx_bg, 0, NULL);
             g_st.fn.computePassEncoderDispatchWorkgroups(cp, wg_x, wg_y, 1u);
             g_st.fn.computePassEncoderEnd(cp);

@@ -6,6 +6,43 @@ The format follows user-facing release notes organized by capability, highlighti
 
 ---
 
+## [0.9.4] — 2027-01-01
+
+**Hardware Vulkan `GpuCompFx2D` v3 (`Puppet Warp`, `Liquify`, `Corner Pin` & `Chroma Key`), Hardware Vulkan `VK-PT` v5 (`Clearcoat` GGX, `Anisotropic` GGX + Heitz VNDF & `Subsurface Scattering` SSS), Interactive Radial `Local Mask` Viewport Overlay, Extended Material Optics Overrides (`ior`, `transmission`, `anisotropy`, `subsurface`), and 4-Slot Camera View Bookmarks (`Alt+1..4`)** — Cycle 13 studio milestone (`516/516` passing tests, `0` warnings, `0` new lint advice, `22/22` strict example lint clean, `0` external runtime binaries, `caps: []` across all 9 `pkg/` libraries).
+
+### ✨ New Features
+
+- **Hardware Vulkan `GpuCompFx2D` v3 (`pkg/zvector/src/gpu_fx.blood`, `pkg/zstudio/gpu/src/comp_fx_wgsl.blood`, `pkg/zstudio/ir/src/eval.blood`, `apps/zstudio-ui/src/gpu_shim.c`, `apps/zstudio-cli`):**
+  - Added 4 GPU-accelerated 2D deformation & keying operations (`puppet_warp_rgba`, `liquify_rgba`, `corner_pin_rgba`, `chroma_key_rgba`) and 4 WGSL compute entry points (`22` compute entry points total, staying at `7/8` SSBOs with zero C FFI changes by packing up to `64` pins/strokes into `@binding(2) in_b` with min buffer capacity `512 px` / `2048 B`):
+    - `cs_puppet_warp` (Schaefer 2006 Moving Least Squares deformation),
+    - `cs_liquify` (reverse-order Push / Bloat / Pinch / Twirl brush strokes),
+    - `cs_corner_pin` (inverse homography with analytical Jacobian 1 px edge anti-aliasing), and
+    - `cs_chroma_key` (Rec.709 CbCr keying with green/blue spill suppression).
+  - Wired into `zstudio-ui` (`UiGpuCompFx2D`) and `zstudio-cli` (`CliGpuCompFx2D` + `doc_uses_comp_fx_2d_rec`) with zero C11 compiler warnings in both Vulkan and `-U__linux__` CI stub modes.
+- **Hardware Vulkan `VK-PT` v5 — Clearcoat, Anisotropic GGX & Subsurface Scattering (`pkg/zcad`, `pkg/zstudio/dsl`, `pkg/zstudio/ir`, `pkg/zstudio/gpu/src/pt_wgsl.blood`, `apps/zstudio-cli`, `apps/zstudio-ui`):**
+  - Added `Material.subsurface: f32 = 0.0` across `zcad.Material`, `MatSnap`, CPU path tracer (front wrap diffuse + backlit thin-slab transmission skipping same-material exit faces + stochastic interior SSS scatter), `.zs` DSL `mat(..., subsurface=)`, and IR JSON serialization.
+  - Packed `anisotropy_rot` and `subsurface` into two unread padding slots inside the existing `96 B` `PtMat` struct (zero C shim changes) and implemented dielectric **Clearcoat GGX** (RIS/NEE + stochastic coat bounce + MIS), glTF **Anisotropic GGX + Heitz VNDF**, and **Subsurface Scattering** (wrap diffuse + backlit thin-slab `trace_sss_back_shadow` + interior SSS bounce) in `pt_wgsl.blood`.
+- **Material Optics Overrides, Interactive Radial `Local Mask` Viewport Overlay & Camera Bookmarks (`pkg/zstudio/ir/src/{overrides,cmd}.blood`, `apps/zstudio-ui`, `apps/zstudio-mcp`):**
+  - Added non-destructive material overrides `solid(<name>).{ior, transmission, anisotropy, subsurface}` (setting `double_sided = true` when `transmission > 0.01`) and collapsible **Optics & Surface** material controls in the Studio UI Inspector.
+  - Added `comp(<name>).grade.mask_{cx,cy,rx,ry,feather,invert,exposure,temp,sat}` overrides and an interactive **Local Mask** Color Lab card + 2-layer dashed radial ellipse overlay with draggable center/`rx`/`ry` handles on the 2D viewport (single-undo drag coalescing, live Vulkan `VK-G`).
+  - Added `camera.bookmark_{1..4}` IR overrides with 4-slot **Views 1–4** controls in `Camera & DOF` (`Alt+1..4` smooth glide recall, `Ctrl+Alt+1..4` save, `Save`/`Clear` pills) and synced MCP `overrides` documentation (`tools/list` = `3,822 <= 4,400` chars).
+
+### 🔧 Measured Parity & Quality (`v0.9.3` → `v0.9.4`)
+
+| Verification / Parity Check | `16-Core CPU` | `v0.9.4` Vulkan GPU (`--gpu`) | Result |
+|---|---:|---:|---:|
+| **`warp_1080p.zs` (`PuppetWarp` + `Liquify` + `CornerPin` + `ChromaKey`, `1920×1080`)** | Reference | Live Vulkan Compute | **`SSIM = 0.99999993`**, **`PSNR = 83.31 dB`**, `MAE = 0.00029`, `max_abs_diff = 2`, `0.0%` diff pixels |
+| **`photocraft-filmcraft-studio/studio_pro.zs` (`PuppetWarp` + `SmartSharpen` + Grade)** | Reference | Live Vulkan Compute | **`SSIM = 0.99986`**, `PSNR = 61.96 dB`, `max_abs_diff = 4` |
+| **`photo-color-studio/studio.zs` (Radial `mask_*` Local Mask Overrides)** | Reference | Live Vulkan `VK-G` | **`SSIM = 0.99961`**, `PSNR = 57.43 dB`, `max_abs_diff = 4` |
+| **`VK-PT` v5 Materials (`subsurface=0.95` jade + `anisotropy=0.90` gold + `clearcoat=1.0` lacquer, `48 spp`, `4 bounces`)** | Baseline (`0.0`) | Live Vulkan `VK-PT` v5 | Backlit jade SSS glow + directional brushed gold + dielectric clearcoat highlight (`max_abs_diff = 195`, zero TDR) |
+
+### 🐛 Bug Fixes & Testing
+
+- Hashed `Material.subsurface` into `CliGpuCache` `compute_scene_geo_key` so non-destructive subsurface tweaks invalidate cached Vulkan scene geometry cleanly.
+- Expanded the pure-Blood automated test suite from `503` to **`516 / 516` passing tests** (`+13` tests covering `GpuCompFx2D` v3 packers/wrappers and live Vulkan parity for Puppet Warp / Liquify / Corner Pin / Chroma Key, CPU + Vulkan `VK-PT` v5 Clearcoat / Anisotropy / SSS, material optics overrides, radial `mask_*` overrides, and `camera.bookmark_1..4` persistence across IR, CLI, UI, and MCP).
+
+---
+
 ## [0.9.3] — 2026-12-31
 
 **Hardware Vulkan `GpuCompFx2D` v2 (Bilateral Blur, Damped Richardson–Lucy Smart Sharpen & 3D fBM Turbulent Displace), Hardware Vulkan `VK-PT` v4 (Shirley–Chiu Thin-Lens DOF Bokeh & Hero-Wavelength Chromatic Glass Dispersion), Interactive 8-Band HSL Color Mixer, Click-to-Focus Camera DOF Raycast, and Non-Destructive `Decimate` & `Dispersion` Overrides** — Cycle 12 studio milestone (`503/503` passing tests, `0` warnings, `0` new lint advice, `22/22` strict example lint clean, `0` external runtime binaries, `caps: []` across all 9 `pkg/` libraries).

@@ -4697,3 +4697,411 @@ test "cycle12: 8-Band HSL Mixer, Camera DOF Pick, Decimate and Dispersion UI rou
     assert std.f32.abs(active_solid_dispersion(st) - 0.45f32) < 0.01f32
     step_headless_studio(st)
 }
+
+priv fn make_single_box_scene(move mat: zcad.Material, sx: f64, sy: f64, sz: f64, light_pos: zcad.Vec3, light_intensity: f32) -> zcad.Scene3D {
+    let b = zcad.box_solid(sx, sy, sz) catch {
+        zcad.Error { .. } => return zcad.Scene3D { units: "mm", parts: [], materials: [], lights: [] },
+    }
+    let b = zcad.translate(b, zcad.Vec3 { x: -sx * 0.5, y: -sy * 0.5, z: -sz * 0.5 })
+    let fmat: Vec<u32> = Vec.filled(b.fa.len(), 0u32)
+    b.fmat = fmat
+    zcad.Scene3D {
+        units: "mm",
+        parts: [("body", b)],
+        materials: [mat],
+        lights: [
+            zcad.SceneLight {
+                kind: .Point,
+                position: light_pos,
+                color: [1.0f32, 0.96f32, 0.90f32],
+                intensity: light_intensity,
+            },
+        ],
+    }
+}
+
+priv fn make_single_sphere_scene(move mat: zcad.Material, radius: f64, light_pos: zcad.Vec3, light_intensity: f32) -> zcad.Scene3D {
+    let s = zcad.sphere(radius, 24u32, 16u32) catch {
+        zcad.Error { .. } => return zcad.Scene3D { units: "mm", parts: [], materials: [], lights: [] },
+    }
+    let fmat: Vec<u32> = Vec.filled(s.fa.len(), 0u32)
+    s.fmat = fmat
+    zcad.Scene3D {
+        units: "mm",
+        parts: [("orb", s)],
+        materials: [mat],
+        lights: [
+            zcad.SceneLight {
+                kind: .Point,
+                position: light_pos,
+                color: [1.0f32, 0.98f32, 0.94f32],
+                intensity: light_intensity,
+            },
+        ],
+    }
+}
+
+test "cycle13: live Vulkan CompFx2D v3 (puppet_warp, liquify, corner_pin, chroma_key) matches CPU parity" {
+    provide { std.tasks.PoolTasks } {
+        provide { GpuShim } {
+            defer gpu_vk_shutdown()
+            if !gpu_vk_available() {
+                return ()
+            }
+
+            let w: u32 = 256u32
+            let h: u32 = 256u32
+            let src = build_cycle10_test_image(w, h)
+
+            // 1) Puppet Warp (MLS exact GPU vs CPU 4x4 grid)
+            let pins: Vec<zvector.PuppetPin> = [
+                zvector.PuppetPin { src_x: 40.0f32, src_y: 40.0f32, dst_x: 40.0f32, dst_y: 40.0f32 },
+                zvector.PuppetPin { src_x: 216.0f32, src_y: 40.0f32, dst_x: 210.0f32, dst_y: 46.0f32 },
+                zvector.PuppetPin { src_x: 128.0f32, src_y: 128.0f32, dst_x: 146.0f32, dst_y: 112.0f32 },
+                zvector.PuppetPin { src_x: 128.0f32, src_y: 220.0f32, dst_x: 128.0f32, dst_y: 220.0f32 },
+            ]
+            let pw_cpu_px = zvector.apply_puppet_warp_parallel(src.pixels.view_of(), w, h, pins.view_of(), 1.5f32)
+            let pw_cpu = zmedia.ImageRgba { width: w, height: h, pixels: pw_cpu_px }
+            let .Some(pw_gpu) = try_puppet_warp_vulkan_rgba(src, pins.view_of(), 1.5f32) else {
+                assert false
+                return ()
+            }
+            let (pw_mean, pw_max_rgb, pw_max_a) = measure_rgba_parity(pw_cpu, pw_gpu)
+            provide { std.sys.Host } {
+                std.sys.Stdio.eprintln("[cycle13 compfx3 parity] PuppetWarp: mean_abs=${pw_mean}, max_rgb=${pw_max_rgb}, max_alpha=${pw_max_a}")
+            }
+            assert pw_mean <= 1.5
+
+            // 2) Liquify (Push + Bloat + Pinch + Twirl)
+            let strokes: Vec<zvector.LiquifyStroke> = [
+                zvector.LiquifyStroke { kind: .Push, x: 96.0f32, y: 120.0f32, dx: 18.0f32, dy: -10.0f32, radius: 52.0f32, strength: 0.65f32 },
+                zvector.LiquifyStroke { kind: .Bloat, x: 168.0f32, y: 148.0f32, dx: 0.0f32, dy: 0.0f32, radius: 48.0f32, strength: 0.5f32 },
+                zvector.LiquifyStroke { kind: .Twirl, x: 128.0f32, y: 80.0f32, dx: 0.0f32, dy: 0.0f32, radius: 44.0f32, strength: 0.45f32 },
+            ]
+            let lq_cpu_px = zvector.apply_liquify_parallel(src.pixels.view_of(), w, h, strokes.view_of())
+            let lq_cpu = zmedia.ImageRgba { width: w, height: h, pixels: lq_cpu_px }
+            let .Some(lq_gpu) = try_liquify_vulkan_rgba(src, strokes.view_of()) else {
+                assert false
+                return ()
+            }
+            let (lq_mean, lq_max_rgb, lq_max_a) = measure_rgba_parity(lq_cpu, lq_gpu)
+            provide { std.sys.Host } {
+                std.sys.Stdio.eprintln("[cycle13 compfx3 parity] Liquify: mean_abs=${lq_mean}, max_rgb=${lq_max_rgb}, max_alpha=${lq_max_a}")
+            }
+            assert lq_mean <= 1.0 && lq_max_rgb <= 3u32
+
+            // 3) Corner Pin (projective homography)
+            let pin = zvector.CornerPinParams {
+                tl_x: 24.0f32,
+                tl_y: 18.0f32,
+                tr_x: 232.0f32,
+                tr_y: 34.0f32,
+                br_x: 218.0f32,
+                br_y: 238.0f32,
+                bl_x: 16.0f32,
+                bl_y: 222.0f32,
+            }
+            let cp_cpu = zvector.apply_corner_pin_parallel(src, w, h, pin)
+            let .Some(cp_gpu) = try_corner_pin_vulkan_rgba(src, w, h, pin) else {
+                assert false
+                return ()
+            }
+            let (cp_mean, cp_max_rgb, cp_max_a) = measure_rgba_parity(cp_cpu, cp_gpu)
+            provide { std.sys.Host } {
+                std.sys.Stdio.eprintln("[cycle13 compfx3 parity] CornerPin: mean_abs=${cp_mean}, max_rgb=${cp_max_rgb}, max_alpha=${cp_max_a}")
+            }
+            assert cp_mean <= 1.0 && cp_max_rgb <= 3u32
+
+            // 4) Chroma Key (Rec.709 YCbCr green screen + spill suppression)
+            let ck_px: Vec<u8> = Vec.with_capacity(src.pixels.len())
+            for y in 0..h {
+                for x in 0..w {
+                    let dx = x.to_i32() - 128i32
+                    let dy = y.to_i32() - 128i32
+                    let r2 = dx * dx + dy * dy
+                    if r2 < 3600i32 {
+                        ck_px.push(210u8)
+                        ck_px.push(95u8)
+                        ck_px.push(75u8)
+                        ck_px.push(255u8)
+                    } else if r2 < 4900i32 {
+                        // Green spill fringe around subject
+                        ck_px.push(110u8)
+                        ck_px.push(185u8)
+                        ck_px.push(80u8)
+                        ck_px.push(255u8)
+                    } else {
+                        // Solid green screen backdrop
+                        ck_px.push(18u8)
+                        ck_px.push(212u8)
+                        ck_px.push(28u8)
+                        ck_px.push(255u8)
+                    }
+                }
+            }
+            let ck_src = zmedia.ImageRgba { width: w, height: h, pixels: ck_px }
+            let ck_params = zvector.ChromaKeyParams {
+                key_color: zvector.Color { r: 0.08f32, g: 0.83f32, b: 0.11f32, a: 1.0f32 },
+                tolerance: 0.22f32,
+                softness: 0.12f32,
+                spill: 0.7f32,
+            }
+            let ck_cpu = zvector.apply_chroma_key_parallel(ck_src, ck_params)
+            let .Some(ck_gpu) = try_chroma_key_vulkan_rgba(ck_src, ck_params) else {
+                assert false
+                return ()
+            }
+            let (ck_mean, ck_max_rgb, ck_max_a) = measure_rgba_parity(ck_cpu, ck_gpu)
+            provide { std.sys.Host } {
+                std.sys.Stdio.eprintln("[cycle13 compfx3 parity] ChromaKey: mean_abs=${ck_mean}, max_rgb=${ck_max_rgb}, max_alpha=${ck_max_a}")
+            }
+            assert ck_mean <= 1.0 && ck_max_rgb <= 3u32
+        }
+    }
+}
+
+test "cycle13: live Vulkan VK-PT v5 (clearcoat, anisotropy, subsurface) renders cleanly" {
+    provide { std.tasks.PoolTasks } {
+        provide { GpuShim } {
+            defer gpu_vk_shutdown()
+            if !gpu_vk_available() {
+                return ()
+            }
+
+            let eye = zcad.Vec3 { x: 0.0, y: -26.0, z: 6.0 }
+            let target = zcad.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+            let up = zcad.Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+            let fov = 42.0
+            let cfg = zcad.RenderConfig { mode: .Pathtrace, pt_samples: 8u32, pt_bounces: 5u32, pt_denoise: false }
+
+            // (a) Backlit SSS slab (subsurface=0.85, warm red attenuation) vs opaque (subsurface=0.0)
+            let back_light = zcad.Vec3 { x: 0.0, y: 14.0, z: 2.0 }
+            let mat_sss = zcad.Material {
+                name: "wax_sss",
+                color: [0.88f32, 0.78f32, 0.74f32, 1.0f32],
+                metallic: 0.0f32,
+                roughness: 0.45f32,
+                subsurface: 0.85f32,
+                attenuation_color: [0.98f32, 0.22f32, 0.14f32],
+            }
+            let mat_opaque = zcad.Material {
+                name: "wax_opaque",
+                color: [0.88f32, 0.78f32, 0.74f32, 1.0f32],
+                metallic: 0.0f32,
+                roughness: 0.45f32,
+                subsurface: 0.0f32,
+                attenuation_color: [0.98f32, 0.22f32, 0.14f32],
+            }
+            let sc_sss = make_single_box_scene(move mat_sss, 16.0, 2.5, 14.0, back_light, 8.0f32)
+            let sc_opq = make_single_box_scene(move mat_opaque, 16.0, 2.5, 14.0, back_light, 8.0f32)
+            let (env_b, env_w, env_h) = zstudio.gpu.pack_env_rgba16f(sc_sss)
+            let pk_sss = zstudio.gpu.pack_pt_scene_for_gpu(sc_sss)
+            let pk_opq = zstudio.gpu.pack_pt_scene_for_gpu(sc_opq)
+            let .Some(img_sss) = try_pathtrace_vulkan_3d(pk_sss, env_b.view_of(), env_w, env_h, sc_sss, eye, target, up, fov, cfg, 160u32, 120u32, 0u32, 8u32) else {
+                assert false
+                return ()
+            }
+            let .Some(img_opq) = try_pathtrace_vulkan_3d(pk_opq, env_b.view_of(), env_w, env_h, sc_opq, eye, target, up, fov, cfg, 160u32, 120u32, 0u32, 8u32) else {
+                assert false
+                return ()
+            }
+            let (sss_mean, sss_max, _sss_a) = measure_rgba_parity(img_opq, img_sss)
+            // Verify backlit slab glows warmly (red channel brighter than opaque & warmer than blue across slab region)
+            let sum_r_delta: i64 = 0i64
+            let sum_b_delta: i64 = 0i64
+            let slab_px: i64 = 0i64
+            for py in 35u64..85u64 {
+                for px in 55u64..105u64 {
+                    let off = (py * 160u64 + px) * 4u64
+                    sum_r_delta += (img_sss.pixels[off].to_i64() - img_opq.pixels[off].to_i64())
+                    sum_b_delta += (img_sss.pixels[off + 2u64].to_i64() - img_opq.pixels[off + 2u64].to_i64())
+                    slab_px += 1i64
+                }
+            }
+            let sss_mean_r_delta = sum_r_delta.to_f64() / slab_px.to_f64()
+            let sss_mean_b_delta = sum_b_delta.to_f64() / slab_px.to_f64()
+            let c_off = (60u64 * 160u64 + 80u64) * 4u64
+            let c_sss_r = img_sss.pixels[c_off]
+            let c_opq_r = img_opq.pixels[c_off]
+
+            // (b) Brushed anisotropic metal (anisotropy=0.85) vs isotropic (0.0)
+            let key_light = zcad.Vec3 { x: 18.0, y: -18.0, z: 22.0 }
+            let mat_aniso = zcad.Material {
+                name: "brushed",
+                color: [0.88f32, 0.89f32, 0.91f32, 1.0f32],
+                metallic: 0.95f32,
+                roughness: 0.35f32,
+                anisotropy: 0.85f32,
+                anisotropy_rot: 0.4f32,
+            }
+            let mat_iso = zcad.Material {
+                name: "iso",
+                color: [0.88f32, 0.89f32, 0.91f32, 1.0f32],
+                metallic: 0.95f32,
+                roughness: 0.35f32,
+                anisotropy: 0.0f32,
+            }
+            let sc_aniso = make_single_sphere_scene(move mat_aniso, 8.0, key_light, 6.0f32)
+            let sc_iso = make_single_sphere_scene(move mat_iso, 8.0, key_light, 6.0f32)
+            let pk_aniso = zstudio.gpu.pack_pt_scene_for_gpu(sc_aniso)
+            let pk_iso = zstudio.gpu.pack_pt_scene_for_gpu(sc_iso)
+            let .Some(img_aniso) = try_pathtrace_vulkan_3d(pk_aniso, env_b.view_of(), env_w, env_h, sc_aniso, eye, target, up, fov, cfg, 160u32, 120u32, 0u32, 8u32) else {
+                assert false
+                return ()
+            }
+            let .Some(img_iso) = try_pathtrace_vulkan_3d(pk_iso, env_b.view_of(), env_w, env_h, sc_iso, eye, target, up, fov, cfg, 160u32, 120u32, 0u32, 8u32) else {
+                assert false
+                return ()
+            }
+            let (aniso_mean, aniso_max, _aniso_a) = measure_rgba_parity(img_iso, img_aniso)
+
+            // (c) Glossy clearcoat (clearcoat=1.0) vs matte (clearcoat=0.0)
+            let mat_cc = zcad.Material {
+                name: "lacquer",
+                color: [0.16f32, 0.24f32, 0.42f32, 1.0f32],
+                metallic: 0.0f32,
+                roughness: 0.55f32,
+                clearcoat: 1.0f32,
+                clearcoat_roughness: 0.04f32,
+            }
+            let mat_nocc = zcad.Material {
+                name: "flat",
+                color: [0.16f32, 0.24f32, 0.42f32, 1.0f32],
+                metallic: 0.0f32,
+                roughness: 0.55f32,
+                clearcoat: 0.0f32,
+            }
+            let sc_cc = make_single_sphere_scene(move mat_cc, 8.0, key_light, 6.0f32)
+            let sc_nocc = make_single_sphere_scene(move mat_nocc, 8.0, key_light, 6.0f32)
+            let pk_cc = zstudio.gpu.pack_pt_scene_for_gpu(sc_cc)
+            let pk_nocc = zstudio.gpu.pack_pt_scene_for_gpu(sc_nocc)
+            let .Some(img_cc) = try_pathtrace_vulkan_3d(pk_cc, env_b.view_of(), env_w, env_h, sc_cc, eye, target, up, fov, cfg, 160u32, 120u32, 0u32, 8u32) else {
+                assert false
+                return ()
+            }
+            let .Some(img_nocc) = try_pathtrace_vulkan_3d(pk_nocc, env_b.view_of(), env_w, env_h, sc_nocc, eye, target, up, fov, cfg, 160u32, 120u32, 0u32, 8u32) else {
+                assert false
+                return ()
+            }
+            let (cc_mean, cc_max, _cc_a) = measure_rgba_parity(img_nocc, img_cc)
+
+            provide { std.sys.Host } {
+                std.sys.Stdio.eprintln("[cycle13 vk-pt v5] sss mean=${sss_mean} max=${sss_max} slab_r_delta=${sss_mean_r_delta} slab_b_delta=${sss_mean_b_delta} c_r=${c_opq_r}->${c_sss_r}, aniso mean=${aniso_mean} max=${aniso_max}, clearcoat mean=${cc_mean} max=${cc_max}")
+            }
+            assert sss_max > 5u32 && sss_mean_r_delta > 1.0 && sss_mean_r_delta > sss_mean_b_delta
+            assert aniso_max > 5u32
+            assert cc_max > 5u32
+        }
+    }
+}
+
+test "cycle13: Optics material sliders, Local Mask drag coalescing, and Camera Bookmarks round-trip" {
+    let src = """
+    units("mm")
+    prism = box(16, 16, 16) | mat("glass", metallic=0.0, roughness=0.1)
+    comp "c13_ui" 320x180 @15fps 1s {
+      bg("#0b1120")
+      seq "main" 1.0s {
+        stage3d("prism", view="iso", z=0)
+        rect(name="panel", x=16, y=16, w=120, h=80, fill="#06b6d4", z=4)
+      }
+    }
+    """
+    let st = open_from_source(src, .None, false)
+    st.viewport_mode = .Iso
+    st.outliner_kind = .Solids
+    st.selected_solid = 0
+    st.camera_dof_open = true
+
+    // 1) Optics & Surface material card toggle + sliders (with clamping!)
+    assert !st.mat_optics_open
+    apply_msg(mut st, .ToggleMatOptics)
+    assert st.mat_optics_open
+    apply_msg(mut st, .SetSolidTransmission(0.75f32))
+    apply_msg(mut st, .SetSolidIor(1.85f32))
+    apply_msg(mut st, .SetSolidAnisotropy(-0.6f32))
+    apply_msg(mut st, .SetSolidSubsurface(0.42f32))
+    assert std.f32.abs(active_solid_transmission(st) - 0.75f32) < 0.01f32
+    assert std.f32.abs(active_solid_ior(st) - 1.85f32) < 0.01f32
+    assert std.f32.abs(active_solid_anisotropy(st) + 0.6f32) < 0.01f32
+    assert std.f32.abs(active_solid_subsurface(st) - 0.42f32) < 0.01f32
+    // Verify clamping bounds
+    apply_msg(mut st, .SetSolidIor(4.2f32))
+    assert std.f32.abs(active_solid_ior(st) - 2.5f32) < 0.01f32
+    apply_msg(mut st, .SetSolidAnisotropy(1.5f32))
+    assert std.f32.abs(active_solid_anisotropy(st) - 0.95f32) < 0.01f32
+    step_headless_studio(st)
+
+    // 2) Local Mask sliders + drag coalescing (single undo step!) + ResetLocalMask
+    st.viewport_mode = .Comp2D
+    st.active_tab = .Color
+    apply_msg(mut st, .SetMaskField(0u8, 0.8f32))
+    apply_msg(mut st, .SetMaskField(1u8, -0.35f32))
+    apply_msg(mut st, .SetMaskField(2u8, 0.45f32))
+    apply_msg(mut st, .SetMaskField(3u8, 0.62f32))
+    apply_msg(mut st, .ToggleMaskInvert)
+    let (_c0, _c1, _r0, _r1, fth, inv, exp_v, tmp_v, sat_v, has_m) = active_radial_mask_params(st)
+    assert has_m
+    assert inv
+    assert std.f32.abs(exp_v - 0.8f32) < 0.01f32
+    assert std.f32.abs(tmp_v + 0.35f32) < 0.01f32
+    assert std.f32.abs(sat_v - 0.45f32) < 0.01f32
+    assert std.f32.abs(fth - 0.62f32) < 0.01f32
+
+    // Drag center handle across multiple moves -> MUST coalesce into 1 undo step!
+    let undo_before = st.undo_count
+    let disp = ui.Size { w: 640.0f32, h: 360.0f32 }
+    assert hit_test_mask_overlay(st, disp, 320.0f32, 180.0f32) == 1u8
+    apply_msg(mut st, .MaskPointerDown(320.0f32, 180.0f32, 640.0f32, 360.0f32))
+    assert st.mask_drag_handle == 1u8
+    apply_msg(mut st, .MaskPointerMove(384.0f32, 216.0f32, 640.0f32, 360.0f32))
+    apply_msg(mut st, .MaskPointerMove(448.0f32, 144.0f32, 640.0f32, 360.0f32))
+    apply_msg(mut st, .MaskPointerUp)
+    assert st.mask_drag_handle == 0u8
+    assert !st.mask_drag_started
+    assert st.undo_count == undo_before + 1u64
+    let (mcx, mcy, _mrx, _mry, _mf, _mi, _me, _mt, _ms, _mh) = active_radial_mask_params(st)
+    assert std.f32.abs(mcx - 0.7f32) < 0.02f32
+    assert std.f32.abs(mcy - 0.4f32) < 0.02f32
+    // Single Undo reverts entire multi-move drag back to (0.5, 0.5)
+    apply_msg(mut st, .Undo)
+    let (ucx, ucy, _urx, _ury, _uf, _ui, _ue, _ut, _us, _uh) = active_radial_mask_params(st)
+    assert std.f32.abs(ucx - 0.5f32) < 0.02f32
+    assert std.f32.abs(ucy - 0.5f32) < 0.02f32
+
+    step_headless_studio(st)
+    apply_msg(mut st, .ToggleMaskOverlay)
+    assert !st.mask_overlay_visible
+    apply_msg(mut st, .ToggleMaskOverlay)
+    assert st.mask_overlay_visible
+    apply_msg(mut st, .ResetLocalMask)
+    let (_rcx, _rcy, _rrx, _rry, _rf, rinv, rexp, rtmp, rsat, rhas) = active_radial_mask_params(st)
+    assert !rhas && !rinv && std.f32.abs(rexp) < 0.001f32 && std.f32.abs(rtmp) < 0.001f32 && std.f32.abs(rsat) < 0.001f32
+
+    // 3) Camera Bookmarks Save -> Orbit -> Recall -> Clear round-trip
+    st.viewport_mode = .Iso
+    st.orbit_active = true
+    st.orbit_yaw = 42.5
+    st.orbit_pitch = 22.0
+    st.orbit_zoom = 1.65
+    st.orbit_pan_x = 0.12
+    st.orbit_pan_y = -0.08
+    apply_msg(mut st, .SaveCameraBookmark(0u8))
+    assert read_camera_bookmark(st.session.doc_view(), 0u8).is_some()
+    // Orbit away
+    st.orbit_yaw = -110.0
+    st.orbit_pitch = 55.0
+    st.orbit_zoom = 0.75
+    st.orbit_pan_x = 0.5
+    st.orbit_pan_y = 0.4
+    // Recall restores saved pose cleanly
+    apply_msg(mut st, .RecallCameraBookmark(0u8))
+    assert std.f64.abs(st.orbit_yaw - 42.5) < 0.01
+    assert std.f64.abs(st.orbit_pitch - 22.0) < 0.01
+    assert std.f64.abs(st.orbit_zoom - 1.65) < 0.01
+    assert std.f64.abs(st.orbit_pan_x - 0.12) < 0.001
+    assert std.f64.abs(st.orbit_pan_y + 0.08) < 0.001
+    step_headless_studio(st)
+    apply_msg(mut st, .ClearCameraBookmark(0u8))
+    assert read_camera_bookmark(st.session.doc_view(), 0u8).is_none()
+}

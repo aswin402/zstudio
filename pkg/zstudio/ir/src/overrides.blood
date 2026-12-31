@@ -9,6 +9,7 @@ priv enum OverrideTarget {
     Solid { solid: str, prop: str },
     Param { key: str },
     Brand { prop: str },
+    Camera { prop: str },
 }
 
 priv fn extract_wrapped(s: str, prefix: str) -> Option<(str, u64)> {
@@ -119,6 +120,12 @@ priv fn parse_override_path(raw: str) -> Option<OverrideTarget> {
             return .None
         }
         .Some(.Brand { prop })
+    } else if path.starts_with("camera.") {
+        let prop = path[7..path.len()].trim()
+        if prop.is_empty() {
+            return .None
+        }
+        .Some(.Camera { prop })
     } else {
         .None
     }
@@ -226,7 +233,54 @@ priv fn is_known_comp_grade_prop(field: str) -> bool {
         || field == "lift"
         || field == "gamma"
         || field == "gain"
+        || field == "mask_cx"
+        || field == "mask_cy"
+        || field == "mask_rx"
+        || field == "mask_ry"
+        || field == "mask_feather"
+        || field == "mask_invert"
+        || field == "mask_exposure"
+        || field == "mask_temp"
+        || field == "mask_sat"
         || hsl_band_idx_for_prop(field).is_some()
+}
+
+/// Return true if `prop` is a supported 3D viewport camera bookmark override name.
+pub fn is_known_camera_prop(prop: str) -> bool {
+    prop == "bookmark_1" || prop == "bookmark_2" || prop == "bookmark_3" || prop == "bookmark_4"
+}
+
+/// Encode a 3D viewport camera bookmark `(yaw, pitch, zoom, pan_x, pan_y)` as compact CSV text.
+pub fn encode_camera_bookmark(yaw: f64, pitch: f64, zoom: f64, pan_x: f64, pan_y: f64) -> str {
+    let z = std.f64.clamp(zoom, 0.15, 12.0)
+    "${yaw},${pitch},${z},${pan_x},${pan_y}"
+}
+
+/// Decode a compact CSV camera bookmark into `(yaw, pitch, zoom, pan_x, pan_y)`.
+/// Validates 5 finite `f64` values and clamps `zoom` to `[0.15, 12.0]`.
+pub fn decode_camera_bookmark(raw: str) -> Option<(f64, f64, f64, f64, f64)> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let cols = trimmed.split(",")
+    if cols.len() != 5 {
+        return .None
+    }
+    let yaw = std.num.parse_f64(cols[0].trim()) catch { std.Malformed { .. } => return .None }
+    let pitch = std.num.parse_f64(cols[1].trim()) catch { std.Malformed { .. } => return .None }
+    let zoom = std.num.parse_f64(cols[2].trim()) catch { std.Malformed { .. } => return .None }
+    let pan_x = std.num.parse_f64(cols[3].trim()) catch { std.Malformed { .. } => return .None }
+    let pan_y = std.num.parse_f64(cols[4].trim()) catch { std.Malformed { .. } => return .None }
+    if !std.f64.is_finite(yaw)
+        || !std.f64.is_finite(pitch)
+        || !std.f64.is_finite(zoom)
+        || !std.f64.is_finite(pan_x)
+        || !std.f64.is_finite(pan_y)
+    {
+        return .None
+    }
+    .Some((yaw, pitch, std.f64.clamp(zoom, 0.15, 12.0), pan_x, pan_y))
 }
 
 priv fn is_known_audio_prop(prop: str) -> bool {
@@ -529,6 +583,23 @@ priv fn decode_markers_json(json_str: str) -> Option<Vec<zmotion.TimelineMarker>
     .Some(out)
 }
 
+priv fn ensure_primary_radial_mask(mut g: zvector.ColorGrade) -> u64 {
+    for mi in 0..g.local_masks.len() {
+        for si in 0..g.local_masks[mi].shapes.len() {
+            if g.local_masks[mi].shapes[si].1 is .Radial { .. } {
+                return mi
+            }
+        }
+    }
+    let idx = g.local_masks.len()
+    g.local_masks.push(zvector.LocalMask {
+        shapes: [(.Add, .Radial { cx: 0.5, cy: 0.5, rx: 0.35, ry: 0.35, feather: 0.45, invert: false })],
+        grade: zvector.ColorGrade {},
+        opacity: 1.0,
+    })
+    idx
+}
+
 priv fn apply_comp_grade_override(mut comp: Composition, field: str, val: ParamValue) {
     let g = match comp.grade {
         .Some(existing) => zvector.clone_color_grade(existing),
@@ -580,6 +651,62 @@ priv fn apply_comp_grade_override(mut comp: Composition, field: str, val: ParamV
                 if field == "lift" { g.lift = cw }
                 else if field == "gamma" { g.gamma = cw }
                 else { g.gain = cw }
+            }
+        }
+    } else if field == "mask_invert" {
+        let opt_inv: Option<bool> = match val {
+            .Bool(b) => .Some(b),
+            .Number(n) => if std.f64.is_finite(n) { .Some(n >= 0.5) } else { .None },
+            _ => .None,
+        }
+        if opt_inv is .Some(inv) {
+            let mi = ensure_primary_radial_mask(mut g)
+            for si in 0..g.local_masks[mi].shapes.len() {
+                let entry = g.local_masks[mi].shapes[si]
+                if entry.1 is .Radial { cx, cy, rx, ry, feather, invert: _ } {
+                    g.local_masks[mi].shapes[si] = (entry.0, .Radial { cx, cy, rx, ry, feather, invert: inv })
+                    break
+                }
+            }
+        }
+    } else if field == "mask_cx"
+        || field == "mask_cy"
+        || field == "mask_rx"
+        || field == "mask_ry"
+        || field == "mask_feather"
+        || field == "mask_exposure"
+        || field == "mask_temp"
+        || field == "mask_sat"
+    {
+        if val is .Number(n) && std.f64.is_finite(n) {
+            let f = n.to_f32()
+            let mi = ensure_primary_radial_mask(mut g)
+            if field == "mask_exposure" {
+                g.local_masks[mi].grade.exposure = clamp_f32(f, -2.0, 2.0)
+            } else if field == "mask_temp" {
+                g.local_masks[mi].grade.temp = clamp_f32(f, -1.0, 1.0)
+            } else if field == "mask_sat" {
+                g.local_masks[mi].grade.saturation = clamp_f32(f, -1.0, 1.0)
+            } else {
+                for si in 0..g.local_masks[mi].shapes.len() {
+                    let entry = g.local_masks[mi].shapes[si]
+                    if entry.1 is .Radial { cx, cy, rx, ry, feather, invert } {
+                        let next_cx = if field == "mask_cx" { clamp_f32(f, 0.0, 1.0) } else { cx }
+                        let next_cy = if field == "mask_cy" { clamp_f32(f, 0.0, 1.0) } else { cy }
+                        let next_rx = if field == "mask_rx" { clamp_f32(f, 0.05, 1.0) } else { rx }
+                        let next_ry = if field == "mask_ry" { clamp_f32(f, 0.05, 1.0) } else { ry }
+                        let next_feather = if field == "mask_feather" { clamp_f32(f, 0.01, 1.0) } else { feather }
+                        g.local_masks[mi].shapes[si] = (entry.0, .Radial {
+                            cx: next_cx,
+                            cy: next_cy,
+                            rx: next_rx,
+                            ry: next_ry,
+                            feather: next_feather,
+                            invert,
+                        })
+                        break
+                    }
+                }
             }
         }
     } else if val is .Number(n) {
@@ -650,6 +777,10 @@ priv fn is_known_solid_prop(prop: str) -> bool {
         || prop == "radial_radius"
         || prop == "decimate_ratio"
         || prop == "dispersion"
+        || prop == "ior"
+        || prop == "transmission"
+        || prop == "anisotropy"
+        || prop == "subsurface"
 }
 
 /// Encode a slice of 3D brush strokes into compact JSON arrays:
@@ -1151,6 +1282,13 @@ priv fn validate_override_path(doc: Document, path: str) -> Option<str> {
                 .None
             } else {
                 .Some("override references unknown brand property '$prop'")
+            }
+        }
+        .Camera { prop } => {
+            if is_known_camera_prop(prop) {
+                .None
+            } else {
+                .Some("override references unknown camera property '$prop'")
             }
         }
     }
@@ -1683,6 +1821,10 @@ priv fn resolve_effective_stage_scene(
         let ov_taubin_iters: u32 = 0u32
         let ov_decimate_ratio: f64 = 1.0
         let opt_dispersion: Option<f32> = .None
+        let opt_ior: Option<f32> = .None
+        let opt_transmission: Option<f32> = .None
+        let opt_anisotropy: Option<f32> = .None
+        let opt_subsurface: Option<f32> = .None
         let ov_shell: f64 = 0.0
         let ov_subsurf: u32 = 0u32
         let ov_taper: f64 = 0.0
@@ -1854,6 +1996,22 @@ priv fn resolve_effective_stage_scene(
                     if val is .Number(n) && std.f64.is_finite(n) {
                         opt_dispersion = .Some(clamp_f32(n.to_f32(), 0.0, 1.0))
                     }
+                } else if prop == "ior" {
+                    if val is .Number(n) && std.f64.is_finite(n) {
+                        opt_ior = .Some(clamp_f32(n.to_f32(), 1.0, 2.5))
+                    }
+                } else if prop == "transmission" {
+                    if val is .Number(n) && std.f64.is_finite(n) {
+                        opt_transmission = .Some(clamp_f32(n.to_f32(), 0.0, 1.0))
+                    }
+                } else if prop == "anisotropy" {
+                    if val is .Number(n) && std.f64.is_finite(n) {
+                        opt_anisotropy = .Some(clamp_f32(n.to_f32(), -0.95, 0.95))
+                    }
+                } else if prop == "subsurface" {
+                    if val is .Number(n) && std.f64.is_finite(n) {
+                        opt_subsurface = .Some(clamp_f32(n.to_f32(), 0.0, 1.0))
+                    }
                 }
             }
         }
@@ -1950,7 +2108,7 @@ priv fn resolve_effective_stage_scene(
             .None => false,
         }
         let has_paint_ov = strokes.len() > 0
-        if opt_color.is_some() || opt_metallic.is_some() || opt_roughness.is_some() || opt_clearcoat.is_some() || opt_dispersion.is_some() || has_pbr_ov || has_smart_ov || has_paint_ov || opt_shader.is_some() {
+        if opt_color.is_some() || opt_metallic.is_some() || opt_roughness.is_some() || opt_clearcoat.is_some() || opt_dispersion.is_some() || opt_ior.is_some() || opt_transmission.is_some() || opt_anisotropy.is_some() || opt_subsurface.is_some() || has_pbr_ov || has_smart_ov || has_paint_ov || opt_shader.is_some() {
             let remap: std.OrderedMap<u32, u32> = std.OrderedMap.new()
             for fi in 0..s.fmat.len() {
                 let orig_mi = s.fmat[fi]
@@ -1977,6 +2135,21 @@ priv fn resolve_effective_stage_scene(
                         }
                         if opt_dispersion is .Some(d) {
                             cloned.dispersion = d
+                        }
+                        if opt_ior is .Some(v) {
+                            cloned.ior = v
+                        }
+                        if opt_transmission is .Some(v) {
+                            cloned.transmission = v
+                            if v > 0.01f32 {
+                                cloned.double_sided = true
+                            }
+                        }
+                        if opt_anisotropy is .Some(v) {
+                            cloned.anisotropy = v
+                        }
+                        if opt_subsurface is .Some(v) {
+                            cloned.subsurface = v
                         }
                         if opt_shader is .Some(sg) {
                             cloned.shader = .Some(zcad.clone_shader_graph(sg))

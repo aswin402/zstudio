@@ -3,9 +3,9 @@ name: zstudio
 description: Author, lint, inspect, render, and export unified 2D motion graphics, PhotoCraft retouching/warps/layered PSD, FilmCraft NLE optical-flow/multicam/FCPXML, watertight 3D CAD & procedural worlds, volumetric path tracing, polyphonic music/MIDI synthesis, and hybrid 2D+3D videos from a single declarative `.zs` script using ZStudio (pure Blood, zero external binaries). Use for kinetic typography, UI/diagram promos, mechanical CAD parts, procedural worlds, blueprints, `.png`/`.apng`/`.gif`/`.exr`/`.svg`/`.pdf`/`.psd`/`.lottie.json`/`.wav`/`.flac`/`.ffv1`/`.h264`/`.mkv`/`.mp4`/`.otio`/`.edl`/`.fcpxml`/`.srt`/`.vtt` renders, `.glb`/`.step`/`.3mf`/`.stl`/`.obj` exports, and live previews in `zstudio-ui`.
 ---
 
-# ZStudio — Unified 2D, PhotoCraft, FilmCraft, MaterialCraft, TextureCraft, 3D CAD, Music & Motion Studio (`v0.9.3`)
+# ZStudio — Unified 2D, PhotoCraft, FilmCraft, MaterialCraft, TextureCraft, 3D CAD, Music & Motion Studio (`v0.9.4`)
 
-ZStudio is a headless, pure-Blood creative and CAD studio engine with zero external binaries (no ffmpeg, no Node, no GPU required; optional hardware Vulkan compute acceleration via `--gpu` and live `zstudio-ui` GPU viewport with automatic CPU fallback). One declarative `.zs` language drives vector layout, typography, kinetic timelines, color grading, optical tracking, polyphonic music/MIDI synthesis, broadcast audio mixing, watertight 3D polyhedral CAD, procedural terrain/scatter/shatter, and pure-Blood / Vulkan `VK-PT` v3 volumetric BVH path tracing with transactional strict linting.
+ZStudio is a headless, pure-Blood creative and CAD studio engine with zero external binaries (no ffmpeg, no Node, no GPU required; optional hardware Vulkan compute acceleration via `--gpu` and live `zstudio-ui` GPU viewport with automatic CPU fallback). One declarative `.zs` language drives vector layout, typography, kinetic timelines, color grading, optical tracking, polyphonic music/MIDI synthesis, broadcast audio mixing, watertight 3D polyhedral CAD, procedural terrain/scatter/shatter, and pure-Blood / Vulkan `VK-PT` v5 volumetric BVH path tracing with transactional strict linting.
 
 ---
 
@@ -56,7 +56,7 @@ zstudio tx checkpoint baseline
 
 ### Option C — Native Desktop Studio & Player (`zstudio-ui`)
 ```bash
-zstudio-ui scene.zs                               # Live-reloading desktop Studio (Vulkan VK-PT v3 + Comp2D GPU + live audio waveform)
+zstudio-ui scene.zs                               # Live-reloading desktop Studio (Vulkan VK-PT v5 + Comp2D GPU + live audio waveform)
 zstudio-ui scene.zs --gizmo sculpt                # Interactive 7-brush 3D Sculpt (`Shift+S`: Clay, Smooth, Inflate, Crease, Grab, Pinch, ClayStrips + Symmetry X)
 zstudio-ui scene.zs --gizmo paint                 # Interactive 3D Surface Paint Brush & Smart Material Sliders (`Shift+P`)
 zstudio-ui scene.zs --view iso --channel curvature # Diagnostic Baked Channel Inspector (`Shift+C`)
@@ -83,7 +83,7 @@ zstudio-ui scene.zs --view iso --at 0 --screenshot out/preview.png
 
 ---
 
-## 3. `.zs` Language Quick Reference (`v0.9.3`)
+## 3. `.zs` Language Quick Reference (`v0.9.4`)
 
 Matches `zstudio.dsl.core_spec()` (`<= 2,400` chars; full details via `inspect(topic="2d"|"3d"|"motion"|"shaders"|"recipes"|"audio"|"color"|"gbnf")`):
 
@@ -97,7 +97,7 @@ Matches `zstudio.dsl.core_spec()` (`<= 2,400` chars; full details via `inspect(t
 - **3D Parametric CAD, Procedural Worlds & Volumetric Path Tracing:**
   - Prims & Worlds: `box`, `cyl`, `cone`, `sphere`, `icosphere`, `torus`, `pipe`, `gear`, `thread`, `extrude2d`, `revolve`, `loft`, `sweep`, `arc_tube`, `tube`, `sheet`, `text3d`, `terrain(w, d, h, res=30, scale=0.07, octaves=4, kind="fbm"|"ridged"|"canyon", seed=1)`, `load("f.stl|obj|glb")`.
   - Scene & Volumetrics: `env(...)`, `light(type="dir"|"point"|"spot"|"rect", ...)`, `fog(color=, density=, volumetric=true, anisotropy=0.72, steps=20)` (use dark `color` in volumetric scenes so Shaded mode stays high-contrast while Pathtrace normalizes hue tint).
-  - Pipes: `bevel`, `shell`, `solidify`, `extrude`, `inset`, `repair`, `add/cut/intersect`, `smooth_add/cut/intersect`, `remesh`, `bisect`, `scatter(prop, count=, min_dist=, scale_min=, scale_max=, align="normal"|"up", seed=)`, `shatter(pieces=6, seed=1, gap=0.2)`, `move`, `rot`, `scale`, `pivot`, `on`, `align`, `mirror`, `array`, `radial`, `inst`, `group`, `subsurf`, `decimate`, `deform`, `smooth`/`flat`, `unwrap("atlas"|"box", angle=52, margin=4, size=512)`, `pbr_mat(preset, size=256, scale=4, blend_preset=, blend_contrast=)`, `bake(size=256, ao_samples=16, thickness_samples=12, curvature=1.0, dilation=8, high=)`, `smart_mat(preset, size=256, wear=, dirt=, dust=, thin_glow=, ao_samples=12)`, `paint3d(pos=, dir=, radius=, color=, opacity=, roughness=, metallic=, height=)`, `vcolor`, `mat`, `shader` (ZSL nodes), `color`.
+  - Pipes: `bevel`, `shell`, `solidify`, `extrude`, `inset`, `repair`, `add/cut/intersect`, `smooth_add/cut/intersect`, `remesh`, `bisect`, `scatter(prop, count=, min_dist=, scale_min=, scale_max=, align="normal"|"up", seed=)`, `shatter(pieces=6, seed=1, gap=0.2)`, `move`, `rot`, `scale`, `pivot`, `on`, `align`, `mirror`, `array`, `radial`, `inst`, `group`, `subsurf`, `decimate`, `deform`, `smooth`/`flat`, `unwrap("atlas"|"box", angle=52, margin=4, size=512)`, `pbr_mat(preset, size=256, scale=4, blend_preset=, blend_contrast=)`, `bake(size=256, ao_samples=16, thickness_samples=12, curvature=1.0, dilation=8, high=)`, `smart_mat(preset, size=256, wear=, dirt=, dust=, thin_glow=, ao_samples=12)`, `paint3d(pos=, dir=, radius=, color=, opacity=, roughness=, metallic=, height=)`, `vcolor`, `mat(..., clearcoat=, anisotropy=, subsurface=, ior=, transmission=, dispersion=)`, `shader` (ZSL nodes), `color`.
   - Stage3D: `stage3d("part"|[...], view="iso"|"front"|"back"|"left"|"right"|"top"|"bottom"|"quad", transparent=false, mode="shaded"|"clay"|"wireframe"|"section"|"pathtrace", channel="final"|"albedo"|"normal"|"ao"|"curvature"|"thickness"|"roughness"|"metallic", samples=32, bounces=4, denoise=true)`.
 - **Motion, Color Grading & Tracking:**
   - Timelines: `comp "n" WxH @30fps 4s { ... }`, `seq "a" 1.5s`, `after("a", -0.25s)`, `with("a", 0s)`, `beat(4)`, `at(1s)`.
@@ -113,7 +113,7 @@ Matches `zstudio.dsl.core_spec()` (`<= 2,400` chars; full details via `inspect(t
 
 ## 4. Non-Destructive Overrides, `BRAND.md` & `SHOTBOOK`
 
-- `.zs.overrides.json` scopes: `comp(<c>).<prop>`, `comp(<c>).grade.{lift,gamma,gain,hsl_red..hsl_magenta,curve_r,curve_g,curve_b,levels_*}`, `comp(<c>).layer(<l>).<prop>` (including `path_d`, `puppet_pins`), `comp(<c>).track(<target>.<prop>)`, `comp(<c>).audio(<name_or_index>).gain|pan|mute|solo`, `comp(<c>).seq(<s>).start|dur`, `comp(<c>).markers`, `solid(<s>).<prop>` (including `pbr_mat`, `dispersion`, `wear`, `dirt`, `dust`, `thin_glow`, `paint_strokes`, `sculpt_strokes`, `shell`, `subsurf`, `taper`, `twist`, `bend`, `mirror_axis`, `radial_count`, `radial_radius`, `taubin_iters`, `decimate_ratio`, `smooth_angle`), `param(<k>)`, `brand.<prop>`.
+- `.zs.overrides.json` scopes: `camera.bookmark_{1..4}`, `comp(<c>).<prop>`, `comp(<c>).grade.{lift,gamma,gain,hsl_red..hsl_magenta,mask_cx,mask_cy,mask_rx,mask_ry,mask_feather,mask_invert,mask_exposure,mask_temp,mask_sat,curve_r,curve_g,curve_b,levels_*}`, `comp(<c>).layer(<l>).<prop>` (including `path_d`, `puppet_pins`), `comp(<c>).track(<target>.<prop>)`, `comp(<c>).audio(<name_or_index>).gain|pan|mute|solo`, `comp(<c>).seq(<s>).start|dur`, `comp(<c>).markers`, `solid(<s>).<prop>` (including `pbr_mat`, `ior`, `transmission`, `dispersion`, `anisotropy`, `subsurface`, `wear`, `dirt`, `dust`, `thin_glow`, `paint_strokes`, `sculpt_strokes`, `shell`, `subsurf`, `taper`, `twist`, `bend`, `mirror_axis`, `radial_count`, `radial_radius`, `taubin_iters`, `decimate_ratio`, `smooth_angle`), `param(<k>)`, `brand.<prop>`.
 - `BRAND.md`: shared palette, fonts, easings, BPM, and safe margins.
 - 16 built-in `SHOTBOOK` recipes via `recipe("<id>", key=val)`:
   `title_kinetic`, `ui_deck_flyin`, `ui_25d_tilt`, `callout_pointer`, `split_compare`, `cad_turntable`, `cad_exploded_view`, `diagram_reveal`, `lower_third`, `outro_cta`, `stagger_grid_reveal`, `svg_line_draw`, `svg_shape_morph`, `beat_flash`, `metric_counter`, `chapter_card`.

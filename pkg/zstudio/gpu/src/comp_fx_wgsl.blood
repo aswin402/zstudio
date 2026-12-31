@@ -12,6 +12,10 @@ pub const COMP_FX_OP_BLEND: u32 = 3u32
 pub const COMP_FX_OP_BILATERAL: u32 = 4u32
 pub const COMP_FX_OP_SMART_SHARPEN: u32 = 5u32
 pub const COMP_FX_OP_TURB_DISPLACE: u32 = 6u32
+pub const COMP_FX_OP_PUPPET_WARP: u32 = 7u32
+pub const COMP_FX_OP_LIQUIFY: u32 = 8u32
+pub const COMP_FX_OP_CORNER_PIN: u32 = 9u32
+pub const COMP_FX_OP_CHROMA_KEY: u32 = 10u32
 
 pub const VFX_FLAG_SHAKE: u32 = 1u32
 pub const VFX_FLAG_RADIAL: u32 = 2u32
@@ -435,6 +439,203 @@ pub fn pack_turbulent_displace_2d_for_gpu(
     push_f32_le(mut ubo, 0.0f32)
     push_comp_fx_zero_tail(mut ubo, 160u64)
     PackedCompFx2D { ubo, op_mode: COMP_FX_OP_TURB_DISPLACE, dispatch_flags: 0u32 }
+}
+
+/// Pack a Schaefer (2006) Similarity MLS Puppet Warp pass into a 160-byte `CompFx2DUniforms`
+/// and a tightly packed `in_b` pin buffer (`min(pins.len(), 64) * 16` bytes).
+pub fn pack_puppet_warp_2d_for_gpu(
+    width: u32,
+    height: u32,
+    pins: [zvector.PuppetPin],
+    alpha: f32,
+) -> (PackedCompFx2D, Vec<u8>) {
+    let n_u64 = if pins.len() < 64u64 { pins.len() } else { 64u64 }
+    let n_pins = n_u64.to_u32()
+    let clamped_alpha = cfx_clamp_f32(alpha, 0.25f32, 4.0f32)
+    let ubo: Vec<u8> = Vec.with_capacity(160u64)
+    // [0..16] dims_op
+    push_u32_le(mut ubo, width)
+    push_u32_le(mut ubo, height)
+    push_u32_le(mut ubo, COMP_FX_OP_PUPPET_WARP)
+    push_u32_le(mut ubo, n_pins)
+    // [16..32] p0: (alpha, 0, 0, 0)
+    push_f32_le(mut ubo, clamped_alpha)
+    push_f32_le(mut ubo, 0.0f32)
+    push_f32_le(mut ubo, 0.0f32)
+    push_f32_le(mut ubo, 0.0f32)
+    push_comp_fx_zero_tail(mut ubo, 160u64)
+
+    let in_b: Vec<u8> = Vec.with_capacity(n_u64 * 16u64)
+    for i in 0..n_u64 {
+        let pin = pins[i]
+        push_f32_le(mut in_b, pin.src_x)
+        push_f32_le(mut in_b, pin.src_y)
+        push_f32_le(mut in_b, pin.dst_x)
+        push_f32_le(mut in_b, pin.dst_y)
+    }
+    (PackedCompFx2D { ubo, op_mode: COMP_FX_OP_PUPPET_WARP, dispatch_flags: 0u32 }, in_b)
+}
+
+/// Pack composed smooth-falloff Liquify brush strokes into a 160-byte `CompFx2DUniforms`
+/// and a tightly packed `in_b` stroke buffer (`min(strokes.len(), 64) * 32` bytes).
+pub fn pack_liquify_2d_for_gpu(
+    width: u32,
+    height: u32,
+    strokes: [zvector.LiquifyStroke],
+) -> (PackedCompFx2D, Vec<u8>) {
+    let n_u64 = if strokes.len() < 64u64 { strokes.len() } else { 64u64 }
+    let n_strokes = n_u64.to_u32()
+    let ubo: Vec<u8> = Vec.with_capacity(160u64)
+    // [0..16] dims_op
+    push_u32_le(mut ubo, width)
+    push_u32_le(mut ubo, height)
+    push_u32_le(mut ubo, COMP_FX_OP_LIQUIFY)
+    push_u32_le(mut ubo, n_strokes)
+    push_comp_fx_zero_tail(mut ubo, 160u64)
+
+    let in_b: Vec<u8> = Vec.with_capacity(n_u64 * 32u64)
+    for i in 0..n_u64 {
+        let s = strokes[i]
+        let kind_u32: u32 = match s.kind {
+            .Push => 0u32,
+            .Bloat => 1u32,
+            .Pinch => 2u32,
+            .Twirl => 3u32,
+        }
+        push_u32_le(mut in_b, kind_u32)
+        push_f32_le(mut in_b, s.x)
+        push_f32_le(mut in_b, s.y)
+        push_f32_le(mut in_b, s.dx)
+        push_f32_le(mut in_b, s.dy)
+        push_f32_le(mut in_b, s.radius)
+        push_f32_le(mut in_b, s.strength)
+        push_u32_le(mut in_b, 0u32)
+    }
+    (PackedCompFx2D { ubo, op_mode: COMP_FX_OP_LIQUIFY, dispatch_flags: 0u32 }, in_b)
+}
+
+priv fn solve_inv_corner_pin_host(pin: zvector.CornerPinParams) -> (bool, f32, f32, f32, f32, f32, f32, f32, f32, f32) {
+    let dx1 = pin.tr_x - pin.br_x
+    let dx2 = pin.bl_x - pin.br_x
+    let dx3 = pin.tl_x - pin.tr_x + pin.br_x - pin.bl_x
+    let dy1 = pin.tr_y - pin.br_y
+    let dy2 = pin.bl_y - pin.br_y
+    let dy3 = pin.tl_y - pin.tr_y + pin.br_y - pin.bl_y
+
+    let det_g = dx1 * dy2 - dx2 * dy1
+    if std.f32.abs(det_g) < 1e-5f32 {
+        return (false, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    }
+    let inv_det_g = 1.0f32 / det_g
+    let g = (dx3 * dy2 - dx2 * dy3) * inv_det_g
+    let h = (dx1 * dy3 - dx3 * dy1) * inv_det_g
+
+    let a = pin.tr_x - pin.tl_x + g * pin.tr_x
+    let b = pin.bl_x - pin.tl_x + h * pin.bl_x
+    let c = pin.tl_x
+    let d = pin.tr_y - pin.tl_y + g * pin.tr_y
+    let e = pin.bl_y - pin.tl_y + h * pin.bl_y
+    let f = pin.tl_y
+
+    if 1.0f32 + g <= 1e-4f32 || 1.0f32 + h <= 1e-4f32 || 1.0f32 + g + h <= 1e-4f32 {
+        return (false, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    }
+
+    let c00 = e - f * h
+    let c01 = c * h - b
+    let c02 = b * f - c * e
+    let c10 = f * g - d
+    let c11 = a - c * g
+    let c12 = c * d - a * f
+    let c20 = d * h - e * g
+    let c21 = b * g - a * h
+    let c22 = a * e - b * d
+
+    let h_det = a * c00 + b * c10 + c * c20
+    if std.f32.abs(h_det) < 1e-6f32 {
+        return (false, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    }
+    let inv_det = 1.0f32 / h_det
+    (
+        true,
+        c00 * inv_det, c01 * inv_det, c02 * inv_det,
+        c10 * inv_det, c11 * inv_det, c12 * inv_det,
+        c20 * inv_det, c21 * inv_det, c22 * inv_det,
+    )
+}
+
+/// Pack an inverse projective 3x3 Corner Pin homography pass into a 160-byte `CompFx2DUniforms`.
+pub fn pack_corner_pin_2d_for_gpu(
+    width: u32,
+    height: u32,
+    pin: zvector.CornerPinParams,
+) -> PackedCompFx2D {
+    let (valid, m00, m01, m02, m10, m11, m12, m20, m21, m22) = solve_inv_corner_pin_host(pin)
+    let ubo: Vec<u8> = Vec.with_capacity(160u64)
+    // [0..16] dims_op
+    push_u32_le(mut ubo, width)
+    push_u32_le(mut ubo, height)
+    push_u32_le(mut ubo, COMP_FX_OP_CORNER_PIN)
+    push_u32_le(mut ubo, if valid { 1u32 } else { 0u32 })
+    // [16..32] p0: (m00, m01, m02, m10)
+    push_f32_le(mut ubo, m00)
+    push_f32_le(mut ubo, m01)
+    push_f32_le(mut ubo, m02)
+    push_f32_le(mut ubo, m10)
+    // [32..48] shake0: (m11, m12, m20, m21)
+    push_f32_le(mut ubo, m11)
+    push_f32_le(mut ubo, m12)
+    push_f32_le(mut ubo, m20)
+    push_f32_le(mut ubo, m21)
+    // [48..64] shake1: (m22, 0, 0, 0)
+    push_f32_le(mut ubo, m22)
+    push_f32_le(mut ubo, 0.0f32)
+    push_f32_le(mut ubo, 0.0f32)
+    push_f32_le(mut ubo, 0.0f32)
+    push_comp_fx_zero_tail(mut ubo, 160u64)
+    PackedCompFx2D { ubo, op_mode: COMP_FX_OP_CORNER_PIN, dispatch_flags: 0u32 }
+}
+
+/// Pack a Rec.709 YCbCr Chroma Keyer + dominant-hue despill pass into a 160-byte `CompFx2DUniforms`.
+pub fn pack_chroma_key_2d_for_gpu(
+    width: u32,
+    height: u32,
+    params: zvector.ChromaKeyParams,
+) -> PackedCompFx2D {
+    let kr = cfx_clamp_f32(params.key_color.r, 0.0f32, 1.0f32)
+    let kg = cfx_clamp_f32(params.key_color.g, 0.0f32, 1.0f32)
+    let kb = cfx_clamp_f32(params.key_color.b, 0.0f32, 1.0f32)
+    let kcb = -0.1146f32 * kr - 0.3854f32 * kg + 0.5f32 * kb
+    let kcr = 0.5f32 * kr - 0.4542f32 * kg - 0.0458f32 * kb
+    let key_axis: u32 = if kg >= kr && kg >= kb {
+        1u32
+    } else if kb >= kr && kb >= kg {
+        2u32
+    } else {
+        0u32
+    }
+    let tol = cfx_max_f32(params.tolerance, 0.0f32)
+    let soft = cfx_max_f32(params.softness, 1e-4f32)
+    let spill = cfx_clamp_f32(params.spill, 0.0f32, 1.0f32)
+
+    let ubo: Vec<u8> = Vec.with_capacity(160u64)
+    // [0..16] dims_op
+    push_u32_le(mut ubo, width)
+    push_u32_le(mut ubo, height)
+    push_u32_le(mut ubo, COMP_FX_OP_CHROMA_KEY)
+    push_u32_le(mut ubo, key_axis)
+    // [16..32] p0: (kcb, kcr, tol, soft)
+    push_f32_le(mut ubo, kcb)
+    push_f32_le(mut ubo, kcr)
+    push_f32_le(mut ubo, tol)
+    push_f32_le(mut ubo, soft)
+    // [32..48] shake0: (spill, 0, 0, 0)
+    push_f32_le(mut ubo, spill)
+    push_f32_le(mut ubo, 0.0f32)
+    push_f32_le(mut ubo, 0.0f32)
+    push_f32_le(mut ubo, 0.0f32)
+    push_comp_fx_zero_tail(mut ubo, 160u64)
+    PackedCompFx2D { ubo, op_mode: COMP_FX_OP_CHROMA_KEY, dispatch_flags: 0u32 }
 }
 
 /// Return the pure-WGSL 2D compositing & VFX compute shader source.
@@ -1667,5 +1868,294 @@ fn cs_turb_displace(@builtin(global_invocation_id) gid: vec3<u32>) {
     let dx = cfx_eval_fbm_3d(nx, ny, evo, oct, seed) * amt;
     let dy = cfx_eval_fbm_3d(nx + 37.1, ny + 19.7, evo + 11.3, oct, seed + 1013u) * amt;
     out_rgba[idx] = pack_rgba8(bilinear_from_in_a(w, h, fx + dx, fy + dy));
+}
+
+// --- 20. Puppet Warp: Schaefer (2006) Similarity MLS (op_mode == 7) ---
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_puppet_warp(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = u_fx.dims_op.x;
+    let h = u_fx.dims_op.y;
+    if (gid.x >= w || gid.y >= h) {
+        return;
+    }
+    let idx = gid.y * w + gid.x;
+    let n_pins = min(u_fx.dims_op.w, 64u);
+    if (n_pins == 0u) {
+        out_rgba[idx] = in_a[idx];
+        return;
+    }
+    let vx = f32(gid.x);
+    let vy = f32(gid.y);
+    var sx = vx;
+    var sy = vy;
+
+    if (n_pins == 1u) {
+        let p_sx = bitcast<f32>(in_b[0u]);
+        let p_sy = bitcast<f32>(in_b[1u]);
+        let p_dx = bitcast<f32>(in_b[2u]);
+        let p_dy = bitcast<f32>(in_b[3u]);
+        sx = vx + (p_sx - p_dx);
+        sy = vy + (p_sy - p_dy);
+    } else {
+        let exp_p = clamp(u_fx.p0.x, 0.25, 4.0);
+        var w_arr: array<f32, 64>;
+        var qx_s: f32 = 0.0;
+        var qy_s: f32 = 0.0;
+        var px_s: f32 = 0.0;
+        var py_s: f32 = 0.0;
+        var w_sum: f32 = 0.0;
+        var snapped = false;
+
+        for (var i: u32 = 0u; i < n_pins; i = i + 1u) {
+            let base = i * 4u;
+            let p_sx = bitcast<f32>(in_b[base]);
+            let p_sy = bitcast<f32>(in_b[base + 1u]);
+            let p_dx = bitcast<f32>(in_b[base + 2u]);
+            let p_dy = bitcast<f32>(in_b[base + 3u]);
+            let dx = vx - p_dx;
+            let dy = vy - p_dy;
+            let d2 = dx * dx + dy * dy;
+            if (d2 < 1e-6) {
+                sx = p_sx;
+                sy = p_sy;
+                snapped = true;
+                break;
+            }
+            let wi = 1.0 / pow(d2, exp_p);
+            w_arr[i] = wi;
+            qx_s = qx_s + wi * p_dx;
+            qy_s = qy_s + wi * p_dy;
+            px_s = px_s + wi * p_sx;
+            py_s = py_s + wi * p_sy;
+            w_sum = w_sum + wi;
+        }
+
+        if (!snapped && w_sum > 1e-12) {
+            let inv_w = 1.0 / w_sum;
+            let qsx = qx_s * inv_w;
+            let qsy = qy_s * inv_w;
+            let psx = px_s * inv_w;
+            let psy = py_s * inv_w;
+
+            var a_re: f32 = 0.0;
+            var a_im: f32 = 0.0;
+            var mu_s: f32 = 0.0;
+            for (var i: u32 = 0u; i < n_pins; i = i + 1u) {
+                let base = i * 4u;
+                let p_sx = bitcast<f32>(in_b[base]);
+                let p_sy = bitcast<f32>(in_b[base + 1u]);
+                let p_dx = bitcast<f32>(in_b[base + 2u]);
+                let p_dy = bitcast<f32>(in_b[base + 3u]);
+                let wi = w_arr[i];
+                let qhx = p_dx - qsx;
+                let qhy = p_dy - qsy;
+                let phx = p_sx - psx;
+                let phy = p_sy - psy;
+                mu_s = mu_s + wi * (qhx * qhx + qhy * qhy);
+                a_re = a_re + wi * (phx * qhx + phy * qhy);
+                a_im = a_im + wi * (phy * qhx - phx * qhy);
+            }
+            if (mu_s <= 1e-8) {
+                sx = vx + (psx - qsx);
+                sy = vy + (psy - qsy);
+            } else {
+                let rx = vx - qsx;
+                let ry = vy - qsy;
+                let inv_mu = 1.0 / mu_s;
+                sx = psx + (a_re * rx - a_im * ry) * inv_mu;
+                sy = psy + (a_re * ry + a_im * rx) * inv_mu;
+            }
+        }
+    }
+
+    let c = bilinear_from_in_a(w, h, sx, sy);
+    if (c.w <= 1e-5) {
+        out_rgba[idx] = 0u;
+    } else {
+        out_rgba[idx] = pack_rgba8(c);
+    }
+}
+
+// --- 21. Liquify: composed smooth-falloff strokes (op_mode == 8) ---
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_liquify(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = u_fx.dims_op.x;
+    let h = u_fx.dims_op.y;
+    if (gid.x >= w || gid.y >= h) {
+        return;
+    }
+    let idx = gid.y * w + gid.x;
+    let n_strokes = min(u_fx.dims_op.w, 64u);
+    if (n_strokes == 0u) {
+        out_rgba[idx] = in_a[idx];
+        return;
+    }
+    let fx = f32(gid.x);
+    let fy = f32(gid.y);
+    var px = fx;
+    var py = fy;
+    var i = n_strokes;
+    while (i > 0u) {
+        i = i - 1u;
+        let base = i * 8u;
+        let skind = in_b[base];
+        let s_x = bitcast<f32>(in_b[base + 1u]);
+        let s_y = bitcast<f32>(in_b[base + 2u]);
+        let s_dx = bitcast<f32>(in_b[base + 3u]);
+        let s_dy = bitcast<f32>(in_b[base + 4u]);
+        let s_rad = bitcast<f32>(in_b[base + 5u]);
+        let s_str = bitcast<f32>(in_b[base + 6u]);
+        if (s_rad <= 1e-3) {
+            continue;
+        }
+        let ox = px - s_x;
+        let oy = py - s_y;
+        let d2 = ox * ox + oy * oy;
+        let r2 = s_rad * s_rad;
+        if (d2 >= r2) {
+            continue;
+        }
+        let u2 = d2 / r2;
+        let f = (1.0 - u2) * (1.0 - u2);
+        if (skind == 0u) {
+            px = px - s_dx * f * s_str;
+            py = py - s_dy * f * s_str;
+        } else if (skind == 1u) {
+            let k = clamp(s_str * 0.65, -0.9, 0.9) * f;
+            let sc = 1.0 - k;
+            px = s_x + ox * sc;
+            py = s_y + oy * sc;
+        } else if (skind == 2u) {
+            let k = clamp(s_str * 0.95, -0.9, 2.0) * f;
+            let sc = 1.0 + k;
+            px = s_x + ox * sc;
+            py = s_y + oy * sc;
+        } else {
+            let ang = -s_str * 1.5 * f;
+            let cs = cos(ang);
+            let sn = sin(ang);
+            px = s_x + (ox * cs - oy * sn);
+            py = s_y + (ox * sn + oy * cs);
+        }
+    }
+    if (px == fx && py == fy) {
+        out_rgba[idx] = in_a[idx];
+        return;
+    }
+    out_rgba[idx] = pack_rgba8(bilinear_from_in_a(w, h, px, py));
+}
+
+// --- 22. Corner Pin: inverse projective homography + Jacobian 1px AA (op_mode == 9) ---
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_corner_pin(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = u_fx.dims_op.x;
+    let h = u_fx.dims_op.y;
+    if (gid.x >= w || gid.y >= h) {
+        return;
+    }
+    let idx = gid.y * w + gid.x;
+    if (u_fx.dims_op.w == 0u) {
+        out_rgba[idx] = 0u;
+        return;
+    }
+    let px = f32(gid.x) + 0.5;
+    let py = f32(gid.y) + 0.5;
+    let m00 = u_fx.p0.x;
+    let m01 = u_fx.p0.y;
+    let m02 = u_fx.p0.z;
+    let m10 = u_fx.p0.w;
+    let m11 = u_fx.shake0.x;
+    let m12 = u_fx.shake0.y;
+    let m20 = u_fx.shake0.z;
+    let m21 = u_fx.shake0.w;
+    let m22 = u_fx.shake1.x;
+
+    let q = m20 * px + m21 * py + m22;
+    if (q <= 1e-6) {
+        out_rgba[idx] = 0u;
+        return;
+    }
+    let inv_q = 1.0 / q;
+    let u = (m00 * px + m01 * py + m02) * inv_q;
+    let v = (m10 * px + m11 * py + m12) * inv_q;
+    if (u < -0.15 || u > 1.15 || v < -0.15 || v > 1.15) {
+        out_rgba[idx] = 0u;
+        return;
+    }
+    let dux = (m00 - u * m20) * inv_q;
+    let duy = (m01 - u * m21) * inv_q;
+    let dvx = (m10 - v * m20) * inv_q;
+    let dvy = (m11 - v * m21) * inv_q;
+    let du_px = max(sqrt(dux * dux + duy * duy), 1e-4);
+    let dv_px = max(sqrt(dvx * dvx + dvy * dvy), 1e-4);
+
+    let cov_u = clamp(min(u, 1.0 - u) / du_px + 0.5, 0.0, 1.0);
+    let cov_v = clamp(min(v, 1.0 - v) / dv_px + 0.5, 0.0, 1.0);
+    let cov = cov_u * cov_v;
+    if (cov <= 1e-4) {
+        out_rgba[idx] = 0u;
+        return;
+    }
+    let c = bilinear_from_in_a(w, h, u * f32(w) - 0.5, v * f32(h) - 0.5);
+    out_rgba[idx] = pack_rgba8(vec4<f32>(c.x, c.y, c.z, c.w * cov));
+}
+
+// --- 23. Chroma Key: Rec.709 CbCr keyer + dominant-hue despill (op_mode == 10) ---
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_chroma_key(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = u_fx.dims_op.x;
+    let h = u_fx.dims_op.y;
+    if (gid.x >= w || gid.y >= h) {
+        return;
+    }
+    let idx = gid.y * w + gid.x;
+    let key_axis = u_fx.dims_op.w;
+    let kcb = u_fx.p0.x;
+    let kcr = u_fx.p0.y;
+    let tol = max(u_fx.p0.z, 0.0);
+    let soft = max(u_fx.p0.w, 1e-4);
+    let spill_amt = clamp(u_fx.shake0.x, 0.0, 1.0);
+
+    let c = unpack_rgba8(in_a[idx]);
+    var r = c.x;
+    var g = c.y;
+    var b = c.z;
+    let a = c.w;
+
+    let pcb = -0.1146 * r - 0.3854 * g + 0.5 * b;
+    let pcr = 0.5 * r - 0.4542 * g - 0.0458 * b;
+    let dcb = pcb - kcb;
+    let dcr = pcr - kcr;
+    let dist = sqrt(dcb * dcb + dcr * dcr);
+    let matte = cfx_safe_smoothstep(tol, tol + soft, dist);
+
+    if (spill_amt > 1e-4) {
+        let despill_mask = 1.0 - cfx_safe_smoothstep(tol, tol + max(soft * 2.5, 0.12), dist);
+        let eff_spill = spill_amt * despill_mask;
+        if (eff_spill > 1e-4) {
+            if (key_axis == 1u) {
+                let lim = max(r, b);
+                if (g > lim) {
+                    g = mix(g, lim, eff_spill);
+                }
+            } else if (key_axis == 2u) {
+                let lim = max(r, g);
+                if (b > lim) {
+                    b = mix(b, lim, eff_spill);
+                }
+            } else {
+                let lim = max(g, b);
+                if (r > lim) {
+                    r = mix(r, lim, eff_spill);
+                }
+            }
+        }
+    }
+
+    out_rgba[idx] = pack_rgba8(vec4<f32>(r, g, b, a * matte));
 }
 """
