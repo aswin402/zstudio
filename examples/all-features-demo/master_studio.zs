@@ -165,7 +165,7 @@ comp "master_studio" 1280x720 @24fps 3s {
     inner_shadow="#000000a8", inner_shadow_x=2, inner_shadow_y=3, inner_shadow_blur=8
   )
   audio_bars(name="music_spec", x=66, y=594, w=188, h=62, bands=16, gap=4, rx=3, mirror=true, gain=2.6, fill="#38bdf8", fill_to="#f59e0b", grad_dir="h", glow="#38bdf8", glow_blur=8, z=8)
-  text("ZSTUDIO V0.5.0", name="hud_t", size=20, x=270, y=596, w=206, h=26, color="#f8fafc", z=9)
+  text("ZSTUDIO V0.6.0", name="hud_t", size=20, x=270, y=596, w=206, h=26, color="#f8fafc", z=9)
   text("ALL-IN-ONE PURE BLOOD ENGINE", name="hud_s", size=10, x=270, y=628, w=210, h=18, color="#7dd3fc", z=9)
 
   // Top-Right Multicam Monitor (Angle A -> Angle B at 1.65s) + Live Baked Curvature Preview

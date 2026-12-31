@@ -1,6 +1,6 @@
 namespace zstudio_ui
 
-/// Hardware Vulkan 3D PBR offscreen renderer backed by `gpu_shim.c` (`wgpu-native v29`).
+/// Hardware Vulkan 3D PBR + Shadow + ZSL + Compute Path Tracer backed by `gpu_shim.c` (`wgpu-native v29`).
 /// Safe no-op returning `0` / `.None` on headless or non-Vulkan systems.
 extern service GpuShim {
     fn available() -> i32 = "zstudio_gpu_available"
@@ -32,6 +32,71 @@ extern service GpuShim {
         @ptr mut out_rgba: [u8],
         out_rgba_len: u64,
     ) -> i32 = "zstudio_gpu_render_3d"
+    fn render_3d_v2(
+        @ptr shadow_wgsl: [u8],
+        shadow_wgsl_len: u64,
+        @ptr geo_wgsl: [u8],
+        geo_wgsl_len: u64,
+        @ptr post_wgsl: [u8],
+        post_wgsl_len: u64,
+        mesh_hash: u64,
+        pbr_hash: u64,
+        @ptr vbo: [u8],
+        vbo_len: u64,
+        @ptr ibo: [u8],
+        ibo_len: u64,
+        index_count: u32,
+        @ptr mats: [u8],
+        mats_len: u64,
+        @ptr lights: [u8],
+        lights_len: u64,
+        @ptr env_rgba16f: [u8],
+        env_w: u32,
+        env_h: u32,
+        @ptr pbr_albedo: [u8],
+        @ptr pbr_normal: [u8],
+        @ptr pbr_orm: [u8],
+        @ptr pbr_emissive: [u8],
+        pbr_size: u32,
+        pbr_layers: u32,
+        @ptr mat_layer_bytes: [u8],
+        mat_layer_len: u64,
+        @ptr cam_ubo: [u8],
+        cam_ubo_len: u64,
+        @ptr post_ubo: [u8],
+        post_ubo_len: u64,
+        @ptr shadow_ubo: [u8],
+        shadow_ubo_len: u64,
+        @ptr ext_ubo: [u8],
+        ext_ubo_len: u64,
+        width: u32,
+        height: u32,
+        transparent_bg: i32,
+        @ptr mut out_rgba: [u8],
+        out_rgba_len: u64,
+    ) -> i32 = "zstudio_gpu_render_3d_v2"
+    fn pathtrace_3d(
+        @ptr pt_wgsl: [u8],
+        pt_wgsl_len: u64,
+        scene_hash: u64,
+        @ptr pt_ubo: [u8],
+        pt_ubo_len: u64,
+        @ptr bvh_nodes: [u8],
+        bvh_len: u64,
+        @ptr tris: [u8],
+        tris_len: u64,
+        @ptr mats: [u8],
+        mats_len: u64,
+        @ptr lights: [u8],
+        lights_len: u64,
+        @ptr env_rgba16f: [u8],
+        env_w: u32,
+        env_h: u32,
+        width: u32,
+        height: u32,
+        @ptr mut out_rgba: [u8],
+        out_rgba_len: u64,
+    ) -> i32 = "zstudio_gpu_pathtrace_3d"
     fn shutdown() = "zstudio_gpu_shutdown"
 }
 
@@ -45,7 +110,129 @@ pub fn gpu_vk_shutdown() needs { GpuShim } {
     GpuShim.shutdown()
 }
 
-/// Render `scene` offscreen using the 2-pass Vulkan PBR + Bloom/AgX pipeline.
+priv fn fnv1a_mix(h: u64, bytes: [u8]) -> u64 {
+    let prime: u64 = 109951628211u64
+    let acc = h
+    for i in 0..bytes.len() {
+        acc = (acc ^ bytes[i].to_u64()).wrapping_mul(prime)
+    }
+    acc
+}
+
+priv fn hash_pbr_arrays(pbr: zstudio.gpu.PackedPbrArrays) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    h = fnv1a_mix(h, pbr.albedo_rgba.view_of())
+    h = fnv1a_mix(h, pbr.normal_rgba.view_of())
+    h = fnv1a_mix(h, pbr.orm_rgba.view_of())
+    h = fnv1a_mix(h, pbr.emissive_rgba.view_of())
+    h = fnv1a_mix(h, pbr.mat_layer_bytes.view_of())
+    h
+}
+
+/// Render `scene` offscreen using pre-packed mesh/PBR buffers and the 3-pass Vulkan
+/// shadow depth + PBR/ZSL/UV-PBR `texture_2d_array` + Bloom/AgX pipeline.
+/// Returns `.None` if Vulkan is unavailable, dimensions are invalid, or rendering fails.
+pub fn try_render_vulkan_3d_with_pack(
+    packed: zstudio.gpu.PackedGpuScene,
+    pbr: zstudio.gpu.PackedPbrArrays,
+    env_bytes: [u8],
+    env_w: u32,
+    env_h: u32,
+    geo_wgsl: str,
+    scene: zcad.Scene3D,
+    eye: zcad.Vec3,
+    target: zcad.Vec3,
+    up: zcad.Vec3,
+    fov_deg: f64,
+    config: zcad.RenderConfig,
+    width: u32,
+    height: u32,
+    mesh_hash: u64,
+    pbr_hash: u64,
+) -> Option<zmedia.ImageRgba> needs { GpuShim } {
+    if width == 0 || height == 0 {
+        return .None
+    }
+    if !gpu_vk_available() {
+        return .None
+    }
+
+    let exposure: f32 = if config.tonemap == .AgX { 1.0f32 } else { 0.92f32 }
+    let cam_ubo = zstudio.gpu.build_camera_uniform_bytes_from_cam(
+        scene,
+        width,
+        height,
+        eye,
+        target,
+        up,
+        fov_deg,
+        exposure,
+    )
+    let post_ubo = zstudio.gpu.build_post_uniform_bytes(config, false)
+    let (shadow_ubo, ext_ubo) = zstudio.gpu.build_shadow_and_ext_uniforms(scene, pbr.layers)
+
+    let shadow_src = std.bytes.of_str(zstudio.gpu.SHADOW_DEPTH_WGSL)
+    let geo_src = std.bytes.of_str(geo_wgsl)
+    let post_src = std.bytes.of_str(zstudio.gpu.BLOOM_AGX_POST_WGSL)
+
+    let out_len = width.to_u64() * height.to_u64() * 4u64
+    let out_px: Vec<u8> = Vec.filled(out_len, 0u8)
+    let transparent_flag: i32 = if config.transparent_bg { 1i32 } else { 0i32 }
+
+    let ok = GpuShim.render_3d_v2(
+        shadow_src.view_of(),
+        shadow_src.len(),
+        geo_src.view_of(),
+        geo_src.len(),
+        post_src.view_of(),
+        post_src.len(),
+        mesh_hash,
+        pbr_hash,
+        packed.vertex_bytes.view_of(),
+        packed.vertex_bytes.len(),
+        packed.index_bytes.view_of(),
+        packed.index_bytes.len(),
+        packed.index_count,
+        packed.material_bytes.view_of(),
+        packed.material_bytes.len(),
+        packed.light_bytes.view_of(),
+        packed.light_bytes.len(),
+        env_bytes,
+        env_w,
+        env_h,
+        pbr.albedo_rgba.view_of(),
+        pbr.normal_rgba.view_of(),
+        pbr.orm_rgba.view_of(),
+        pbr.emissive_rgba.view_of(),
+        pbr.tex_size,
+        pbr.layers,
+        pbr.mat_layer_bytes.view_of(),
+        pbr.mat_layer_bytes.len(),
+        cam_ubo.view_of(),
+        cam_ubo.len(),
+        post_ubo.view_of(),
+        post_ubo.len(),
+        shadow_ubo.view_of(),
+        shadow_ubo.len(),
+        ext_ubo.view_of(),
+        ext_ubo.len(),
+        width,
+        height,
+        transparent_flag,
+        mut out_px.items.slice_mut(0u64, out_len),
+        out_len,
+    )
+    if ok == 0 {
+        return .None
+    }
+    .Some(zmedia.ImageRgba {
+        width,
+        height,
+        pixels: out_px,
+    })
+}
+
+/// Render `scene` offscreen using the 3-pass Vulkan shadow + PBR/ZSL + UV PBR + Bloom/AgX pipeline.
 /// Returns `.None` if Vulkan is unavailable, dimensions are invalid, or rendering fails so callers can fall back to CPU.
 pub fn try_render_vulkan_3d(
     scene: zcad.Scene3D,
@@ -65,51 +252,94 @@ pub fn try_render_vulkan_3d(
     }
 
     let packed = zstudio.gpu.pack_scene_for_gpu(scene)
+    let pbr = zstudio.gpu.pack_pbr_texture_arrays(scene, 512u32)
     let (env_bytes, env_w, env_h) = zstudio.gpu.pack_env_rgba16f(scene)
-    let exposure: f32 = if config.tonemap == .AgX { 1.0f32 } else { 0.92f32 }
-    let cam_ubo = zstudio.gpu.build_camera_uniform_bytes_from_cam(
+    let geo_wgsl = zstudio.gpu.build_scene_mesh_wgsl(scene)
+    let pbr_hash = hash_pbr_arrays(pbr)
+    try_render_vulkan_3d_with_pack(
+        packed,
+        pbr,
+        env_bytes.view_of(),
+        env_w,
+        env_h,
+        geo_wgsl,
         scene,
-        width,
-        height,
         eye,
         target,
         up,
         fov_deg,
-        exposure,
-    )
-    let post_ubo = zstudio.gpu.build_post_uniform_bytes(config, false)
-    let geo_wgsl = std.bytes.of_str(zstudio.gpu.MESH_PHYSICAL_PMREM_WGSL)
-    let post_wgsl = std.bytes.of_str(zstudio.gpu.BLOOM_AGX_POST_WGSL)
-
-    let out_len = width.to_u64() * height.to_u64() * 4u64
-    let out_px: Vec<u8> = Vec.filled(out_len, 0u8)
-    let transparent_flag: i32 = if config.transparent_bg { 1i32 } else { 0i32 }
-
-    let ok = GpuShim.render_3d(
-        geo_wgsl.view_of(),
-        geo_wgsl.len(),
-        post_wgsl.view_of(),
-        post_wgsl.len(),
-        packed.mesh_hash,
-        packed.vertex_bytes.view_of(),
-        packed.vertex_bytes.len(),
-        packed.index_bytes.view_of(),
-        packed.index_bytes.len(),
-        packed.index_count,
-        packed.material_bytes.view_of(),
-        packed.material_bytes.len(),
-        packed.light_bytes.view_of(),
-        packed.light_bytes.len(),
-        env_bytes.view_of(),
-        env_w,
-        env_h,
-        cam_ubo.view_of(),
-        cam_ubo.len(),
-        post_ubo.view_of(),
-        post_ubo.len(),
+        config,
         width,
         height,
-        transparent_flag,
+        packed.mesh_hash,
+        pbr_hash,
+    )
+}
+
+/// Dispatch one progressive batch of the hardware Vulkan WebGPU compute SAH-BVH path tracer.
+/// Returns `.None` if Vulkan compute is unavailable, dimensions are invalid, or dispatch fails.
+pub fn try_pathtrace_vulkan_3d(
+    packed: zstudio.gpu.PackedPtGpuScene,
+    env_bytes: [u8],
+    env_w: u32,
+    env_h: u32,
+    scene: zcad.Scene3D,
+    eye: zcad.Vec3,
+    target: zcad.Vec3,
+    up: zcad.Vec3,
+    fov_deg: f64,
+    config: zcad.RenderConfig,
+    width: u32,
+    height: u32,
+    sample_idx: u32,
+    spp_batch: u32,
+) -> Option<zmedia.ImageRgba> needs { GpuShim } {
+    if width == 0 || height == 0 {
+        return .None
+    }
+    if !gpu_vk_available() {
+        return .None
+    }
+
+    let pt_ubo = zstudio.gpu.build_pt_uniform_bytes(
+        eye,
+        target,
+        up,
+        fov_deg,
+        scene,
+        config,
+        width,
+        height,
+        sample_idx,
+        spp_batch,
+        packed.n_nodes,
+        packed.n_tris,
+        packed.n_mats,
+        packed.n_lights,
+    )
+    let pt_src = std.bytes.of_str(zstudio.gpu.PATHTRACE_COMPUTE_WGSL)
+    let out_len = width.to_u64() * height.to_u64() * 4u64
+    let out_px: Vec<u8> = Vec.filled(out_len, 0u8)
+
+    let ok = GpuShim.pathtrace_3d(
+        pt_src.view_of(),
+        pt_src.len(),
+        packed.scene_hash,
+        pt_ubo.view_of(),
+        pt_ubo.len(),
+        packed.bvh_bytes.view_of(),
+        packed.bvh_bytes.len(),
+        packed.tri_bytes.view_of(),
+        packed.tri_bytes.len(),
+        packed.mat_bytes.view_of(),
+        packed.mat_bytes.len(),
+        packed.light_bytes.view_of(),
+        packed.light_bytes.len(),
+        env_bytes,
+        env_w,
+        env_h,
+        width,
+        height,
         mut out_px.items.slice_mut(0u64, out_len),
         out_len,
     )

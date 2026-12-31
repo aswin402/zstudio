@@ -1,4 +1,4 @@
-// Offscreen Vulkan hardware 3D PBR renderer backed by wgpu-native v29.
+// Offscreen Vulkan hardware 3D PBR + Shadow + ZSL + Compute Path Tracer backed by wgpu-native v29.
 // Loads symbols from the already-linked process (dlsym RTLD_DEFAULT) first,
 // then falls back to dlopen("libwgpu_native.so") / "/usr/local/lib/libwgpu_native.so".
 // Safely returns 0 on headless / non-Vulkan hosts with zero link-time dependency.
@@ -9,11 +9,14 @@
 #include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include <webgpu/webgpu.h>
 #include <webgpu/wgpu.h>
+
+#define ZSTUDIO_SHADOW_MAP_SIZE 1024u
 
 typedef WGPUBool (*WGPUProcDevicePoll)(
     WGPUDevice device,
@@ -24,6 +27,7 @@ typedef WGPUBool (*WGPUProcDevicePoll)(
 typedef struct {
     void *dl_handle;
     int owns_dl;
+    int compute_available;
     WGPUProcCreateInstance createInstance;
     WGPUProcInstanceRequestAdapter instanceRequestAdapter;
     WGPUProcInstanceRelease instanceRelease;
@@ -69,6 +73,16 @@ typedef struct {
     WGPUProcBindGroupLayoutRelease bindGroupLayoutRelease;
     WGPUProcPipelineLayoutRelease pipelineLayoutRelease;
     WGPUProcRenderPipelineRelease renderPipelineRelease;
+    // Compute / buffer-copy symbols (wgpu-native v29)
+    WGPUProcDeviceCreateComputePipeline deviceCreateComputePipeline;
+    WGPUProcCommandEncoderBeginComputePass commandEncoderBeginComputePass;
+    WGPUProcComputePassEncoderSetPipeline computePassEncoderSetPipeline;
+    WGPUProcComputePassEncoderSetBindGroup computePassEncoderSetBindGroup;
+    WGPUProcComputePassEncoderDispatchWorkgroups computePassEncoderDispatchWorkgroups;
+    WGPUProcComputePassEncoderEnd computePassEncoderEnd;
+    WGPUProcComputePassEncoderRelease computePassEncoderRelease;
+    WGPUProcComputePipelineRelease computePipelineRelease;
+    WGPUProcCommandEncoderCopyBufferToBuffer commandEncoderCopyBufferToBuffer;
 } WgpuFns;
 
 typedef struct {
@@ -81,18 +95,39 @@ typedef struct {
     WGPUDevice device;
     WGPUQueue queue;
 
-    uint64_t shader_hash;
-    WGPUBindGroupLayout geo_bgl;
-    WGPUPipelineLayout geo_pl;
-    WGPURenderPipeline geo_pipe;
+    // Shared post pipeline (BLOOM_AGX_POST_WGSL)
+    uint64_t post_shader_hash;
     WGPUBindGroupLayout post_bgl;
     WGPUPipelineLayout post_pl;
     WGPURenderPipeline post_pipe;
+
+    // v1 geometry pipeline (MESH_PHYSICAL_PMREM_WGSL)
+    uint64_t geo_shader_hash;
+    WGPUBindGroupLayout geo_bgl;
+    WGPUPipelineLayout geo_pl;
+    WGPURenderPipeline geo_pipe;
+
+    // v2 shadow + ZSL + UV PBR texture_2d_array pipelines
+    uint64_t v2_shader_hash;
+    WGPUBindGroupLayout shadow_bgl;
+    WGPUPipelineLayout shadow_pl;
+    WGPURenderPipeline shadow_pipe;
+    WGPUBindGroupLayout geo_bgl_v2;
+    WGPUBindGroupLayout geo_ext_bgl_v2;
+    WGPUPipelineLayout geo_pl_v2;
+    WGPURenderPipeline geo_pipe_v2;
+
+    WGPUTexture shadow_tex;
+    WGPUTextureView shadow_view;
 
     WGPUBuffer cam_ubo;
     uint64_t cam_ubo_cap;
     WGPUBuffer post_ubo;
     uint64_t post_ubo_cap;
+    WGPUBuffer shadow_ubo;
+    uint64_t shadow_ubo_cap;
+    WGPUBuffer ext_ubo;
+    uint64_t ext_ubo_cap;
 
     int mesh_valid;
     uint64_t mesh_hash;
@@ -113,8 +148,32 @@ typedef struct {
     WGPUTexture env_tex;
     WGPUTextureView env_view;
 
+    // v2 PBR texture_2d_array cache
+    int pbr_valid;
+    uint64_t pbr_hash;
+    uint32_t cached_pbr_size;
+    uint32_t cached_pbr_layers;
+    uint64_t cached_mat_layer_len;
+    WGPUTexture pbr_albedo_tex;
+    WGPUTextureView pbr_albedo_view;
+    WGPUTexture pbr_normal_tex;
+    WGPUTextureView pbr_normal_view;
+    WGPUTexture pbr_orm_tex;
+    WGPUTextureView pbr_orm_view;
+    WGPUTexture pbr_emissive_tex;
+    WGPUTextureView pbr_emissive_view;
+    WGPUBuffer mat_layer_ssbo;
+    uint64_t mat_layer_cap;
+
     WGPUBindGroup geo_bg;
     int geo_bg_valid;
+
+    WGPUBindGroup shadow_bg;
+    int shadow_bg_valid;
+    WGPUBindGroup geo_bg_v2;
+    int geo_bg_v2_valid;
+    WGPUBindGroup geo_ext_bg_v2;
+    int geo_ext_bg_v2_valid;
 
     uint32_t target_w;
     uint32_t target_h;
@@ -130,12 +189,52 @@ typedef struct {
 
     WGPUBindGroup post_bg;
     int post_bg_valid;
+
+    // Compute SAH-BVH path tracer state
+    uint64_t pt_shader_hash;
+    WGPUBindGroupLayout pt_bgl;
+    WGPUPipelineLayout pt_pl;
+    WGPUComputePipeline pt_pipe;
+    WGPUComputePipeline pt_denoise_pipe;
+
+    WGPUBuffer pt_ubo;
+    uint64_t pt_ubo_cap;
+
+    int pt_scene_valid;
+    uint64_t pt_scene_hash;
+    uint64_t pt_cached_bvh_len;
+    uint64_t pt_cached_tri_len;
+    uint64_t pt_cached_mat_len;
+    uint64_t pt_cached_light_len;
+    uint32_t pt_cached_env_w;
+    uint32_t pt_cached_env_h;
+    WGPUBuffer pt_bvh_ssbo;
+    uint64_t pt_bvh_cap;
+    WGPUBuffer pt_tri_ssbo;
+    uint64_t pt_tri_cap;
+    WGPUBuffer pt_mat_ssbo;
+    uint64_t pt_mat_cap;
+    WGPUBuffer pt_light_ssbo;
+    uint64_t pt_light_cap;
+    WGPUTexture pt_env_tex;
+    WGPUTextureView pt_env_view;
+
+    uint32_t pt_target_w;
+    uint32_t pt_target_h;
+    uint64_t pt_out_size;
+    WGPUBuffer pt_accum_ssbo;
+    WGPUBuffer pt_out_ssbo;
+    WGPUBuffer pt_readback_buf;
+
+    WGPUBindGroup pt_bg;
+    int pt_bg_valid;
 } GpuVkState;
 
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 static GpuVkState g_st;
 static _Atomic int g_device_error = 0;
 static _Atomic int g_device_lost = 0;
+static _Atomic int g_error_logged = 0;
 
 static uint64_t align_up_u64(uint64_t v, uint64_t align) {
     if (align == 0) {
@@ -168,6 +267,16 @@ static int load_wgpu_symbols(WgpuFns *out, void *handle, int owns_dl) {
             return 0;                                                          \
         }                                                                      \
         memcpy(&out->field, &p, sizeof(p));                                    \
+    } while (0)
+
+#define LOAD_OPT_SYM(field, sym, ok_flag)                                      \
+    do {                                                                       \
+        void *p = lookup_sym(handle, sym);                                     \
+        if (p) {                                                               \
+            memcpy(&out->field, &p, sizeof(p));                                \
+        } else {                                                               \
+            (ok_flag) = 0;                                                     \
+        }                                                                      \
     } while (0)
 
     LOAD_SYM(createInstance, "wgpuCreateInstance");
@@ -216,6 +325,19 @@ static int load_wgpu_symbols(WgpuFns *out, void *handle, int owns_dl) {
     LOAD_SYM(pipelineLayoutRelease, "wgpuPipelineLayoutRelease");
     LOAD_SYM(renderPipelineRelease, "wgpuRenderPipelineRelease");
 
+    int compute_ok = 1;
+    LOAD_OPT_SYM(deviceCreateComputePipeline, "wgpuDeviceCreateComputePipeline", compute_ok);
+    LOAD_OPT_SYM(commandEncoderBeginComputePass, "wgpuCommandEncoderBeginComputePass", compute_ok);
+    LOAD_OPT_SYM(computePassEncoderSetPipeline, "wgpuComputePassEncoderSetPipeline", compute_ok);
+    LOAD_OPT_SYM(computePassEncoderSetBindGroup, "wgpuComputePassEncoderSetBindGroup", compute_ok);
+    LOAD_OPT_SYM(computePassEncoderDispatchWorkgroups, "wgpuComputePassEncoderDispatchWorkgroups", compute_ok);
+    LOAD_OPT_SYM(computePassEncoderEnd, "wgpuComputePassEncoderEnd", compute_ok);
+    LOAD_OPT_SYM(computePassEncoderRelease, "wgpuComputePassEncoderRelease", compute_ok);
+    LOAD_OPT_SYM(computePipelineRelease, "wgpuComputePipelineRelease", compute_ok);
+    LOAD_OPT_SYM(commandEncoderCopyBufferToBuffer, "wgpuCommandEncoderCopyBufferToBuffer", compute_ok);
+    out->compute_available = compute_ok;
+
+#undef LOAD_OPT_SYM
 #undef LOAD_SYM
     return 1;
 }
@@ -292,11 +414,22 @@ static void on_uncaptured_error(
     void *userdata2
 ) {
     (void)device;
-    (void)type;
-    (void)message;
     (void)userdata1;
     (void)userdata2;
     atomic_store(&g_device_error, 1);
+    if (atomic_exchange(&g_error_logged, 1) == 0) {
+        size_t len = message.data ? message.length : 0u;
+        if (len > 4096u) {
+            len = 4096u;
+        }
+        fprintf(
+            stderr,
+            "[zstudio-gpu] wgpu error type=%u: %.*s\n",
+            (unsigned)type,
+            (int)len,
+            message.data ? message.data : "(no message)"
+        );
+    }
 }
 
 static void on_device_lost(
@@ -373,12 +506,84 @@ static void release_targets_locked(void) {
     g_st.readback_size = 0;
 }
 
+static void release_shadow_target_locked(void) {
+    if (g_st.geo_ext_bg_v2) {
+        g_st.fn.bindGroupRelease(g_st.geo_ext_bg_v2);
+        g_st.geo_ext_bg_v2 = NULL;
+    }
+    g_st.geo_ext_bg_v2_valid = 0;
+    if (g_st.shadow_view) {
+        g_st.fn.textureViewRelease(g_st.shadow_view);
+        g_st.shadow_view = NULL;
+    }
+    if (g_st.shadow_tex) {
+        g_st.fn.textureRelease(g_st.shadow_tex);
+        g_st.shadow_tex = NULL;
+    }
+}
+
+static void release_pbr_locked(void) {
+    if (g_st.geo_ext_bg_v2) {
+        g_st.fn.bindGroupRelease(g_st.geo_ext_bg_v2);
+        g_st.geo_ext_bg_v2 = NULL;
+    }
+    g_st.geo_ext_bg_v2_valid = 0;
+
+    if (g_st.pbr_albedo_view) {
+        g_st.fn.textureViewRelease(g_st.pbr_albedo_view);
+        g_st.pbr_albedo_view = NULL;
+    }
+    if (g_st.pbr_albedo_tex) {
+        g_st.fn.textureRelease(g_st.pbr_albedo_tex);
+        g_st.pbr_albedo_tex = NULL;
+    }
+    if (g_st.pbr_normal_view) {
+        g_st.fn.textureViewRelease(g_st.pbr_normal_view);
+        g_st.pbr_normal_view = NULL;
+    }
+    if (g_st.pbr_normal_tex) {
+        g_st.fn.textureRelease(g_st.pbr_normal_tex);
+        g_st.pbr_normal_tex = NULL;
+    }
+    if (g_st.pbr_orm_view) {
+        g_st.fn.textureViewRelease(g_st.pbr_orm_view);
+        g_st.pbr_orm_view = NULL;
+    }
+    if (g_st.pbr_orm_tex) {
+        g_st.fn.textureRelease(g_st.pbr_orm_tex);
+        g_st.pbr_orm_tex = NULL;
+    }
+    if (g_st.pbr_emissive_view) {
+        g_st.fn.textureViewRelease(g_st.pbr_emissive_view);
+        g_st.pbr_emissive_view = NULL;
+    }
+    if (g_st.pbr_emissive_tex) {
+        g_st.fn.textureRelease(g_st.pbr_emissive_tex);
+        g_st.pbr_emissive_tex = NULL;
+    }
+    if (g_st.mat_layer_ssbo) {
+        g_st.fn.bufferRelease(g_st.mat_layer_ssbo);
+        g_st.mat_layer_ssbo = NULL;
+    }
+    g_st.mat_layer_cap = 0;
+    g_st.pbr_valid = 0;
+    g_st.pbr_hash = 0;
+    g_st.cached_pbr_size = 0;
+    g_st.cached_pbr_layers = 0;
+    g_st.cached_mat_layer_len = 0;
+}
+
 static void release_mesh_locked(void) {
     if (g_st.geo_bg) {
         g_st.fn.bindGroupRelease(g_st.geo_bg);
         g_st.geo_bg = NULL;
     }
     g_st.geo_bg_valid = 0;
+    if (g_st.geo_bg_v2) {
+        g_st.fn.bindGroupRelease(g_st.geo_bg_v2);
+        g_st.geo_bg_v2 = NULL;
+    }
+    g_st.geo_bg_v2_valid = 0;
 
     if (g_st.env_view) {
         g_st.fn.textureViewRelease(g_st.env_view);
@@ -418,30 +623,12 @@ static void release_mesh_locked(void) {
     g_st.mesh_hash = 0;
 }
 
-static void release_pipelines_locked(void) {
-    if (g_st.geo_bg) {
-        g_st.fn.bindGroupRelease(g_st.geo_bg);
-        g_st.geo_bg = NULL;
-    }
-    g_st.geo_bg_valid = 0;
+static void release_post_pipeline_locked(void) {
     if (g_st.post_bg) {
         g_st.fn.bindGroupRelease(g_st.post_bg);
         g_st.post_bg = NULL;
     }
     g_st.post_bg_valid = 0;
-
-    if (g_st.geo_pipe) {
-        g_st.fn.renderPipelineRelease(g_st.geo_pipe);
-        g_st.geo_pipe = NULL;
-    }
-    if (g_st.geo_pl) {
-        g_st.fn.pipelineLayoutRelease(g_st.geo_pl);
-        g_st.geo_pl = NULL;
-    }
-    if (g_st.geo_bgl) {
-        g_st.fn.bindGroupLayoutRelease(g_st.geo_bgl);
-        g_st.geo_bgl = NULL;
-    }
     if (g_st.post_pipe) {
         g_st.fn.renderPipelineRelease(g_st.post_pipe);
         g_st.post_pipe = NULL;
@@ -454,14 +641,183 @@ static void release_pipelines_locked(void) {
         g_st.fn.bindGroupLayoutRelease(g_st.post_bgl);
         g_st.post_bgl = NULL;
     }
-    g_st.shader_hash = 0;
+    g_st.post_shader_hash = 0;
+}
+
+static void release_geo_v1_pipeline_locked(void) {
+    if (g_st.geo_bg) {
+        g_st.fn.bindGroupRelease(g_st.geo_bg);
+        g_st.geo_bg = NULL;
+    }
+    g_st.geo_bg_valid = 0;
+    if (g_st.geo_pipe) {
+        g_st.fn.renderPipelineRelease(g_st.geo_pipe);
+        g_st.geo_pipe = NULL;
+    }
+    if (g_st.geo_pl) {
+        g_st.fn.pipelineLayoutRelease(g_st.geo_pl);
+        g_st.geo_pl = NULL;
+    }
+    if (g_st.geo_bgl) {
+        g_st.fn.bindGroupLayoutRelease(g_st.geo_bgl);
+        g_st.geo_bgl = NULL;
+    }
+    g_st.geo_shader_hash = 0;
+}
+
+static void release_v2_pipelines_locked(void) {
+    if (g_st.shadow_bg) {
+        g_st.fn.bindGroupRelease(g_st.shadow_bg);
+        g_st.shadow_bg = NULL;
+    }
+    g_st.shadow_bg_valid = 0;
+    if (g_st.geo_bg_v2) {
+        g_st.fn.bindGroupRelease(g_st.geo_bg_v2);
+        g_st.geo_bg_v2 = NULL;
+    }
+    g_st.geo_bg_v2_valid = 0;
+    if (g_st.geo_ext_bg_v2) {
+        g_st.fn.bindGroupRelease(g_st.geo_ext_bg_v2);
+        g_st.geo_ext_bg_v2 = NULL;
+    }
+    g_st.geo_ext_bg_v2_valid = 0;
+
+    if (g_st.shadow_pipe) {
+        g_st.fn.renderPipelineRelease(g_st.shadow_pipe);
+        g_st.shadow_pipe = NULL;
+    }
+    if (g_st.shadow_pl) {
+        g_st.fn.pipelineLayoutRelease(g_st.shadow_pl);
+        g_st.shadow_pl = NULL;
+    }
+    if (g_st.shadow_bgl) {
+        g_st.fn.bindGroupLayoutRelease(g_st.shadow_bgl);
+        g_st.shadow_bgl = NULL;
+    }
+    if (g_st.geo_pipe_v2) {
+        g_st.fn.renderPipelineRelease(g_st.geo_pipe_v2);
+        g_st.geo_pipe_v2 = NULL;
+    }
+    if (g_st.geo_pl_v2) {
+        g_st.fn.pipelineLayoutRelease(g_st.geo_pl_v2);
+        g_st.geo_pl_v2 = NULL;
+    }
+    if (g_st.geo_ext_bgl_v2) {
+        g_st.fn.bindGroupLayoutRelease(g_st.geo_ext_bgl_v2);
+        g_st.geo_ext_bgl_v2 = NULL;
+    }
+    if (g_st.geo_bgl_v2) {
+        g_st.fn.bindGroupLayoutRelease(g_st.geo_bgl_v2);
+        g_st.geo_bgl_v2 = NULL;
+    }
+    g_st.v2_shader_hash = 0;
+}
+
+static void release_pt_targets_locked(void) {
+    if (g_st.pt_bg) {
+        g_st.fn.bindGroupRelease(g_st.pt_bg);
+        g_st.pt_bg = NULL;
+    }
+    g_st.pt_bg_valid = 0;
+    if (g_st.pt_readback_buf) {
+        g_st.fn.bufferRelease(g_st.pt_readback_buf);
+        g_st.pt_readback_buf = NULL;
+    }
+    if (g_st.pt_out_ssbo) {
+        g_st.fn.bufferRelease(g_st.pt_out_ssbo);
+        g_st.pt_out_ssbo = NULL;
+    }
+    if (g_st.pt_accum_ssbo) {
+        g_st.fn.bufferRelease(g_st.pt_accum_ssbo);
+        g_st.pt_accum_ssbo = NULL;
+    }
+    g_st.pt_target_w = 0;
+    g_st.pt_target_h = 0;
+    g_st.pt_out_size = 0;
+}
+
+static void release_pt_scene_locked(void) {
+    if (g_st.pt_bg) {
+        g_st.fn.bindGroupRelease(g_st.pt_bg);
+        g_st.pt_bg = NULL;
+    }
+    g_st.pt_bg_valid = 0;
+    if (g_st.pt_env_view) {
+        g_st.fn.textureViewRelease(g_st.pt_env_view);
+        g_st.pt_env_view = NULL;
+    }
+    if (g_st.pt_env_tex) {
+        g_st.fn.textureRelease(g_st.pt_env_tex);
+        g_st.pt_env_tex = NULL;
+    }
+    if (g_st.pt_light_ssbo) {
+        g_st.fn.bufferRelease(g_st.pt_light_ssbo);
+        g_st.pt_light_ssbo = NULL;
+    }
+    if (g_st.pt_mat_ssbo) {
+        g_st.fn.bufferRelease(g_st.pt_mat_ssbo);
+        g_st.pt_mat_ssbo = NULL;
+    }
+    if (g_st.pt_tri_ssbo) {
+        g_st.fn.bufferRelease(g_st.pt_tri_ssbo);
+        g_st.pt_tri_ssbo = NULL;
+    }
+    if (g_st.pt_bvh_ssbo) {
+        g_st.fn.bufferRelease(g_st.pt_bvh_ssbo);
+        g_st.pt_bvh_ssbo = NULL;
+    }
+    g_st.pt_bvh_cap = 0;
+    g_st.pt_tri_cap = 0;
+    g_st.pt_mat_cap = 0;
+    g_st.pt_light_cap = 0;
+    g_st.pt_cached_bvh_len = 0;
+    g_st.pt_cached_tri_len = 0;
+    g_st.pt_cached_mat_len = 0;
+    g_st.pt_cached_light_len = 0;
+    g_st.pt_cached_env_w = 0;
+    g_st.pt_cached_env_h = 0;
+    g_st.pt_scene_valid = 0;
+    g_st.pt_scene_hash = 0;
+}
+
+static void release_pt_pipeline_locked(void) {
+    if (g_st.pt_bg) {
+        g_st.fn.bindGroupRelease(g_st.pt_bg);
+        g_st.pt_bg = NULL;
+    }
+    g_st.pt_bg_valid = 0;
+    if (g_st.pt_denoise_pipe && g_st.fn.computePipelineRelease) {
+        g_st.fn.computePipelineRelease(g_st.pt_denoise_pipe);
+        g_st.pt_denoise_pipe = NULL;
+    }
+    if (g_st.pt_pipe && g_st.fn.computePipelineRelease) {
+        g_st.fn.computePipelineRelease(g_st.pt_pipe);
+        g_st.pt_pipe = NULL;
+    }
+    if (g_st.pt_pl) {
+        g_st.fn.pipelineLayoutRelease(g_st.pt_pl);
+        g_st.pt_pl = NULL;
+    }
+    if (g_st.pt_bgl) {
+        g_st.fn.bindGroupLayoutRelease(g_st.pt_bgl);
+        g_st.pt_bgl = NULL;
+    }
+    g_st.pt_shader_hash = 0;
 }
 
 static void shutdown_locked(void) {
     if (g_st.fn.deviceRelease) {
         release_targets_locked();
+        release_shadow_target_locked();
+        release_pbr_locked();
         release_mesh_locked();
-        release_pipelines_locked();
+        release_geo_v1_pipeline_locked();
+        release_v2_pipelines_locked();
+        release_post_pipeline_locked();
+        release_pt_targets_locked();
+        release_pt_scene_locked();
+        release_pt_pipeline_locked();
+
         if (g_st.cam_ubo) {
             g_st.fn.bufferRelease(g_st.cam_ubo);
             g_st.cam_ubo = NULL;
@@ -472,6 +828,21 @@ static void shutdown_locked(void) {
             g_st.post_ubo = NULL;
         }
         g_st.post_ubo_cap = 0;
+        if (g_st.shadow_ubo) {
+            g_st.fn.bufferRelease(g_st.shadow_ubo);
+            g_st.shadow_ubo = NULL;
+        }
+        g_st.shadow_ubo_cap = 0;
+        if (g_st.ext_ubo) {
+            g_st.fn.bufferRelease(g_st.ext_ubo);
+            g_st.ext_ubo = NULL;
+        }
+        g_st.ext_ubo_cap = 0;
+        if (g_st.pt_ubo) {
+            g_st.fn.bufferRelease(g_st.pt_ubo);
+            g_st.pt_ubo = NULL;
+        }
+        g_st.pt_ubo_cap = 0;
         if (g_st.queue) {
             g_st.fn.queueRelease(g_st.queue);
             g_st.queue = NULL;
@@ -495,6 +866,7 @@ static void shutdown_locked(void) {
     memset(&g_st, 0, sizeof(g_st));
     atomic_store(&g_device_error, 0);
     atomic_store(&g_device_lost, 0);
+    atomic_store(&g_error_logged, 0);
 }
 
 static int ensure_device_locked(void) {
@@ -510,6 +882,7 @@ static int ensure_device_locked(void) {
     g_st.available = 0;
     atomic_store(&g_device_error, 0);
     atomic_store(&g_device_lost, 0);
+    atomic_store(&g_error_logged, 0);
 
     if (!resolve_wgpu_library(&g_st.fn)) {
         return 0;
@@ -582,81 +955,37 @@ static WGPUShaderModule create_wgsl_module(const uint8_t *src, uint64_t len) {
     return g_st.fn.deviceCreateShaderModule(g_st.device, &desc);
 }
 
-static int ensure_pipelines_locked(
-    const uint8_t *geo_wgsl,
-    uint64_t geo_wgsl_len,
-    const uint8_t *post_wgsl,
-    uint64_t post_wgsl_len
-) {
-    uint64_t sh = UINT64_C(14695981039346656037);
-    sh = fnv1a_mix(sh, geo_wgsl, geo_wgsl_len);
-    sh = fnv1a_mix(sh, (const uint8_t *)"|", 1);
-    sh = fnv1a_mix(sh, post_wgsl, post_wgsl_len);
+static void init_geo_group0_entries(WGPUBindGroupLayoutEntry entries[4]) {
+    entries[0] = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+    entries[0].binding = 0;
+    entries[0].visibility = WGPUShaderStage_Vertex | WGPUShaderStage_Fragment;
+    entries[0].buffer.type = WGPUBufferBindingType_Uniform;
+    entries[0].buffer.hasDynamicOffset = WGPU_FALSE;
+    entries[0].buffer.minBindingSize = 0;
 
-    if (g_st.geo_pipe && g_st.post_pipe && g_st.shader_hash == sh) {
-        return 1;
-    }
+    entries[1] = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+    entries[1].binding = 1;
+    entries[1].visibility = WGPUShaderStage_Fragment;
+    entries[1].texture.sampleType = WGPUTextureSampleType_UnfilterableFloat;
+    entries[1].texture.viewDimension = WGPUTextureViewDimension_2D;
+    entries[1].texture.multisampled = WGPU_FALSE;
 
-    release_pipelines_locked();
-    atomic_store(&g_device_error, 0);
+    entries[2] = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+    entries[2].binding = 2;
+    entries[2].visibility = WGPUShaderStage_Fragment;
+    entries[2].buffer.type = WGPUBufferBindingType_ReadOnlyStorage;
+    entries[2].buffer.hasDynamicOffset = WGPU_FALSE;
+    entries[2].buffer.minBindingSize = 0;
 
-    // --- Pass 1: Physical PBR + PMREM geometry pipeline (RGBA16Float + Depth32Float) ---
-    WGPUShaderModule geo_mod = create_wgsl_module(geo_wgsl, geo_wgsl_len);
-    if (!geo_mod || atomic_load(&g_device_error)) {
-        if (geo_mod) g_st.fn.shaderModuleRelease(geo_mod);
-        return 0;
-    }
+    entries[3] = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+    entries[3].binding = 3;
+    entries[3].visibility = WGPUShaderStage_Fragment;
+    entries[3].buffer.type = WGPUBufferBindingType_ReadOnlyStorage;
+    entries[3].buffer.hasDynamicOffset = WGPU_FALSE;
+    entries[3].buffer.minBindingSize = 0;
+}
 
-    WGPUBindGroupLayoutEntry geo_entries[4];
-    geo_entries[0] = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
-    geo_entries[0].binding = 0;
-    geo_entries[0].visibility = WGPUShaderStage_Vertex | WGPUShaderStage_Fragment;
-    geo_entries[0].buffer.type = WGPUBufferBindingType_Uniform;
-    geo_entries[0].buffer.hasDynamicOffset = WGPU_FALSE;
-    geo_entries[0].buffer.minBindingSize = 0;
-
-    geo_entries[1] = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
-    geo_entries[1].binding = 1;
-    geo_entries[1].visibility = WGPUShaderStage_Fragment;
-    geo_entries[1].texture.sampleType = WGPUTextureSampleType_UnfilterableFloat;
-    geo_entries[1].texture.viewDimension = WGPUTextureViewDimension_2D;
-    geo_entries[1].texture.multisampled = WGPU_FALSE;
-
-    geo_entries[2] = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
-    geo_entries[2].binding = 2;
-    geo_entries[2].visibility = WGPUShaderStage_Fragment;
-    geo_entries[2].buffer.type = WGPUBufferBindingType_ReadOnlyStorage;
-    geo_entries[2].buffer.hasDynamicOffset = WGPU_FALSE;
-    geo_entries[2].buffer.minBindingSize = 0;
-
-    geo_entries[3] = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
-    geo_entries[3].binding = 3;
-    geo_entries[3].visibility = WGPUShaderStage_Fragment;
-    geo_entries[3].buffer.type = WGPUBufferBindingType_ReadOnlyStorage;
-    geo_entries[3].buffer.hasDynamicOffset = WGPU_FALSE;
-    geo_entries[3].buffer.minBindingSize = 0;
-
-    WGPUBindGroupLayoutDescriptor geo_bgl_desc = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
-    geo_bgl_desc.entryCount = 4;
-    geo_bgl_desc.entries = geo_entries;
-    g_st.geo_bgl = g_st.fn.deviceCreateBindGroupLayout(g_st.device, &geo_bgl_desc);
-    if (!g_st.geo_bgl) {
-        g_st.fn.shaderModuleRelease(geo_mod);
-        release_pipelines_locked();
-        return 0;
-    }
-
-    WGPUPipelineLayoutDescriptor geo_pl_desc = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
-    geo_pl_desc.bindGroupLayoutCount = 1;
-    geo_pl_desc.bindGroupLayouts = &g_st.geo_bgl;
-    g_st.geo_pl = g_st.fn.deviceCreatePipelineLayout(g_st.device, &geo_pl_desc);
-    if (!g_st.geo_pl) {
-        g_st.fn.shaderModuleRelease(geo_mod);
-        release_pipelines_locked();
-        return 0;
-    }
-
-    WGPUVertexAttribute attrs[6];
+static void init_geo_vertex_attrs(WGPUVertexAttribute attrs[6]) {
     attrs[0] = WGPU_VERTEX_ATTRIBUTE_INIT;
     attrs[0].format = WGPUVertexFormat_Float32x3;
     attrs[0].offset = 0;
@@ -686,6 +1015,147 @@ static int ensure_pipelines_locked(
     attrs[5].format = WGPUVertexFormat_Uint32;
     attrs[5].offset = 52;
     attrs[5].shaderLocation = 5;
+}
+
+static int ensure_post_pipeline_locked(
+    const uint8_t *post_wgsl,
+    uint64_t post_wgsl_len
+) {
+    uint64_t sh = fnv1a_mix(UINT64_C(14695981039346656037), post_wgsl, post_wgsl_len);
+    if (g_st.post_pipe && g_st.post_bgl && g_st.post_shader_hash == sh) {
+        return 1;
+    }
+
+    release_post_pipeline_locked();
+    atomic_store(&g_device_error, 0);
+
+    WGPUShaderModule post_mod = create_wgsl_module(post_wgsl, post_wgsl_len);
+    if (!post_mod || atomic_load(&g_device_error)) {
+        if (post_mod) g_st.fn.shaderModuleRelease(post_mod);
+        return 0;
+    }
+
+    WGPUBindGroupLayoutEntry post_entries[2];
+    post_entries[0] = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+    post_entries[0].binding = 0;
+    post_entries[0].visibility = WGPUShaderStage_Fragment;
+    post_entries[0].texture.sampleType = WGPUTextureSampleType_UnfilterableFloat;
+    post_entries[0].texture.viewDimension = WGPUTextureViewDimension_2D;
+    post_entries[0].texture.multisampled = WGPU_FALSE;
+
+    post_entries[1] = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+    post_entries[1].binding = 1;
+    post_entries[1].visibility = WGPUShaderStage_Fragment;
+    post_entries[1].buffer.type = WGPUBufferBindingType_Uniform;
+    post_entries[1].buffer.hasDynamicOffset = WGPU_FALSE;
+    post_entries[1].buffer.minBindingSize = 0;
+
+    WGPUBindGroupLayoutDescriptor post_bgl_desc = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+    post_bgl_desc.entryCount = 2;
+    post_bgl_desc.entries = post_entries;
+    g_st.post_bgl = g_st.fn.deviceCreateBindGroupLayout(g_st.device, &post_bgl_desc);
+    if (!g_st.post_bgl) {
+        g_st.fn.shaderModuleRelease(post_mod);
+        release_post_pipeline_locked();
+        return 0;
+    }
+
+    WGPUPipelineLayoutDescriptor post_pl_desc = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
+    post_pl_desc.bindGroupLayoutCount = 1;
+    post_pl_desc.bindGroupLayouts = &g_st.post_bgl;
+    g_st.post_pl = g_st.fn.deviceCreatePipelineLayout(g_st.device, &post_pl_desc);
+    if (!g_st.post_pl) {
+        g_st.fn.shaderModuleRelease(post_mod);
+        release_post_pipeline_locked();
+        return 0;
+    }
+
+    WGPUColorTargetState post_color_target = WGPU_COLOR_TARGET_STATE_INIT;
+    post_color_target.format = WGPUTextureFormat_RGBA8Unorm;
+    post_color_target.writeMask = WGPUColorWriteMask_All;
+
+    WGPUFragmentState post_frag = WGPU_FRAGMENT_STATE_INIT;
+    post_frag.module = post_mod;
+    post_frag.entryPoint.data = "fs_main";
+    post_frag.entryPoint.length = 7;
+    post_frag.targetCount = 1;
+    post_frag.targets = &post_color_target;
+
+    WGPURenderPipelineDescriptor post_rp_desc = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+    post_rp_desc.layout = g_st.post_pl;
+    post_rp_desc.vertex.module = post_mod;
+    post_rp_desc.vertex.entryPoint.data = "vs_main";
+    post_rp_desc.vertex.entryPoint.length = 7;
+    post_rp_desc.vertex.bufferCount = 0;
+    post_rp_desc.vertex.buffers = NULL;
+    post_rp_desc.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+    post_rp_desc.primitive.frontFace = WGPUFrontFace_CCW;
+    post_rp_desc.primitive.cullMode = WGPUCullMode_None;
+    post_rp_desc.depthStencil = NULL;
+    post_rp_desc.multisample.count = 1;
+    post_rp_desc.multisample.mask = 0xFFFFFFFFu;
+    post_rp_desc.fragment = &post_frag;
+
+    g_st.post_pipe = g_st.fn.deviceCreateRenderPipeline(g_st.device, &post_rp_desc);
+    g_st.fn.shaderModuleRelease(post_mod);
+    if (!g_st.post_pipe || atomic_load(&g_device_error)) {
+        release_post_pipeline_locked();
+        return 0;
+    }
+
+    g_st.post_shader_hash = sh;
+    return 1;
+}
+
+static int ensure_pipelines_locked(
+    const uint8_t *geo_wgsl,
+    uint64_t geo_wgsl_len,
+    const uint8_t *post_wgsl,
+    uint64_t post_wgsl_len
+) {
+    if (!ensure_post_pipeline_locked(post_wgsl, post_wgsl_len)) {
+        return 0;
+    }
+
+    uint64_t sh = fnv1a_mix(UINT64_C(14695981039346656037), geo_wgsl, geo_wgsl_len);
+    if (g_st.geo_pipe && g_st.geo_bgl && g_st.geo_shader_hash == sh) {
+        return 1;
+    }
+
+    release_geo_v1_pipeline_locked();
+    atomic_store(&g_device_error, 0);
+
+    WGPUShaderModule geo_mod = create_wgsl_module(geo_wgsl, geo_wgsl_len);
+    if (!geo_mod || atomic_load(&g_device_error)) {
+        if (geo_mod) g_st.fn.shaderModuleRelease(geo_mod);
+        return 0;
+    }
+
+    WGPUBindGroupLayoutEntry geo_entries[4];
+    init_geo_group0_entries(geo_entries);
+
+    WGPUBindGroupLayoutDescriptor geo_bgl_desc = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+    geo_bgl_desc.entryCount = 4;
+    geo_bgl_desc.entries = geo_entries;
+    g_st.geo_bgl = g_st.fn.deviceCreateBindGroupLayout(g_st.device, &geo_bgl_desc);
+    if (!g_st.geo_bgl) {
+        g_st.fn.shaderModuleRelease(geo_mod);
+        release_geo_v1_pipeline_locked();
+        return 0;
+    }
+
+    WGPUPipelineLayoutDescriptor geo_pl_desc = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
+    geo_pl_desc.bindGroupLayoutCount = 1;
+    geo_pl_desc.bindGroupLayouts = &g_st.geo_bgl;
+    g_st.geo_pl = g_st.fn.deviceCreatePipelineLayout(g_st.device, &geo_pl_desc);
+    if (!g_st.geo_pl) {
+        g_st.fn.shaderModuleRelease(geo_mod);
+        release_geo_v1_pipeline_locked();
+        return 0;
+    }
+
+    WGPUVertexAttribute attrs[6];
+    init_geo_vertex_attrs(attrs);
 
     WGPUVertexBufferLayout vbl = WGPU_VERTEX_BUFFER_LAYOUT_INIT;
     vbl.stepMode = WGPUVertexStepMode_Vertex;
@@ -727,87 +1197,343 @@ static int ensure_pipelines_locked(
     g_st.geo_pipe = g_st.fn.deviceCreateRenderPipeline(g_st.device, &geo_rp_desc);
     g_st.fn.shaderModuleRelease(geo_mod);
     if (!g_st.geo_pipe || atomic_load(&g_device_error)) {
-        release_pipelines_locked();
+        release_geo_v1_pipeline_locked();
         return 0;
     }
 
-    // --- Pass 2: Fullscreen Bloom + AgX post pipeline (RGBA8Unorm) ---
-    WGPUShaderModule post_mod = create_wgsl_module(post_wgsl, post_wgsl_len);
-    if (!post_mod || atomic_load(&g_device_error)) {
-        if (post_mod) g_st.fn.shaderModuleRelease(post_mod);
-        release_pipelines_locked();
+    g_st.geo_shader_hash = sh;
+    return 1;
+}
+
+static int ensure_v2_pipelines_locked(
+    const uint8_t *shadow_wgsl,
+    uint64_t shadow_wgsl_len,
+    const uint8_t *geo_wgsl,
+    uint64_t geo_wgsl_len,
+    const uint8_t *post_wgsl,
+    uint64_t post_wgsl_len
+) {
+    if (!ensure_post_pipeline_locked(post_wgsl, post_wgsl_len)) {
         return 0;
     }
 
-    WGPUBindGroupLayoutEntry post_entries[2];
-    post_entries[0] = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
-    post_entries[0].binding = 0;
-    post_entries[0].visibility = WGPUShaderStage_Fragment;
-    post_entries[0].texture.sampleType = WGPUTextureSampleType_UnfilterableFloat;
-    post_entries[0].texture.viewDimension = WGPUTextureViewDimension_2D;
-    post_entries[0].texture.multisampled = WGPU_FALSE;
+    uint64_t sh = UINT64_C(14695981039346656037);
+    sh = fnv1a_mix(sh, shadow_wgsl, shadow_wgsl_len);
+    sh = fnv1a_mix(sh, (const uint8_t *)"|", 1);
+    sh = fnv1a_mix(sh, geo_wgsl, geo_wgsl_len);
+    sh = fnv1a_mix(sh, (const uint8_t *)"|", 1);
+    sh = fnv1a_mix(sh, post_wgsl, post_wgsl_len);
 
-    post_entries[1] = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
-    post_entries[1].binding = 1;
-    post_entries[1].visibility = WGPUShaderStage_Fragment;
-    post_entries[1].buffer.type = WGPUBufferBindingType_Uniform;
-    post_entries[1].buffer.hasDynamicOffset = WGPU_FALSE;
-    post_entries[1].buffer.minBindingSize = 0;
+    if (g_st.shadow_pipe && g_st.geo_pipe_v2 && g_st.v2_shader_hash == sh) {
+        return 1;
+    }
 
-    WGPUBindGroupLayoutDescriptor post_bgl_desc = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
-    post_bgl_desc.entryCount = 2;
-    post_bgl_desc.entries = post_entries;
-    g_st.post_bgl = g_st.fn.deviceCreateBindGroupLayout(g_st.device, &post_bgl_desc);
-    if (!g_st.post_bgl) {
-        g_st.fn.shaderModuleRelease(post_mod);
-        release_pipelines_locked();
+    release_v2_pipelines_locked();
+    atomic_store(&g_device_error, 0);
+
+    // --- Pass 0: Light-space Shadow Depth pipeline (Depth32Float) ---
+    WGPUShaderModule sh_mod = create_wgsl_module(shadow_wgsl, shadow_wgsl_len);
+    if (!sh_mod || atomic_load(&g_device_error)) {
+        if (sh_mod) g_st.fn.shaderModuleRelease(sh_mod);
         return 0;
     }
 
-    WGPUPipelineLayoutDescriptor post_pl_desc = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
-    post_pl_desc.bindGroupLayoutCount = 1;
-    post_pl_desc.bindGroupLayouts = &g_st.post_bgl;
-    g_st.post_pl = g_st.fn.deviceCreatePipelineLayout(g_st.device, &post_pl_desc);
-    if (!g_st.post_pl) {
-        g_st.fn.shaderModuleRelease(post_mod);
-        release_pipelines_locked();
+    WGPUBindGroupLayoutEntry sh_entry = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+    sh_entry.binding = 0;
+    sh_entry.visibility = WGPUShaderStage_Vertex;
+    sh_entry.buffer.type = WGPUBufferBindingType_Uniform;
+    sh_entry.buffer.hasDynamicOffset = WGPU_FALSE;
+    sh_entry.buffer.minBindingSize = 0;
+
+    WGPUBindGroupLayoutDescriptor sh_bgl_desc = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+    sh_bgl_desc.entryCount = 1;
+    sh_bgl_desc.entries = &sh_entry;
+    g_st.shadow_bgl = g_st.fn.deviceCreateBindGroupLayout(g_st.device, &sh_bgl_desc);
+    if (!g_st.shadow_bgl) {
+        g_st.fn.shaderModuleRelease(sh_mod);
+        release_v2_pipelines_locked();
         return 0;
     }
 
-    WGPUColorTargetState post_color_target = WGPU_COLOR_TARGET_STATE_INIT;
-    post_color_target.format = WGPUTextureFormat_RGBA8Unorm;
-    post_color_target.writeMask = WGPUColorWriteMask_All;
-
-    WGPUFragmentState post_frag = WGPU_FRAGMENT_STATE_INIT;
-    post_frag.module = post_mod;
-    post_frag.entryPoint.data = "fs_main";
-    post_frag.entryPoint.length = 7;
-    post_frag.targetCount = 1;
-    post_frag.targets = &post_color_target;
-
-    WGPURenderPipelineDescriptor post_rp_desc = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
-    post_rp_desc.layout = g_st.post_pl;
-    post_rp_desc.vertex.module = post_mod;
-    post_rp_desc.vertex.entryPoint.data = "vs_main";
-    post_rp_desc.vertex.entryPoint.length = 7;
-    post_rp_desc.vertex.bufferCount = 0;
-    post_rp_desc.vertex.buffers = NULL;
-    post_rp_desc.primitive.topology = WGPUPrimitiveTopology_TriangleList;
-    post_rp_desc.primitive.frontFace = WGPUFrontFace_CCW;
-    post_rp_desc.primitive.cullMode = WGPUCullMode_None;
-    post_rp_desc.depthStencil = NULL;
-    post_rp_desc.multisample.count = 1;
-    post_rp_desc.multisample.mask = 0xFFFFFFFFu;
-    post_rp_desc.fragment = &post_frag;
-
-    g_st.post_pipe = g_st.fn.deviceCreateRenderPipeline(g_st.device, &post_rp_desc);
-    g_st.fn.shaderModuleRelease(post_mod);
-    if (!g_st.post_pipe || atomic_load(&g_device_error)) {
-        release_pipelines_locked();
+    WGPUPipelineLayoutDescriptor sh_pl_desc = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
+    sh_pl_desc.bindGroupLayoutCount = 1;
+    sh_pl_desc.bindGroupLayouts = &g_st.shadow_bgl;
+    g_st.shadow_pl = g_st.fn.deviceCreatePipelineLayout(g_st.device, &sh_pl_desc);
+    if (!g_st.shadow_pl) {
+        g_st.fn.shaderModuleRelease(sh_mod);
+        release_v2_pipelines_locked();
         return 0;
     }
 
-    g_st.shader_hash = sh;
+    WGPUVertexAttribute sh_attr = WGPU_VERTEX_ATTRIBUTE_INIT;
+    sh_attr.format = WGPUVertexFormat_Float32x3;
+    sh_attr.offset = 0;
+    sh_attr.shaderLocation = 0;
+
+    WGPUVertexBufferLayout sh_vbl = WGPU_VERTEX_BUFFER_LAYOUT_INIT;
+    sh_vbl.stepMode = WGPUVertexStepMode_Vertex;
+    sh_vbl.arrayStride = 56;
+    sh_vbl.attributeCount = 1;
+    sh_vbl.attributes = &sh_attr;
+
+    WGPUDepthStencilState sh_depth = WGPU_DEPTH_STENCIL_STATE_INIT;
+    sh_depth.format = WGPUTextureFormat_Depth32Float;
+    sh_depth.depthWriteEnabled = WGPUOptionalBool_True;
+    sh_depth.depthCompare = WGPUCompareFunction_LessEqual;
+    sh_depth.depthBias = 2;
+    sh_depth.depthBiasSlopeScale = 2.0f;
+    sh_depth.depthBiasClamp = 0.0f;
+
+    WGPURenderPipelineDescriptor sh_rp_desc = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+    sh_rp_desc.layout = g_st.shadow_pl;
+    sh_rp_desc.vertex.module = sh_mod;
+    sh_rp_desc.vertex.entryPoint.data = "vs_main";
+    sh_rp_desc.vertex.entryPoint.length = 7;
+    sh_rp_desc.vertex.bufferCount = 1;
+    sh_rp_desc.vertex.buffers = &sh_vbl;
+    sh_rp_desc.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+    sh_rp_desc.primitive.frontFace = WGPUFrontFace_CCW;
+    sh_rp_desc.primitive.cullMode = WGPUCullMode_None;
+    sh_rp_desc.depthStencil = &sh_depth;
+    sh_rp_desc.multisample.count = 1;
+    sh_rp_desc.multisample.mask = 0xFFFFFFFFu;
+    sh_rp_desc.fragment = NULL;
+
+    g_st.shadow_pipe = g_st.fn.deviceCreateRenderPipeline(g_st.device, &sh_rp_desc);
+    g_st.fn.shaderModuleRelease(sh_mod);
+    if (!g_st.shadow_pipe || atomic_load(&g_device_error)) {
+        release_v2_pipelines_locked();
+        return 0;
+    }
+
+    // --- Pass 1: PBR + ZSL + Shadow + UV PBR texture_2d_array pipeline ---
+    WGPUShaderModule geo_mod = create_wgsl_module(geo_wgsl, geo_wgsl_len);
+    if (!geo_mod || atomic_load(&g_device_error)) {
+        if (geo_mod) g_st.fn.shaderModuleRelease(geo_mod);
+        release_v2_pipelines_locked();
+        return 0;
+    }
+
+    WGPUBindGroupLayoutEntry g0_entries[4];
+    init_geo_group0_entries(g0_entries);
+    WGPUBindGroupLayoutDescriptor g0_bgl_desc = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+    g0_bgl_desc.entryCount = 4;
+    g0_bgl_desc.entries = g0_entries;
+    g_st.geo_bgl_v2 = g_st.fn.deviceCreateBindGroupLayout(g_st.device, &g0_bgl_desc);
+    if (!g_st.geo_bgl_v2) {
+        g_st.fn.shaderModuleRelease(geo_mod);
+        release_v2_pipelines_locked();
+        return 0;
+    }
+
+    WGPUBindGroupLayoutEntry g1_entries[7];
+    // b0: u_ext uniform
+    g1_entries[0] = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+    g1_entries[0].binding = 0;
+    g1_entries[0].visibility = WGPUShaderStage_Fragment;
+    g1_entries[0].buffer.type = WGPUBufferBindingType_Uniform;
+    g1_entries[0].buffer.hasDynamicOffset = WGPU_FALSE;
+    g1_entries[0].buffer.minBindingSize = 0;
+
+    // b1: shadow_tex (depth 2D)
+    g1_entries[1] = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+    g1_entries[1].binding = 1;
+    g1_entries[1].visibility = WGPUShaderStage_Fragment;
+    g1_entries[1].texture.sampleType = WGPUTextureSampleType_Depth;
+    g1_entries[1].texture.viewDimension = WGPUTextureViewDimension_2D;
+    g1_entries[1].texture.multisampled = WGPU_FALSE;
+
+    // b2..b5: pbr_{albedo,normal,orm,emissive}_arr (texture_2d_array<f32>)
+    for (uint32_t ti = 2; ti <= 5; ++ti) {
+        g1_entries[ti] = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+        g1_entries[ti].binding = ti;
+        g1_entries[ti].visibility = WGPUShaderStage_Fragment;
+        g1_entries[ti].texture.sampleType = WGPUTextureSampleType_UnfilterableFloat;
+        g1_entries[ti].texture.viewDimension = WGPUTextureViewDimension_2DArray;
+        g1_entries[ti].texture.multisampled = WGPU_FALSE;
+    }
+
+    // b6: mat_pbr_layer (read-only storage array<i32>)
+    g1_entries[6] = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+    g1_entries[6].binding = 6;
+    g1_entries[6].visibility = WGPUShaderStage_Fragment;
+    g1_entries[6].buffer.type = WGPUBufferBindingType_ReadOnlyStorage;
+    g1_entries[6].buffer.hasDynamicOffset = WGPU_FALSE;
+    g1_entries[6].buffer.minBindingSize = 0;
+
+    WGPUBindGroupLayoutDescriptor g1_bgl_desc = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+    g1_bgl_desc.entryCount = 7;
+    g1_bgl_desc.entries = g1_entries;
+    g_st.geo_ext_bgl_v2 = g_st.fn.deviceCreateBindGroupLayout(g_st.device, &g1_bgl_desc);
+    if (!g_st.geo_ext_bgl_v2) {
+        g_st.fn.shaderModuleRelease(geo_mod);
+        release_v2_pipelines_locked();
+        return 0;
+    }
+
+    WGPUBindGroupLayout bgls[2] = { g_st.geo_bgl_v2, g_st.geo_ext_bgl_v2 };
+    WGPUPipelineLayoutDescriptor geo_pl_desc = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
+    geo_pl_desc.bindGroupLayoutCount = 2;
+    geo_pl_desc.bindGroupLayouts = bgls;
+    g_st.geo_pl_v2 = g_st.fn.deviceCreatePipelineLayout(g_st.device, &geo_pl_desc);
+    if (!g_st.geo_pl_v2) {
+        g_st.fn.shaderModuleRelease(geo_mod);
+        release_v2_pipelines_locked();
+        return 0;
+    }
+
+    WGPUVertexAttribute attrs[6];
+    init_geo_vertex_attrs(attrs);
+
+    WGPUVertexBufferLayout vbl = WGPU_VERTEX_BUFFER_LAYOUT_INIT;
+    vbl.stepMode = WGPUVertexStepMode_Vertex;
+    vbl.arrayStride = 56;
+    vbl.attributeCount = 6;
+    vbl.attributes = attrs;
+
+    WGPUColorTargetState geo_color_target = WGPU_COLOR_TARGET_STATE_INIT;
+    geo_color_target.format = WGPUTextureFormat_RGBA16Float;
+    geo_color_target.writeMask = WGPUColorWriteMask_All;
+
+    WGPUFragmentState geo_frag = WGPU_FRAGMENT_STATE_INIT;
+    geo_frag.module = geo_mod;
+    geo_frag.entryPoint.data = "fs_main";
+    geo_frag.entryPoint.length = 7;
+    geo_frag.targetCount = 1;
+    geo_frag.targets = &geo_color_target;
+
+    WGPUDepthStencilState depth_state = WGPU_DEPTH_STENCIL_STATE_INIT;
+    depth_state.format = WGPUTextureFormat_Depth32Float;
+    depth_state.depthWriteEnabled = WGPUOptionalBool_True;
+    depth_state.depthCompare = WGPUCompareFunction_Less;
+
+    WGPURenderPipelineDescriptor geo_rp_desc = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+    geo_rp_desc.layout = g_st.geo_pl_v2;
+    geo_rp_desc.vertex.module = geo_mod;
+    geo_rp_desc.vertex.entryPoint.data = "vs_main";
+    geo_rp_desc.vertex.entryPoint.length = 7;
+    geo_rp_desc.vertex.bufferCount = 1;
+    geo_rp_desc.vertex.buffers = &vbl;
+    geo_rp_desc.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+    geo_rp_desc.primitive.frontFace = WGPUFrontFace_CCW;
+    geo_rp_desc.primitive.cullMode = WGPUCullMode_Back;
+    geo_rp_desc.depthStencil = &depth_state;
+    geo_rp_desc.multisample.count = 1;
+    geo_rp_desc.multisample.mask = 0xFFFFFFFFu;
+    geo_rp_desc.fragment = &geo_frag;
+
+    g_st.geo_pipe_v2 = g_st.fn.deviceCreateRenderPipeline(g_st.device, &geo_rp_desc);
+    g_st.fn.shaderModuleRelease(geo_mod);
+    if (!g_st.geo_pipe_v2 || atomic_load(&g_device_error)) {
+        release_v2_pipelines_locked();
+        return 0;
+    }
+
+    g_st.v2_shader_hash = sh;
+    return 1;
+}
+
+static int ensure_pt_pipeline_locked(const uint8_t *pt_wgsl, uint64_t pt_wgsl_len) {
+    if (!g_st.fn.compute_available) {
+        return 0;
+    }
+    uint64_t sh = fnv1a_mix(UINT64_C(14695981039346656037), pt_wgsl, pt_wgsl_len);
+    if (g_st.pt_pipe && g_st.pt_bgl && g_st.pt_shader_hash == sh) {
+        return 1;
+    }
+
+    release_pt_pipeline_locked();
+    atomic_store(&g_device_error, 0);
+
+    WGPUShaderModule pt_mod = create_wgsl_module(pt_wgsl, pt_wgsl_len);
+    if (!pt_mod || atomic_load(&g_device_error)) {
+        if (pt_mod) g_st.fn.shaderModuleRelease(pt_mod);
+        return 0;
+    }
+
+    WGPUBindGroupLayoutEntry entries[8];
+    // b0: u_pt uniform
+    entries[0] = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+    entries[0].binding = 0;
+    entries[0].visibility = WGPUShaderStage_Compute;
+    entries[0].buffer.type = WGPUBufferBindingType_Uniform;
+    entries[0].buffer.hasDynamicOffset = WGPU_FALSE;
+    entries[0].buffer.minBindingSize = 0;
+
+    // b1..b4: bvh_nodes, tris, mats, lights (ReadOnlyStorage)
+    for (uint32_t bi = 1; bi <= 4; ++bi) {
+        entries[bi] = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+        entries[bi].binding = bi;
+        entries[bi].visibility = WGPUShaderStage_Compute;
+        entries[bi].buffer.type = WGPUBufferBindingType_ReadOnlyStorage;
+        entries[bi].buffer.hasDynamicOffset = WGPU_FALSE;
+        entries[bi].buffer.minBindingSize = 0;
+    }
+
+    // b5: pmrem_tex (2D UnfilterableFloat)
+    entries[5] = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+    entries[5].binding = 5;
+    entries[5].visibility = WGPUShaderStage_Compute;
+    entries[5].texture.sampleType = WGPUTextureSampleType_UnfilterableFloat;
+    entries[5].texture.viewDimension = WGPUTextureViewDimension_2D;
+    entries[5].texture.multisampled = WGPU_FALSE;
+
+    // b6: accum_buf (read-write storage)
+    entries[6] = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+    entries[6].binding = 6;
+    entries[6].visibility = WGPUShaderStage_Compute;
+    entries[6].buffer.type = WGPUBufferBindingType_Storage;
+    entries[6].buffer.hasDynamicOffset = WGPU_FALSE;
+    entries[6].buffer.minBindingSize = 0;
+
+    // b7: out_rgba (read-write storage)
+    entries[7] = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+    entries[7].binding = 7;
+    entries[7].visibility = WGPUShaderStage_Compute;
+    entries[7].buffer.type = WGPUBufferBindingType_Storage;
+    entries[7].buffer.hasDynamicOffset = WGPU_FALSE;
+    entries[7].buffer.minBindingSize = 0;
+
+    WGPUBindGroupLayoutDescriptor bgl_desc = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+    bgl_desc.entryCount = 8;
+    bgl_desc.entries = entries;
+    g_st.pt_bgl = g_st.fn.deviceCreateBindGroupLayout(g_st.device, &bgl_desc);
+    if (!g_st.pt_bgl) {
+        g_st.fn.shaderModuleRelease(pt_mod);
+        release_pt_pipeline_locked();
+        return 0;
+    }
+
+    WGPUPipelineLayoutDescriptor pl_desc = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
+    pl_desc.bindGroupLayoutCount = 1;
+    pl_desc.bindGroupLayouts = &g_st.pt_bgl;
+    g_st.pt_pl = g_st.fn.deviceCreatePipelineLayout(g_st.device, &pl_desc);
+    if (!g_st.pt_pl) {
+        g_st.fn.shaderModuleRelease(pt_mod);
+        release_pt_pipeline_locked();
+        return 0;
+    }
+
+    WGPUComputePipelineDescriptor cp_desc = WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
+    cp_desc.layout = g_st.pt_pl;
+    cp_desc.compute.module = pt_mod;
+    cp_desc.compute.entryPoint.data = "cs_main";
+    cp_desc.compute.entryPoint.length = 7;
+
+    g_st.pt_pipe = g_st.fn.deviceCreateComputePipeline(g_st.device, &cp_desc);
+    WGPUComputePipelineDescriptor dn_desc = WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
+    dn_desc.layout = g_st.pt_pl;
+    dn_desc.compute.module = pt_mod;
+    dn_desc.compute.entryPoint.data = "cs_denoise";
+    dn_desc.compute.entryPoint.length = 10;
+    g_st.pt_denoise_pipe = g_st.fn.deviceCreateComputePipeline(g_st.device, &dn_desc);
+    g_st.fn.shaderModuleRelease(pt_mod);
+    if (!g_st.pt_pipe || !g_st.pt_denoise_pipe || atomic_load(&g_device_error)) {
+        release_pt_pipeline_locked();
+        return 0;
+    }
+
+    g_st.pt_shader_hash = sh;
     return 1;
 }
 
@@ -865,6 +1591,41 @@ static int upload_buffer_bytes(
     uint8_t tail[4] = {0, 0, 0, 0};
     memcpy(tail, data + head, (size_t)(len - head));
     g_st.fn.queueWriteBuffer(g_st.queue, buf, head, tail, 4);
+    return 1;
+}
+
+static int ensure_shadow_target_locked(void) {
+    if (g_st.shadow_tex && g_st.shadow_view) {
+        return 1;
+    }
+    release_shadow_target_locked();
+
+    WGPUTextureDescriptor desc = WGPU_TEXTURE_DESCRIPTOR_INIT;
+    desc.dimension = WGPUTextureDimension_2D;
+    desc.size.width = ZSTUDIO_SHADOW_MAP_SIZE;
+    desc.size.height = ZSTUDIO_SHADOW_MAP_SIZE;
+    desc.size.depthOrArrayLayers = 1;
+    desc.mipLevelCount = 1;
+    desc.sampleCount = 1;
+    desc.format = WGPUTextureFormat_Depth32Float;
+    desc.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding;
+    g_st.shadow_tex = g_st.fn.deviceCreateTexture(g_st.device, &desc);
+    if (!g_st.shadow_tex) {
+        return 0;
+    }
+
+    WGPUTextureViewDescriptor vd = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
+    vd.format = WGPUTextureFormat_Depth32Float;
+    vd.dimension = WGPUTextureViewDimension_2D;
+    vd.mipLevelCount = 1;
+    vd.arrayLayerCount = 1;
+    vd.aspect = WGPUTextureAspect_DepthOnly;
+    g_st.shadow_view = g_st.fn.textureCreateView(g_st.shadow_tex, &vd);
+    if (!g_st.shadow_view) {
+        release_shadow_target_locked();
+        return 0;
+    }
+    g_st.geo_ext_bg_v2_valid = 0;
     return 1;
 }
 
@@ -976,6 +1737,86 @@ static int ensure_targets_locked(uint32_t width, uint32_t height) {
     return 1;
 }
 
+static int upload_env_rgba16f_texture(
+    WGPUTexture *tex,
+    WGPUTextureView *view,
+    uint32_t *cached_w,
+    uint32_t *cached_h,
+    const uint8_t *env_rgba16f,
+    uint32_t env_w,
+    uint32_t env_h
+) {
+    uint32_t ew = env_w > 0 ? env_w : 1u;
+    uint32_t eh = env_h > 0 ? env_h : 1u;
+    uint64_t expected_env_bytes = (uint64_t)ew * (uint64_t)eh * 8u;
+    if (!env_rgba16f || expected_env_bytes == 0) {
+        return 0;
+    }
+
+    if (!*tex || !*view || *cached_w != ew || *cached_h != eh) {
+        if (*view) {
+            g_st.fn.textureViewRelease(*view);
+            *view = NULL;
+        }
+        if (*tex) {
+            g_st.fn.textureRelease(*tex);
+            *tex = NULL;
+        }
+        WGPUTextureDescriptor env_desc = WGPU_TEXTURE_DESCRIPTOR_INIT;
+        env_desc.dimension = WGPUTextureDimension_2D;
+        env_desc.size.width = ew;
+        env_desc.size.height = eh;
+        env_desc.size.depthOrArrayLayers = 1;
+        env_desc.mipLevelCount = 1;
+        env_desc.sampleCount = 1;
+        env_desc.format = WGPUTextureFormat_RGBA16Float;
+        env_desc.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst;
+        *tex = g_st.fn.deviceCreateTexture(g_st.device, &env_desc);
+        if (!*tex) {
+            return 0;
+        }
+        WGPUTextureViewDescriptor env_vd = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
+        env_vd.format = WGPUTextureFormat_RGBA16Float;
+        env_vd.dimension = WGPUTextureViewDimension_2D;
+        env_vd.mipLevelCount = 1;
+        env_vd.arrayLayerCount = 1;
+        env_vd.aspect = WGPUTextureAspect_All;
+        *view = g_st.fn.textureCreateView(*tex, &env_vd);
+        if (!*view) {
+            g_st.fn.textureRelease(*tex);
+            *tex = NULL;
+            return 0;
+        }
+        *cached_w = ew;
+        *cached_h = eh;
+    }
+
+    WGPUTexelCopyTextureInfo dst = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+    dst.texture = *tex;
+    dst.mipLevel = 0;
+    dst.aspect = WGPUTextureAspect_All;
+
+    WGPUTexelCopyBufferLayout layout = WGPU_TEXEL_COPY_BUFFER_LAYOUT_INIT;
+    layout.offset = 0;
+    layout.bytesPerRow = ew * 8u;
+    layout.rowsPerImage = eh;
+
+    WGPUExtent3D extent = WGPU_EXTENT_3D_INIT;
+    extent.width = ew;
+    extent.height = eh;
+    extent.depthOrArrayLayers = 1;
+
+    g_st.fn.queueWriteTexture(
+        g_st.queue,
+        &dst,
+        env_rgba16f,
+        (size_t)expected_env_bytes,
+        &layout,
+        &extent
+    );
+    return 1;
+}
+
 static int ensure_mesh_locked(
     uint64_t mesh_hash,
     const uint8_t *vbo,
@@ -1008,6 +1849,11 @@ static int ensure_mesh_locked(
         g_st.geo_bg = NULL;
     }
     g_st.geo_bg_valid = 0;
+    if (g_st.geo_bg_v2) {
+        g_st.fn.bindGroupRelease(g_st.geo_bg_v2);
+        g_st.geo_bg_v2 = NULL;
+    }
+    g_st.geo_bg_v2_valid = 0;
 
     uint64_t vbo_need = vbo_len < 64u ? 64u : vbo_len;
     uint64_t ibo_need = ibo_len < 64u ? 64u : ibo_len;
@@ -1034,74 +1880,13 @@ static int ensure_mesh_locked(
         return 0;
     }
 
-    uint32_t ew = env_w > 0 ? env_w : 1u;
-    uint32_t eh = env_h > 0 ? env_h : 1u;
-    uint64_t expected_env_bytes = (uint64_t)ew * (uint64_t)eh * 8u;
-    if (!env_rgba16f || expected_env_bytes == 0) {
+    if (!upload_env_rgba16f_texture(
+            &g_st.env_tex, &g_st.env_view,
+            &g_st.cached_env_w, &g_st.cached_env_h,
+            env_rgba16f, env_w, env_h)) {
         release_mesh_locked();
         return 0;
     }
-
-    if (!g_st.env_tex || !g_st.env_view ||
-        g_st.cached_env_w != ew || g_st.cached_env_h != eh) {
-        if (g_st.env_view) {
-            g_st.fn.textureViewRelease(g_st.env_view);
-            g_st.env_view = NULL;
-        }
-        if (g_st.env_tex) {
-            g_st.fn.textureRelease(g_st.env_tex);
-            g_st.env_tex = NULL;
-        }
-        WGPUTextureDescriptor env_desc = WGPU_TEXTURE_DESCRIPTOR_INIT;
-        env_desc.dimension = WGPUTextureDimension_2D;
-        env_desc.size.width = ew;
-        env_desc.size.height = eh;
-        env_desc.size.depthOrArrayLayers = 1;
-        env_desc.mipLevelCount = 1;
-        env_desc.sampleCount = 1;
-        env_desc.format = WGPUTextureFormat_RGBA16Float;
-        env_desc.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst;
-        g_st.env_tex = g_st.fn.deviceCreateTexture(g_st.device, &env_desc);
-        if (!g_st.env_tex) {
-            release_mesh_locked();
-            return 0;
-        }
-        WGPUTextureViewDescriptor env_vd = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
-        env_vd.format = WGPUTextureFormat_RGBA16Float;
-        env_vd.dimension = WGPUTextureViewDimension_2D;
-        env_vd.mipLevelCount = 1;
-        env_vd.arrayLayerCount = 1;
-        env_vd.aspect = WGPUTextureAspect_All;
-        g_st.env_view = g_st.fn.textureCreateView(g_st.env_tex, &env_vd);
-        if (!g_st.env_view) {
-            release_mesh_locked();
-            return 0;
-        }
-    }
-
-    WGPUTexelCopyTextureInfo dst = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
-    dst.texture = g_st.env_tex;
-    dst.mipLevel = 0;
-    dst.aspect = WGPUTextureAspect_All;
-
-    WGPUTexelCopyBufferLayout layout = WGPU_TEXEL_COPY_BUFFER_LAYOUT_INIT;
-    layout.offset = 0;
-    layout.bytesPerRow = ew * 8u;
-    layout.rowsPerImage = eh;
-
-    WGPUExtent3D extent = WGPU_EXTENT_3D_INIT;
-    extent.width = ew;
-    extent.height = eh;
-    extent.depthOrArrayLayers = 1;
-
-    g_st.fn.queueWriteTexture(
-        g_st.queue,
-        &dst,
-        env_rgba16f,
-        (size_t)expected_env_bytes,
-        &layout,
-        &extent
-    );
 
     g_st.mesh_valid = 1;
     g_st.mesh_hash = mesh_hash;
@@ -1109,9 +1894,168 @@ static int ensure_mesh_locked(
     g_st.cached_ibo_len = ibo_len;
     g_st.cached_mats_len = mats_len;
     g_st.cached_lights_len = lights_len;
-    g_st.cached_env_w = ew;
-    g_st.cached_env_h = eh;
     g_st.geo_bg_valid = 0;
+    g_st.geo_bg_v2_valid = 0;
+    return 1;
+}
+
+static int create_or_upload_pbr_array_tex(
+    WGPUTexture *tex,
+    WGPUTextureView *view,
+    int recreate,
+    const uint8_t *rgba,
+    uint32_t pbr_size,
+    uint32_t pbr_layers
+) {
+    uint64_t expected_bytes = (uint64_t)pbr_size * (uint64_t)pbr_size * (uint64_t)pbr_layers * 4u;
+    if (!rgba || expected_bytes == 0) {
+        return 0;
+    }
+    if (recreate || !*tex || !*view) {
+        if (*view) {
+            g_st.fn.textureViewRelease(*view);
+            *view = NULL;
+        }
+        if (*tex) {
+            g_st.fn.textureRelease(*tex);
+            *tex = NULL;
+        }
+        WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
+        td.dimension = WGPUTextureDimension_2D;
+        td.size.width = pbr_size;
+        td.size.height = pbr_size;
+        td.size.depthOrArrayLayers = pbr_layers;
+        td.mipLevelCount = 1;
+        td.sampleCount = 1;
+        td.format = WGPUTextureFormat_RGBA8Unorm;
+        td.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst;
+        *tex = g_st.fn.deviceCreateTexture(g_st.device, &td);
+        if (!*tex) {
+            return 0;
+        }
+        // CRITICAL wgpu-native v29: always set explicit 2DArray view + arrayLayerCount even when layers == 1.
+        WGPUTextureViewDescriptor vd = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
+        vd.format = WGPUTextureFormat_RGBA8Unorm;
+        vd.dimension = WGPUTextureViewDimension_2DArray;
+        vd.baseMipLevel = 0;
+        vd.mipLevelCount = 1;
+        vd.baseArrayLayer = 0;
+        vd.arrayLayerCount = pbr_layers;
+        vd.aspect = WGPUTextureAspect_All;
+        *view = g_st.fn.textureCreateView(*tex, &vd);
+        if (!*view) {
+            g_st.fn.textureRelease(*tex);
+            *tex = NULL;
+            return 0;
+        }
+    }
+
+    WGPUTexelCopyTextureInfo dst = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+    dst.texture = *tex;
+    dst.mipLevel = 0;
+    dst.aspect = WGPUTextureAspect_All;
+
+    WGPUTexelCopyBufferLayout layout = WGPU_TEXEL_COPY_BUFFER_LAYOUT_INIT;
+    layout.offset = 0;
+    layout.bytesPerRow = pbr_size * 4u;
+    layout.rowsPerImage = pbr_size;
+
+    WGPUExtent3D extent = WGPU_EXTENT_3D_INIT;
+    extent.width = pbr_size;
+    extent.height = pbr_size;
+    extent.depthOrArrayLayers = pbr_layers;
+
+    g_st.fn.queueWriteTexture(
+        g_st.queue,
+        &dst,
+        rgba,
+        (size_t)expected_bytes,
+        &layout,
+        &extent
+    );
+    return 1;
+}
+
+static int ensure_pbr_arrays_locked(
+    uint64_t pbr_hash,
+    const uint8_t *pbr_albedo,
+    const uint8_t *pbr_normal,
+    const uint8_t *pbr_orm,
+    const uint8_t *pbr_emissive,
+    uint32_t pbr_size,
+    uint32_t pbr_layers,
+    const uint8_t *mat_layer_bytes,
+    uint64_t mat_layer_len
+) {
+    uint32_t sz = pbr_size > 0 ? pbr_size : 1u;
+    uint32_t ly = pbr_layers > 0 ? pbr_layers : 1u;
+    if (g_st.pbr_valid &&
+        g_st.pbr_hash == pbr_hash &&
+        g_st.cached_pbr_size == sz &&
+        g_st.cached_pbr_layers == ly &&
+        g_st.cached_mat_layer_len == mat_layer_len &&
+        g_st.pbr_albedo_view && g_st.pbr_normal_view &&
+        g_st.pbr_orm_view && g_st.pbr_emissive_view &&
+        g_st.mat_layer_ssbo) {
+        return 1;
+    }
+
+    int recreate = (g_st.cached_pbr_size != sz || g_st.cached_pbr_layers != ly);
+    if (!create_or_upload_pbr_array_tex(&g_st.pbr_albedo_tex, &g_st.pbr_albedo_view, recreate, pbr_albedo, sz, ly) ||
+        !create_or_upload_pbr_array_tex(&g_st.pbr_normal_tex, &g_st.pbr_normal_view, recreate, pbr_normal, sz, ly) ||
+        !create_or_upload_pbr_array_tex(&g_st.pbr_orm_tex, &g_st.pbr_orm_view, recreate, pbr_orm, sz, ly) ||
+        !create_or_upload_pbr_array_tex(&g_st.pbr_emissive_tex, &g_st.pbr_emissive_view, recreate, pbr_emissive, sz, ly)) {
+        release_pbr_locked();
+        return 0;
+    }
+
+    uint64_t ml_need = mat_layer_len < 16u ? 16u : mat_layer_len;
+    if (!ensure_uniform_buffer(&g_st.mat_layer_ssbo, &g_st.mat_layer_cap, ml_need,
+            WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst, &g_st.geo_ext_bg_v2_valid)) {
+        release_pbr_locked();
+        return 0;
+    }
+    if (!upload_buffer_bytes(g_st.mat_layer_ssbo, g_st.mat_layer_cap, mat_layer_bytes, mat_layer_len)) {
+        release_pbr_locked();
+        return 0;
+    }
+
+    g_st.pbr_valid = 1;
+    g_st.pbr_hash = pbr_hash;
+    g_st.cached_pbr_size = sz;
+    g_st.cached_pbr_layers = ly;
+    g_st.cached_mat_layer_len = mat_layer_len;
+    g_st.geo_ext_bg_v2_valid = 0;
+    return 1;
+}
+
+static int ensure_post_bind_group_locked(void) {
+    if (!g_st.post_bg_valid || !g_st.post_bg) {
+        if (g_st.post_bg) {
+            g_st.fn.bindGroupRelease(g_st.post_bg);
+            g_st.post_bg = NULL;
+        }
+        WGPUBindGroupEntry entries[2];
+        entries[0] = WGPU_BIND_GROUP_ENTRY_INIT;
+        entries[0].binding = 0;
+        entries[0].textureView = g_st.hdr_view;
+
+        entries[1] = WGPU_BIND_GROUP_ENTRY_INIT;
+        entries[1].binding = 1;
+        entries[1].buffer = g_st.post_ubo;
+        entries[1].offset = 0;
+        entries[1].size = g_st.post_ubo_cap;
+
+        WGPUBindGroupDescriptor desc = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+        desc.layout = g_st.post_bgl;
+        desc.entryCount = 2;
+        desc.entries = entries;
+        g_st.post_bg = g_st.fn.deviceCreateBindGroup(g_st.device, &desc);
+        if (!g_st.post_bg) {
+            return 0;
+        }
+        g_st.post_bg_valid = 1;
+    }
     return 1;
 }
 
@@ -1154,34 +2098,401 @@ static int ensure_bind_groups_locked(void) {
         }
         g_st.geo_bg_valid = 1;
     }
+    return ensure_post_bind_group_locked();
+}
 
-    if (!g_st.post_bg_valid || !g_st.post_bg) {
-        if (g_st.post_bg) {
-            g_st.fn.bindGroupRelease(g_st.post_bg);
-            g_st.post_bg = NULL;
+static int ensure_v2_bind_groups_locked(void) {
+    if (!g_st.shadow_bg_valid || !g_st.shadow_bg) {
+        if (g_st.shadow_bg) {
+            g_st.fn.bindGroupRelease(g_st.shadow_bg);
+            g_st.shadow_bg = NULL;
         }
-        WGPUBindGroupEntry entries[2];
+        WGPUBindGroupEntry sh_entry = WGPU_BIND_GROUP_ENTRY_INIT;
+        sh_entry.binding = 0;
+        sh_entry.buffer = g_st.shadow_ubo;
+        sh_entry.offset = 0;
+        sh_entry.size = g_st.shadow_ubo_cap;
+
+        WGPUBindGroupDescriptor sh_desc = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+        sh_desc.layout = g_st.shadow_bgl;
+        sh_desc.entryCount = 1;
+        sh_desc.entries = &sh_entry;
+        g_st.shadow_bg = g_st.fn.deviceCreateBindGroup(g_st.device, &sh_desc);
+        if (!g_st.shadow_bg) {
+            return 0;
+        }
+        g_st.shadow_bg_valid = 1;
+    }
+
+    if (!g_st.geo_bg_v2_valid || !g_st.geo_bg_v2) {
+        if (g_st.geo_bg_v2) {
+            g_st.fn.bindGroupRelease(g_st.geo_bg_v2);
+            g_st.geo_bg_v2 = NULL;
+        }
+        WGPUBindGroupEntry entries[4];
         entries[0] = WGPU_BIND_GROUP_ENTRY_INIT;
         entries[0].binding = 0;
-        entries[0].textureView = g_st.hdr_view;
+        entries[0].buffer = g_st.cam_ubo;
+        entries[0].offset = 0;
+        entries[0].size = g_st.cam_ubo_cap;
 
         entries[1] = WGPU_BIND_GROUP_ENTRY_INIT;
         entries[1].binding = 1;
-        entries[1].buffer = g_st.post_ubo;
-        entries[1].offset = 0;
-        entries[1].size = g_st.post_ubo_cap;
+        entries[1].textureView = g_st.env_view;
+
+        entries[2] = WGPU_BIND_GROUP_ENTRY_INIT;
+        entries[2].binding = 2;
+        entries[2].buffer = g_st.mat_ssbo;
+        entries[2].offset = 0;
+        entries[2].size = g_st.mat_cap;
+
+        entries[3] = WGPU_BIND_GROUP_ENTRY_INIT;
+        entries[3].binding = 3;
+        entries[3].buffer = g_st.light_ssbo;
+        entries[3].offset = 0;
+        entries[3].size = g_st.light_cap;
 
         WGPUBindGroupDescriptor desc = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
-        desc.layout = g_st.post_bgl;
-        desc.entryCount = 2;
+        desc.layout = g_st.geo_bgl_v2;
+        desc.entryCount = 4;
         desc.entries = entries;
-        g_st.post_bg = g_st.fn.deviceCreateBindGroup(g_st.device, &desc);
-        if (!g_st.post_bg) {
+        g_st.geo_bg_v2 = g_st.fn.deviceCreateBindGroup(g_st.device, &desc);
+        if (!g_st.geo_bg_v2) {
             return 0;
         }
-        g_st.post_bg_valid = 1;
+        g_st.geo_bg_v2_valid = 1;
     }
 
+    if (!g_st.geo_ext_bg_v2_valid || !g_st.geo_ext_bg_v2) {
+        if (g_st.geo_ext_bg_v2) {
+            g_st.fn.bindGroupRelease(g_st.geo_ext_bg_v2);
+            g_st.geo_ext_bg_v2 = NULL;
+        }
+        WGPUBindGroupEntry entries[7];
+        entries[0] = WGPU_BIND_GROUP_ENTRY_INIT;
+        entries[0].binding = 0;
+        entries[0].buffer = g_st.ext_ubo;
+        entries[0].offset = 0;
+        entries[0].size = g_st.ext_ubo_cap;
+
+        entries[1] = WGPU_BIND_GROUP_ENTRY_INIT;
+        entries[1].binding = 1;
+        entries[1].textureView = g_st.shadow_view;
+
+        entries[2] = WGPU_BIND_GROUP_ENTRY_INIT;
+        entries[2].binding = 2;
+        entries[2].textureView = g_st.pbr_albedo_view;
+
+        entries[3] = WGPU_BIND_GROUP_ENTRY_INIT;
+        entries[3].binding = 3;
+        entries[3].textureView = g_st.pbr_normal_view;
+
+        entries[4] = WGPU_BIND_GROUP_ENTRY_INIT;
+        entries[4].binding = 4;
+        entries[4].textureView = g_st.pbr_orm_view;
+
+        entries[5] = WGPU_BIND_GROUP_ENTRY_INIT;
+        entries[5].binding = 5;
+        entries[5].textureView = g_st.pbr_emissive_view;
+
+        entries[6] = WGPU_BIND_GROUP_ENTRY_INIT;
+        entries[6].binding = 6;
+        entries[6].buffer = g_st.mat_layer_ssbo;
+        entries[6].offset = 0;
+        entries[6].size = g_st.mat_layer_cap;
+
+        WGPUBindGroupDescriptor desc = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+        desc.layout = g_st.geo_ext_bgl_v2;
+        desc.entryCount = 7;
+        desc.entries = entries;
+        g_st.geo_ext_bg_v2 = g_st.fn.deviceCreateBindGroup(g_st.device, &desc);
+        if (!g_st.geo_ext_bg_v2) {
+            return 0;
+        }
+        g_st.geo_ext_bg_v2_valid = 1;
+    }
+
+    return ensure_post_bind_group_locked();
+}
+
+static int readback_ldr_to_out(uint32_t width, uint32_t height, uint8_t *out_rgba) {
+    uint64_t unpadded_bpr = (uint64_t)width * 4u;
+    MapReqCtx map_ctx;
+    map_ctx.done = 0;
+    map_ctx.status = WGPUMapAsyncStatus_Error;
+
+    WGPUBufferMapCallbackInfo map_cb = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
+    map_cb.mode = WGPUCallbackMode_AllowSpontaneous;
+    map_cb.callback = on_buffer_mapped;
+    map_cb.userdata1 = &map_ctx;
+
+    g_st.fn.bufferMapAsync(
+        g_st.readback_buf,
+        WGPUMapMode_Read,
+        0,
+        (size_t)g_st.readback_size,
+        map_cb
+    );
+    for (int poll_i = 0; poll_i < 16 && !map_ctx.done; ++poll_i) {
+        g_st.fn.devicePoll(g_st.device, WGPU_TRUE, NULL);
+    }
+
+    if (!map_ctx.done || map_ctx.status != WGPUMapAsyncStatus_Success) {
+        return 0;
+    }
+
+    const uint8_t *mapped = (const uint8_t *)g_st.fn.bufferGetConstMappedRange(
+        g_st.readback_buf,
+        0,
+        (size_t)g_st.readback_size
+    );
+    if (!mapped) {
+        g_st.fn.bufferUnmap(g_st.readback_buf);
+        return 0;
+    }
+
+    for (uint32_t y = 0; y < height; ++y) {
+        memcpy(
+            out_rgba + (size_t)y * (size_t)unpadded_bpr,
+            mapped + (size_t)y * (size_t)g_st.readback_bpr,
+            (size_t)unpadded_bpr
+        );
+    }
+    g_st.fn.bufferUnmap(g_st.readback_buf);
+    return (!atomic_load(&g_device_error) && !atomic_load(&g_device_lost)) ? 1 : 0;
+}
+
+static int encode_post_and_copy(
+    WGPUCommandEncoder enc,
+    uint32_t width,
+    uint32_t height,
+    int32_t transparent_bg
+) {
+    WGPURenderPassColorAttachment p2_color = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+    p2_color.view = g_st.ldr_view;
+    p2_color.loadOp = WGPULoadOp_Clear;
+    p2_color.storeOp = WGPUStoreOp_Store;
+    p2_color.clearValue.r = 0.0;
+    p2_color.clearValue.g = 0.0;
+    p2_color.clearValue.b = 0.0;
+    p2_color.clearValue.a = transparent_bg != 0 ? 0.0 : 1.0;
+
+    WGPURenderPassDescriptor p2_desc = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+    p2_desc.colorAttachmentCount = 1;
+    p2_desc.colorAttachments = &p2_color;
+
+    WGPURenderPassEncoder p2 = g_st.fn.commandEncoderBeginRenderPass(enc, &p2_desc);
+    if (!p2) {
+        return 0;
+    }
+    g_st.fn.renderPassEncoderSetPipeline(p2, g_st.post_pipe);
+    g_st.fn.renderPassEncoderSetBindGroup(p2, 0, g_st.post_bg, 0, NULL);
+    g_st.fn.renderPassEncoderDraw(p2, 3, 1, 0, 0);
+    g_st.fn.renderPassEncoderEnd(p2);
+    g_st.fn.renderPassEncoderRelease(p2);
+
+    WGPUTexelCopyTextureInfo cp_src = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+    cp_src.texture = g_st.ldr_tex;
+    cp_src.mipLevel = 0;
+    cp_src.aspect = WGPUTextureAspect_All;
+
+    WGPUTexelCopyBufferInfo cp_dst = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
+    cp_dst.buffer = g_st.readback_buf;
+    cp_dst.layout.offset = 0;
+    cp_dst.layout.bytesPerRow = g_st.readback_bpr;
+    cp_dst.layout.rowsPerImage = height;
+
+    WGPUExtent3D cp_ext = WGPU_EXTENT_3D_INIT;
+    cp_ext.width = width;
+    cp_ext.height = height;
+    cp_ext.depthOrArrayLayers = 1;
+
+    g_st.fn.commandEncoderCopyTextureToBuffer(enc, &cp_src, &cp_dst, &cp_ext);
+    return 1;
+}
+
+static int ensure_pt_scene_locked(
+    uint64_t scene_hash,
+    const uint8_t *bvh_nodes,
+    uint64_t bvh_len,
+    const uint8_t *tris,
+    uint64_t tris_len,
+    const uint8_t *mats,
+    uint64_t mats_len,
+    const uint8_t *lights,
+    uint64_t lights_len,
+    const uint8_t *env_rgba16f,
+    uint32_t env_w,
+    uint32_t env_h
+) {
+    if (g_st.pt_scene_valid &&
+        g_st.pt_scene_hash == scene_hash &&
+        g_st.pt_cached_bvh_len == bvh_len &&
+        g_st.pt_cached_tri_len == tris_len &&
+        g_st.pt_cached_mat_len == mats_len &&
+        g_st.pt_cached_light_len == lights_len &&
+        g_st.pt_cached_env_w == env_w &&
+        g_st.pt_cached_env_h == env_h &&
+        g_st.pt_bvh_ssbo && g_st.pt_tri_ssbo &&
+        g_st.pt_mat_ssbo && g_st.pt_light_ssbo &&
+        g_st.pt_env_tex && g_st.pt_env_view) {
+        return 1;
+    }
+
+    uint64_t bvh_need = bvh_len < 32u ? 32u : bvh_len;
+    uint64_t tri_need = tris_len < 96u ? 96u : tris_len;
+    uint64_t mat_need = mats_len < 96u ? 96u : mats_len;
+    uint64_t lgt_need = lights_len < 64u ? 64u : lights_len;
+
+    if (!ensure_uniform_buffer(&g_st.pt_bvh_ssbo, &g_st.pt_bvh_cap, bvh_need,
+            WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst, &g_st.pt_bg_valid) ||
+        !ensure_uniform_buffer(&g_st.pt_tri_ssbo, &g_st.pt_tri_cap, tri_need,
+            WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst, &g_st.pt_bg_valid) ||
+        !ensure_uniform_buffer(&g_st.pt_mat_ssbo, &g_st.pt_mat_cap, mat_need,
+            WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst, &g_st.pt_bg_valid) ||
+        !ensure_uniform_buffer(&g_st.pt_light_ssbo, &g_st.pt_light_cap, lgt_need,
+            WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst, &g_st.pt_bg_valid)) {
+        release_pt_scene_locked();
+        return 0;
+    }
+
+    if (!upload_buffer_bytes(g_st.pt_bvh_ssbo, g_st.pt_bvh_cap, bvh_nodes, bvh_len) ||
+        !upload_buffer_bytes(g_st.pt_tri_ssbo, g_st.pt_tri_cap, tris, tris_len) ||
+        !upload_buffer_bytes(g_st.pt_mat_ssbo, g_st.pt_mat_cap, mats, mats_len) ||
+        !upload_buffer_bytes(g_st.pt_light_ssbo, g_st.pt_light_cap, lights, lights_len)) {
+        release_pt_scene_locked();
+        return 0;
+    }
+
+    if (!upload_env_rgba16f_texture(
+            &g_st.pt_env_tex, &g_st.pt_env_view,
+            &g_st.pt_cached_env_w, &g_st.pt_cached_env_h,
+            env_rgba16f, env_w, env_h)) {
+        release_pt_scene_locked();
+        return 0;
+    }
+
+    g_st.pt_scene_valid = 1;
+    g_st.pt_scene_hash = scene_hash;
+    g_st.pt_cached_bvh_len = bvh_len;
+    g_st.pt_cached_tri_len = tris_len;
+    g_st.pt_cached_mat_len = mats_len;
+    g_st.pt_cached_light_len = lights_len;
+    g_st.pt_bg_valid = 0;
+    return 1;
+}
+
+static int ensure_pt_targets_locked(uint32_t width, uint32_t height) {
+    if (g_st.pt_target_w == width && g_st.pt_target_h == height &&
+        g_st.pt_accum_ssbo && g_st.pt_out_ssbo && g_st.pt_readback_buf) {
+        return 1;
+    }
+    release_pt_targets_locked();
+
+    uint64_t out_sz = (uint64_t)width * (uint64_t)height * 4u;
+    uint64_t acc_sz = (uint64_t)width * (uint64_t)height * 16u;
+
+    WGPUBufferDescriptor acc_desc = WGPU_BUFFER_DESCRIPTOR_INIT;
+    acc_desc.size = acc_sz;
+    acc_desc.usage = WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst;
+    g_st.pt_accum_ssbo = g_st.fn.deviceCreateBuffer(g_st.device, &acc_desc);
+    if (!g_st.pt_accum_ssbo) {
+        release_pt_targets_locked();
+        return 0;
+    }
+
+    WGPUBufferDescriptor out_desc = WGPU_BUFFER_DESCRIPTOR_INIT;
+    out_desc.size = out_sz;
+    out_desc.usage = WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc;
+    g_st.pt_out_ssbo = g_st.fn.deviceCreateBuffer(g_st.device, &out_desc);
+    if (!g_st.pt_out_ssbo) {
+        release_pt_targets_locked();
+        return 0;
+    }
+
+    WGPUBufferDescriptor rb_desc = WGPU_BUFFER_DESCRIPTOR_INIT;
+    rb_desc.size = out_sz;
+    rb_desc.usage = WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst;
+    g_st.pt_readback_buf = g_st.fn.deviceCreateBuffer(g_st.device, &rb_desc);
+    if (!g_st.pt_readback_buf) {
+        release_pt_targets_locked();
+        return 0;
+    }
+
+    g_st.pt_target_w = width;
+    g_st.pt_target_h = height;
+    g_st.pt_out_size = out_sz;
+    g_st.pt_bg_valid = 0;
+    return 1;
+}
+
+static int ensure_pt_bind_group_locked(void) {
+    if (g_st.pt_bg_valid && g_st.pt_bg) {
+        return 1;
+    }
+    if (g_st.pt_bg) {
+        g_st.fn.bindGroupRelease(g_st.pt_bg);
+        g_st.pt_bg = NULL;
+    }
+
+    uint64_t acc_sz = (uint64_t)g_st.pt_target_w * (uint64_t)g_st.pt_target_h * 16u;
+    WGPUBindGroupEntry entries[8];
+
+    entries[0] = WGPU_BIND_GROUP_ENTRY_INIT;
+    entries[0].binding = 0;
+    entries[0].buffer = g_st.pt_ubo;
+    entries[0].offset = 0;
+    entries[0].size = g_st.pt_ubo_cap;
+
+    entries[1] = WGPU_BIND_GROUP_ENTRY_INIT;
+    entries[1].binding = 1;
+    entries[1].buffer = g_st.pt_bvh_ssbo;
+    entries[1].offset = 0;
+    entries[1].size = g_st.pt_bvh_cap;
+
+    entries[2] = WGPU_BIND_GROUP_ENTRY_INIT;
+    entries[2].binding = 2;
+    entries[2].buffer = g_st.pt_tri_ssbo;
+    entries[2].offset = 0;
+    entries[2].size = g_st.pt_tri_cap;
+
+    entries[3] = WGPU_BIND_GROUP_ENTRY_INIT;
+    entries[3].binding = 3;
+    entries[3].buffer = g_st.pt_mat_ssbo;
+    entries[3].offset = 0;
+    entries[3].size = g_st.pt_mat_cap;
+
+    entries[4] = WGPU_BIND_GROUP_ENTRY_INIT;
+    entries[4].binding = 4;
+    entries[4].buffer = g_st.pt_light_ssbo;
+    entries[4].offset = 0;
+    entries[4].size = g_st.pt_light_cap;
+
+    entries[5] = WGPU_BIND_GROUP_ENTRY_INIT;
+    entries[5].binding = 5;
+    entries[5].textureView = g_st.pt_env_view;
+
+    entries[6] = WGPU_BIND_GROUP_ENTRY_INIT;
+    entries[6].binding = 6;
+    entries[6].buffer = g_st.pt_accum_ssbo;
+    entries[6].offset = 0;
+    entries[6].size = acc_sz;
+
+    entries[7] = WGPU_BIND_GROUP_ENTRY_INIT;
+    entries[7].binding = 7;
+    entries[7].buffer = g_st.pt_out_ssbo;
+    entries[7].offset = 0;
+    entries[7].size = g_st.pt_out_size;
+
+    WGPUBindGroupDescriptor desc = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+    desc.layout = g_st.pt_bgl;
+    desc.entryCount = 8;
+    desc.entries = entries;
+    g_st.pt_bg = g_st.fn.deviceCreateBindGroup(g_st.device, &desc);
+    if (!g_st.pt_bg) {
+        return 0;
+    }
+    g_st.pt_bg_valid = 1;
     return 1;
 }
 
@@ -1228,8 +2539,7 @@ int32_t zstudio_gpu_render_3d(
         width > 16384u || height > 16384u) {
         return 0;
     }
-    uint64_t unpadded_bpr = (uint64_t)width * 4u;
-    uint64_t required_out = unpadded_bpr * (uint64_t)height;
+    uint64_t required_out = (uint64_t)width * 4u * (uint64_t)height;
     if (out_rgba_len < required_out) {
         return 0;
     }
@@ -1321,50 +2631,348 @@ int32_t zstudio_gpu_render_3d(
     g_st.fn.renderPassEncoderEnd(p1);
     g_st.fn.renderPassEncoderRelease(p1);
 
-    // Pass 2: Fullscreen HDR bloom + AgX tone-map pass -> RGBA8Unorm
-    WGPURenderPassColorAttachment p2_color = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
-    p2_color.view = g_st.ldr_view;
-    p2_color.loadOp = WGPULoadOp_Clear;
-    p2_color.storeOp = WGPUStoreOp_Store;
-    p2_color.clearValue.r = 0.0;
-    p2_color.clearValue.g = 0.0;
-    p2_color.clearValue.b = 0.0;
-    p2_color.clearValue.a = transparent_bg != 0 ? 0.0 : 1.0;
-
-    WGPURenderPassDescriptor p2_desc = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
-    p2_desc.colorAttachmentCount = 1;
-    p2_desc.colorAttachments = &p2_color;
-
-    WGPURenderPassEncoder p2 = g_st.fn.commandEncoderBeginRenderPass(enc, &p2_desc);
-    if (!p2) {
+    if (!encode_post_and_copy(enc, width, height, transparent_bg)) {
         g_st.fn.commandEncoderRelease(enc);
         pthread_mutex_unlock(&g_mu);
         return 0;
     }
-    g_st.fn.renderPassEncoderSetPipeline(p2, g_st.post_pipe);
-    g_st.fn.renderPassEncoderSetBindGroup(p2, 0, g_st.post_bg, 0, NULL);
-    g_st.fn.renderPassEncoderDraw(p2, 3, 1, 0, 0);
-    g_st.fn.renderPassEncoderEnd(p2);
-    g_st.fn.renderPassEncoderRelease(p2);
 
-    // Copy LDR texture to 256-byte row-aligned readback buffer
-    WGPUTexelCopyTextureInfo cp_src = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
-    cp_src.texture = g_st.ldr_tex;
-    cp_src.mipLevel = 0;
-    cp_src.aspect = WGPUTextureAspect_All;
+    WGPUCommandBufferDescriptor cmd_desc = WGPU_COMMAND_BUFFER_DESCRIPTOR_INIT;
+    WGPUCommandBuffer cmd = g_st.fn.commandEncoderFinish(enc, &cmd_desc);
+    g_st.fn.commandEncoderRelease(enc);
+    if (!cmd) {
+        pthread_mutex_unlock(&g_mu);
+        return 0;
+    }
 
-    WGPUTexelCopyBufferInfo cp_dst = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
-    cp_dst.buffer = g_st.readback_buf;
-    cp_dst.layout.offset = 0;
-    cp_dst.layout.bytesPerRow = g_st.readback_bpr;
-    cp_dst.layout.rowsPerImage = height;
+    g_st.fn.queueSubmit(g_st.queue, 1, &cmd);
+    g_st.fn.commandBufferRelease(cmd);
+    g_st.fn.devicePoll(g_st.device, WGPU_TRUE, NULL);
 
-    WGPUExtent3D cp_ext = WGPU_EXTENT_3D_INIT;
-    cp_ext.width = width;
-    cp_ext.height = height;
-    cp_ext.depthOrArrayLayers = 1;
+    if (atomic_load(&g_device_error) || atomic_load(&g_device_lost)) {
+        pthread_mutex_unlock(&g_mu);
+        return 0;
+    }
 
-    g_st.fn.commandEncoderCopyTextureToBuffer(enc, &cp_src, &cp_dst, &cp_ext);
+    int ok = readback_ldr_to_out(width, height, out_rgba);
+    pthread_mutex_unlock(&g_mu);
+    return ok;
+}
+
+int32_t zstudio_gpu_render_3d_v2(
+    const uint8_t *shadow_wgsl,
+    uint64_t shadow_wgsl_len,
+    const uint8_t *geo_wgsl,
+    uint64_t geo_wgsl_len,
+    const uint8_t *post_wgsl,
+    uint64_t post_wgsl_len,
+    uint64_t mesh_hash,
+    uint64_t pbr_hash,
+    const uint8_t *vbo,
+    uint64_t vbo_len,
+    const uint8_t *ibo,
+    uint64_t ibo_len,
+    uint32_t index_count,
+    const uint8_t *mats,
+    uint64_t mats_len,
+    const uint8_t *lights,
+    uint64_t lights_len,
+    const uint8_t *env_rgba16f,
+    uint32_t env_w,
+    uint32_t env_h,
+    const uint8_t *pbr_albedo,
+    const uint8_t *pbr_normal,
+    const uint8_t *pbr_orm,
+    const uint8_t *pbr_emissive,
+    uint32_t pbr_size,
+    uint32_t pbr_layers,
+    const uint8_t *mat_layer_bytes,
+    uint64_t mat_layer_len,
+    const uint8_t *cam_ubo,
+    uint64_t cam_ubo_len,
+    const uint8_t *post_ubo,
+    uint64_t post_ubo_len,
+    const uint8_t *shadow_ubo,
+    uint64_t shadow_ubo_len,
+    const uint8_t *ext_ubo,
+    uint64_t ext_ubo_len,
+    uint32_t width,
+    uint32_t height,
+    int32_t transparent_bg,
+    uint8_t *out_rgba,
+    uint64_t out_rgba_len
+) {
+    if (!shadow_wgsl || shadow_wgsl_len == 0 ||
+        !geo_wgsl || geo_wgsl_len == 0 ||
+        !post_wgsl || post_wgsl_len == 0 ||
+        !cam_ubo || cam_ubo_len < 192u ||
+        !post_ubo || post_ubo_len < 16u ||
+        !shadow_ubo || shadow_ubo_len < 64u ||
+        !ext_ubo || ext_ubo_len < 96u ||
+        !pbr_albedo || !pbr_normal || !pbr_orm || !pbr_emissive ||
+        pbr_size == 0 || pbr_layers == 0 ||
+        !out_rgba || width == 0 || height == 0 ||
+        width > 16384u || height > 16384u) {
+        return 0;
+    }
+    uint64_t required_out = (uint64_t)width * 4u * (uint64_t)height;
+    if (out_rgba_len < required_out) {
+        return 0;
+    }
+    if (index_count > 0 && (!vbo || vbo_len == 0 || !ibo || ibo_len < (uint64_t)index_count * 4u)) {
+        return 0;
+    }
+
+    pthread_mutex_lock(&g_mu);
+    if (!ensure_device_locked()) {
+        pthread_mutex_unlock(&g_mu);
+        return 0;
+    }
+
+    atomic_store(&g_device_error, 0);
+
+    if (!ensure_v2_pipelines_locked(shadow_wgsl, shadow_wgsl_len, geo_wgsl, geo_wgsl_len, post_wgsl, post_wgsl_len) ||
+        !ensure_uniform_buffer(&g_st.cam_ubo, &g_st.cam_ubo_cap, 192u,
+            WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst, &g_st.geo_bg_v2_valid) ||
+        !ensure_uniform_buffer(&g_st.post_ubo, &g_st.post_ubo_cap, 16u,
+            WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst, &g_st.post_bg_valid) ||
+        !ensure_uniform_buffer(&g_st.shadow_ubo, &g_st.shadow_ubo_cap, 64u,
+            WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst, &g_st.shadow_bg_valid) ||
+        !ensure_uniform_buffer(&g_st.ext_ubo, &g_st.ext_ubo_cap, 96u,
+            WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst, &g_st.geo_ext_bg_v2_valid) ||
+        !ensure_shadow_target_locked() ||
+        !ensure_targets_locked(width, height) ||
+        !ensure_mesh_locked(
+            mesh_hash, vbo, vbo_len, ibo, ibo_len,
+            mats, mats_len, lights, lights_len,
+            env_rgba16f, env_w, env_h) ||
+        !ensure_pbr_arrays_locked(
+            pbr_hash, pbr_albedo, pbr_normal, pbr_orm, pbr_emissive,
+            pbr_size, pbr_layers, mat_layer_bytes, mat_layer_len) ||
+        !ensure_v2_bind_groups_locked()) {
+        pthread_mutex_unlock(&g_mu);
+        return 0;
+    }
+
+    if (!upload_buffer_bytes(g_st.cam_ubo, g_st.cam_ubo_cap, cam_ubo, 192u) ||
+        !upload_buffer_bytes(g_st.post_ubo, g_st.post_ubo_cap, post_ubo, 16u) ||
+        !upload_buffer_bytes(g_st.shadow_ubo, g_st.shadow_ubo_cap, shadow_ubo, 64u) ||
+        !upload_buffer_bytes(g_st.ext_ubo, g_st.ext_ubo_cap, ext_ubo, 96u)) {
+        pthread_mutex_unlock(&g_mu);
+        return 0;
+    }
+
+    WGPUCommandEncoderDescriptor enc_desc = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
+    WGPUCommandEncoder enc = g_st.fn.deviceCreateCommandEncoder(g_st.device, &enc_desc);
+    if (!enc) {
+        pthread_mutex_unlock(&g_mu);
+        return 0;
+    }
+
+    // Pass 0: Light-space Shadow Depth pass (1024x1024 Depth32Float)
+    WGPURenderPassDepthStencilAttachment p0_depth = WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
+    p0_depth.view = g_st.shadow_view;
+    p0_depth.depthLoadOp = WGPULoadOp_Clear;
+    p0_depth.depthStoreOp = WGPUStoreOp_Store;
+    p0_depth.depthClearValue = 1.0f;
+    p0_depth.stencilLoadOp = WGPULoadOp_Undefined;
+    p0_depth.stencilStoreOp = WGPUStoreOp_Undefined;
+    p0_depth.depthReadOnly = WGPU_FALSE;
+    p0_depth.stencilReadOnly = WGPU_FALSE;
+
+    WGPURenderPassDescriptor p0_desc = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+    p0_desc.colorAttachmentCount = 0;
+    p0_desc.colorAttachments = NULL;
+    p0_desc.depthStencilAttachment = &p0_depth;
+
+    WGPURenderPassEncoder p0 = g_st.fn.commandEncoderBeginRenderPass(enc, &p0_desc);
+    if (!p0) {
+        g_st.fn.commandEncoderRelease(enc);
+        pthread_mutex_unlock(&g_mu);
+        return 0;
+    }
+    g_st.fn.renderPassEncoderSetPipeline(p0, g_st.shadow_pipe);
+    g_st.fn.renderPassEncoderSetBindGroup(p0, 0, g_st.shadow_bg, 0, NULL);
+    if (index_count > 0 && vbo_len > 0 && ibo_len > 0) {
+        g_st.fn.renderPassEncoderSetVertexBuffer(p0, 0, g_st.vbo, 0, vbo_len);
+        g_st.fn.renderPassEncoderSetIndexBuffer(p0, g_st.ibo, WGPUIndexFormat_Uint32, 0, ibo_len);
+        g_st.fn.renderPassEncoderDrawIndexed(p0, index_count, 1, 0, 0, 0);
+    }
+    g_st.fn.renderPassEncoderEnd(p0);
+    g_st.fn.renderPassEncoderRelease(p0);
+
+    // Pass 1: PBR + ZSL + Shadow + UV PBR texture_2d_array -> RGBA16Float + Depth32Float
+    WGPURenderPassColorAttachment p1_color = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+    p1_color.view = g_st.hdr_view;
+    p1_color.loadOp = WGPULoadOp_Clear;
+    p1_color.storeOp = WGPUStoreOp_Store;
+    if (transparent_bg != 0) {
+        p1_color.clearValue.r = 0.0;
+        p1_color.clearValue.g = 0.0;
+        p1_color.clearValue.b = 0.0;
+        p1_color.clearValue.a = 0.0;
+    } else {
+        p1_color.clearValue.r = 0.012;
+        p1_color.clearValue.g = 0.014;
+        p1_color.clearValue.b = 0.022;
+        p1_color.clearValue.a = 1.0;
+    }
+
+    WGPURenderPassDepthStencilAttachment p1_depth = WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
+    p1_depth.view = g_st.depth_view;
+    p1_depth.depthLoadOp = WGPULoadOp_Clear;
+    p1_depth.depthStoreOp = WGPUStoreOp_Store;
+    p1_depth.depthClearValue = 1.0f;
+    p1_depth.stencilLoadOp = WGPULoadOp_Undefined;
+    p1_depth.stencilStoreOp = WGPUStoreOp_Undefined;
+    p1_depth.depthReadOnly = WGPU_FALSE;
+    p1_depth.stencilReadOnly = WGPU_FALSE;
+
+    WGPURenderPassDescriptor p1_desc = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+    p1_desc.colorAttachmentCount = 1;
+    p1_desc.colorAttachments = &p1_color;
+    p1_desc.depthStencilAttachment = &p1_depth;
+
+    WGPURenderPassEncoder p1 = g_st.fn.commandEncoderBeginRenderPass(enc, &p1_desc);
+    if (!p1) {
+        g_st.fn.commandEncoderRelease(enc);
+        pthread_mutex_unlock(&g_mu);
+        return 0;
+    }
+    g_st.fn.renderPassEncoderSetPipeline(p1, g_st.geo_pipe_v2);
+    g_st.fn.renderPassEncoderSetBindGroup(p1, 0, g_st.geo_bg_v2, 0, NULL);
+    g_st.fn.renderPassEncoderSetBindGroup(p1, 1, g_st.geo_ext_bg_v2, 0, NULL);
+    if (index_count > 0 && vbo_len > 0 && ibo_len > 0) {
+        g_st.fn.renderPassEncoderSetVertexBuffer(p1, 0, g_st.vbo, 0, vbo_len);
+        g_st.fn.renderPassEncoderSetIndexBuffer(p1, g_st.ibo, WGPUIndexFormat_Uint32, 0, ibo_len);
+        g_st.fn.renderPassEncoderDrawIndexed(p1, index_count, 1, 0, 0, 0);
+    }
+    g_st.fn.renderPassEncoderEnd(p1);
+    g_st.fn.renderPassEncoderRelease(p1);
+
+    // Pass 2: Fullscreen Bloom + AgX post pass -> RGBA8Unorm -> 256B-aligned readback
+    if (!encode_post_and_copy(enc, width, height, transparent_bg)) {
+        g_st.fn.commandEncoderRelease(enc);
+        pthread_mutex_unlock(&g_mu);
+        return 0;
+    }
+
+    WGPUCommandBufferDescriptor cmd_desc = WGPU_COMMAND_BUFFER_DESCRIPTOR_INIT;
+    WGPUCommandBuffer cmd = g_st.fn.commandEncoderFinish(enc, &cmd_desc);
+    g_st.fn.commandEncoderRelease(enc);
+    if (!cmd) {
+        pthread_mutex_unlock(&g_mu);
+        return 0;
+    }
+
+    g_st.fn.queueSubmit(g_st.queue, 1, &cmd);
+    g_st.fn.commandBufferRelease(cmd);
+    g_st.fn.devicePoll(g_st.device, WGPU_TRUE, NULL);
+
+    if (atomic_load(&g_device_error) || atomic_load(&g_device_lost)) {
+        pthread_mutex_unlock(&g_mu);
+        return 0;
+    }
+
+    int ok = readback_ldr_to_out(width, height, out_rgba);
+    pthread_mutex_unlock(&g_mu);
+    return ok;
+}
+
+int32_t zstudio_gpu_pathtrace_3d(
+    const uint8_t *pt_wgsl,
+    uint64_t pt_wgsl_len,
+    uint64_t scene_hash,
+    const uint8_t *pt_ubo,
+    uint64_t pt_ubo_len,
+    const uint8_t *bvh_nodes,
+    uint64_t bvh_len,
+    const uint8_t *tris,
+    uint64_t tris_len,
+    const uint8_t *mats,
+    uint64_t mats_len,
+    const uint8_t *lights,
+    uint64_t lights_len,
+    const uint8_t *env_rgba16f,
+    uint32_t env_w,
+    uint32_t env_h,
+    uint32_t width,
+    uint32_t height,
+    uint8_t *out_rgba,
+    uint64_t out_rgba_len
+) {
+    if (!pt_wgsl || pt_wgsl_len == 0 ||
+        !pt_ubo || pt_ubo_len < 144u ||
+        !out_rgba || width == 0 || height == 0 ||
+        width > 16384u || height > 16384u) {
+        return 0;
+    }
+    uint64_t required_out = (uint64_t)width * (uint64_t)height * 4u;
+    if (out_rgba_len < required_out) {
+        return 0;
+    }
+
+    pthread_mutex_lock(&g_mu);
+    if (!ensure_device_locked() || !g_st.fn.compute_available) {
+        pthread_mutex_unlock(&g_mu);
+        return 0;
+    }
+
+    atomic_store(&g_device_error, 0);
+
+    if (!ensure_pt_pipeline_locked(pt_wgsl, pt_wgsl_len) ||
+        !ensure_uniform_buffer(&g_st.pt_ubo, &g_st.pt_ubo_cap, 144u,
+            WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst, &g_st.pt_bg_valid) ||
+        !ensure_pt_scene_locked(
+            scene_hash, bvh_nodes, bvh_len, tris, tris_len,
+            mats, mats_len, lights, lights_len,
+            env_rgba16f, env_w, env_h) ||
+        !ensure_pt_targets_locked(width, height) ||
+        !ensure_pt_bind_group_locked()) {
+        pthread_mutex_unlock(&g_mu);
+        return 0;
+    }
+
+    if (!upload_buffer_bytes(g_st.pt_ubo, g_st.pt_ubo_cap, pt_ubo, 144u)) {
+        pthread_mutex_unlock(&g_mu);
+        return 0;
+    }
+
+    WGPUCommandEncoderDescriptor enc_desc = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
+    WGPUCommandEncoder enc = g_st.fn.deviceCreateCommandEncoder(g_st.device, &enc_desc);
+    if (!enc) {
+        pthread_mutex_unlock(&g_mu);
+        return 0;
+    }
+
+    WGPUComputePassDescriptor cp_desc = WGPU_COMPUTE_PASS_DESCRIPTOR_INIT;
+    WGPUComputePassEncoder cp = g_st.fn.commandEncoderBeginComputePass(enc, &cp_desc);
+    if (!cp) {
+        g_st.fn.commandEncoderRelease(enc);
+        pthread_mutex_unlock(&g_mu);
+        return 0;
+    }
+    g_st.fn.computePassEncoderSetPipeline(cp, g_st.pt_pipe);
+    g_st.fn.computePassEncoderSetBindGroup(cp, 0, g_st.pt_bg, 0, NULL);
+    uint32_t wg_x = (width + 7u) / 8u;
+    uint32_t wg_y = (height + 7u) / 8u;
+    g_st.fn.computePassEncoderDispatchWorkgroups(cp, wg_x, wg_y, 1u);
+    g_st.fn.computePassEncoderEnd(cp);
+    g_st.fn.computePassEncoderRelease(cp);
+
+    if (g_st.pt_denoise_pipe) {
+        WGPUComputePassDescriptor dn_pass_desc = WGPU_COMPUTE_PASS_DESCRIPTOR_INIT;
+        WGPUComputePassEncoder cp_dn = g_st.fn.commandEncoderBeginComputePass(enc, &dn_pass_desc);
+        if (cp_dn) {
+            g_st.fn.computePassEncoderSetPipeline(cp_dn, g_st.pt_denoise_pipe);
+            g_st.fn.computePassEncoderSetBindGroup(cp_dn, 0, g_st.pt_bg, 0, NULL);
+            g_st.fn.computePassEncoderDispatchWorkgroups(cp_dn, wg_x, wg_y, 1u);
+            g_st.fn.computePassEncoderEnd(cp_dn);
+            g_st.fn.computePassEncoderRelease(cp_dn);
+        }
+    }
+
+    g_st.fn.commandEncoderCopyBufferToBuffer(enc, g_st.pt_out_ssbo, 0, g_st.pt_readback_buf, 0, g_st.pt_out_size);
 
     WGPUCommandBufferDescriptor cmd_desc = WGPU_COMMAND_BUFFER_DESCRIPTOR_INIT;
     WGPUCommandBuffer cmd = g_st.fn.commandEncoderFinish(enc, &cmd_desc);
@@ -1393,13 +3001,13 @@ int32_t zstudio_gpu_render_3d(
     map_cb.userdata1 = &map_ctx;
 
     g_st.fn.bufferMapAsync(
-        g_st.readback_buf,
+        g_st.pt_readback_buf,
         WGPUMapMode_Read,
         0,
-        (size_t)g_st.readback_size,
+        (size_t)g_st.pt_out_size,
         map_cb
     );
-    for (int poll_i = 0; poll_i < 16 && !map_ctx.done; ++poll_i) {
+    for (int poll_i = 0; poll_i < 32 && !map_ctx.done; ++poll_i) {
         g_st.fn.devicePoll(g_st.device, WGPU_TRUE, NULL);
     }
 
@@ -1409,24 +3017,18 @@ int32_t zstudio_gpu_render_3d(
     }
 
     const uint8_t *mapped = (const uint8_t *)g_st.fn.bufferGetConstMappedRange(
-        g_st.readback_buf,
+        g_st.pt_readback_buf,
         0,
-        (size_t)g_st.readback_size
+        (size_t)g_st.pt_out_size
     );
     if (!mapped) {
-        g_st.fn.bufferUnmap(g_st.readback_buf);
+        g_st.fn.bufferUnmap(g_st.pt_readback_buf);
         pthread_mutex_unlock(&g_mu);
         return 0;
     }
 
-    for (uint32_t y = 0; y < height; ++y) {
-        memcpy(
-            out_rgba + (size_t)y * (size_t)unpadded_bpr,
-            mapped + (size_t)y * (size_t)g_st.readback_bpr,
-            (size_t)unpadded_bpr
-        );
-    }
-    g_st.fn.bufferUnmap(g_st.readback_buf);
+    memcpy(out_rgba, mapped, (size_t)g_st.pt_out_size);
+    g_st.fn.bufferUnmap(g_st.pt_readback_buf);
 
     int ok = (!atomic_load(&g_device_error) && !atomic_load(&g_device_lost)) ? 1 : 0;
     pthread_mutex_unlock(&g_mu);
@@ -1446,32 +3048,20 @@ void zstudio_gpu_shutdown(void) {
 int32_t zstudio_gpu_available(void) { return 0; }
 
 int32_t zstudio_gpu_render_3d(
-    const uint8_t *geo_wgsl,
-    uint64_t geo_wgsl_len,
-    const uint8_t *post_wgsl,
-    uint64_t post_wgsl_len,
+    const uint8_t *geo_wgsl, uint64_t geo_wgsl_len,
+    const uint8_t *post_wgsl, uint64_t post_wgsl_len,
     uint64_t mesh_hash,
-    const uint8_t *vbo,
-    uint64_t vbo_len,
-    const uint8_t *ibo,
-    uint64_t ibo_len,
+    const uint8_t *vbo, uint64_t vbo_len,
+    const uint8_t *ibo, uint64_t ibo_len,
     uint32_t index_count,
-    const uint8_t *mats,
-    uint64_t mats_len,
-    const uint8_t *lights,
-    uint64_t lights_len,
-    const uint8_t *env_rgba16f,
-    uint32_t env_w,
-    uint32_t env_h,
-    const uint8_t *cam_ubo,
-    uint64_t cam_ubo_len,
-    const uint8_t *post_ubo,
-    uint64_t post_ubo_len,
-    uint32_t width,
-    uint32_t height,
+    const uint8_t *mats, uint64_t mats_len,
+    const uint8_t *lights, uint64_t lights_len,
+    const uint8_t *env_rgba16f, uint32_t env_w, uint32_t env_h,
+    const uint8_t *cam_ubo, uint64_t cam_ubo_len,
+    const uint8_t *post_ubo, uint64_t post_ubo_len,
+    uint32_t width, uint32_t height,
     int32_t transparent_bg,
-    uint8_t *out_rgba,
-    uint64_t out_rgba_len
+    uint8_t *out_rgba, uint64_t out_rgba_len
 ) {
     (void)geo_wgsl; (void)geo_wgsl_len;
     (void)post_wgsl; (void)post_wgsl_len;
@@ -1486,6 +3076,77 @@ int32_t zstudio_gpu_render_3d(
     (void)post_ubo; (void)post_ubo_len;
     (void)width; (void)height;
     (void)transparent_bg;
+    (void)out_rgba; (void)out_rgba_len;
+    return 0;
+}
+
+int32_t zstudio_gpu_render_3d_v2(
+    const uint8_t *shadow_wgsl, uint64_t shadow_wgsl_len,
+    const uint8_t *geo_wgsl, uint64_t geo_wgsl_len,
+    const uint8_t *post_wgsl, uint64_t post_wgsl_len,
+    uint64_t mesh_hash, uint64_t pbr_hash,
+    const uint8_t *vbo, uint64_t vbo_len,
+    const uint8_t *ibo, uint64_t ibo_len,
+    uint32_t index_count,
+    const uint8_t *mats, uint64_t mats_len,
+    const uint8_t *lights, uint64_t lights_len,
+    const uint8_t *env_rgba16f, uint32_t env_w, uint32_t env_h,
+    const uint8_t *pbr_albedo, const uint8_t *pbr_normal,
+    const uint8_t *pbr_orm, const uint8_t *pbr_emissive,
+    uint32_t pbr_size, uint32_t pbr_layers,
+    const uint8_t *mat_layer_bytes, uint64_t mat_layer_len,
+    const uint8_t *cam_ubo, uint64_t cam_ubo_len,
+    const uint8_t *post_ubo, uint64_t post_ubo_len,
+    const uint8_t *shadow_ubo, uint64_t shadow_ubo_len,
+    const uint8_t *ext_ubo, uint64_t ext_ubo_len,
+    uint32_t width, uint32_t height,
+    int32_t transparent_bg,
+    uint8_t *out_rgba, uint64_t out_rgba_len
+) {
+    (void)shadow_wgsl; (void)shadow_wgsl_len;
+    (void)geo_wgsl; (void)geo_wgsl_len;
+    (void)post_wgsl; (void)post_wgsl_len;
+    (void)mesh_hash; (void)pbr_hash;
+    (void)vbo; (void)vbo_len;
+    (void)ibo; (void)ibo_len;
+    (void)index_count;
+    (void)mats; (void)mats_len;
+    (void)lights; (void)lights_len;
+    (void)env_rgba16f; (void)env_w; (void)env_h;
+    (void)pbr_albedo; (void)pbr_normal; (void)pbr_orm; (void)pbr_emissive;
+    (void)pbr_size; (void)pbr_layers;
+    (void)mat_layer_bytes; (void)mat_layer_len;
+    (void)cam_ubo; (void)cam_ubo_len;
+    (void)post_ubo; (void)post_ubo_len;
+    (void)shadow_ubo; (void)shadow_ubo_len;
+    (void)ext_ubo; (void)ext_ubo_len;
+    (void)width; (void)height;
+    (void)transparent_bg;
+    (void)out_rgba; (void)out_rgba_len;
+    return 0;
+}
+
+int32_t zstudio_gpu_pathtrace_3d(
+    const uint8_t *pt_wgsl, uint64_t pt_wgsl_len,
+    uint64_t scene_hash,
+    const uint8_t *pt_ubo, uint64_t pt_ubo_len,
+    const uint8_t *bvh_nodes, uint64_t bvh_len,
+    const uint8_t *tris, uint64_t tris_len,
+    const uint8_t *mats, uint64_t mats_len,
+    const uint8_t *lights, uint64_t lights_len,
+    const uint8_t *env_rgba16f, uint32_t env_w, uint32_t env_h,
+    uint32_t width, uint32_t height,
+    uint8_t *out_rgba, uint64_t out_rgba_len
+) {
+    (void)pt_wgsl; (void)pt_wgsl_len;
+    (void)scene_hash;
+    (void)pt_ubo; (void)pt_ubo_len;
+    (void)bvh_nodes; (void)bvh_len;
+    (void)tris; (void)tris_len;
+    (void)mats; (void)mats_len;
+    (void)lights; (void)lights_len;
+    (void)env_rgba16f; (void)env_w; (void)env_h;
+    (void)width; (void)height;
     (void)out_rgba; (void)out_rgba_len;
     return 0;
 }

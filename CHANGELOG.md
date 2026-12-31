@@ -6,6 +6,45 @@ The format follows user-facing release notes organized by capability, highlighti
 
 ---
 
+## [0.6.0] — 2026-12-31
+
+**Hardware Vulkan Compute SAH-BVH Path Tracer + GPU HDR Denoiser, Live ZSL-to-WGSL Compiler, Vulkan Shadow Maps & UV PBR Texture Arrays, Interactive Piano-Roll Drag/Resize & Node-Graph Live Wiring, and 10× Studio Speedups** — Cycle 6 studio milestone (`427/427` passing tests, `0` lint warnings, `0` external runtime binaries, `caps: []` across all 9 `pkg/` libraries).
+
+### ✨ New Features
+
+- **Hardware Vulkan WebGPU Compute SAH-BVH Path Tracer + GPU HDR Bilateral Denoiser (`pkg/zstudio/gpu/src/pt_wgsl.blood`, `apps/zstudio-ui/src/{gpu_shim.c,gpu_vk.blood,controller.blood}`):**
+  - Added `PATHTRACE_COMPUTE_WGSL` (`@compute @workgroup_size(8, 8, 1)`) with 32-byte `vec4`-packed `BvhNode`s, 64-deep iterative SAH-BVH traversal, Owen-hash QMC sampling, Tokuyoshi–Eto Bounded VNDF GGX + Kulla–Conty multi-scattering, stochastic refractive glass (Snell + Schlick Fresnel + Beer–Lambert + shadow-ray glass transmission), `O(1)` multi-light RIS, progressive HDR accumulation (`accum_buf`), and a zero-extra-buffer 2nd compute pass (`cs_denoise`: 7×7 log-HDR edge-preserving bilateral filter → AgX/ACES → IEC sRGB).
+  - Renders `1280×720` 64-spp 16-light + emissive scenes in **`2,935.8 ms`** on Vulkan GPU vs `18,804.8 ms` on 16-core CPU (**`6.41×` faster**), and refracts cleanly through mechanical sapphire watch crystals (`watch.zs`) to reveal internal gears, hands, and ruby jewels.
+- **Live 3-Pass Hardware Vulkan PBR: 1024×1024 Shadow Maps, Multi-Material ZSL-to-WGSL Compiler & UV PBR `texture_2d_array` (`pkg/zstudio/gpu/src/{zsl_wgsl.blood,pipeline.blood}`, `apps/zstudio-ui`):**
+  - Added `build_scene_mesh_wgsl` compiling all 19 `ZslNodeKind` variants into multi-material WGSL `eval_scene_zsl(...)` with channel mask preservation, sRGB-to-linear ZSL color decode, 9-tap Vogel-disk PCF shadow sampling from a dedicated `1024×1024` `Depth32Float` shadow pass, and screen-space cotangent UV PBR `texture_2d_array<f32>` normal/albedo/ORM/emissive sampling.
+  - Fixed per-face-corner `fuv_a/fuv_b/fuv_c` UV packing in `pack_scene_for_gpu` so UV-unwrapped MaterialCraft/TextureCraft solids (`forge.zs`) and procedural ZSL shader scenes (`zsl_vk_demo.zs`) render natively on live hardware Vulkan (`153–188 ms` cold start) with cached GPU mesh/PBR/WGSL/env buffers across orbits.
+- **Interactive Studio UI Upgrades (`apps/zstudio-ui/src/{state,controller,view,ui_tests}.blood`):**
+  - **Live `VK` / `VK-PT` / `CPU` Telemetry & Top-Bar Toggle Chip:** Clickable cyan/zinc `VK` / `CPU` chip in the view switcher plus live backend indicator in the viewport HUD.
+  - **Interactive Piano-Roll Drag/Resize, Key Audition & Quantize:** Click-drag note bodies to transpose pitch & shift beat position (undo-coalesced), drag the right 7pt edge to resize note duration, click empty grid to insert & drag-size, right-click to delete, click any piano key in the left gutter to audition that pitch immediately, and cycle `1/4` / `1/8` / `1/2` grid quantization.
+  - **Interactive Visual ZSL Node-Graph Live Port Wiring, PBR-Out Routing, Solid Switcher & Node Delete:** Drag cubic-Bézier wires directly from output sockets to downstream input sockets or `PBR Out` slots, click the solid badge to cycle scene solids, toggle `Col | Rgh | Met | Emi | Bmp` PBR-out routing pills in the inspector, and delete nodes (`Del`) with clean DAG index remapping and undo.
+
+### 🔧 Measured Performance Improvements (`v0.3.1` → `v0.5.0` → `v0.6.0`)
+
+- **Pure-CPU SOTA Optimizations (`pkg/zcad/src/{bvh,raster3d}.blood`, `pkg/zvector/src/raster.blood`, `pkg/zmedia/src/h264.blood`):**
+  - Branch-lean `has_overflow` SAH-BVH traversal + single-load `BvhNode` + SAH leaf-cost termination; 16-entry `f32` rotation LUT + 4-tap shadow early-exit + bit-exact `f32` SSAO & parallel macro DOF + hoisted materials in `raster3d`; CSR Y-bucketed scanline edges + tight X-span clearing + zero-division solid-normal fast path + 256-entry gradient LUT + parallel `active_alpha_bbox`/`.DropShadow`/`.ColorMatrix`/`.ClipMask` in `zvector`; hoisted quantizer offset + early-skip intra SAD + separable 6-tap half-pel P-MC + integer `sad_limit` + `O(1)` `ue_bits` LUT in `h264`.
+
+| Benchmark (`examples/all-features-demo/` & 16-Light PT) | `v0.3.1` | `v0.5.0` | `v0.6.0` | Gain |
+|---|---:|---:|---:|---:|
+| **2D Poster (`poster_2d.zs`, 1080p PNG)** | `1,293.1 ms` | `152.5 ms` | **`129.1 ms`** | **`10.02×` faster (`-90.0%`)** |
+| **3D+2D Studio Shaded (`master_studio.zs`, 1080p PNG)** | `5,848.0 ms` | `830.7 ms` | **`684.2 ms`** | **`8.55×` faster (`-88.3%`)** |
+| **12-Frame Studio Video (`master_studio.zs`, H.264+FLAC MP4)** | `32,815.3 ms` | `3,787.3 ms` | **`3,522.2 ms`** | **`9.32×` faster (`-89.3%`)** |
+| **Volumetric 16-spp CPU Path Trace (`master_studio.zs`, 1080p)** | `30,234.4 ms` | `6,545.9 ms` | **`5,575.6 ms`** | **`5.42×` faster (`-81.6%`)** |
+| **Polyphonic Music + STFT Master + FLAC (byte-exact `803,527 B`)** | `1,567.0 ms` | `558.6 ms` | **`395.0 ms`** | **`3.97×` faster (`-74.8%`)** |
+| **16-Light + Emissive PT (`1280×720` 64 spp: `VK-PT` vs 16-Core CPU)** | — | `18,804.8 ms` | **`2,935.8 ms`** | **`6.41×` faster on Vulkan GPU** |
+
+### 🐛 Bug Fixes
+
+- Unified scalar and parallel `compute_ssao` / `apply_macro_dof` on the exact same `f32` `IGN_COS16`/`IGN_SIN16` LUT for strict bit-exact scalar-vs-parallel parity (`0` diff).
+- Fixed `--screenshot --mode pathtrace --samples <N>` stopping at interactive batch size (`4` spp) by running all `pt_target_spp` in clean 16-spp Vulkan batches, and invalidated stale CPU MRT pick buffers on Vulkan frames.
+- Expanded the pure-Blood test suite from `415` to **`427 / 427` passing tests** (`+12` tests covering live Vulkan 3-pass ZSL/Shadow/UV-PBR, live Vulkan Compute SAH-BVH Path Tracing + GPU denoising, Piano-Roll drag/resize/audition, Node-Graph live wiring/delete, BVH brute-force parity, `zvector` scalar/parallel parity, and H.264 LUT/half-pel round-trip).
+
+---
+
 ## [0.5.0] — 2026-12-31
 
 **Live Hardware Vulkan 3D PBR Viewport, ReSTIR-DI + Emissive NEE Path Tracing, Visual ZSL Shader Node Graph, Multi-Track Piano-Roll MIDI Composer & 16-Core Parallel Audio Mastering/FLAC** — Cycle 5 studio milestone (`415/415` passing tests, `0` lint warnings, `0` external runtime binaries, `caps: []` across all 9 `pkg/` libraries).

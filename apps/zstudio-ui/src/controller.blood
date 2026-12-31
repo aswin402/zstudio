@@ -2712,6 +2712,7 @@ pub fn pt_step_once_parallel(mut state: StudioState) -> bool needs { std.tasks.T
     if resolved_opt is .Some(img) {
         state.pt_current_spp = new_spp
         state.showing_fast_preview = false
+        state.last_render_backend = .Cpu
         state.viewport_stage_rect = .None
         state.viewport_raw_rgba = .None
         state.viewport_graded_rgba = .None
@@ -2955,17 +2956,89 @@ priv fn finish_render_pass(mut state: StudioState, t0: u64, rendered: bool) {
     }
 }
 
-priv fn scene_needs_cpu_pbr_or_shader(scene: zcad.Scene3D) -> bool {
+/// Return `true` when the Vulkan v2 rasterizer must fall back to the CPU PBR rasterizer.
+/// Vulkan v2 natively handles ZSL procedural shaders, UV PBR texture arrays, and hardware shadow maps;
+/// only refractive glass (`transmission > 0.05`) requires the CPU multi-bounce refraction path.
+pub fn scene_needs_cpu_pbr_or_shader(scene: zcad.Scene3D) -> bool {
     for mi in 0..scene.materials.len() {
         let m = scene.materials[mi]
-        if m.shader.is_some() || m.pbr_maps.is_some() || m.baked_maps.is_some() || m.transmission > 0.05 {
+        if m.transmission > 0.05 {
             return true
         }
     }
     false
 }
 
-/// Attempt hardware Vulkan 3D PBR rendering via `wgpu-native v29` (`gpu_shim.c`) for shaded CAD/metallic scenes.
+priv fn scene_needs_cpu_pt(scene: zcad.Scene3D, state: StudioState) -> bool {
+    if state.render_mode == .Section {
+        return true
+    }
+    if scene.fog.enabled && scene.fog.density > 1e-4 {
+        return true
+    }
+    for mi in 0..scene.materials.len() {
+        let m = scene.materials[mi]
+        if m.shader.is_some() || m.pbr_maps.is_some() {
+            return true
+        }
+    }
+    false
+}
+
+priv fn fnv1a_mix_ui(h: u64, bytes: [u8]) -> u64 {
+    let prime: u64 = 109951628211u64
+    let acc = h
+    for i in 0..bytes.len() {
+        acc = (acc ^ bytes[i].to_u64()).wrapping_mul(prime)
+    }
+    acc
+}
+
+priv fn hash_pbr_arrays_ui(pbr: zstudio.gpu.PackedPbrArrays) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    h = fnv1a_mix_ui(h, pbr.albedo_rgba.view_of())
+    h = fnv1a_mix_ui(h, pbr.normal_rgba.view_of())
+    h = fnv1a_mix_ui(h, pbr.orm_rgba.view_of())
+    h = fnv1a_mix_ui(h, pbr.emissive_rgba.view_of())
+    h = fnv1a_mix_ui(h, pbr.mat_layer_bytes.view_of())
+    h
+}
+
+priv fn compute_vk_scene_key(state: StudioState, doc: zstudio.ir.Document) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    h = hash_mix(h, state.cached_eff_scene_key)
+    h = hash_mix(h, doc.revision)
+    h = hash_mix(h, doc.overrides.entries.len())
+    h = hash_mix(h, state.cached_env_key)
+    h
+}
+
+priv fn ensure_vk_env_cache(mut state: StudioState, eff_scene: zcad.Scene3D) {
+    if state.cached_env_key != state.cached_vk_env_key || state.cached_vk_env_bytes.is_empty() {
+        let (env_bytes, env_w, env_h) = zstudio.gpu.pack_env_rgba16f(eff_scene)
+        state.cached_vk_env_bytes = env_bytes
+        state.cached_vk_env_w = env_w
+        state.cached_vk_env_h = env_h
+        state.cached_vk_env_key = state.cached_env_key
+    }
+}
+
+priv fn ensure_vk_raster_cache(mut state: StudioState, eff_scene: zcad.Scene3D, vk_key: u64) {
+    if vk_key != state.cached_vk_scene_key || state.cached_vk_packed.is_none() || state.cached_vk_pbr.is_none() {
+        let packed = zstudio.gpu.pack_scene_for_gpu(eff_scene)
+        let pbr = zstudio.gpu.pack_pbr_texture_arrays(eff_scene, 512u32)
+        let pbr_hash = hash_pbr_arrays_ui(pbr)
+        let geo_wgsl = zstudio.gpu.build_scene_mesh_wgsl(eff_scene)
+        state.cached_vk_packed = .Some(packed)
+        state.cached_vk_pbr = .Some(pbr)
+        state.cached_vk_pbr_hash = pbr_hash
+        state.cached_vk_wgsl = geo_wgsl
+        state.cached_vk_scene_key = vk_key
+    }
+    ensure_vk_env_cache(mut state, eff_scene)
+}
+
+/// Attempt hardware Vulkan 3D PBR/ZSL/UV-PBR rendering via `wgpu-native v29` (`gpu_shim.c`) with cached GPU buffers.
 /// Returns `true` if Vulkan rendered and presented the frame; returns `false` to fall back cleanly to 16-core CPU `zcad`.
 pub fn try_render_viewport_vulkan(mut state: StudioState, force_fast: bool) -> bool needs { GpuShim } {
     if !state.gpu_vk_enabled
@@ -2983,7 +3056,9 @@ pub fn try_render_viewport_vulkan(mut state: StudioState, force_fast: bool) -> b
     }
     let t0 = std.perf.now_ns()
     let (fast, eff_fast, foc_name) = prepare_render_pass(mut state, force_fast)
-    if state.cached_eff_scene is .Some(eff_scene) {
+    let vk_key = compute_vk_scene_key(state, doc)
+    let eff_scene_opt: Option<zcad.Scene3D> = state.cached_eff_scene
+    if eff_scene_opt is .Some(eff_scene) {
         if scene_needs_cpu_pbr_or_shader(eff_scene) {
             return false
         }
@@ -2994,7 +3069,33 @@ pub fn try_render_viewport_vulkan(mut state: StudioState, force_fast: bool) -> b
             let (yaw, pitch) = zcad.orbit_angles_for_preset(preset)
             zcad.orbit_camera(cam_bb, yaw, pitch, 1.0, 0.0, 0.0)
         }
-        if try_render_vulkan_3d(eff_scene, rw, rh, eye, target, up, fov, cfg) is .Some(img) {
+        ensure_vk_raster_cache(mut state, eff_scene, vk_key)
+        let rendered_img: Option<zmedia.ImageRgba> = match (state.cached_vk_packed, state.cached_vk_pbr) {
+            (.Some(packed), .Some(pbr)) => try_render_vulkan_3d_with_pack(
+                packed,
+                pbr,
+                state.cached_vk_env_bytes.view_of(),
+                state.cached_vk_env_w,
+                state.cached_vk_env_h,
+                state.cached_vk_wgsl,
+                eff_scene,
+                eye,
+                target,
+                up,
+                fov,
+                cfg,
+                rw,
+                rh,
+                packed.mesh_hash,
+                state.cached_vk_pbr_hash,
+            ),
+            _ => try_render_vulkan_3d(eff_scene, rw, rh, eye, target, up, fov, cfg),
+        }
+        if rendered_img is .Some(img) {
+            state.last_render_backend = .VkPbr
+            state.viewport_mrt_w = 0
+            state.viewport_mrt_h = 0
+            state.viewport_object_id = []
             state.viewport_stage_rect = .None
             state.viewport_raw_rgba = .None
             state.viewport_graded_rgba = .None
@@ -3009,14 +3110,138 @@ pub fn try_render_viewport_vulkan(mut state: StudioState, force_fast: bool) -> b
     false
 }
 
-/// Render viewport via hardware Vulkan `wgpu-native v29` when eligible, otherwise 16-core CPU `zcad`.
+/// Dispatch one progressive batch of the hardware Vulkan WebGPU compute SAH-BVH path tracer.
+/// Returns `true` if Vulkan rendered and presented the frame; returns `false` to fall back cleanly to CPU `zcad.pathtrace`.
+pub fn try_pathtrace_viewport_vulkan(mut state: StudioState, spp_batch: u32) -> bool needs { GpuShim } {
+    if !state.gpu_vk_enabled
+        || state.render_mode != .Pathtrace
+        || state.viewport_mode == .Comp2D
+        || state.viewport_mode == .Quad
+        || state.channel_inspect != .Final
+        || state.gizmo_mode == .Paint3D
+        || spp_batch == 0u32
+    {
+        return false
+    }
+    let doc = state.session.doc_view()
+    if doc.solids.parts.len() == 0 {
+        return false
+    }
+    let t0 = std.perf.now_ns()
+    let (fast, eff_fast, foc_name) = prepare_render_pass(mut state, false)
+    let pt_key = compute_vk_scene_key(state, doc)
+    let eff_scene_opt: Option<zcad.Scene3D> = state.cached_eff_scene
+    if eff_scene_opt is .Some(eff_scene) {
+        if scene_needs_cpu_pt(eff_scene, state) {
+            return false
+        }
+        let (preset, cam_bb, sec_z, rw, rh, _pt_spp, cfg) = build_3d_render_params(state, eff_scene, foc_name, fast, eff_fast)
+        if sec_z.is_some() {
+            return false
+        }
+        let (eye, target, up, fov) = if state.orbit_active {
+            zcad.orbit_camera(cam_bb, state.orbit_yaw, state.orbit_pitch, state.orbit_zoom, state.orbit_pan_x, state.orbit_pan_y)
+        } else {
+            let (yaw, pitch) = zcad.orbit_angles_for_preset(preset)
+            zcad.orbit_camera(cam_bb, yaw, pitch, 1.0, 0.0, 0.0)
+        }
+        if pt_key != state.cached_vk_pt_key || state.cached_vk_pt_packed.is_none() {
+            let packed_pt = zstudio.gpu.pack_pt_scene_for_gpu(eff_scene)
+            state.cached_vk_pt_packed = .Some(packed_pt)
+            state.cached_vk_pt_key = pt_key
+            state.pt_current_spp = 0
+            state.pt_cam_sig = 0
+        }
+        ensure_vk_env_cache(mut state, eff_scene)
+        let env_preset = active_env_preset(state)
+        let base_sig = compute_pt_cam_sig(state, rw, rh, eye, target, fov, env_preset, doc.solids.env_rotation_deg, sec_z)
+        let cam_sig = hash_mix(base_sig, pt_key)
+        if cam_sig != state.pt_cam_sig {
+            state.pt_current_spp = 0
+            state.pt_cam_sig = cam_sig
+        }
+        if state.pt_current_spp >= state.pt_target_spp && state.pt_target_spp > 0u32 {
+            return false
+        }
+        let rem = if state.pt_target_spp > state.pt_current_spp {
+            state.pt_target_spp - state.pt_current_spp
+        } else {
+            spp_batch
+        }
+        let eff_batch = std.num.min<u32>(spp_batch, std.num.max<u32>(1u32, rem))
+        let start_spp = state.pt_current_spp
+        let rendered_img: Option<zmedia.ImageRgba> = match state.cached_vk_pt_packed {
+            .Some(pt_packed) => try_pathtrace_vulkan_3d(
+                pt_packed,
+                state.cached_vk_env_bytes.view_of(),
+                state.cached_vk_env_w,
+                state.cached_vk_env_h,
+                eff_scene,
+                eye,
+                target,
+                up,
+                fov,
+                cfg,
+                rw,
+                rh,
+                start_spp,
+                eff_batch,
+            ),
+            .None => .None,
+        }
+        if rendered_img is .Some(img) {
+            state.pt_current_spp = start_spp + eff_batch
+            state.pt_cam_sig = cam_sig
+            state.showing_fast_preview = false
+            state.last_render_backend = .VkPathtrace
+            state.viewport_mrt_w = 0
+            state.viewport_mrt_h = 0
+            state.viewport_object_id = []
+            state.viewport_stage_rect = .None
+            state.viewport_raw_rgba = .None
+            state.viewport_graded_rgba = .None
+            let hist_copy = clone_image_rgba(img)
+            finalize_presented_frame(mut state, hist_copy, move img)
+            finish_render_pass(mut state, t0, true)
+            return true
+        }
+    }
+    false
+}
+
+/// Render viewport via hardware Vulkan `wgpu-native v29` (raster PBR/ZSL or compute PT) when eligible, otherwise 16-core CPU `zcad`.
 pub fn render_viewport_gpu_or_cpu(mut state: StudioState, force_fast: bool) needs { std.tasks.Tasks, GpuShim } {
+    if state.render_mode == .Pathtrace && !force_fast {
+        let target = std.num.max<u32>(1u32, state.pt_target_spp)
+        state.pt_current_spp = 0
+        state.pt_cam_sig = 0
+        if state.headless_render_mode {
+            let t0 = std.perf.now_ns()
+            let ran_vk = false
+            while state.pt_current_spp < target {
+                let step = std.num.min<u32>(16u32, target - state.pt_current_spp)
+                if !try_pathtrace_viewport_vulkan(mut state, step) {
+                    break
+                }
+                ran_vk = true
+            }
+            if ran_vk && state.pt_current_spp >= target {
+                state.last_render_ms = (std.perf.now_ns() - t0).to_f64() / 1000000.0
+                return ()
+            }
+        } else {
+            let batch = std.num.min<u32>(4u32, target)
+            if try_pathtrace_viewport_vulkan(mut state, batch) {
+                return ()
+            }
+        }
+    }
     if !try_render_viewport_vulkan(mut state, force_fast) {
         render_viewport_parallel(mut state, force_fast)
     }
 }
 
-/// Flush pending interactive/HD render using Vulkan `wgpu-native v29` when eligible, falling back to 16-core CPU.
+/// Flush pending interactive/HD render or progressive compute PT batch using Vulkan `wgpu-native v29`, falling back to 16-core CPU.
 pub fn flush_pending_render_gpu_or_cpu(mut state: StudioState) -> bool needs { std.tasks.Tasks, GpuShim } {
     if state.needs_fast_render {
         state.needs_fast_render = false
@@ -3031,12 +3256,30 @@ pub fn flush_pending_render_gpu_or_cpu(mut state: StudioState) -> bool needs { s
         && !state.playing
         && !state.turntable_playing
     {
-        if std.perf.now_ns() >= state.hd_settle_deadline_ns && state.render_mode == .Shaded {
-            if try_render_viewport_vulkan(mut state, false) {
-                state.needs_hd_render = false
-                state.pt_step_pending = false
-                return true
+        if std.perf.now_ns() >= state.hd_settle_deadline_ns {
+            if state.render_mode == .Shaded {
+                if try_render_viewport_vulkan(mut state, false) {
+                    state.needs_hd_render = false
+                    state.pt_step_pending = false
+                    return true
+                }
+            } else if state.render_mode == .Pathtrace {
+                state.pt_current_spp = 0
+                state.pt_cam_sig = 0
+                let batch = std.num.min<u32>(4u32, std.num.max<u32>(1u32, state.pt_target_spp))
+                if try_pathtrace_viewport_vulkan(mut state, batch) {
+                    state.needs_hd_render = false
+                    state.pt_step_pending = false
+                    return true
+                }
             }
+        }
+    }
+    if state.pt_step_pending && state.pt_progressive_active() {
+        let batch = std.num.min<u32>(4u32, std.num.max<u32>(1u32, state.pt_target_spp - state.pt_current_spp))
+        if try_pathtrace_viewport_vulkan(mut state, batch) {
+            state.pt_step_pending = false
+            return true
         }
     }
     flush_pending_render_parallel(mut state)
@@ -3044,6 +3287,7 @@ pub fn flush_pending_render_gpu_or_cpu(mut state: StudioState) -> bool needs { s
 
 /// Re-render `state.viewport_rgba` on all available CPU cores using pre-cached Scene3D and PMREM EnvMap.
 pub fn render_viewport_parallel(mut state: StudioState, force_fast: bool) needs { std.tasks.Tasks } {
+    state.last_render_backend = .Cpu
     let t0 = std.perf.now_ns()
     let (fast, eff_fast, foc_name) = prepare_render_pass(mut state, force_fast)
     let doc = state.session.doc_view()
@@ -7556,7 +7800,21 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
                 ensure_zsl_solid_selected(mut state)
             }
             state.zsl_drag_node = .None
+            state.zsl_wire_from = .None
             state.status_text = if state.node_graph_open { "Shader Node Graph open" } else { "Shader Node Graph closed" }
+        }
+        .CycleZslSolid => {
+            let n_solids = state.session.doc_view().solids.parts.len()
+            if n_solids > 0 {
+                state.selected_solid = (state.selected_solid + 1) % n_solids
+                state.zsl_node_positions = []
+                state.selected_zsl_node = 0u32
+                state.zsl_drag_node = .None
+                state.zsl_wire_from = .None
+                if active_solid_name_opt(state) is .Some(sn) {
+                    state.status_text = "Shader Graph solid: $sn"
+                }
+            }
         }
         .SelectZslNode(idx) => {
             state.selected_zsl_node = idx
@@ -7592,6 +7850,213 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
         }
         .DragZslNodeEnd => {
             state.zsl_drag_node = .None
+        }
+        .WireZslStart { from_node, x, y } => {
+            let doc = state.session.doc_view()
+            let sname = active_solid_name_opt(state)
+            let sg = match sname {
+                .Some(sn) => active_solid_shader_graph(doc, sn),
+                .None => zcad.ShaderGraph { nodes: [] },
+            }
+            if from_node.to_u64() < sg.nodes.len() {
+                state.selected_zsl_node = from_node
+                state.zsl_drag_node = .None
+                state.zsl_wire_from = .Some(from_node)
+                state.zsl_wire_cursor = (x, y)
+            }
+        }
+        .WireZslMove { x, y } => {
+            if state.zsl_wire_from.is_some() {
+                state.zsl_wire_cursor = (x, y)
+            }
+        }
+        .WireZslEnd { x, y, canvas_w, canvas_h } => {
+            let .Some(from_node) = state.zsl_wire_from else {
+                return ()
+            }
+            state.zsl_wire_from = .None
+            if state.read_only {
+                return ()
+            }
+            let .Some(sname) = active_solid_name_opt(state) else {
+                return ()
+            }
+            let doc = state.session.doc_view()
+            let sg = active_solid_shader_graph(doc, sname)
+            let n_nodes = sg.nodes.len()
+            if from_node.to_u64() >= n_nodes {
+                return ()
+            }
+            let (card_w, card_h) = zsl_card_size(n_nodes)
+            let is_dense = n_nodes > 10u64
+            let card_hdr_h: f32 = if is_dense { 13.0 } else { 15.0 }
+            let port_in_y0: f32 = card_hdr_h + 5.0
+            let port_in_step: f32 = if is_dense { 5.5 } else { 9.0 }
+            let layout = zsl_node_layout(sg, state.zsl_node_positions.view_of(), canvas_w, canvas_h)
+            let out_w: f32 = 76.0
+            let out_h: f32 = 90.0
+            let out_x: f32 = canvas_w - out_w - 8.0
+            let out_y: f32 = (canvas_h - out_h) * 0.5
+            let hit_r_sq: f32 = 196.0 // 14pt socket snap radius
+
+            // 1) Check terminal PBR Out sockets first (pick CLOSEST socket within 14pt, since slot pitch is 13pt)
+            let best_out: Option<u8> = .None
+            let best_out_d: f32 = hit_r_sq + 0.001
+            for li in 0..5 {
+                let py = out_y + 23.0 + li.to_f32() * 13.0
+                let dx = x - out_x
+                let dy = y - py
+                let d_sq = dx * dx + dy * dy
+                if d_sq <= hit_r_sq && d_sq < best_out_d {
+                    best_out_d = d_sq
+                    best_out = .Some(li.to_u8())
+                }
+            }
+            if best_out is .Some(out_slot) {
+                set_zsl_output_slot(mut sg, out_slot, .Some(from_node))
+                let path = "solid(${sname}).shader"
+                let encoded = zstudio.ir.encode_shader_graph_override(sg)
+                let cmd = zstudio.ir.Command.SetOverride { path, value: .Text(encoded) }
+                if apply_override_cmds_batch(mut state, [cmd], false) {
+                    state.status_text = "Wired #${from_node} -> PBR ${zsl_output_slot_label(out_slot)}"
+                }
+                return ()
+            }
+
+            // 2) Check downstream node input sockets (pick CLOSEST socket within 14pt, DAG acyclic: dst > from_node)
+            let first_dst = from_node.to_u64() + 1u64
+            let best_sock: Option<(u64, u32)> = .None
+            let best_sock_d: f32 = hit_r_sq + 0.001
+            for i in first_dst..n_nodes {
+                let nd = sg.nodes[i]
+                let ic = zsl_node_input_count(nd.kind)
+                let (nx, ny) = layout[i]
+                for slot in 0..ic {
+                    let py = ny + port_in_y0 + slot.to_f32() * port_in_step
+                    let dx = x - nx
+                    let dy = y - py
+                    let d_sq = dx * dx + dy * dy
+                    if d_sq <= hit_r_sq && d_sq < best_sock_d {
+                        best_sock_d = d_sq
+                        best_sock = .Some((i, slot))
+                    }
+                }
+            }
+            if best_sock is .Some((dst_i, slot)) {
+                let nd = sg.nodes[dst_i]
+                if slot == 0u32 {
+                    nd.in0 = from_node
+                } else if slot == 1u32 {
+                    nd.in1 = from_node
+                } else {
+                    nd.in2 = from_node
+                }
+                sg.nodes[dst_i] = nd
+                let path = "solid(${sname}).shader"
+                let encoded = zstudio.ir.encode_shader_graph_override(sg)
+                let cmd = zstudio.ir.Command.SetOverride { path, value: .Text(encoded) }
+                if apply_override_cmds_batch(mut state, [cmd], false) {
+                    state.status_text = "Wired #${from_node} -> #${dst_i}.in${slot}"
+                }
+                return ()
+            }
+
+            // 3) Fallback: drop anywhere on a downstream node card body
+            let hit_body: Option<u64> = for i in first_dst..n_nodes {
+                let nd = sg.nodes[i]
+                if zsl_node_input_count(nd.kind) == 0u32 {
+                    continue
+                }
+                let (nx, ny) = layout[i]
+                if x >= nx - 4.0 && x <= nx + card_w + 4.0 && y >= ny - 4.0 && y <= ny + card_h + 4.0 {
+                    break .Some(i)
+                }
+            } else {
+                .None
+            }
+            if hit_body is .Some(dst_i) {
+                let nd = sg.nodes[dst_i]
+                nd.in0 = from_node
+                sg.nodes[dst_i] = nd
+                let path = "solid(${sname}).shader"
+                let encoded = zstudio.ir.encode_shader_graph_override(sg)
+                let cmd = zstudio.ir.Command.SetOverride { path, value: .Text(encoded) }
+                if apply_override_cmds_batch(mut state, [cmd], false) {
+                    state.status_text = "Wired #${from_node} -> #${dst_i}.in0"
+                }
+            }
+        }
+        .ConnectZslOutput { out_slot, src_node } => {
+            if state.read_only {
+                return ()
+            }
+            let .Some(sname) = active_solid_name_opt(state) else {
+                return ()
+            }
+            let doc = state.session.doc_view()
+            let sg = active_solid_shader_graph(doc, sname)
+            if src_node is .Some(sn) {
+                if sn.to_u64() >= sg.nodes.len() {
+                    return ()
+                }
+            }
+            set_zsl_output_slot(mut sg, out_slot, src_node)
+            let path = "solid(${sname}).shader"
+            let encoded = zstudio.ir.encode_shader_graph_override(sg)
+            let cmd = zstudio.ir.Command.SetOverride { path, value: .Text(encoded) }
+            if apply_override_cmds_batch(mut state, [cmd], false) {
+                state.status_text = match src_node {
+                    .Some(sn) => "PBR ${zsl_output_slot_label(out_slot)} <- #${sn}",
+                    .None => "PBR ${zsl_output_slot_label(out_slot)} cleared",
+                }
+            }
+        }
+        .DeleteZslNode(idx) => {
+            if state.read_only {
+                return ()
+            }
+            let .Some(sname) = active_solid_name_opt(state) else {
+                return ()
+            }
+            let doc = state.session.doc_view()
+            let sg = active_solid_shader_graph(doc, sname)
+            let di = idx.to_u64()
+            if di >= sg.nodes.len() {
+                return ()
+            }
+            let new_nodes: Vec<zcad.ZslNode> = Vec.with_capacity(sg.nodes.len())
+            for i in 0..sg.nodes.len() {
+                if i == di {
+                    continue
+                }
+                let nd = sg.nodes[i]
+                nd.in0 = remap_zsl_input(nd.in0, idx)
+                nd.in1 = remap_zsl_input(nd.in1, idx)
+                nd.in2 = remap_zsl_input(nd.in2, idx)
+                new_nodes.push(nd)
+            }
+            sg.nodes = new_nodes
+            sg.color_out = remap_zsl_out(sg.color_out, idx)
+            sg.roughness_out = remap_zsl_out(sg.roughness_out, idx)
+            sg.metallic_out = remap_zsl_out(sg.metallic_out, idx)
+            sg.emissive_out = remap_zsl_out(sg.emissive_out, idx)
+            sg.bump_out = remap_zsl_out(sg.bump_out, idx)
+            let path = "solid(${sname}).shader"
+            let encoded = zstudio.ir.encode_shader_graph_override(sg)
+            let cmd = zstudio.ir.Command.SetOverride { path, value: .Text(encoded) }
+            if apply_override_cmds_batch(mut state, [cmd], false) {
+                state.zsl_node_positions = []
+                state.zsl_drag_node = .None
+                state.zsl_wire_from = .None
+                state.selected_zsl_node = if sg.nodes.is_empty() {
+                    0u32
+                } else if state.selected_zsl_node.to_u64() >= sg.nodes.len() {
+                    (sg.nodes.len() - 1).to_u32()
+                } else {
+                    state.selected_zsl_node
+                }
+                state.status_text = "Deleted ZSL node #${idx}"
+            }
         }
         .AddZslNode(kind) => {
             if state.read_only {
@@ -7682,6 +8147,7 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
                 state.selected_zsl_node = if sg.nodes.len() > 0 { (sg.nodes.len() - 1).to_u32() } else { 0u32 }
                 state.zsl_node_positions = []
                 state.zsl_drag_node = .None
+                state.zsl_wire_from = .None
                 state.toast_text = .Some("Shader: $pname")
                 state.status_text = "Applied ZSL preset: $pname"
             }
@@ -7699,6 +8165,7 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
                 state.selected_zsl_node = 0
                 state.zsl_node_positions = []
                 state.zsl_drag_node = .None
+                state.zsl_wire_from = .None
                 state.toast_text = .Some("Shader reset")
                 state.status_text = "Cleared shader override on $sname"
             }
@@ -7779,6 +8246,195 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
                 state.status_text = "Added ${midi_note_name(clamped_midi)} @ ${format_fixed2(qbeat)}"
             }
         }
+        .PianoPointerDown { x, y, canvas_w, canvas_h, right_click } => {
+            if x < 0.0 || y < 0.0 || x > canvas_w || y > canvas_h {
+                return ()
+            }
+            let (keys_w, row_h, beat_w, _midi_lo_i, num_rows, midi_hi_i) = piano_grid_metrics(state, canvas_w, canvas_h)
+            let row_i = std.num.clamp<i32>(std.f32.floor(y / row_h).to_i32(), 0, num_rows - 1)
+            let midi = std.num.clamp<u8>((midi_hi_i - row_i).to_u8(), 12u8, 108u8)
+            if x < keys_w {
+                if !right_click {
+                    state.piano_preview_midi = .Some(midi)
+                    state.pending_piano_audition = true
+                    state.status_text = "Preview ${midi_note_name(midi)}"
+                }
+                return ()
+            }
+            if state.read_only {
+                return ()
+            }
+            let beat = ((x - keys_w) / beat_w).to_f64()
+            if !std.f64.is_finite(beat) {
+                return ()
+            }
+            let doc = state.session.doc_view()
+            let comp_name = active_piano_comp_name(doc)
+            let tracks = piano_track_keys(doc)
+            let ti = if state.piano_selected_track < tracks.len() { state.piano_selected_track } else { 0u64 }
+            let tkey = tracks[ti]
+            let bpm = active_piano_bpm(doc, tkey)
+            let sec_per_beat = 60.0 / std.f64.max(bpm, 20.0)
+            let notes = active_piano_notes(doc, comp_name, tkey)
+
+            let hit_info: Option<(u64, bool)> = for ri in 0..notes.len() {
+                let ni = notes.len() - 1 - ri
+                let ev = notes[ni]
+                if ev.midi_note != midi {
+                    continue
+                }
+                let start_b = ev.start_sec / sec_per_beat
+                let dur_b = std.f64.max(0.15, ev.dur_sec / sec_per_beat)
+                let nx0 = keys_w + start_b.to_f32() * beat_w + 1.0
+                let nx1 = nx0 + dur_b.to_f32() * beat_w - 2.0
+                if x >= nx0 - 1.0 && x <= nx1 + 2.0 {
+                    let on_edge = (nx1 - x) <= 7.0 && (nx1 - nx0) >= 10.0
+                    break .Some((ni, on_edge))
+                }
+            } else {
+                .None
+            }
+
+            if hit_info is .Some((hi, on_edge)) {
+                if right_click {
+                    let kept: Vec<zmedia.NoteEvent> = Vec.with_capacity(notes.len())
+                    for ni in 0..notes.len() {
+                        if ni != hi {
+                            kept.push(notes[ni])
+                        }
+                    }
+                    let path = "comp(${comp_name}).audio(${tkey}).notes"
+                    let encoded = zstudio.ir.encode_note_events_override(kept.view_of())
+                    let cmd = zstudio.ir.Command.SetOverride { path, value: .Text(encoded) }
+                    if apply_override_cmds_batch(mut state, [cmd], false) {
+                        state.piano_selected_note = .None
+                        state.piano_drag_mode = .None
+                        state.piano_drag_note = .None
+                        state.piano_drag_started = false
+                        state.cached_audio_sig = 0
+                        state.status_text = "Deleted note"
+                    }
+                    return ()
+                }
+                let ev = notes[hi]
+                state.piano_selected_note = .Some(hi)
+                state.piano_drag_note = .Some(hi)
+                state.piano_drag_mode = if on_edge { .ResizeEnd } else { .MoveNote }
+                state.piano_drag_started = false
+                state.piano_drag_start_beat = beat
+                state.piano_drag_orig_start = ev.start_sec / sec_per_beat
+                state.piano_drag_orig_dur = ev.dur_sec / sec_per_beat
+                state.piano_drag_orig_midi = ev.midi_note
+                state.status_text = if on_edge { "Resizing ${midi_note_name(midi)}" } else { "Selected ${midi_note_name(midi)}" }
+                return ()
+            }
+
+            if right_click {
+                return ()
+            }
+            let qstep = 1.0 / std.num.max<u32>(1u32, state.piano_quantize_div).to_f64()
+            let qbeat = quantize_beat(beat, state.piano_quantize_div)
+            let init_dur_b = std.f64.max(0.25, qstep)
+            notes.push(zmedia.NoteEvent {
+                midi_note: midi,
+                start_sec: qbeat * sec_per_beat,
+                dur_sec: init_dur_b * sec_per_beat,
+                velocity: 0.85,
+            })
+            let new_sel = notes.len() - 1
+            let path = "comp(${comp_name}).audio(${tkey}).notes"
+            let encoded = zstudio.ir.encode_note_events_override(notes.view_of())
+            let cmd = zstudio.ir.Command.SetOverride { path, value: .Text(encoded) }
+            if apply_override_cmds_batch(mut state, [cmd], false) {
+                state.piano_selected_note = .Some(new_sel)
+                state.piano_drag_note = .Some(new_sel)
+                state.piano_drag_mode = .ResizeEnd
+                state.piano_drag_started = true
+                state.piano_drag_start_beat = qbeat + init_dur_b
+                state.piano_drag_orig_start = qbeat
+                state.piano_drag_orig_dur = init_dur_b
+                state.piano_drag_orig_midi = midi
+                state.cached_audio_sig = 0
+                state.status_text = "Added ${midi_note_name(midi)} @ ${format_fixed2(qbeat)}"
+            }
+        }
+        .PianoPointerMove { x, y, canvas_w, canvas_h } => {
+            if state.read_only || state.piano_drag_mode == .None {
+                return ()
+            }
+            let .Some(di) = state.piano_drag_note else {
+                return ()
+            }
+            let (keys_w, row_h, beat_w, _midi_lo_i, num_rows, midi_hi_i) = piano_grid_metrics(state, canvas_w, canvas_h)
+            let beat = std.f64.max(0.0, ((x - keys_w) / beat_w).to_f64())
+            if !std.f64.is_finite(beat) {
+                return ()
+            }
+            let doc = state.session.doc_view()
+            let comp_name = active_piano_comp_name(doc)
+            let tracks = piano_track_keys(doc)
+            let ti = if state.piano_selected_track < tracks.len() { state.piano_selected_track } else { 0u64 }
+            let tkey = tracks[ti]
+            let bpm = active_piano_bpm(doc, tkey)
+            let sec_per_beat = 60.0 / std.f64.max(bpm, 20.0)
+            let notes = active_piano_notes(doc, comp_name, tkey)
+            if di >= notes.len() {
+                state.piano_drag_mode = .None
+                state.piano_drag_note = .None
+                return ()
+            }
+            let qstep = 1.0 / std.num.max<u32>(1u32, state.piano_quantize_div).to_f64()
+            let cur = notes[di]
+            let next_ev = cur
+            if state.piano_drag_mode == .ResizeEnd {
+                let raw_dur = state.piano_drag_orig_dur + (beat - state.piano_drag_start_beat)
+                let dur_b = std.f64.max(0.25, std.f64.round(raw_dur / qstep) * qstep)
+                next_ev.dur_sec = dur_b * sec_per_beat
+            } else {
+                let raw_start = state.piano_drag_orig_start + (beat - state.piano_drag_start_beat)
+                let start_b = std.f64.max(0.0, std.f64.round(raw_start / qstep) * qstep)
+                let row_i = std.num.clamp<i32>(std.f32.floor(y / row_h).to_i32(), 0, num_rows - 1)
+                let new_midi = std.num.clamp<u8>((midi_hi_i - row_i).to_u8(), 12u8, 108u8)
+                next_ev.start_sec = start_b * sec_per_beat
+                next_ev.midi_note = new_midi
+            }
+            if next_ev.midi_note == cur.midi_note
+                && std.f64.abs(next_ev.start_sec - cur.start_sec) < 1e-6
+                && std.f64.abs(next_ev.dur_sec - cur.dur_sec) < 1e-6
+            {
+                return ()
+            }
+            notes[di] = next_ev
+            let path = "comp(${comp_name}).audio(${tkey}).notes"
+            let encoded = zstudio.ir.encode_note_events_override(notes.view_of())
+            let cmd = zstudio.ir.Command.SetOverride { path, value: .Text(encoded) }
+            if apply_override_cmds_batch(mut state, [cmd], state.piano_drag_started) {
+                state.piano_drag_started = true
+                state.cached_audio_sig = 0
+                state.status_text = "${midi_note_name(next_ev.midi_note)} @ ${format_fixed2(next_ev.start_sec / sec_per_beat)} (${format_fixed2(next_ev.dur_sec / sec_per_beat)}b)"
+            }
+        }
+        .PianoPointerUp => {
+            state.piano_drag_mode = .None
+            state.piano_drag_note = .None
+            state.piano_drag_started = false
+        }
+        .PianoCycleQuantize => {
+            state.piano_quantize_div = if state.piano_quantize_div == 4u32 {
+                8u32
+            } else if state.piano_quantize_div == 8u32 {
+                2u32
+            } else {
+                4u32
+            }
+            state.status_text = "Piano quantize: ${piano_quantize_label(state.piano_quantize_div)} beat"
+        }
+        .PianoPreviewKey(midi) => {
+            let cm = std.num.clamp<u8>(midi, 12u8, 108u8)
+            state.piano_preview_midi = .Some(cm)
+            state.pending_piano_audition = true
+            state.status_text = "Preview ${midi_note_name(cm)}"
+        }
         .PianoDeleteSelected => {
             if state.read_only {
                 return ()
@@ -7816,6 +8472,7 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
             state.status_text = "Piano octave offset: ${state.piano_octave_offset}"
         }
         .PianoAudition => {
+            state.piano_preview_midi = .None
             state.pending_piano_audition = true
             state.status_text = "Auditioning MIDI track..."
         }
@@ -8432,7 +9089,85 @@ pub fn midi_note_name(midi: u8) -> str {
     "${nm}${oct}"
 }
 
-/// Synthesize selected note (or active track clip up to 6s) for immediate audio audition.
+/// Return short label (`"1/2"`, `"1/4"`, `"1/8"`) for the active piano-roll quantize subdivision.
+pub fn piano_quantize_label(div: u32) -> str {
+    if div == 2u32 {
+        "1/2"
+    } else if div == 8u32 {
+        "1/8"
+    } else {
+        "1/4"
+    }
+}
+
+priv fn quantize_beat(beat: f64, div: u32) -> f64 {
+    let d = std.num.max<u32>(1u32, div).to_f64()
+    std.f64.max(0.0, std.f64.floor(beat * d) / d)
+}
+
+priv fn piano_grid_metrics(state: StudioState, canvas_w: f32, canvas_h: f32) -> (f32, f32, f32, i32, i32, i32) {
+    let keys_w: f32 = 42.0
+    let num_rows: i32 = 37
+    let midi_lo_i: i32 = std.num.clamp<i32>(48 + state.piano_octave_offset * 12, 12, 72)
+    let midi_hi_i: i32 = midi_lo_i + num_rows - 1
+    let grid_w: f32 = std.num.max<f32>(180.0, canvas_w - keys_w)
+    let row_h: f32 = canvas_h / num_rows.to_f32()
+    let beat_w: f32 = grid_w / 8.0
+    (keys_w, row_h, beat_w, midi_lo_i, num_rows, midi_hi_i)
+}
+
+priv fn zsl_output_slot_label(slot: u8) -> str {
+    if slot == 0u8 {
+        "Color"
+    } else if slot == 1u8 {
+        "Rough"
+    } else if slot == 2u8 {
+        "Metal"
+    } else if slot == 3u8 {
+        "Emissive"
+    } else {
+        "Bump"
+    }
+}
+
+priv fn set_zsl_output_slot(mut sg: zcad.ShaderGraph, slot: u8, src: Option<u32>) {
+    if slot == 0u8 {
+        sg.color_out = src
+    } else if slot == 1u8 {
+        sg.roughness_out = src
+    } else if slot == 2u8 {
+        sg.metallic_out = src
+    } else if slot == 3u8 {
+        sg.emissive_out = src
+    } else {
+        sg.bump_out = src
+    }
+}
+
+priv fn remap_zsl_input(inp: u32, del_idx: u32) -> u32 {
+    if inp > del_idx {
+        inp - 1u32
+    } else if inp == del_idx {
+        0u32
+    } else {
+        inp
+    }
+}
+
+priv fn remap_zsl_out(out_opt: Option<u32>, del_idx: u32) -> Option<u32> {
+    match out_opt {
+        .Some(v) => if v == del_idx {
+            .None
+        } else if v > del_idx {
+            .Some(v - 1u32)
+        } else {
+            .Some(v)
+        },
+        .None => .None,
+    }
+}
+
+/// Synthesize key-preview tone, selected note, or active track clip (up to 6s) for immediate audio audition.
 pub fn render_piano_audition_buf(state: StudioState) -> Option<zmedia.AudioBuffer> {
     let doc = state.session.doc_view()
     let comp_name = active_piano_comp_name(doc)
@@ -8440,6 +9175,18 @@ pub fn render_piano_audition_buf(state: StudioState) -> Option<zmedia.AudioBuffe
     let ti = if state.piano_selected_track < tracks.len() { state.piano_selected_track } else { 0u64 }
     let tkey = tracks[ti]
     let patch = active_piano_patch(doc, comp_name, tkey)
+    if state.piano_preview_midi is .Some(pm) {
+        let preview: Vec<zmedia.NoteEvent> = [zmedia.NoteEvent {
+            midi_note: std.num.clamp<u8>(pm, 12u8, 108u8),
+            start_sec: 0.0,
+            dur_sec: 0.45,
+            velocity: 0.85,
+        }]
+        let buf = zmedia.render_poly_notes(preview.view_of(), patch, 48000u32, 0.65, 0.75) catch {
+            zmedia.Error { .. } => return .None,
+        }
+        return .Some(buf)
+    }
     let notes = active_piano_notes(doc, comp_name, tkey)
     if notes.is_empty() {
         let preview: Vec<zmedia.NoteEvent> = [zmedia.NoteEvent {

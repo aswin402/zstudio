@@ -2810,3 +2810,384 @@ test "cycle5 vulkan gpu_vk offscreen 3d render and fallback contract" {
         gpu_vk_shutdown()
     }
 }
+
+test "cycle6 vulkan live 3pass zsl shader and uv pbr texture array render" {
+    provide { GpuShim } {
+        let b_zsl = zcad.box_solid(12.0, 10.0, 8.0)?
+        let b_pbr = zcad.translate(zcad.box_solid(10.0, 10.0, 10.0)?, zcad.Vec3 { x: 16.0, y: 0.0, z: 0.0 })
+        let (_pname, sg) = zsl_preset_graph(2u8) // PlasmaRim: Voronoi3D + Fresnel + Emissive + Bump
+        let mat_zsl = zcad.Material {
+            name: "plasma_voronoi",
+            color: [0.8, 0.85, 0.95, 1.0],
+            metallic: 0.4,
+            roughness: 0.35,
+            shader: .Some(sg),
+        }
+        let pbr_tex = zcad.synth_pbr_material("brushed_titanium", 64, 2, 1)?
+        let mat_pbr = zcad.Material {
+            name: "brushed_titanium",
+            color: [1.0, 1.0, 1.0, 1.0],
+            metallic: 0.88,
+            roughness: 0.28,
+            pbr_maps: .Some(pbr_tex),
+        }
+        b_pbr.fmat = Vec.filled(b_pbr.fa.len(), 1u32)
+        let scene = zcad.Scene3D {
+            units: "mm",
+            parts: [("zsl_block", b_zsl), ("pbr_block", b_pbr)],
+            materials: [mat_zsl, mat_pbr],
+        }
+        // Vulkan v2 now natively renders ZSL procedural shaders + UV PBR texture arrays!
+        assert !scene_needs_cpu_pbr_or_shader(scene)
+
+        // Refractive glass still falls back cleanly to CPU multi-bounce raster.
+        let glass_scene = zcad.Scene3D {
+            units: "mm",
+            parts: [("glass_box", zcad.box_solid(8.0, 8.0, 8.0)?)],
+            materials: [zcad.Material { name: "glass", color: [0.9, 0.96, 1.0, 1.0], metallic: 0.0, roughness: 0.05, transmission: 0.92 }],
+        }
+        assert scene_needs_cpu_pbr_or_shader(glass_scene)
+
+        let bb = zcad.BBox3 {
+            min: zcad.Vec3 { x: -8.0, y: -6.0, z: -6.0 },
+            max: zcad.Vec3 { x: 24.0, y: 8.0, z: 8.0 },
+        }
+        let (yaw, pitch) = zcad.orbit_angles_for_preset(.Iso)
+        let (eye, target, up, fov) = zcad.orbit_camera(bb, yaw, pitch, 1.0, 0.0, 0.0)
+        let avail = gpu_vk_available()
+        let out = try_render_vulkan_3d(scene, 192, 128, eye, target, up, fov, zcad.RenderConfig {})
+        if avail {
+            if out is .Some(img) {
+                assert img.width == 192 && img.height == 128
+                assert img.pixels.len() == 192 * 128 * 4
+                let non_bg: u64 = 0
+                let min_luma: u32 = 255
+                let max_luma: u32 = 0
+                for pi in 0..(192u64 * 128u64) {
+                    let off = pi * 4
+                    let r = img.pixels[off].to_u32()
+                    let g = img.pixels[off + 1].to_u32()
+                    let b = img.pixels[off + 2].to_u32()
+                    let luma = (r + g + b) / 3
+                    if luma < min_luma {
+                        min_luma = luma
+                    }
+                    if luma > max_luma {
+                        max_luma = luma
+                    }
+                    if r > 36 || g > 36 || b > 36 {
+                        non_bg += 1
+                    }
+                }
+                assert non_bg > 200
+                assert max_luma > min_luma + 40
+            } else {
+                assert false
+            }
+        } else {
+            assert out is .None
+        }
+        gpu_vk_shutdown()
+    }
+}
+
+test "cycle6 vulkan live compute sah bvh pathtracer progressive accumulation" {
+    provide { std.tasks.PoolTasks } {
+        provide { GpuShim } {
+            let b_metal = zcad.box_solid(12.0, 12.0, 10.0)?
+            let b_glass = zcad.translate(zcad.box_solid(8.0, 8.0, 8.0)?, zcad.Vec3 { x: 16.0, y: 0.0, z: 0.0 })
+        b_glass.fmat = Vec.filled(b_glass.fa.len(), 1u32)
+        let mat_metal = zcad.Material { name: "chrome", color: [0.85, 0.88, 0.92, 1.0], metallic: 0.95, roughness: 0.16 }
+        let mat_glass = zcad.Material { name: "sapphire", color: [0.88, 0.95, 1.0, 1.0], metallic: 0.0, roughness: 0.04, transmission: 0.92 }
+        let lights: Vec<zcad.SceneLight> = [
+            zcad.SceneLight { kind: .Point, position: zcad.Vec3 { x: 25.0, y: -20.0, z: 32.0 }, color: [1.0, 0.95, 0.88], intensity: 2.2 },
+            zcad.SceneLight { kind: .Point, position: zcad.Vec3 { x: -22.0, y: 18.0, z: 24.0 }, color: [0.55, 0.78, 1.0], intensity: 1.4 },
+        ]
+        let scene = zcad.Scene3D {
+            units: "mm",
+            parts: [("metal_core", b_metal), ("glass_lens", b_glass)],
+            materials: [mat_metal, mat_glass],
+            lights,
+        }
+        let bb = zcad.BBox3 {
+            min: zcad.Vec3 { x: -8.0, y: -8.0, z: -6.0 },
+            max: zcad.Vec3 { x: 24.0, y: 8.0, z: 10.0 },
+        }
+        let (yaw, pitch) = zcad.orbit_angles_for_preset(.Iso)
+        let (eye, target, up, fov) = zcad.orbit_camera(bb, yaw, pitch, 1.0, 0.0, 0.0)
+        let cfg = zcad.RenderConfig { mode: .Pathtrace, pt_samples: 8, pt_bounces: 4, pt_denoise: true }
+        let avail = gpu_vk_available()
+
+        let packed_pt = zstudio.gpu.pack_pt_scene_for_gpu(scene)
+        let (env_bytes, env_w, env_h) = zstudio.gpu.pack_env_rgba16f(scene)
+        let out0 = try_pathtrace_vulkan_3d(
+            packed_pt,
+            env_bytes.view_of(),
+            env_w,
+            env_h,
+            scene,
+            eye,
+            target,
+            up,
+            fov,
+            cfg,
+            160,
+            120,
+            0u32,
+            4u32,
+        )
+        let out1 = try_pathtrace_vulkan_3d(
+            packed_pt,
+            env_bytes.view_of(),
+            env_w,
+            env_h,
+            scene,
+            eye,
+            target,
+            up,
+            fov,
+            cfg,
+            160,
+            120,
+            4u32,
+            4u32,
+        )
+        if avail {
+            if out0 is .Some(img0) && out1 is .Some(img1) {
+                assert img0.width == 160 && img0.height == 120
+                assert img1.width == 160 && img1.height == 120
+                let non_bg: u64 = 0
+                let min_l: u32 = 255
+                let max_l: u32 = 0
+                for pi in 0..(160u64 * 120u64) {
+                    let off = pi * 4
+                    let l = (img1.pixels[off].to_u32() + img1.pixels[off + 1].to_u32() + img1.pixels[off + 2].to_u32()) / 3
+                    if l < min_l {
+                        min_l = l
+                    }
+                    if l > max_l {
+                        max_l = l
+                    }
+                    if l > 20 {
+                        non_bg += 1
+                    }
+                }
+                assert non_bg > 150
+                assert max_l > min_l + 30
+            } else {
+                assert false
+            }
+        } else {
+            assert out0 is .None
+        }
+
+        // Verify StudioState render_viewport_gpu_or_cpu dispatches Vulkan compute PT cleanly
+        let src = """
+        units("mm")
+        core = box(16, 16, 12) | mat("titanium", metallic=0.92, roughness=0.2)
+        lens = box(10, 10, 10) | move(20, 0, 0) | mat("glass", transmission=0.92, roughness=0.05)
+        """
+        let st = open_from_source(src, .None, false)
+        st.viewport_mode = .Iso
+        st.proxy_half = true
+        st.headless_render_mode = true
+        st.render_mode = .Pathtrace
+        st.pt_target_spp = 8
+        st.gpu_vk_enabled = true
+        render_viewport_gpu_or_cpu(mut st, false)
+        if avail {
+            assert st.last_render_backend == .VkPathtrace
+            assert st.pt_current_spp == 8
+            let (_wt, hud_txt) = scene_telemetry_for_test(st)
+            assert hud_txt.contains("VK-PT")
+        } else {
+            assert st.last_render_backend == .Cpu
+        }
+        gpu_vk_shutdown()
+        }
+    }
+}
+
+priv fn scene_telemetry_for_test(state: StudioState) -> (bool, str) {
+    let bk = match state.last_render_backend {
+        .VkPbr => "VK",
+        .VkPathtrace => "VK-PT",
+        .Cpu => "CPU",
+    }
+    (state.cached_scene_wt, "${state.cached_scene_dim_text} · ${bk}")
+}
+
+test "cycle6 piano roll drag move right edge resize key preview and quantize undo coalescing" {
+    let src = """
+    units("mm")
+    comp "score" 320x180 @15fps 2s {
+      bg("#09090b")
+      seq "intro" 2.0s {
+        rect(name="card", x=40, y=40, w=240, h=100, rx=8, fill="#18181b", z=5)
+      }
+    }
+    """
+    let st = open_from_source(src, .None, false)
+    st.proxy_half = true
+    apply_msg(mut st, .TogglePianoRoll)
+    assert st.piano_roll_open
+
+    // 1) Quantize cycle: 1/4 -> 1/8 -> 1/2 -> 1/4
+    assert st.piano_quantize_div == 4u32
+    assert piano_quantize_label(st.piano_quantize_div) == "1/4"
+    apply_msg(mut st, .PianoCycleQuantize)
+    assert st.piano_quantize_div == 8u32
+    assert piano_quantize_label(st.piano_quantize_div) == "1/8"
+    apply_msg(mut st, .PianoCycleQuantize)
+    assert st.piano_quantize_div == 2u32
+    assert piano_quantize_label(st.piano_quantize_div) == "1/2"
+    apply_msg(mut st, .PianoCycleQuantize)
+    assert st.piano_quantize_div == 4u32
+
+    let cw: f32 = 842.0 // keys_w = 42, grid_w = 800, beat_w = 100
+    let ch: f32 = 176.0 // 37 rows (C3=48 .. C6=84), row_h = 176/37
+    let row_h = ch / 37.0
+    let beat_w: f32 = 100.0
+    let keys_w: f32 = 42.0
+
+    // 2) Keyboard gutter click triggers note preview audio
+    let c4_y = (84i32 - 60i32).to_f32() * row_h + row_h * 0.5
+    apply_msg(mut st, .PianoPointerDown { x: 18.0, y: c4_y, canvas_w: cw, canvas_h: ch, right_click: false })
+    assert st.piano_preview_midi == .Some(60u8)
+    assert st.pending_piano_audition
+    let prev_buf = render_piano_audition_buf(st)
+    assert prev_buf is .Some(ab) && ab.channels == 2 && ab.samples.len() > 0
+
+    // Direct PianoPreviewKey message updates pitch preview
+    apply_msg(mut st, .PianoPreviewKey(69u8))
+    assert st.piano_preview_midi == .Some(69u8)
+    apply_msg(mut st, .PianoAudition)
+    assert st.piano_preview_midi.is_none()
+
+    // 3) Empty-grid click + drag creates quantized note & resizes it in ONE coalesced undo entry
+    let u0 = st.undo_count
+    apply_msg(mut st, .PianoPointerDown { x: keys_w + 10.0, y: c4_y, canvas_w: cw, canvas_h: ch, right_click: false })
+    assert st.piano_drag_mode == .ResizeEnd
+    apply_msg(mut st, .PianoPointerMove { x: keys_w + 125.0, y: c4_y, canvas_w: cw, canvas_h: ch })
+    apply_msg(mut st, .PianoPointerMove { x: keys_w + 152.0, y: c4_y, canvas_w: cw, canvas_h: ch })
+    apply_msg(mut st, .PianoPointerUp)
+    assert st.piano_drag_mode == .None
+    assert st.undo_count == u0 + 1
+    let notes1 = active_piano_notes(st.session.doc_view(), "score", "synth_1")
+    assert notes1.len() == 1
+    assert notes1[0].midi_note == 60u8
+    let bpm = active_piano_bpm(st.session.doc_view(), "synth_1")
+    let spb = 60.0 / bpm
+    assert std.f64.abs((notes1[0].dur_sec / spb) - 1.5) < 0.05
+
+    // 4) Grab body of note and move right by 1 beat and up 4 semitones (C4 -> E4) -> 1 undo entry
+    let u1 = st.undo_count
+    apply_msg(mut st, .PianoPointerDown { x: keys_w + 30.0, y: c4_y, canvas_w: cw, canvas_h: ch, right_click: false })
+    assert st.piano_drag_mode == .MoveNote
+    let e4_y = (84i32 - 64i32).to_f32() * row_h + row_h * 0.5
+    apply_msg(mut st, .PianoPointerMove { x: keys_w + 80.0, y: e4_y, canvas_w: cw, canvas_h: ch })
+    apply_msg(mut st, .PianoPointerMove { x: keys_w + 130.0, y: e4_y, canvas_w: cw, canvas_h: ch })
+    apply_msg(mut st, .PianoPointerUp)
+    assert st.undo_count == u1 + 1
+    let notes2 = active_piano_notes(st.session.doc_view(), "score", "synth_1")
+    assert notes2.len() == 1
+    assert notes2[0].midi_note == 64u8
+    assert std.f64.abs((notes2[0].start_sec / spb) - 1.0) < 0.05
+
+    // 5) Grab right edge of existing note and resize longer (1.5 -> 2.5 beats)
+    let u2 = st.undo_count
+    let nx_end = keys_w + 1.0 * beat_w + 1.0 + 1.5 * beat_w - 2.0
+    apply_msg(mut st, .PianoPointerDown { x: nx_end - 3.0, y: e4_y, canvas_w: cw, canvas_h: ch, right_click: false })
+    assert st.piano_drag_mode == .ResizeEnd
+    apply_msg(mut st, .PianoPointerMove { x: nx_end + 100.0, y: e4_y, canvas_w: cw, canvas_h: ch })
+    apply_msg(mut st, .PianoPointerUp)
+    assert st.undo_count == u2 + 1
+    let notes3 = active_piano_notes(st.session.doc_view(), "score", "synth_1")
+    assert std.f64.abs((notes3[0].dur_sec / spb) - 2.5) < 0.05
+
+    // 6) Right-click on existing note deletes it cleanly
+    apply_msg(mut st, .PianoPointerDown { x: keys_w + 150.0, y: e4_y, canvas_w: cw, canvas_h: ch, right_click: true })
+    assert active_piano_notes(st.session.doc_view(), "score", "synth_1").len() == 0
+
+    // Undo restores note
+    apply_msg(mut st, .Undo)
+    assert active_piano_notes(st.session.doc_view(), "score", "synth_1").len() == 1
+}
+
+test "cycle6 zsl node graph live port wiring pbr out routing solid cycle and node delete" {
+    let src = """
+    units("mm")
+    body = box(22, 22, 12) | mat("titanium", metallic=0.85, roughness=0.25)
+    cap = cyl(8, 6, 20) | move(0, 0, 12) | mat("copper", metallic=0.92, roughness=0.20)
+    """
+    let st = open_from_source(src, .None, false)
+    st.proxy_half = true
+    apply_msg(mut st, .ToggleNodeGraph)
+    assert st.node_graph_open
+    assert st.selected_solid == 0
+
+    // 1) CycleZslSolid cycles across solids and resets layout/selection
+    apply_msg(mut st, .CycleZslSolid)
+    assert st.selected_solid == 1
+    assert st.selected_zsl_node == 0
+    apply_msg(mut st, .CycleZslSolid)
+    assert st.selected_solid == 0
+
+    // 2) Apply MarbleVein preset (7 nodes: 0=Noise, 1=Wave, 2=Add, 3=Smoothstep, 4=Color, 5=Color, 6=Mix)
+    apply_msg(mut st, .ApplyZslPreset(0u8))
+    let sg0 = active_solid_shader_graph(st.session.doc_view(), "body")
+    assert sg0.nodes.len() == 7
+    assert sg0.metallic_out.is_none()
+
+    let cw: f32 = 760.0
+    let ch: f32 = 176.0
+    let layout = zsl_node_layout(sg0, st.zsl_node_positions.view_of(), cw, ch)
+    let (card_w, card_h) = zsl_card_size(sg0.nodes.len())
+    let port_out_y: f32 = card_h * 0.62
+    let (n0x, n0y) = layout[0]
+
+    // 3) Drag wire from node 0 output port to PBR Out Metal slot (slot 2)
+    let out_x: f32 = cw - 76.0 - 8.0
+    let out_y: f32 = (ch - 90.0) * 0.5
+    let metal_y: f32 = out_y + 23.0 + 2.0 * 13.0
+    apply_msg(mut st, .WireZslStart { from_node: 0u32, x: n0x + card_w, y: n0y + port_out_y })
+    assert st.zsl_wire_from == .Some(0u32)
+    apply_msg(mut st, .WireZslMove { x: out_x - 20.0, y: metal_y })
+    assert std.f32.abs(st.zsl_wire_cursor.0 - (out_x - 20.0)) < 0.01
+    apply_msg(mut st, .WireZslEnd { x: out_x, y: metal_y, canvas_w: cw, canvas_h: ch })
+    assert st.zsl_wire_from.is_none()
+    let sg1 = active_solid_shader_graph(st.session.doc_view(), "body")
+    assert sg1.metallic_out == .Some(0u32)
+
+    // 4) Drag wire from node 0 output port to downstream Add node (#2) input slot 1
+    let (n2x, n2y) = layout[2]
+    let n2_in1_y: f32 = n2y + 20.0 + 9.0
+    apply_msg(mut st, .WireZslStart { from_node: 0u32, x: n0x + card_w, y: n0y + port_out_y })
+    apply_msg(mut st, .WireZslEnd { x: n2x, y: n2_in1_y, canvas_w: cw, canvas_h: ch })
+    let sg2 = active_solid_shader_graph(st.session.doc_view(), "body")
+    assert sg2.nodes[2].in1 == 0u32
+
+    // 5) Inspector PBR output pills toggle ConnectZslOutput cleanly
+    apply_msg(mut st, .ConnectZslOutput { out_slot: 3u8, src_node: .Some(1u32) })
+    let sg3 = active_solid_shader_graph(st.session.doc_view(), "body")
+    assert sg3.emissive_out == .Some(1u32)
+    apply_msg(mut st, .ConnectZslOutput { out_slot: 3u8, src_node: .None })
+    let sg4 = active_solid_shader_graph(st.session.doc_view(), "body")
+    assert sg4.emissive_out.is_none()
+
+    // 6) DeleteZslNode(1) removes node 1 and cleanly re-indexes all DAG refs > 1
+    apply_msg(mut st, .DeleteZslNode(1u32))
+    let sg5 = active_solid_shader_graph(st.session.doc_view(), "body")
+    assert sg5.nodes.len() == 6
+    assert sg5.color_out == .Some(5u32) // was 6 -> 5
+    assert sg5.roughness_out == .Some(2u32) // was 3 -> 2
+    assert sg5.metallic_out == .Some(0u32) // stayed 0
+    assert sg5.nodes[2].in0 == 1u32 // Smoothstep (old #3 -> new #2) referenced Add (old #2 -> new #1)
+    assert sg5.nodes[5].in0 == 2u32 // Mix (old #6 -> new #5) referenced Smoothstep (old #3 -> new #2)
+
+    // 7) Undo restores node 1 cleanly
+    apply_msg(mut st, .Undo)
+    let sg6 = active_solid_shader_graph(st.session.doc_view(), "body")
+    assert sg6.nodes.len() == 7
+    assert sg6.color_out == .Some(6u32)
+}

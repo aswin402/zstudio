@@ -130,7 +130,8 @@ pub fn build_sah_bvh_nodes(
             continue
         }
 
-        let best_cost: f32 = 1e30
+        let parent_area = bvh_box_area(bmin_x, bmin_y, bmin_z, bmax_x, bmax_y, bmax_z)
+        let best_sah_split: f32 = 1e30
         let best_axis: u32 = 0
         let best_split: f32 = 0.0
         let found_split = false
@@ -200,13 +201,27 @@ pub fn build_sah_bvh_nodes(
                 if lc > 0 && rb.count > 0 {
                     let r_area = bvh_box_area(rb.min_x, rb.min_y, rb.min_z, rb.max_x, rb.max_y, rb.max_z)
                     let cost = lc.to_f32() * left_area[s_i] + rb.count.to_f32() * r_area
-                    if cost < best_cost {
-                        best_cost = cost
+                    if cost < best_sah_split {
+                        best_sah_split = cost
                         best_axis = ax
                         best_split = c_lo + (s_i + 1).to_f32() * (extent * 0.125)
                         found_split = true
                     }
                 }
+            }
+        }
+
+        // SAH leaf termination: stop splitting coplanar/clustered groups up to 8 triangles
+        // when traversal + best split cost does not beat scanning the leaf directly.
+        if cnt <= 8 {
+            let best_cost = 0.5 * parent_area + best_sah_split
+            if !found_split || best_cost >= cnt.to_f32() * parent_area {
+                nodes[task.node_idx.to_u64()] = BvhNode {
+                    min_x: bmin_x, min_y: bmin_y, min_z: bmin_z,
+                    max_x: bmax_x, max_y: bmax_y, max_z: bmax_z,
+                    left_or_first: task.start, count: cnt,
+                }
+                continue
             }
         }
 
@@ -281,7 +296,7 @@ pub fn ray_aabb_intersect(
     if t1 >= t0 { t0 } else { 1e30 }
 }
 
-/// FMA-friendly ray-AABB slab test indexing `nodes[idx]` directly (no 32-byte node copy)
+/// FMA-friendly ray-AABB slab test loading `nodes[idx]` once into a local value
 /// using precomputed `neg_o_inv = -o * inv_d`. Returns near hit distance `t0`, or `1e30` on miss.
 priv fn ray_aabb_inv_intersect(
     nodes: [BvhNode],
@@ -290,18 +305,19 @@ priv fn ray_aabb_inv_intersect(
     neg_ox_inv: f32, neg_oy_inv: f32, neg_oz_inv: f32,
     t_min: f32, t_max: f32,
 ) -> f32 {
-    let tx0 = nodes[idx].min_x * inv_dx + neg_ox_inv
-    let tx1 = nodes[idx].max_x * inv_dx + neg_ox_inv
+    let nd = nodes[idx]
+    let tx0 = nd.min_x * inv_dx + neg_ox_inv
+    let tx1 = nd.max_x * inv_dx + neg_ox_inv
     let t0 = std.f32.max(t_min, std.f32.min(tx0, tx1))
     let t1 = std.f32.min(t_max, std.f32.max(tx0, tx1))
 
-    let ty0 = nodes[idx].min_y * inv_dy + neg_oy_inv
-    let ty1 = nodes[idx].max_y * inv_dy + neg_oy_inv
+    let ty0 = nd.min_y * inv_dy + neg_oy_inv
+    let ty1 = nd.max_y * inv_dy + neg_oy_inv
     t0 = std.f32.max(t0, std.f32.min(ty0, ty1))
     t1 = std.f32.min(t1, std.f32.max(ty0, ty1))
 
-    let tz0 = nodes[idx].min_z * inv_dz + neg_oz_inv
-    let tz1 = nodes[idx].max_z * inv_dz + neg_oz_inv
+    let tz0 = nd.min_z * inv_dz + neg_oz_inv
+    let tz1 = nd.max_z * inv_dz + neg_oz_inv
     t0 = std.f32.max(t0, std.f32.min(tz0, tz1))
     t1 = std.f32.min(t1, std.f32.max(tz0, tz1))
 
@@ -319,6 +335,9 @@ pub fn ray_tri_intersect(
     t_min: f32, t_max: f32,
 ) -> (bool, f32, f32, f32, f32) {
     let g = tri_idx * 9
+    if g + 8 >= tri_geo.len() {
+        return (false, 0.0, 0.0, 0.0, 0.0)
+    }
     let v0x = tri_geo[g]; let v0y = tri_geo[g + 1]; let v0z = tri_geo[g + 2]
     let e1x = tri_geo[g + 3]; let e1y = tri_geo[g + 4]; let e1z = tri_geo[g + 5]
     let e2x = tri_geo[g + 6]; let e2y = tri_geo[g + 7]; let e2z = tri_geo[g + 8]
@@ -403,12 +422,16 @@ priv fn bvh_ray_closest_hit(
     let sp: u64 = 1
     let overflow: Vec<u32> = []
     let overflow_t: Vec<f32> = []
-    while sp > 0 || !overflow.is_empty() {
+    let has_overflow = false
+    while sp > 0 || has_overflow {
         let node_idx: u32 = 0
         let node_t: f32 = 0.0
-        if !overflow.is_empty() {
+        if has_overflow {
             node_idx = overflow.pop() catch { NotFound => break }
             node_t = overflow_t.pop() catch { NotFound => 0.0 }
+            if overflow.is_empty() {
+                has_overflow = false
+            }
         } else {
             sp -= 1
             node_idx = stack[sp]
@@ -417,9 +440,9 @@ priv fn bvh_ray_closest_hit(
         if node_t >= best_t {
             continue
         }
-        let ni = node_idx.to_u64()
-        let cnt = nodes[ni].count
-        let lof = nodes[ni].left_or_first
+        let nd = nodes[node_idx.to_u64()]
+        let cnt = nd.count
+        let lof = nd.left_or_first
         if cnt > 0 {
             let first = lof.to_u64()
             let end = first + cnt.to_u64()
@@ -445,16 +468,16 @@ priv fn bvh_ray_closest_hit(
             let hr = rd < best_t
             if hl && hr {
                 if ld < rd {
-                    if sp < 64 { stack[sp] = ri; stack_t[sp] = rd; sp += 1 } else { overflow.push(ri); overflow_t.push(rd) }
-                    if sp < 64 { stack[sp] = li; stack_t[sp] = ld; sp += 1 } else { overflow.push(li); overflow_t.push(ld) }
+                    if sp < 64 { stack[sp] = ri; stack_t[sp] = rd; sp += 1 } else { overflow.push(ri); overflow_t.push(rd); has_overflow = true }
+                    if sp < 64 { stack[sp] = li; stack_t[sp] = ld; sp += 1 } else { overflow.push(li); overflow_t.push(ld); has_overflow = true }
                 } else {
-                    if sp < 64 { stack[sp] = li; stack_t[sp] = ld; sp += 1 } else { overflow.push(li); overflow_t.push(ld) }
-                    if sp < 64 { stack[sp] = ri; stack_t[sp] = rd; sp += 1 } else { overflow.push(ri); overflow_t.push(rd) }
+                    if sp < 64 { stack[sp] = li; stack_t[sp] = ld; sp += 1 } else { overflow.push(li); overflow_t.push(ld); has_overflow = true }
+                    if sp < 64 { stack[sp] = ri; stack_t[sp] = rd; sp += 1 } else { overflow.push(ri); overflow_t.push(rd); has_overflow = true }
                 }
             } else if hl {
-                if sp < 64 { stack[sp] = li; stack_t[sp] = ld; sp += 1 } else { overflow.push(li); overflow_t.push(ld) }
+                if sp < 64 { stack[sp] = li; stack_t[sp] = ld; sp += 1 } else { overflow.push(li); overflow_t.push(ld); has_overflow = true }
             } else if hr {
-                if sp < 64 { stack[sp] = ri; stack_t[sp] = rd; sp += 1 } else { overflow.push(ri); overflow_t.push(rd) }
+                if sp < 64 { stack[sp] = ri; stack_t[sp] = rd; sp += 1 } else { overflow.push(ri); overflow_t.push(rd); has_overflow = true }
             }
         }
     }
@@ -484,16 +507,21 @@ priv fn bvh_ray_any_hit(
     let stack: [u32; 64] = [0; 64]
     let sp: u64 = 1
     let overflow: Vec<u32> = []
-    while sp > 0 || !overflow.is_empty() {
-        let node_idx = if !overflow.is_empty() {
-            overflow.pop() catch { NotFound => break }
+    let has_overflow = false
+    while sp > 0 || has_overflow {
+        let node_idx = if has_overflow {
+            let pop_idx = overflow.pop() catch { NotFound => break }
+            if overflow.is_empty() {
+                has_overflow = false
+            }
+            pop_idx
         } else {
             sp -= 1
             stack[sp]
         }
-        let ni = node_idx.to_u64()
-        let cnt = nodes[ni].count
-        let lof = nodes[ni].left_or_first
+        let nd = nodes[node_idx.to_u64()]
+        let cnt = nd.count
+        let lof = nd.left_or_first
         if cnt > 0 {
             let first = lof.to_u64()
             let end = first + cnt.to_u64()
@@ -512,16 +540,16 @@ priv fn bvh_ray_any_hit(
             let hr = rd < 1e29
             if hl && hr {
                 if ld < rd {
-                    if sp < 64 { stack[sp] = ri; sp += 1 } else { overflow.push(ri) }
-                    if sp < 64 { stack[sp] = li; sp += 1 } else { overflow.push(li) }
+                    if sp < 64 { stack[sp] = ri; sp += 1 } else { overflow.push(ri); has_overflow = true }
+                    if sp < 64 { stack[sp] = li; sp += 1 } else { overflow.push(li); has_overflow = true }
                 } else {
-                    if sp < 64 { stack[sp] = li; sp += 1 } else { overflow.push(li) }
-                    if sp < 64 { stack[sp] = ri; sp += 1 } else { overflow.push(ri) }
+                    if sp < 64 { stack[sp] = li; sp += 1 } else { overflow.push(li); has_overflow = true }
+                    if sp < 64 { stack[sp] = ri; sp += 1 } else { overflow.push(ri); has_overflow = true }
                 }
             } else if hl {
-                if sp < 64 { stack[sp] = li; sp += 1 } else { overflow.push(li) }
+                if sp < 64 { stack[sp] = li; sp += 1 } else { overflow.push(li); has_overflow = true }
             } else if hr {
-                if sp < 64 { stack[sp] = ri; sp += 1 } else { overflow.push(ri) }
+                if sp < 64 { stack[sp] = ri; sp += 1 } else { overflow.push(ri); has_overflow = true }
             }
         }
     }

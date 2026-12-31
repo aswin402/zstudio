@@ -574,7 +574,8 @@ priv fn expand_stroke_edges(path: VectorPath, xf: Transform2D, st: StrokeStyle) 
 // --- Exact analytical signed-area scanline coverage rasterizer ---
 
 // Add exact horizontal-clipped contribution of a monotone-in-x subsegment inside pixel row [y, y+1].
-priv fn accumulate_clipped_segment(
+// Returns `(touched, min_ix, max_ix)` covering every slot written in `area`/`winding`.
+priv fn accumulate_clipped_segment_span(
     mut area: Vec<f32>,
     mut winding: Vec<f32>,
     w_i: i32,
@@ -582,39 +583,48 @@ priv fn accumulate_clipped_segment(
     xr_in: f32,
     dy: f32,
     dir: f32,
-) {
+) -> (bool, u64, u64) {
+    let wu = w_i.to_u64()
     if !std.f32.is_finite(xl_in) || !std.f32.is_finite(xr_in) || !std.f32.is_finite(dy) {
-        return
+        return (false, wu, 0)
     }
     let w_f = w_i.to_f32()
     if dy <= 1e-9 {
-        return
+        return (false, wu, 0)
     }
     let dx = xr_in - xl_in
     if dx <= 1e-6 {
         // Vertical segment at x = xl_in.
         if xl_in <= 0.0 {
             winding[0] += dir * dy
+            return (true, 0, 0)
         } else if xl_in < w_f {
             let ix = std.f32.floor(xl_in).to_i32()
+            let ixu = ix.to_u64()
             let frac = xl_in - ix.to_f32()
-            area[ix.to_u64()] += dir * dy * (1.0 - frac)
-            winding[ix.to_u64() + 1] += dir * dy
+            area[ixu] += dir * dy * (1.0 - frac)
+            winding[ixu + 1] += dir * dy
+            return (true, ixu, ixu + 1)
         }
-        return
+        return (false, wu, 0)
     }
     // Segment runs left-to-right from xl_in to xr_in across total height dy.
+    let touched = false
+    let min_ix = wu
+    let max_ix: u64 = 0
     let seg_left = xl_in
     let seg_right = xr_in
     if seg_left < 0.0 {
         let clip_r = min_f32(seg_right, 0.0)
         let dy_left = dy * ((clip_r - seg_left) / dx)
         winding[0] += dir * dy_left
+        touched = true
+        min_ix = 0
     }
     let start_x = max_f32(0.0, seg_left)
     let end_x = min_f32(w_f, seg_right)
     if end_x <= start_x {
-        return
+        return (touched, min_ix, max_ix)
     }
     let ix_start = std.f32.floor(start_x).to_i32()
     let ix_end = std.f32.floor(end_x - 1e-6).to_i32()
@@ -631,9 +641,26 @@ priv fn accumulate_clipped_segment(
         }
         let dy_piece = dy * ((cx1 - cx0) / dx)
         let x_mid = (cx0 + cx1) * 0.5 - px0
-        area[ix.to_u64()] += dir * dy_piece * (1.0 - x_mid)
-        winding[ix.to_u64() + 1] += dir * dy_piece
+        let ixu = ix.to_u64()
+        area[ixu] += dir * dy_piece * (1.0 - x_mid)
+        winding[ixu + 1] += dir * dy_piece
+        touched = true
+        if ixu < min_ix { min_ix = ixu }
+        if ixu + 1 > max_ix { max_ix = ixu + 1 }
     }
+    (touched, min_ix, max_ix)
+}
+
+priv fn accumulate_clipped_segment(
+    mut area: Vec<f32>,
+    mut winding: Vec<f32>,
+    w_i: i32,
+    xl_in: f32,
+    xr_in: f32,
+    dy: f32,
+    dir: f32,
+) {
+    let (_t, _lo, _hi) = accumulate_clipped_segment_span(mut area, mut winding, w_i, xl_in, xr_in, dy, dir)
 }
 
 priv fn rasterize_coverage(edges: [EdgeSeg], width: u32, height: u32, rule: FillRule) -> Vec<f32> {
@@ -749,6 +776,36 @@ priv fn sample_stops(stops: [(f32, Color)], t_in: f32) -> Color {
         }
     }
     stops[n - 1].1
+}
+
+/// Pre-bake a 256-entry gradient stop ramp LUT once per draw call to avoid per-pixel linear search.
+priv fn build_stop_lut(stops: [(f32, Color)]) -> [Color; 256] {
+    let lut: [Color; 256] = [Color.transparent(); 256]
+    let n = stops.len()
+    if n == 0 {
+        return lut
+    }
+    if n == 1 {
+        let c0 = stops[0].1
+        for i in 0..256u64 {
+            lut[i] = c0
+        }
+        return lut
+    }
+    for i in 0..256u64 {
+        lut[i] = sample_stops(stops, i.to_f32() * (1.0 / 255.0))
+    }
+    lut
+}
+
+priv fn sample_stop_lut(lut: [Color; 256], t_in: f32) -> Color {
+    let t = clamp_f32(t_in, 0.0, 1.0)
+    let f = t * 255.0
+    let i0 = std.f32.floor(f).to_u64()
+    if i0 >= 255 {
+        return lut[255]
+    }
+    Color.lerp(lut[i0], lut[i0 + 1], f - i0.to_f32())
 }
 
 // --- Catmull-Rom smooth interpolation for vivid mesh gradients ---
@@ -1262,6 +1319,63 @@ priv fn active_alpha_bbox(src_v: [f32], w: i32, h: i32, row_stride: u64) -> (i32
         }
         if min_x == 0 && max_x == w - 1 {
             break
+        }
+    }
+    (min_x, min_y, max_x, max_y)
+}
+
+priv fn active_alpha_bbox_parallel(src_v: [f32], w: i32, h: i32, row_stride: u64) -> (i32, i32, i32, i32) needs { std.tasks.Tasks } {
+    let total_px = w.to_u64() * h.to_u64()
+    if w <= 0 || h <= 0 || total_px < 65536 || std.tasks.Tasks.width() <= 1 {
+        return active_alpha_bbox(src_v, w, h, row_stride)
+    }
+    let hu = h.to_u64()
+    let chunk_rows = parallel_chunk_rows(hu)
+    let n_chunks = (hu + chunk_rows - 1) / chunk_rows
+    let boxes: Vec<(i32, i32, i32, i32)> = Vec.filled(n_chunks, (w, h, -1, -1))
+    std.tasks.par_for_chunks_mut(mut boxes.items.slice_mut(0, n_chunks), 1, { ci, mut out =>
+        let y0 = (ci * chunk_rows).to_i32()
+        let y1 = std.num.min(y0 + chunk_rows.to_i32(), h)
+        let b_min_x = w
+        let b_min_y = h
+        let b_max_x: i32 = -1
+        let b_max_y: i32 = -1
+        for y in y0..y1 {
+            let row = y.to_u64() * row_stride
+            let row_hit = false
+            for x in 0..w {
+                if src_v[row + x.to_u64() * 4 + 3] > 0.0 {
+                    row_hit = true
+                    if x < b_min_x { b_min_x = x }
+                    break
+                }
+            }
+            if row_hit {
+                if y < b_min_y { b_min_y = y }
+                b_max_y = y
+                let rx = w
+                while rx > b_max_x + 1 {
+                    rx -= 1
+                    if src_v[row + rx.to_u64() * 4 + 3] > 0.0 {
+                        b_max_x = rx
+                        break
+                    }
+                }
+            }
+        }
+        out[0] = (b_min_x, b_min_y, b_max_x, b_max_y)
+    })
+    let min_x = w
+    let min_y = h
+    let max_x: i32 = -1
+    let max_y: i32 = -1
+    for i in 0..n_chunks {
+        let (bx0, by0, bx1, by1) = boxes[i]
+        if bx1 >= bx0 && by1 >= by0 {
+            if bx0 < min_x { min_x = bx0 }
+            if by0 < min_y { min_y = by0 }
+            if bx1 > max_x { max_x = bx1 }
+            if by1 > max_y { max_y = by1 }
         }
     }
     (min_x, min_y, max_x, max_y)
@@ -2502,6 +2616,51 @@ priv fn rasterize_active_band_par(
     let chunk_rows = parallel_chunk_rows(band_h)
     let chunk_len = wu * chunk_rows
 
+    // Build compact CSR Y-bucketed active edge lists (16 rows per bucket) so each scanline
+    // only tests edges whose [y_min, y_max] span overlaps that bucket.
+    let bucket_h: u64 = 16
+    let n_buckets = (band_h + bucket_h - 1) / bucket_h
+    let b_counts: Vec<u32> = Vec.filled(n_buckets, 0)
+    let bh_f = bucket_h.to_f32()
+    let y0_f = y0_band.to_f32()
+    for ei in 0..active_v.len() {
+        let (_sx0, sy0, _sx1, sy1, _dir) = active_v[ei]
+        let b0_raw = std.f32.floor((sy0 - y0_f) / bh_f).to_i32()
+        let b1_raw = std.f32.floor((sy1 - 1e-6 - y0_f) / bh_f).to_i32()
+        let b0 = std.num.clamp(b0_raw, 0, (n_buckets - 1).to_i32()).to_u64()
+        let b1 = std.num.clamp(b1_raw, 0, (n_buckets - 1).to_i32()).to_u64()
+        for bi in b0..=b1 {
+            b_counts[bi] += 1
+        }
+    }
+    let b_offs: Vec<u32> = Vec.filled(n_buckets + 1, 0)
+    let total_refs: u64 = 0
+    for bi in 0..n_buckets {
+        b_offs[bi] = total_refs.to_u32()
+        total_refs += b_counts[bi].to_u64()
+    }
+    b_offs[n_buckets] = total_refs.to_u32()
+    let b_cursor: Vec<u32> = Vec.with_capacity(n_buckets)
+    for bi in 0..n_buckets {
+        b_cursor.push(b_offs[bi])
+    }
+    let b_edges: Vec<u32> = Vec.filled(total_refs, 0)
+    for ei in 0..active_v.len() {
+        let (_sx0, sy0, _sx1, sy1, _dir) = active_v[ei]
+        let b0_raw = std.f32.floor((sy0 - y0_f) / bh_f).to_i32()
+        let b1_raw = std.f32.floor((sy1 - 1e-6 - y0_f) / bh_f).to_i32()
+        let b0 = std.num.clamp(b0_raw, 0, (n_buckets - 1).to_i32()).to_u64()
+        let b1 = std.num.clamp(b1_raw, 0, (n_buckets - 1).to_i32()).to_u64()
+        let ei_u32 = ei.to_u32()
+        for bi in b0..=b1 {
+            let dst_i = b_cursor[bi].to_u64()
+            b_edges[dst_i] = ei_u32
+            b_cursor[bi] += 1
+        }
+    }
+    let b_offs_v = b_offs.view_of()
+    let b_edges_v = b_edges.view_of()
+
     std.tasks.par_for_chunks_mut(mut cov.items.slice_mut(0, band_len), chunk_len, { ci, mut chunk =>
         let y0 = y0_band + ci * chunk_rows
         let nrows = chunk.len() / wu
@@ -2509,14 +2668,19 @@ priv fn rasterize_active_band_par(
         let winding: Vec<f32> = Vec.filled(wu + 1, 0.0)
         for ly in 0..nrows {
             let y = y0 + ly
+            let bi = (y - y0_band) / bucket_h
+            let e_start = b_offs_v[bi].to_u64()
+            let e_end = b_offs_v[bi + 1].to_u64()
+            if e_start >= e_end {
+                continue
+            }
             let yf0 = y.to_f32()
             let yf1 = yf0 + 1.0
-            for i in 0..=wu {
-                area[i] = 0.0
-                winding[i] = 0.0
-            }
-            for seg in active_v {
-                let (sx0, sy0, sx1, sy1, dir) = seg
+            let row_touched = false
+            let min_ix = wu
+            let max_ix: u64 = 0
+            for ri in e_start..e_end {
+                let (sx0, sy0, sx1, sy1, dir) = active_v[b_edges_v[ri].to_u64()]
                 if sy1 <= yf0 || sy0 >= yf1 {
                     continue
                 }
@@ -2531,11 +2695,19 @@ priv fn rasterize_active_band_par(
                 let xb = sx0 + (sx1 - sx0) * ((yb - sy0) * inv_span)
                 let xl = min_f32(xt, xb)
                 let xr = max_f32(xt, xb)
-                accumulate_clipped_segment(mut area, mut winding, w_i, xl, xr, dy, dir)
+                let (t, lo, hi) = accumulate_clipped_segment_span(mut area, mut winding, w_i, xl, xr, dy, dir)
+                if t {
+                    row_touched = true
+                    if lo < min_ix { min_ix = lo }
+                    if hi > max_ix { max_ix = hi }
+                }
+            }
+            if !row_touched {
+                continue
             }
             let acc: f32 = 0.0
             let crow = ly * wu
-            for x in 0..wu {
+            for x in min_ix..wu {
                 acc = acc + winding[x]
                 let s = abs_f32(acc + area[x])
                 let val = if is_even_odd {
@@ -2545,6 +2717,10 @@ priv fn rasterize_active_band_par(
                     clamp_f32(s, 0.0, 1.0)
                 }
                 chunk[crow + x] = val
+            }
+            for i in min_ix..=max_ix {
+                area[i] = 0.0
+                winding[i] = 0.0
             }
         }
     })
@@ -2608,10 +2784,9 @@ priv fn rasterize_coverage_band_parallel(
         for ly in 0..band_h {
             let yf0 = (y0 + ly).to_f32()
             let yf1 = yf0 + 1.0
-            for i in 0..=wu {
-                area[i] = 0.0
-                winding[i] = 0.0
-            }
+            let row_touched = false
+            let min_ix = wu
+            let max_ix: u64 = 0
             for seg in active {
                 let (sx0, sy0, sx1, sy1, dir) = seg
                 if sy1 <= yf0 || sy0 >= yf1 {
@@ -2628,11 +2803,19 @@ priv fn rasterize_coverage_band_parallel(
                 let xb = sx0 + (sx1 - sx0) * ((yb - sy0) * inv_span)
                 let xl = min_f32(xt, xb)
                 let xr = max_f32(xt, xb)
-                accumulate_clipped_segment(mut area, mut winding, w_i, xl, xr, dy, dir)
+                let (t, lo, hi) = accumulate_clipped_segment_span(mut area, mut winding, w_i, xl, xr, dy, dir)
+                if t {
+                    row_touched = true
+                    if lo < min_ix { min_ix = lo }
+                    if hi > max_ix { max_ix = hi }
+                }
+            }
+            if !row_touched {
+                continue
             }
             let acc: f32 = 0.0
             let crow = ly * wu
-            for x in 0..wu {
+            for x in min_ix..wu {
                 acc = acc + winding[x]
                 let s = abs_f32(acc + area[x])
                 let val = if is_even_odd {
@@ -2642,6 +2825,10 @@ priv fn rasterize_coverage_band_parallel(
                     clamp_f32(s, 0.0, 1.0)
                 }
                 cov[crow + x] = val
+            }
+            for i in min_ix..=max_ix {
+                area[i] = 0.0
+                winding[i] = 0.0
             }
         }
         return (y0, y1, cov)
@@ -2809,6 +2996,76 @@ priv fn fill_cov_band_mesh_par(
     })
 }
 
+priv fn fill_cov_band_solid_normal_par(
+    mut target: FloatBuf,
+    cov: [f32],
+    y_start: u64,
+    y_end: u64,
+    wu: u64,
+    solid_c: Color,
+    opacity: f32,
+) needs { std.tasks.Tasks } {
+    let row_stride = wu * 4
+    let band_h = y_end - y_start
+    let chunk_rows = parallel_chunk_rows(band_h)
+    let chunk_len = row_stride * chunk_rows
+    let sr = solid_c.r
+    let sg = solid_c.g
+    let sb = solid_c.b
+    let base_sa = solid_c.a * opacity
+
+    std.tasks.par_for_chunks_mut(mut target.data.items.slice_mut(y_start * row_stride, y_end * row_stride), chunk_len, { ci, mut chunk =>
+        let y0 = y_start + ci * chunk_rows
+        let nrows = chunk.len() / row_stride
+        for ly in 0..nrows {
+            let y = y0 + ly
+            let grow = (y - y_start) * wu
+            let crow = ly * row_stride
+            for x in 0..wu {
+                let c = cov[grow + x]
+                if c <= 0.0 {
+                    continue
+                }
+                let sa = clamp_f32(base_sa * c, 0.0, 1.0)
+                if sa <= 0.0 {
+                    continue
+                }
+                let oidx = crow + x * 4
+                if sa >= 0.9999 {
+                    chunk[oidx] = sr
+                    chunk[oidx + 1] = sg
+                    chunk[oidx + 2] = sb
+                    chunk[oidx + 3] = 1.0
+                } else {
+                    let da = chunk[oidx + 3]
+                    let inv_sa = 1.0 - sa
+                    if da >= 0.9999 {
+                        chunk[oidx] = sr * sa + chunk[oidx] * inv_sa
+                        chunk[oidx + 1] = sg * sa + chunk[oidx + 1] * inv_sa
+                        chunk[oidx + 2] = sb * sa + chunk[oidx + 2] * inv_sa
+                        chunk[oidx + 3] = 1.0
+                    } else {
+                        let out_a = sa + da * inv_sa
+                        if out_a <= 1e-6 {
+                            chunk[oidx] = 0.0
+                            chunk[oidx + 1] = 0.0
+                            chunk[oidx + 2] = 0.0
+                            chunk[oidx + 3] = 0.0
+                        } else {
+                            let d_w = da * inv_sa
+                            let inv_out = 1.0 / out_a
+                            chunk[oidx] = clamp_f32((sr * sa + chunk[oidx] * d_w) * inv_out, 0.0, 1.0)
+                            chunk[oidx + 1] = clamp_f32((sg * sa + chunk[oidx + 1] * d_w) * inv_out, 0.0, 1.0)
+                            chunk[oidx + 2] = clamp_f32((sb * sa + chunk[oidx + 2] * d_w) * inv_out, 0.0, 1.0)
+                            chunk[oidx + 3] = clamp_f32(out_a, 0.0, 1.0)
+                        }
+                    }
+                }
+            }
+        }
+    })
+}
+
 priv fn fill_cov_band_flat_par(
     mut target: FloatBuf,
     cov: [f32],
@@ -2823,7 +3080,7 @@ priv fn fill_cov_band_flat_par(
     p3: f32,
     m_rows: u32,
     m_cols: u32,
-    stops_v: [(f32, Color)],
+    stop_lut: [Color; 256],
     mesh_v: [Color],
     mesh_lin_v: [Color],
     l2s_v: [f32],
@@ -2856,11 +3113,29 @@ priv fn fill_cov_band_flat_par(
                     continue
                 }
                 let fx = x.to_f32() + 0.5
-                let col = if paint_tag == 4 {
+                let col = if paint_tag == 0 {
+                    solid_c
+                } else if paint_tag == 4 {
                     let (lx_m, ly_m) = if has_inv { inv_xf.apply(fx, fy) } else { (fx, fy) }
                     sample_mesh_gradient_lin(m_rows, m_cols, p0, p1, p2, p3, mesh_lin_v, l2s_v, lx_m, ly_m)
                 } else {
-                    sample_flat_paint(paint_tag, solid_c, p0, p1, p2, p3, m_rows, m_cols, stops_v, mesh_v, has_inv, inv_xf, fx, fy)
+                    let (lx, ly_p) = if has_inv { inv_xf.apply(fx, fy) } else { (fx, fy) }
+                    let t = if paint_tag == 1 {
+                        let dx = p2 - p0
+                        let dy = p3 - p1
+                        let len2 = dx * dx + dy * dy
+                        if len2 < 1e-8 { 0.0 } else { ((lx - p0) * dx + (ly_p - p1) * dy) / len2 }
+                    } else if paint_tag == 2 {
+                        let dx = lx - p0
+                        let dy = ly_p - p1
+                        let d = std.f32.sqrt(dx * dx + dy * dy)
+                        if p2 < 1e-6 { 1.0 } else { d / p2 }
+                    } else {
+                        let ang = std.f32.atan2(ly_p - p1, lx - p0) - p2
+                        let wrapped = ang - std.f32.floor(ang / std.f32.TAU) * std.f32.TAU
+                        wrapped / std.f32.TAU
+                    }
+                    sample_stop_lut(stop_lut, t)
                 }
                 composite_slice_pixel(mut chunk, oidx, col.r, col.g, col.b, col.a * c * opacity, mode)
             }
@@ -2976,15 +3251,22 @@ priv fn fill_coverage_band_into_parallel(
         return
     }
 
-    if mesh_axis_aligned && m_rows > 0 && m_cols > 0 && mesh_lin_v.len() > 0 && !(m_rows == 1 && m_cols == 1) {
+    if paint_tag == 0 && (mode is .Normal) && !is_matte {
+        fill_cov_band_solid_normal_par(mut target, cov, y_start, y_end, wu, solid_c, opacity)
+    } else if mesh_axis_aligned && m_rows > 0 && m_cols > 0 && mesh_lin_v.len() > 0 && !(m_rows == 1 && m_cols == 1) {
         fill_cov_band_mesh_par(
             mut target, cov, y_start, y_end, wu, p0, p1, p2, p3, m_rows, m_cols,
             mesh_lin_v, l2s_v, has_inv, inv_xf, opacity, mode, is_matte,
         )
     } else {
+        let stop_lut = if paint_tag == 1 || paint_tag == 2 || paint_tag == 3 {
+            build_stop_lut(stops_v)
+        } else {
+            [Color.transparent(); 256]
+        }
         fill_cov_band_flat_par(
             mut target, cov, y_start, y_end, wu, paint_tag, solid_c, p0, p1, p2, p3,
-            m_rows, m_cols, stops_v, mesh_v, mesh_lin_v, l2s_v, has_inv, inv_xf, opacity, mode, is_matte,
+            m_rows, m_cols, stop_lut, mesh_v, mesh_lin_v, l2s_v, has_inv, inv_xf, opacity, mode, is_matte,
         )
     }
 }
@@ -3197,7 +3479,7 @@ priv fn fill_rect_flat_par(
     p3: f32,
     m_rows: u32,
     m_cols: u32,
-    stops_v: [(f32, Color)],
+    stop_lut: [Color; 256],
     mesh_v: [Color],
     mesh_lin_v: [Color],
     l2s_v: [f32],
@@ -3230,11 +3512,29 @@ priv fn fill_rect_flat_par(
                     continue
                 }
                 let fx = fx0 + 0.5
-                let col = if paint_tag == 4 {
+                let col = if paint_tag == 0 {
+                    solid_c
+                } else if paint_tag == 4 {
                     let (lx_m, ly_m) = if has_inv { inv_xf.apply(fx, fy) } else { (fx, fy) }
                     sample_mesh_gradient_lin(m_rows, m_cols, p0, p1, p2, p3, mesh_lin_v, l2s_v, lx_m, ly_m)
                 } else {
-                    sample_flat_paint(paint_tag, solid_c, p0, p1, p2, p3, m_rows, m_cols, stops_v, mesh_v, has_inv, inv_xf, fx, fy)
+                    let (lx, ly_p) = if has_inv { inv_xf.apply(fx, fy) } else { (fx, fy) }
+                    let t = if paint_tag == 1 {
+                        let dx = p2 - p0
+                        let dy = p3 - p1
+                        let len2 = dx * dx + dy * dy
+                        if len2 < 1e-8 { 0.0 } else { ((lx - p0) * dx + (ly_p - p1) * dy) / len2 }
+                    } else if paint_tag == 2 {
+                        let dx = lx - p0
+                        let dy = ly_p - p1
+                        let d = std.f32.sqrt(dx * dx + dy * dy)
+                        if p2 < 1e-6 { 1.0 } else { d / p2 }
+                    } else {
+                        let ang = std.f32.atan2(ly_p - p1, lx - p0) - p2
+                        let wrapped = ang - std.f32.floor(ang / std.f32.TAU) * std.f32.TAU
+                        wrapped / std.f32.TAU
+                    }
+                    sample_stop_lut(stop_lut, t)
                 }
                 composite_slice_pixel(mut chunk, crow + x * 4, col.r, col.g, col.b, col.a * c * opacity, mode)
             }
@@ -3357,9 +3657,14 @@ priv fn fill_rect_direct_parallel(
             p0, p1, p2, p3, m_rows, m_cols, mesh_lin_v, l2s_v, has_inv, inv_xf, opacity, mode,
         )
     } else {
+        let stop_lut = if paint_tag == 1 || paint_tag == 2 || paint_tag == 3 {
+            build_stop_lut(stops_v)
+        } else {
+            [Color.transparent(); 256]
+        }
         fill_rect_flat_par(
             mut target, rx0, ry0, rx1, ry1, x_start, x_end, y_start, y_end, wu,
-            paint_tag, solid_c, p0, p1, p2, p3, m_rows, m_cols, stops_v, mesh_v, mesh_lin_v, l2s_v, has_inv, inv_xf, opacity, mode,
+            paint_tag, solid_c, p0, p1, p2, p3, m_rows, m_cols, stop_lut, mesh_v, mesh_lin_v, l2s_v, has_inv, inv_xf, opacity, mode,
         )
     }
 }
@@ -3411,7 +3716,7 @@ priv fn composite_buf_parallel(mut dst: FloatBuf, src: FloatBuf, opacity: f32, m
     let x1_excl: u64 = wu
 
     if !is_matte {
-        let (bx0, by0, bx1, by1) = active_alpha_bbox(src_v, dst.width.to_i32(), dst.height.to_i32(), row_stride)
+        let (bx0, by0, bx1, by1) = active_alpha_bbox_parallel(src_v, dst.width.to_i32(), dst.height.to_i32(), row_stride)
         if bx1 < bx0 || by1 < by0 {
             return
         }
@@ -3722,22 +4027,60 @@ priv fn apply_effects_parallel(move buf: FloatBuf, effects: [LayerEffect]) -> Fl
                 if ox_ok && oy_ok {
                     let ox = sh.offset_x.to_i64()
                     let oy = sh.offset_y.to_i64()
-                    for y in 0..h {
-                        let sy = y.to_i64() - oy
-                        if sy < 0 || sy >= h64 {
-                            continue
-                        }
-                        for x in 0..w {
-                            let sx = x.to_i64() - ox
-                            if sx < 0 || sx >= w64 {
+                    let total_px = cur.width.to_u64() * cur.height.to_u64()
+                    let sh_r = sh.color.r
+                    let sh_g = sh.color.g
+                    let sh_b = sh.color.b
+                    let sh_a = sh.color.a
+                    if total_px >= 65536 && std.tasks.Tasks.width() > 1 {
+                        let cur_v = cur.data.view_of()
+                        let hu = cur.height.to_u64()
+                        let row_stride = wu * 4
+                        let chunk_rows = parallel_chunk_rows(hu)
+                        let chunk_len = row_stride * chunk_rows
+                        std.tasks.par_for_chunks_mut(mut shadow.data.items.slice_mut(0, hu * row_stride), chunk_len, { ci, mut chunk =>
+                            let y0 = ci * chunk_rows
+                            let nrows = chunk.len() / row_stride
+                            for ly in 0..nrows {
+                                let y = y0 + ly
+                                let sy = y.to_i64() - oy
+                                if sy < 0 || sy >= h64 {
+                                    continue
+                                }
+                                let srow = sy.to_u64() * row_stride
+                                let crow = ly * row_stride
+                                for x in 0..w {
+                                    let sx = x.to_i64() - ox
+                                    if sx < 0 || sx >= w64 {
+                                        continue
+                                    }
+                                    let sidx = srow + sx.to_u64() * 4
+                                    let oidx = crow + x.to_u64() * 4
+                                    chunk[oidx] = sh_r
+                                    chunk[oidx + 1] = sh_g
+                                    chunk[oidx + 2] = sh_b
+                                    chunk[oidx + 3] = cur_v[sidx + 3] * sh_a
+                                }
+                            }
+                        })
+                    } else {
+                        for y in 0..h {
+                            let sy = y.to_i64() - oy
+                            if sy < 0 || sy >= h64 {
                                 continue
                             }
-                            let sidx = (sy.to_u64() * wu + sx.to_u64()) * 4
-                            let oidx = (y.to_u64() * wu + x.to_u64()) * 4
-                            shadow.data[oidx] = sh.color.r
-                            shadow.data[oidx + 1] = sh.color.g
-                            shadow.data[oidx + 2] = sh.color.b
-                            shadow.data[oidx + 3] = cur.data[sidx + 3] * sh.color.a
+                            for x in 0..w {
+                                let sx = x.to_i64() - ox
+                                if sx < 0 || sx >= w64 {
+                                    continue
+                                }
+                                let sidx = (sy.to_u64() * wu + sx.to_u64()) * 4
+                                let oidx = (y.to_u64() * wu + x.to_u64()) * 4
+                                shadow.data[oidx] = sh_r
+                                shadow.data[oidx + 1] = sh_g
+                                shadow.data[oidx + 2] = sh_b
+                                shadow.data[oidx + 3] = cur.data[sidx + 3] * sh_a
+                            }
                         }
                     }
                 }
@@ -3748,16 +4091,43 @@ priv fn apply_effects_parallel(move buf: FloatBuf, effects: [LayerEffect]) -> Fl
             .ColorMatrix { matrix } => {
                 if matrix.len() >= 20 {
                     let n = cur.width.to_u64() * cur.height.to_u64()
-                    for i in 0..n {
-                        let idx = i * 4
-                        let r = cur.data[idx]
-                        let g = cur.data[idx + 1]
-                        let b = cur.data[idx + 2]
-                        let a = cur.data[idx + 3]
-                        cur.data[idx] = clamp_f32(matrix[0] * r + matrix[1] * g + matrix[2] * b + matrix[3] * a + matrix[4], 0.0, 1.0)
-                        cur.data[idx + 1] = clamp_f32(matrix[5] * r + matrix[6] * g + matrix[7] * b + matrix[8] * a + matrix[9], 0.0, 1.0)
-                        cur.data[idx + 2] = clamp_f32(matrix[10] * r + matrix[11] * g + matrix[12] * b + matrix[13] * a + matrix[14], 0.0, 1.0)
-                        cur.data[idx + 3] = clamp_f32(matrix[15] * r + matrix[16] * g + matrix[17] * b + matrix[18] * a + matrix[19], 0.0, 1.0)
+                    let m_v = matrix.view_of()
+                    if n >= 65536 && std.tasks.Tasks.width() > 1 {
+                        let wu = cur.width.to_u64()
+                        let hu = cur.height.to_u64()
+                        let row_stride = wu * 4
+                        let chunk_rows = parallel_chunk_rows(hu)
+                        let chunk_len = row_stride * chunk_rows
+                        let m0 = m_v[0]; let m1 = m_v[1]; let m2 = m_v[2]; let m3 = m_v[3]; let m4 = m_v[4]
+                        let m5 = m_v[5]; let m6 = m_v[6]; let m7 = m_v[7]; let m8 = m_v[8]; let m9 = m_v[9]
+                        let m10 = m_v[10]; let m11 = m_v[11]; let m12 = m_v[12]; let m13 = m_v[13]; let m14 = m_v[14]
+                        let m15 = m_v[15]; let m16 = m_v[16]; let m17 = m_v[17]; let m18 = m_v[18]; let m19 = m_v[19]
+                        std.tasks.par_for_chunks_mut(mut cur.data.items.slice_mut(0, n * 4), chunk_len, { _ci, mut chunk =>
+                            let n_px = chunk.len() / 4
+                            for i in 0..n_px {
+                                let idx = i * 4
+                                let r = chunk[idx]
+                                let g = chunk[idx + 1]
+                                let b = chunk[idx + 2]
+                                let a = chunk[idx + 3]
+                                chunk[idx] = clamp_f32(m0 * r + m1 * g + m2 * b + m3 * a + m4, 0.0, 1.0)
+                                chunk[idx + 1] = clamp_f32(m5 * r + m6 * g + m7 * b + m8 * a + m9, 0.0, 1.0)
+                                chunk[idx + 2] = clamp_f32(m10 * r + m11 * g + m12 * b + m13 * a + m14, 0.0, 1.0)
+                                chunk[idx + 3] = clamp_f32(m15 * r + m16 * g + m17 * b + m18 * a + m19, 0.0, 1.0)
+                            }
+                        })
+                    } else {
+                        for i in 0..n {
+                            let idx = i * 4
+                            let r = cur.data[idx]
+                            let g = cur.data[idx + 1]
+                            let b = cur.data[idx + 2]
+                            let a = cur.data[idx + 3]
+                            cur.data[idx] = clamp_f32(m_v[0] * r + m_v[1] * g + m_v[2] * b + m_v[3] * a + m_v[4], 0.0, 1.0)
+                            cur.data[idx + 1] = clamp_f32(m_v[5] * r + m_v[6] * g + m_v[7] * b + m_v[8] * a + m_v[9], 0.0, 1.0)
+                            cur.data[idx + 2] = clamp_f32(m_v[10] * r + m_v[11] * g + m_v[12] * b + m_v[13] * a + m_v[14], 0.0, 1.0)
+                            cur.data[idx + 3] = clamp_f32(m_v[15] * r + m_v[16] * g + m_v[17] * b + m_v[18] * a + m_v[19], 0.0, 1.0)
+                        }
                     }
                 }
             }
@@ -4067,11 +4437,30 @@ priv fn render_node_parallel(
                 if my0 > 0 {
                     zero_alpha_band_par(mut layer, 0, my0, wu)
                 }
-                for y in my0..my1 {
-                    let row = y * wu * 4
-                    let crow = (y - my0) * wu
-                    for x in 0..wu {
-                        layer.data[row + x * 4 + 3] = layer.data[row + x * 4 + 3] * mask_cov[crow + x]
+                let span_h = my1 - my0
+                if span_h * wu >= 65536 && std.tasks.Tasks.width() > 1 {
+                    let row_stride = wu * 4
+                    let chunk_rows = parallel_chunk_rows(span_h)
+                    let chunk_len = row_stride * chunk_rows
+                    let mask_v = mask_cov.view_of()
+                    std.tasks.par_for_chunks_mut(mut layer.data.items.slice_mut(my0 * row_stride, my1 * row_stride), chunk_len, { ci, mut chunk =>
+                        let y0 = ci * chunk_rows
+                        let nrows = chunk.len() / row_stride
+                        for ly in 0..nrows {
+                            let crow = ly * row_stride
+                            let mrow = (y0 + ly) * wu
+                            for x in 0..wu {
+                                chunk[crow + x * 4 + 3] = chunk[crow + x * 4 + 3] * mask_v[mrow + x]
+                            }
+                        }
+                    })
+                } else {
+                    for y in my0..my1 {
+                        let row = y * wu * 4
+                        let crow = (y - my0) * wu
+                        for x in 0..wu {
+                            layer.data[row + x * 4 + 3] = layer.data[row + x * 4 + 3] * mask_cov[crow + x]
+                        }
                     }
                 }
                 if my1 < hu {

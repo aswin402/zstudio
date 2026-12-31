@@ -193,14 +193,6 @@ priv fn edge_fn(ax: f64, ay: f64, bx: f64, by: f64, px: f64, py: f64) -> f64 {
     (px - ax) * (by - ay) - (py - ay) * (bx - ax)
 }
 
-/// Deterministic per-pixel interleaved gradient noise in `[0, 1)`.
-priv fn ign_noise(px: u32, py: u32) -> f64 {
-    let x = px.to_f64() * 0.06711056 + py.to_f64() * 0.00583715
-    let frac = x - std.f64.floor(x)
-    let v = 52.9829189 * frac
-    v - std.f64.floor(v)
-}
-
 /// 4x4 Bayer ordered dithering threshold in `[0, 1)` to eliminate 8-bit dark gradient banding.
 priv fn bayer4x4(px: u32, py: u32) -> f32 {
     let mat: [f32; 16] = [
@@ -351,27 +343,42 @@ priv fn eval_studio_floor_sample(
     (out_r, out_g, out_b)
 }
 
-/// Precomputed 16-tap Vogel-disk unit `(x, y)` coordinates (zero trig per shadow sample).
-priv const VOGEL16_X: [f64; 16] = [
+/// Precomputed 16-entry IGN `(cos, sin)` rotation LUT (zero per-pixel trig in shadow/SSAO).
+priv const IGN_COS16: [f32; 16] = [
+     1.0000000,  0.9238795,  0.7071068,  0.3826834,
+     0.0000000, -0.3826834, -0.7071068, -0.9238795,
+    -1.0000000, -0.9238795, -0.7071068, -0.3826834,
+     0.0000000,  0.3826834,  0.7071068,  0.9238795,
+]
+priv const IGN_SIN16: [f32; 16] = [
+     0.0000000,  0.3826834,  0.7071068,  0.9238795,
+     1.0000000,  0.9238795,  0.7071068,  0.3826834,
+     0.0000000, -0.3826834, -0.7071068, -0.9238795,
+    -1.0000000, -0.9238795, -0.7071068, -0.3826834,
+]
+
+/// Precomputed 16-tap Vogel-disk unit `(x, y)` coordinates in `f32` (zero trig per shadow sample).
+priv const VOGEL16_X_F32: [f32; 16] = [
     0.1767767, -0.2254865, 0.0344354, 0.2581808, -0.4910903, 0.4533451, -0.1055794, -0.4085869,
     0.7082564, -0.6009912, 0.1456380, 0.4898061, -0.8759876, 0.7204182, -0.1419130, -0.6033633,
 ]
-priv const VOGEL16_Y: [f64; 16] = [
+priv const VOGEL16_Y_F32: [f32; 16] = [
     0.0000000, 0.2063631, -0.3937502, 0.3924614, -0.1972961, -0.2995022, 0.6290866, -0.5499409,
     0.1714122, 0.4648995, -0.7885225, 0.6921401, -0.1180596, -0.6197730, 0.9410688, -0.8027115,
 ]
 
-/// Precomputed 12-tap Vogel-disk unit `(x, y)` coordinates (zero trig per SSAO sample).
-priv const VOGEL12_X: [f64; 12] = [
+/// Precomputed 12-tap Vogel-disk unit `(x, y)` coordinates in `f32` (zero trig per SSAO/DOF sample).
+priv const VOGEL12_X_F32: [f32; 12] = [
     0.2041241, -0.2603693, 0.0397626, 0.2981216, -0.5670623, 0.5234779,
     -0.1219126, -0.4717955, 0.8178241, -0.6939649, 0.1681683, 0.5655792,
 ]
-priv const VOGEL12_Y: [f64; 12] = [
+priv const VOGEL12_Y_F32: [f32; 12] = [
     0.0000000, 0.2382876, -0.4546635, 0.4531753, -0.2278179, -0.3458354,
     0.7264067, -0.6350171, 0.1979297, 0.5368196, -0.9105074, 0.7992147,
 ]
 
-/// 16-tap rotated Vogel-disk PCF shadow sampling (1 `cos`/`sin` per pixel, zero per-tap trig).
+/// 16-tap rotated Vogel-disk PCF shadow sampling with 16-entry IGN `(cos, sin)` LUT
+/// and 4-tap outer-ring early-exit for uniformly lit / shadowed interiors.
 priv fn sample_shadow(
     shadow_buf: [f32],
     sw: u32,
@@ -398,20 +405,38 @@ priv fn sample_shadow(
     let sw_i = sw.to_i32()
     let sh_i = sh.to_i32()
     let sw_u = sw.to_u64()
-    let fu = (ndc_x * 0.5 + 0.5) * sw.to_f64() - 0.5
-    let fv = (0.5 - ndc_y * 0.5) * sh.to_f64() - 0.5
+    let fu = ((ndc_x * 0.5 + 0.5) * sw.to_f64() - 0.5).to_f32()
+    let fv = ((0.5 - ndc_y * 0.5) * sh.to_f64() - 0.5).to_f32()
     let n_dot_l = std.f64.max(v3_dot(n, light_dir), 0.0)
     let depth_bias = (0.0022 + 0.0052 * (1.0 - n_dot_l)).to_f32()
     let z_cmp = ndc_z.to_f32() - depth_bias
 
-    let angle0 = ign_noise(px, py) * std.f64.TAU
-    let disk_r = if sw >= 600 { 2.6 } else { 1.8 }
-    let rc = std.f64.cos(angle0) * disk_r
-    let rs = std.f64.sin(angle0) * disk_r
+    let rot_idx = (((px & 255) * 19 + (py & 255) * 37 + ((px ^ py) & 255) * 7) & 15).to_u64()
+    let disk_r: f32 = if sw >= 600 { 2.6 } else { 1.8 }
+    let rc = IGN_COS16[rot_idx] * disk_r
+    let rs = IGN_SIN16[rot_idx] * disk_r
     let lit: f32 = 0.0
-    for k in 0..16u64 {
-        let vx = VOGEL16_X[k]
-        let vy = VOGEL16_Y[k]
+    // Sample 4 outer-ring Vogel taps first; early-exit if uniformly lit or shadowed.
+    for k in 12..16u64 {
+        let vx = VOGEL16_X_F32[k]
+        let vy = VOGEL16_Y_F32[k]
+        let sx = (fu + vx * rc - vy * rs + 0.5).to_i32()
+        let sy = (fv + vx * rs + vy * rc + 0.5).to_i32()
+        if sx < 0 || sx >= sw_i || sy < 0 || sy >= sh_i {
+            lit += 1.0
+        } else if z_cmp <= shadow_buf[sy.to_u64() * sw_u + sx.to_u64()] {
+            lit += 1.0
+        }
+    }
+    if lit == 4.0 {
+        return 1.0
+    }
+    if lit == 0.0 {
+        return 0.0
+    }
+    for k in 0..12u64 {
+        let vx = VOGEL16_X_F32[k]
+        let vy = VOGEL16_Y_F32[k]
         let sx = (fu + vx * rc - vy * rs + 0.5).to_i32()
         let sy = (fv + vx * rs + vy * rc + 0.5).to_i32()
         if sx < 0 || sx >= sw_i || sy < 0 || sy >= sh_i {
@@ -482,12 +507,11 @@ priv fn compute_ssao_rect(
     let rw_i = rw.to_i32()
     let rh_i = rh.to_i32()
 
-    let r_px = std.f64.clamp(std.f64.min(rw_f, rh_f) * 0.032, 4.0, 26.0)
-    let world_radius = std.f64.max(rad * 0.22, 1e-4)
-    let world_radius_f = world_radius.to_f32()
-    let min_dist = rad * 1e-4
-    let min_dist_sq = min_dist * min_dist
-    let world_radius_sq = world_radius * world_radius
+    let r_px = std.f32.clamp(std.f32.min(rw_f.to_f32(), rh_f.to_f32()) * 0.032, 4.0, 26.0)
+    let world_radius_f = std.f32.max((rad * 0.22).to_f32(), 1e-4)
+    let min_dist_f = (rad * 1e-4).to_f32()
+    let min_dist_sq_f = min_dist_f * min_dist_f
+    let world_radius_sq_f = world_radius_f * world_radius_f
 
     // Precompute linear view-space depth and world-space position ONCE per covered pixel.
     let view_d_buf: Vec<f32> = Vec.filled(count, far.to_f32())
@@ -521,25 +545,25 @@ priv fn compute_ssao_rect(
                 continue
             }
             let lidx = lrow + lx.to_u64()
-            let px0 = wx_buf[lidx].to_f64()
-            let py0 = wy_buf[lidx].to_f64()
-            let pz0 = wz_buf[lidx].to_f64()
+            let px0 = wx_buf[lidx]
+            let py0 = wy_buf[lidx]
+            let pz0 = wz_buf[lidx]
 
             let ni = pidx * 3
-            let pnx = normals[ni].to_f64()
-            let pny = normals[ni + 1].to_f64()
-            let pnz = normals[ni + 2].to_f64()
+            let pnx = normals[ni]
+            let pny = normals[ni + 1]
+            let pnz = normals[ni + 2]
             if pnx * pnx + pny * pny + pnz * pnz <= 1e-8 {
                 continue
             }
 
-            let angle0 = ign_noise(lx, ly) * std.f64.TAU
-            let rc = std.f64.cos(angle0) * r_px
-            let rs = std.f64.sin(angle0) * r_px
+            let rot_idx = (((lx & 255) * 19 + (ly & 255) * 37 + ((lx ^ ly) & 255) * 7) & 15).to_u64()
+            let rc = IGN_COS16[rot_idx] * r_px
+            let rs = IGN_SIN16[rot_idx] * r_px
             let occ_sum: f32 = 0.0
             for k in 0..12u64 {
-                let ux = VOGEL12_X[k]
-                let uy = VOGEL12_Y[k]
+                let ux = VOGEL12_X_F32[k]
+                let uy = VOGEL12_Y_F32[k]
                 let sx_i = lx.to_i32() + (ux * rc - uy * rs + 0.5).to_i32()
                 let sy_i = ly.to_i32() + (ux * rs + uy * rc + 0.5).to_i32()
                 if sx_i < 0 || sx_i >= rw_i || sy_i < 0 || sy_i >= rh_i {
@@ -550,15 +574,15 @@ priv fn compute_ssao_rect(
                     continue
                 }
                 let slidx = sy_i.to_u64() * rw_u64 + sx_i.to_u64()
-                let dx = wx_buf[slidx].to_f64() - px0
-                let dy = wy_buf[slidx].to_f64() - py0
-                let dz = wz_buf[slidx].to_f64() - pz0
+                let dx = wx_buf[slidx] - px0
+                let dy = wy_buf[slidx] - py0
+                let dz = wz_buf[slidx] - pz0
                 let d2 = dx * dx + dy * dy + dz * dz
-                if d2 > min_dist_sq && d2 < world_radius_sq {
-                    let dist = std.f64.sqrt(d2)
-                    let ndv = ((pnx * dx + pny * dy + pnz * dz) / dist).to_f32()
+                if d2 > min_dist_sq_f && d2 < world_radius_sq_f {
+                    let dist = std.f32.sqrt(d2)
+                    let ndv = (pnx * dx + pny * dy + pnz * dz) / dist
                     if ndv > 0.12 {
-                        let range = 1.0 - smoothstep_f32(0.0, world_radius_f, dist.to_f32())
+                        let range = 1.0 - smoothstep_f32(0.0, world_radius_f, dist)
                         occ_sum += (ndv - 0.12) * range
                     }
                 }
@@ -1570,17 +1594,17 @@ priv fn apply_macro_dof(
             if coc < 0.6 {
                 continue
             }
-            let angle0 = ign_noise(lx, ly) * std.f64.TAU
-            let rc = std.f64.cos(angle0) * coc.to_f64()
-            let rs = std.f64.sin(angle0) * coc.to_f64()
+            let rot_idx = (((lx & 255) * 19 + (ly & 255) * 37 + ((lx ^ ly) & 255) * 7) & 15).to_u64()
+            let rc = IGN_COS16[rot_idx] * coc
+            let rs = IGN_SIN16[rot_idx] * coc
             let cidx = (lrow + lx.to_u64()) * 3
             let ar = src[cidx]
             let ag = src[cidx + 1]
             let ab = src[cidx + 2]
             let wsum: f32 = 1.0
             for k in 0..12u64 {
-                let ux = VOGEL12_X[k]
-                let uy = VOGEL12_Y[k]
+                let ux = VOGEL12_X_F32[k]
+                let uy = VOGEL12_Y_F32[k]
                 let sx = lx.to_i32() + (ux * rc - uy * rs + 0.5).to_i32()
                 let sy = ly.to_i32() + (ux * rs + uy * rc + 0.5).to_i32()
                 if sx < 0 || sx >= rw_i || sy < 0 || sy >= rh_i {
@@ -1608,6 +1632,105 @@ priv fn apply_macro_dof(
             nat_hdr[cidx + 2] = ab * inv
         }
     }
+}
+
+/// Multi-core parallel 12-tap rotated Vogel-disk linear-HDR Macro Depth-of-Field Bokeh gather.
+priv fn apply_macro_dof_parallel(
+    mut nat_hdr: Vec<f32>,
+    depth: [f32],
+    full_w: u32,
+    rx: u32,
+    ry: u32,
+    rw: u32,
+    rh: u32,
+    near: f64,
+    far: f64,
+    focus_dist: f32,
+    dof_strength: f32,
+) needs { std.tasks.Tasks } {
+    if rw.to_u64() * rh.to_u64() < 4096 || std.tasks.Tasks.width() <= 1 || rh < 8 {
+        apply_macro_dof(mut nat_hdr, depth, full_w, rx, ry, rw, rh, near, far, focus_dist, dof_strength)
+        return ()
+    }
+    let rw_u = rw.to_u64()
+    let rh_u = rh.to_u64()
+    let full_w_u = full_w.to_u64()
+    let total3 = rw_u * rh_u * 3
+    let src: Vec<f32> = Vec.with_capacity(total3)
+    for i in 0..total3 {
+        src.push(nat_hdr[i])
+    }
+    let src_v = src.view_of()
+    let min_dim = std.f32.min(rw.to_f32(), rh.to_f32())
+    let safe_focus = std.f32.max(focus_dist, 0.5)
+    let near_f = near.to_f32()
+    let far_f = far.to_f32()
+    let rw_i = rw.to_i32()
+    let rh_i = rh.to_i32()
+    let workers = std.num.max(std.tasks.Tasks.width(), 1)
+    let band_rows = std.num.max((rh_u + workers * 2 - 1) / (workers * 2), 1)
+    let stride = rw_u * 3
+    let chunk_len = band_rows * stride
+
+    std.tasks.par_for_chunks_mut(mut nat_hdr.items.slice_mut(0, total3), chunk_len, { ci, mut chunk =>
+        let y0 = (ci * band_rows).to_u32()
+        let nrows = (chunk.len() / stride).to_u32()
+        for rly in 0..nrows {
+            let ly = y0 + rly
+            let gy = (ry + ly).to_u64() * full_w_u
+            let crow = rly.to_u64() * stride
+            for lx in 0..rw {
+                let pidx = gy + (rx + lx).to_u64()
+                let nz = depth[pidx]
+                let denom = far_f - nz * (far_f - near_f)
+                let vd = if std.f32.abs(denom) > 1e-6 { (near_f * far_f) / denom } else { far_f }
+                let coc = std.f32.clamp(
+                    (std.f32.abs(vd - safe_focus) / safe_focus) * dof_strength * (min_dim * 0.036),
+                    0.0,
+                    14.0,
+                )
+                if coc < 0.6 {
+                    continue
+                }
+                let rot_idx = (((lx & 255) * 19 + (ly & 255) * 37 + ((lx ^ ly) & 255) * 7) & 15).to_u64()
+                let rc = IGN_COS16[rot_idx] * coc
+                let rs = IGN_SIN16[rot_idx] * coc
+                let cidx = crow + lx.to_u64() * 3
+                let ar = chunk[cidx]
+                let ag = chunk[cidx + 1]
+                let ab = chunk[cidx + 2]
+                let wsum: f32 = 1.0
+                for k in 0..12u64 {
+                    let ux = VOGEL12_X_F32[k]
+                    let uy = VOGEL12_Y_F32[k]
+                    let sx = lx.to_i32() + (ux * rc - uy * rs + 0.5).to_i32()
+                    let sy = ly.to_i32() + (ux * rs + uy * rc + 0.5).to_i32()
+                    if sx < 0 || sx >= rw_i || sy < 0 || sy >= rh_i {
+                        continue
+                    }
+                    let spidx = (ry + sy.to_u32()).to_u64() * full_w_u + (rx + sx.to_u32()).to_u64()
+                    let snz = depth[spidx]
+                    let sdenom = far_f - snz * (far_f - near_f)
+                    let svd = if std.f32.abs(sdenom) > 1e-6 { (near_f * far_f) / sdenom } else { far_f }
+                    let scoc = std.f32.clamp(
+                        (std.f32.abs(svd - safe_focus) / safe_focus) * dof_strength * (min_dim * 0.036),
+                        0.0,
+                        14.0,
+                    )
+                    let w = if svd >= vd - safe_focus * 0.04 { 1.0 } else { std.f32.clamp(scoc / std.f32.max(coc, 0.5), 0.25, 1.0) }
+                    let si = (sy.to_u64() * rw_u + sx.to_u64()) * 3
+                    ar += src_v[si] * w
+                    ag += src_v[si + 1] * w
+                    ab += src_v[si + 2] * w
+                    wsum += w
+                }
+                let inv = 1.0 / wsum
+                chunk[cidx] = ar * inv
+                chunk[cidx + 1] = ag * inv
+                chunk[cidx + 2] = ab * inv
+            }
+        }
+    })
 }
 
 /// Multi-core parallel 4-level Dual-Kawase HDR Bloom via `std.tasks`.
@@ -4786,12 +4909,11 @@ priv fn compute_ssao_parallel(
         }
     })
     let gbuf4_v = gbuf4.view_of()
-    let r_px = std.f64.clamp(std.f64.min(rw_f, rh_f) * 0.032, 4.0, 26.0)
-    let world_radius = std.f64.max(rad * 0.22, 1e-4)
-    let world_radius_f = world_radius.to_f32()
-    let min_dist = rad * 1e-4
-    let min_dist_sq = min_dist * min_dist
-    let world_radius_sq = world_radius * world_radius
+    let r_px = std.f32.clamp(std.f32.min(rw_f.to_f32(), rh_f.to_f32()) * 0.032, 4.0, 26.0)
+    let world_radius_f = std.f32.max((rad * 0.22).to_f32(), 1e-4)
+    let min_dist_f = (rad * 1e-4).to_f32()
+    let min_dist_sq_f = min_dist_f * min_dist_f
+    let world_radius_sq_f = world_radius_f * world_radius_f
     let rw_i = width.to_i32()
     let rh_i = height.to_i32()
 
@@ -4807,33 +4929,33 @@ priv fn compute_ssao_parallel(
                 let pidx = grow + lx.to_u64()
                 if obj_v[pidx] == 0 { continue }
                 let ni = pidx * 3
-                let pnx = norm_v[ni].to_f64()
-                let pny = norm_v[ni + 1].to_f64()
-                let pnz = norm_v[ni + 2].to_f64()
+                let pnx = norm_v[ni]
+                let pny = norm_v[ni + 1]
+                let pnz = norm_v[ni + 2]
                 if pnx * pnx + pny * pny + pnz * pnz <= 1e-8 { continue }
                 let p4 = pidx * 4
-                let px0 = gbuf4_v[p4 + 1].to_f64(); let py0 = gbuf4_v[p4 + 2].to_f64(); let pz0 = gbuf4_v[p4 + 3].to_f64()
-                let angle0 = ign_noise(lx, ly) * std.f64.TAU
-                let rc = std.f64.cos(angle0) * r_px
-                let rs = std.f64.sin(angle0) * r_px
+                let px0 = gbuf4_v[p4 + 1]; let py0 = gbuf4_v[p4 + 2]; let pz0 = gbuf4_v[p4 + 3]
+                let rot_idx = (((lx & 255) * 19 + (ly & 255) * 37 + ((lx ^ ly) & 255) * 7) & 15).to_u64()
+                let rc = IGN_COS16[rot_idx] * r_px
+                let rs = IGN_SIN16[rot_idx] * r_px
                 let occ_sum: f32 = 0.0
                 for k in 0..12u64 {
-                    let ux = VOGEL12_X[k]; let uy = VOGEL12_Y[k]
+                    let ux = VOGEL12_X_F32[k]; let uy = VOGEL12_Y_F32[k]
                     let sx_i = lx.to_i32() + (ux * rc - uy * rs + 0.5).to_i32()
                     let sy_i = ly.to_i32() + (ux * rs + uy * rc + 0.5).to_i32()
                     if sx_i < 0 || sx_i >= rw_i || sy_i < 0 || sy_i >= rh_i { continue }
                     let spidx = sy_i.to_u64() * rw_u64 + sx_i.to_u64()
                     if obj_v[spidx] == 0 { continue }
                     let s4 = spidx * 4
-                    let dx = gbuf4_v[s4 + 1].to_f64() - px0
-                    let dy = gbuf4_v[s4 + 2].to_f64() - py0
-                    let dz = gbuf4_v[s4 + 3].to_f64() - pz0
+                    let dx = gbuf4_v[s4 + 1] - px0
+                    let dy = gbuf4_v[s4 + 2] - py0
+                    let dz = gbuf4_v[s4 + 3] - pz0
                     let d2 = dx * dx + dy * dy + dz * dz
-                    if d2 > min_dist_sq && d2 < world_radius_sq {
-                        let dist = std.f64.sqrt(d2)
-                        let ndv = ((pnx * dx + pny * dy + pnz * dz) / dist).to_f32()
+                    if d2 > min_dist_sq_f && d2 < world_radius_sq_f {
+                        let dist = std.f32.sqrt(d2)
+                        let ndv = (pnx * dx + pny * dy + pnz * dz) / dist
                         if ndv > 0.12 {
-                            let range = 1.0 - smoothstep_f32(0.0, world_radius_f, dist.to_f32())
+                            let range = 1.0 - smoothstep_f32(0.0, world_radius_f, dist)
                             occ_sum += (ndv - 0.12) * range
                         }
                     }
@@ -5142,6 +5264,11 @@ pub fn render_camera_parallel(
     // Snapshot materials and flatten ZSL nodes + pre-project geometry ONCE on main thread.
     let (mat_snaps, zsl_nodes) = build_mat_snaps(scene.materials.view_of())
     let mat_snaps_view = mat_snaps.view_of()
+    let mat_vals: Vec<Material> = Vec.with_capacity(mat_snaps.len())
+    for ms_i in 0..mat_snaps.len() {
+        mat_vals.push(mat_snap_to_material(mat_snaps[ms_i]))
+    }
+    let mat_vals_view = mat_vals.view_of()
     let zsl_nodes_view = zsl_nodes.view_of()
     let (pbr_list, baked_list, mat_map_idx) = collect_material_maps(scene.materials.view_of())
     let pbr_v = pbr_list.view_of()
@@ -5389,7 +5516,7 @@ pub fn render_camera_parallel(
             let ms = mat_snaps_view[tri.mat_idx.to_u64()]
             let safe_mid = if tri.mat_idx.to_u64() < map_idx_v.len() { tri.mat_idx.to_u64() } else { 0 }
             let map_pair = map_idx_v[safe_mid]
-            let mat_val = mat_snap_to_material(ms)
+            let mat_val = mat_vals_view[tri.mat_idx.to_u64()]
             let base_rgb = (
                 srgb_to_linear_f32(ms.color[0]),
                 srgb_to_linear_f32(ms.color[1]),
@@ -6428,7 +6555,7 @@ pub fn render_camera_parallel(
         } else {
             v3_dist(eye, target).to_f32()
         }
-        apply_macro_dof(mut nat_hdr, depth.view_of(), width, 0, 0, width, height, near, far, focus_d, config.dof_strength)
+        apply_macro_dof_parallel(mut nat_hdr, depth.view_of(), width, 0, 0, width, height, near, far, focus_d, config.dof_strength)
     }
 
     if scene.fog.enabled && !is_wire && !is_inspect {
