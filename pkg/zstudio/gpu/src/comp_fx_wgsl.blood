@@ -1,0 +1,1214 @@
+namespace zstudio.gpu
+
+// Pure-Blood WGSL compute shader and uniform packers for Hardware Vulkan 2D Compositing & VFX.
+// Binary ABI matches `zstudio_gpu_comp_fx_2d` in `apps/zstudio-ui/src/gpu_shim.c`.
+// CPU math parity matches `zvector.raster` (Gaussian blur, 29 blend modes) and `zvector.vfx`
+// (12 TransitionKind variants, 5 VfxStack passes).
+
+pub const COMP_FX_OP_BLUR: u32 = 0u32
+pub const COMP_FX_OP_TRANSITION: u32 = 1u32
+pub const COMP_FX_OP_VFX: u32 = 2u32
+pub const COMP_FX_OP_BLEND: u32 = 3u32
+
+pub const VFX_FLAG_SHAKE: u32 = 1u32
+pub const VFX_FLAG_RADIAL: u32 = 2u32
+pub const VFX_FLAG_DIR: u32 = 4u32
+pub const VFX_FLAG_GLITCH: u32 = 8u32
+pub const VFX_FLAG_FLARE: u32 = 16u32
+
+/// Packed GPU uniform buffer (exact 160 bytes = 10 × vec4) and dispatch metadata for
+/// `COMP_FX_2D_COMPUTE_WGSL`.
+pub struct PackedCompFx2D {
+    pub ubo: Vec<u8>,
+    pub op_mode: u32,
+    pub dispatch_flags: u32,
+}
+
+priv fn cfx_clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+priv fn cfx_max_f32(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+priv fn cfx_min_f32(a: f32, b: f32) -> f32 {
+    if a < b { a } else { b }
+}
+
+priv fn transition_kind_to_u32(kind: zvector.TransitionKind) -> u32 {
+    match kind {
+        .Crossfade => 0u32,
+        .WipeLeft => 1u32,
+        .WipeRight => 2u32,
+        .WipeUp => 3u32,
+        .WipeDown => 4u32,
+        .WipeDiag => 5u32,
+        .Iris => 6u32,
+        .SlideLeft => 7u32,
+        .SlideRight => 8u32,
+        .ZoomBlur => 9u32,
+        .Glitch => 10u32,
+        .LumaWipe => 11u32,
+    }
+}
+
+priv fn blend_mode_to_u32(mode: zvector.BlendMode) -> u32 {
+    match mode {
+        .Normal => 0u32,
+        .Multiply => 1u32,
+        .Screen => 2u32,
+        .Overlay => 3u32,
+        .SoftLight => 4u32,
+        .HardLight => 5u32,
+        .Add => 6u32,
+        .Difference => 7u32,
+        .Exclusion => 8u32,
+        .AlphaMatte => 9u32,
+        .LumaMatte => 10u32,
+        .Darken => 11u32,
+        .Lighten => 12u32,
+        .ColorDodge => 13u32,
+        .ColorBurn => 14u32,
+        .LinearDodge => 15u32,
+        .LinearBurn => 16u32,
+        .DarkerColor => 17u32,
+        .LighterColor => 18u32,
+        .VividLight => 19u32,
+        .LinearLight => 20u32,
+        .PinLight => 21u32,
+        .HardMix => 22u32,
+        .Subtract => 23u32,
+        .Divide => 24u32,
+        .Hue => 25u32,
+        .Saturation => 26u32,
+        .Color => 27u32,
+        .Luminosity => 28u32,
+    }
+}
+
+priv fn push_comp_fx_zero_tail(mut ubo: Vec<u8>, target_len: u64) {
+    if target_len > ubo.len() {
+        ubo.resize_u8(target_len, 0u8)
+    }
+}
+
+/// Return `true` when at least one pass in `stack` is active for GPU VFX dispatch.
+pub fn can_gpu_vfx(stack: zvector.VfxStack) -> bool {
+    let has_shake = match stack.shake {
+        .Some(s) => std.f32.abs(s.amp_px) > 1e-4f32 || std.f32.abs(s.rot_deg) > 1e-4f32,
+        .None => false,
+    }
+    let has_rb = match stack.radial_blur {
+        .Some(r) => std.f32.abs(r.strength) > 1e-4f32 && r.samples > 1u32,
+        .None => false,
+    }
+    let has_db = match stack.dir_blur {
+        .Some(d) => std.f32.abs(d.distance_px) > 1e-4f32 && d.samples > 1u32,
+        .None => false,
+    }
+    let has_gl = match stack.glitch {
+        .Some(g) => g.amount > 1e-4f32 || g.scanlines > 1e-4f32,
+        .None => false,
+    }
+    let has_fl = match stack.flare {
+        .Some(f) => f.intensity > 1e-4f32,
+        .None => false,
+    }
+    has_shake || has_rb || has_db || has_gl || has_fl
+}
+
+/// Pack a separable premultiplied RGBA Gaussian blur pass into a 160-byte `CompFx2DUniforms`.
+pub fn pack_blur_2d_for_gpu(width: u32, height: u32, sigma: f32) -> PackedCompFx2D {
+    let clamped_sigma = cfx_clamp_f32(sigma, 0.0f32, 20.0f32)
+    let ubo: Vec<u8> = Vec.with_capacity(160u64)
+    // [0..16] dims_op
+    push_u32_le(mut ubo, width)
+    push_u32_le(mut ubo, height)
+    push_u32_le(mut ubo, COMP_FX_OP_BLUR)
+    push_u32_le(mut ubo, 0u32)
+    // [16..32] p0
+    push_f32_le(mut ubo, clamped_sigma)
+    push_f32_le(mut ubo, 0.0f32)
+    push_f32_le(mut ubo, 0.0f32)
+    push_f32_le(mut ubo, 0.0f32)
+    push_comp_fx_zero_tail(mut ubo, 160u64)
+    PackedCompFx2D { ubo, op_mode: COMP_FX_OP_BLUR, dispatch_flags: 0u32 }
+}
+
+/// Pack a 2-input cinematic transition pass into a 160-byte `CompFx2DUniforms`.
+pub fn pack_transition_2d_for_gpu(
+    width: u32,
+    height: u32,
+    kind: zvector.TransitionKind,
+    progress: f32,
+    feather: f32,
+    seed: u32,
+) -> PackedCompFx2D {
+    let t = cfx_clamp_f32(progress, 0.0f32, 1.0f32)
+    let fe = cfx_clamp_f32(feather, 0.002f32, 0.45f32)
+    let kind_id = transition_kind_to_u32(kind)
+    let ubo: Vec<u8> = Vec.with_capacity(160u64)
+    // [0..16] dims_op
+    push_u32_le(mut ubo, width)
+    push_u32_le(mut ubo, height)
+    push_u32_le(mut ubo, COMP_FX_OP_TRANSITION)
+    push_u32_le(mut ubo, 0u32)
+    // [16..32] p0: (progress, feather, bitcast<f32>(kind_id), bitcast<f32>(seed))
+    push_f32_le(mut ubo, t)
+    push_f32_le(mut ubo, fe)
+    push_u32_le(mut ubo, kind_id)
+    push_u32_le(mut ubo, seed)
+    push_comp_fx_zero_tail(mut ubo, 160u64)
+    PackedCompFx2D { ubo, op_mode: COMP_FX_OP_TRANSITION, dispatch_flags: 0u32 }
+}
+
+/// Pack a multi-pass `VfxStack` into a 160-byte `CompFx2DUniforms` and exact VFX dispatch bitmask.
+pub fn pack_vfx_2d_for_gpu(
+    width: u32,
+    height: u32,
+    stack: zvector.VfxStack,
+    time_sec: f32,
+) -> PackedCompFx2D {
+    let flags: u32 = 0u32
+
+    let dx: f32 = 0.0f32
+    let dy: f32 = 0.0f32
+    let cs: f32 = 1.0f32
+    let sn: f32 = 0.0f32
+    let inv_zoom: f32 = 1.0f32
+    if stack.shake is .Some(s) {
+        if std.f32.abs(s.amp_px) > 1e-4f32 || std.f32.abs(s.rot_deg) > 1e-4f32 {
+            flags = flags | VFX_FLAG_SHAKE
+            let f = cfx_max_f32(s.freq, 0.1f32)
+            let ph_x = ((s.seed & 0xFFFFu64).to_f32()) * 0.01731f32
+            let ph_y = (((s.seed >> 16u64) & 0xFFFFu64).to_f32()) * 0.02917f32 + 1.37f32
+            let ph_r = (((s.seed >> 32u64) & 0xFFFFu64).to_f32()) * 0.04193f32 + 2.81f32
+            let wt = time_sec * f * (2.0f32 * std.f32.PI)
+            let nx = 0.55f32 * std.f32.sin(wt + ph_x) + 0.30f32 * std.f32.sin(wt * 1.93f32 + ph_x * 1.7f32) + 0.15f32 * std.f32.cos(wt * 3.17f32 + ph_y)
+            let ny = 0.55f32 * std.f32.cos(wt * 1.07f32 + ph_y) + 0.30f32 * std.f32.sin(wt * 2.11f32 + ph_y * 1.3f32) + 0.15f32 * std.f32.sin(wt * 2.89f32 + ph_x)
+            let nr = 0.65f32 * std.f32.sin(wt * 0.87f32 + ph_r) + 0.35f32 * std.f32.cos(wt * 1.79f32 + ph_r * 1.5f32)
+            dx = nx * s.amp_px
+            dy = ny * s.amp_px
+            let rad = nr * s.rot_deg * (std.f32.PI / 180.0f32)
+            let min_dim = cfx_max_f32(cfx_min_f32(width.to_f32(), height.to_f32()), 1.0f32)
+            let margin = (std.f32.abs(s.amp_px) * 2.2f32) / min_dim + std.f32.abs(s.rot_deg) * 0.018f32
+            let zoom = 1.0f32 + cfx_clamp_f32(margin, 0.0f32, 0.45f32)
+            cs = std.f32.cos(-rad)
+            sn = std.f32.sin(-rad)
+            inv_zoom = 1.0f32 / zoom
+        }
+    }
+
+    let rb_str: f32 = 0.0f32
+    let rb_cx: f32 = 0.5f32
+    let rb_cy: f32 = 0.5f32
+    let rb_samples: u32 = 1u32
+    if stack.radial_blur is .Some(rb) {
+        if std.f32.abs(rb.strength) > 1e-4f32 && rb.samples > 1u32 {
+            flags = flags | VFX_FLAG_RADIAL
+            rb_str = rb.strength
+            rb_cx = rb.cx
+            rb_cy = rb.cy
+            rb_samples = rb.samples
+        }
+    }
+
+    let dir_x: f32 = 0.0f32
+    let dir_y: f32 = 0.0f32
+    let dir_samples: u32 = 1u32
+    if stack.dir_blur is .Some(db) {
+        if std.f32.abs(db.distance_px) > 1e-4f32 && db.samples > 1u32 {
+            flags = flags | VFX_FLAG_DIR
+            let rad = db.angle_deg * (std.f32.PI / 180.0f32)
+            dir_x = std.f32.cos(rad) * db.distance_px
+            dir_y = std.f32.sin(rad) * db.distance_px
+            dir_samples = db.samples
+        }
+    }
+
+    let gl_amt: f32 = 0.0f32
+    let gl_slices: u32 = 1u32
+    let gl_rgb: f32 = 0.0f32
+    let gl_scan: f32 = 0.0f32
+    let gl_seed: u32 = 0u32
+    let gl_step: u32 = (cfx_max_f32(time_sec, 0.0f32) * 18.0f32).to_u32()
+    if stack.glitch is .Some(gl) {
+        if gl.amount > 1e-4f32 || gl.scanlines > 1e-4f32 {
+            flags = flags | VFX_FLAG_GLITCH
+            gl_amt = cfx_clamp_f32(gl.amount, 0.0f32, 1.0f32)
+            gl_slices = if gl.slices < 1u32 { 1u32 } else { gl.slices }
+            gl_rgb = gl.rgb_shift_px
+            gl_scan = gl.scanlines
+            gl_seed = gl.seed
+        }
+    }
+
+    let fl_x: f32 = 0.5f32
+    let fl_y: f32 = 0.5f32
+    let fl_int: f32 = 0.0f32
+    let fl_sl: f32 = 0.65f32
+    let fl_r: f32 = 0.0f32
+    let fl_g: f32 = 0.0f32
+    let fl_b: f32 = 0.0f32
+    if stack.flare is .Some(fl) {
+        if fl.intensity > 1e-4f32 {
+            flags = flags | VFX_FLAG_FLARE
+            fl_x = fl.x
+            fl_y = fl.y
+            fl_int = cfx_max_f32(fl.intensity, 0.0f32)
+            fl_sl = cfx_max_f32(fl.streak_len, 0.05f32)
+            fl_r = fl.color.r
+            fl_g = fl.color.g
+            fl_b = fl.color.b
+        }
+    }
+
+    let ubo: Vec<u8> = Vec.with_capacity(160u64)
+    // [0..16] dims_op
+    push_u32_le(mut ubo, width)
+    push_u32_le(mut ubo, height)
+    push_u32_le(mut ubo, COMP_FX_OP_VFX)
+    push_u32_le(mut ubo, flags)
+    // [16..32] p0
+    push_f32_le(mut ubo, time_sec)
+    push_f32_le(mut ubo, 0.0f32)
+    push_f32_le(mut ubo, 0.0f32)
+    push_f32_le(mut ubo, 0.0f32)
+    // [32..48] shake0
+    push_f32_le(mut ubo, dx)
+    push_f32_le(mut ubo, dy)
+    push_f32_le(mut ubo, cs)
+    push_f32_le(mut ubo, sn)
+    // [48..64] shake1
+    push_f32_le(mut ubo, inv_zoom)
+    push_f32_le(mut ubo, 0.0f32)
+    push_f32_le(mut ubo, 0.0f32)
+    push_f32_le(mut ubo, 0.0f32)
+    // [64..80] radial0
+    push_f32_le(mut ubo, rb_str)
+    push_f32_le(mut ubo, rb_cx)
+    push_f32_le(mut ubo, rb_cy)
+    push_u32_le(mut ubo, rb_samples)
+    // [80..96] dir0
+    push_f32_le(mut ubo, dir_x)
+    push_f32_le(mut ubo, dir_y)
+    push_u32_le(mut ubo, dir_samples)
+    push_u32_le(mut ubo, 0u32)
+    // [96..112] glitch0
+    push_f32_le(mut ubo, gl_amt)
+    push_u32_le(mut ubo, gl_slices)
+    push_f32_le(mut ubo, gl_rgb)
+    push_f32_le(mut ubo, gl_scan)
+    // [112..128] glitch1
+    push_u32_le(mut ubo, gl_seed)
+    push_u32_le(mut ubo, gl_step)
+    push_u32_le(mut ubo, 0u32)
+    push_u32_le(mut ubo, 0u32)
+    // [128..144] flare0
+    push_f32_le(mut ubo, fl_x)
+    push_f32_le(mut ubo, fl_y)
+    push_f32_le(mut ubo, fl_int)
+    push_f32_le(mut ubo, fl_sl)
+    // [144..160] flare1
+    push_f32_le(mut ubo, fl_r)
+    push_f32_le(mut ubo, fl_g)
+    push_f32_le(mut ubo, fl_b)
+    push_f32_le(mut ubo, 0.0f32)
+
+    PackedCompFx2D { ubo, op_mode: COMP_FX_OP_VFX, dispatch_flags: flags }
+}
+
+/// Pack a 2-input 29-mode ISO/PSD/Matte blend pass into a 160-byte `CompFx2DUniforms`.
+pub fn pack_blend_2d_for_gpu(
+    width: u32,
+    height: u32,
+    opacity: f32,
+    mode: zvector.BlendMode,
+) -> PackedCompFx2D {
+    let op = cfx_clamp_f32(opacity, 0.0f32, 1.0f32)
+    let mode_id = blend_mode_to_u32(mode)
+    let ubo: Vec<u8> = Vec.with_capacity(160u64)
+    // [0..16] dims_op
+    push_u32_le(mut ubo, width)
+    push_u32_le(mut ubo, height)
+    push_u32_le(mut ubo, COMP_FX_OP_BLEND)
+    push_u32_le(mut ubo, 0u32)
+    // [16..32] p0: (opacity, bitcast<f32>(mode_id), 0, 0)
+    push_f32_le(mut ubo, op)
+    push_u32_le(mut ubo, mode_id)
+    push_f32_le(mut ubo, 0.0f32)
+    push_f32_le(mut ubo, 0.0f32)
+    push_comp_fx_zero_tail(mut ubo, 160u64)
+    PackedCompFx2D { ubo, op_mode: COMP_FX_OP_BLEND, dispatch_flags: 0u32 }
+}
+
+/// Return the pure-WGSL 2D compositing & VFX compute shader source.
+pub fn comp_fx_2d_compute_wgsl() -> str {
+    COMP_FX_2D_COMPUTE_WGSL
+}
+
+/// Pure-WGSL compute shader implementing separable premultiplied RGBA Gaussian blur,
+/// all 12 `TransitionKind` transitions, all 5 `VfxStack` motion VFX passes, and all
+/// 29 ISO 32000-1 / Photoshop / Matte compositing blend modes.
+pub const COMP_FX_2D_COMPUTE_WGSL: str = """
+struct CompFx2DUniforms {
+    dims_op: vec4<u32>,
+    p0: vec4<f32>,
+    shake0: vec4<f32>,
+    shake1: vec4<f32>,
+    radial0: vec4<f32>,
+    dir0: vec4<f32>,
+    glitch0: vec4<f32>,
+    glitch1: vec4<f32>,
+    flare0: vec4<f32>,
+    flare1: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> u_fx: CompFx2DUniforms;
+@group(0) @binding(1) var<storage, read> in_a: array<u32>;
+@group(0) @binding(2) var<storage, read> in_b: array<u32>;
+@group(0) @binding(3) var<storage, read_write> work_f32: array<vec4<f32>>;
+@group(0) @binding(4) var<storage, read_write> ping_rgba: array<u32>;
+@group(0) @binding(5) var<storage, read_write> out_rgba: array<u32>;
+
+const PI: f32 = 3.14159265359;
+
+fn cfx_safe_smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+    if (abs(e1 - e0) < 1e-6) {
+        return select(0.0, 1.0, x >= e1);
+    }
+    let t = clamp((x - e0) / (e1 - e0), 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+fn cfx_srgb_to_linear(c: f32) -> f32 {
+    let x = clamp(c, 0.0, 1.0);
+    if (x <= 0.04045) {
+        return x / 12.92;
+    }
+    return pow((x + 0.055) / 1.055, 2.4);
+}
+
+fn cfx_linear_to_srgb(c: f32) -> f32 {
+    let x = clamp(c, 0.0, 1.0);
+    if (x <= 0.0031308) {
+        return x * 12.92;
+    }
+    return 1.055 * pow(x, 1.0 / 2.4) - 0.055;
+}
+
+fn unpack_rgba8(px: u32) -> vec4<f32> {
+    let inv255 = 1.0 / 255.0;
+    return vec4<f32>(
+        f32(px & 0xFFu) * inv255,
+        f32((px >> 8u) & 0xFFu) * inv255,
+        f32((px >> 16u) & 0xFFu) * inv255,
+        f32((px >> 24u) & 0xFFu) * inv255
+    );
+}
+
+fn pack_rgba8(c: vec4<f32>) -> u32 {
+    let r8 = u32(clamp(c.x, 0.0, 1.0) * 255.0 + 0.5);
+    let g8 = u32(clamp(c.y, 0.0, 1.0) * 255.0 + 0.5);
+    let b8 = u32(clamp(c.z, 0.0, 1.0) * 255.0 + 0.5);
+    let a8 = u32(clamp(c.w, 0.0, 1.0) * 255.0 + 0.5);
+    return r8 | (g8 << 8u) | (b8 << 16u) | (a8 << 24u);
+}
+
+fn pack_linear_rgba8(r: f32, g: f32, b: f32, a: f32) -> u32 {
+    return pack_rgba8(vec4<f32>(
+        cfx_linear_to_srgb(clamp(r, 0.0, 1.0)),
+        cfx_linear_to_srgb(clamp(g, 0.0, 1.0)),
+        cfx_linear_to_srgb(clamp(b, 0.0, 1.0)),
+        clamp(a, 0.0, 1.0)
+    ));
+}
+
+fn vfx_hash_u32(x: u32) -> u32 {
+    var h = x;
+    h = h ^ (h >> 16u);
+    h = h * 0x7FEB352Du;
+    h = h ^ (h >> 15u);
+    h = h * 0x846CA68Bu;
+    return h ^ (h >> 16u);
+}
+
+fn vfx_hash_01(x: u32) -> f32 {
+    return f32(vfx_hash_u32(x) & 0x00FFFFFFu) / 16777215.0;
+}
+
+fn vfx_hash_signed(x: u32) -> f32 {
+    return vfx_hash_01(x) * 2.0 - 1.0;
+}
+
+fn vfx_seed_mix(a: u32, b: u32) -> u32 {
+    return a * 73856093u + b * 19349663u + 0x9E3779B9u;
+}
+
+fn bilinear_from_in_a(w: u32, h: u32, x: f32, y: f32) -> vec4<f32> {
+    let sx = select(0.0, x, x == x);
+    let sy = select(0.0, y, y == y);
+    let cx = clamp(sx, 0.0, f32(w - 1u));
+    let cy = clamp(sy, 0.0, f32(h - 1u));
+    let x0 = u32(floor(cx));
+    let y0 = u32(floor(cy));
+    let x1 = min(x0 + 1u, w - 1u);
+    let y1 = min(y0 + 1u, h - 1u);
+    let tx = cx - f32(x0);
+    let ty = cy - f32(y0);
+    let p00 = unpack_rgba8(in_a[y0 * w + x0]);
+    let p10 = unpack_rgba8(in_a[y0 * w + x1]);
+    let p01 = unpack_rgba8(in_a[y1 * w + x0]);
+    let p11 = unpack_rgba8(in_a[y1 * w + x1]);
+    return mix(mix(p00, p10, tx), mix(p01, p11, tx), ty);
+}
+
+fn bilinear_from_in_b(w: u32, h: u32, x: f32, y: f32) -> vec4<f32> {
+    let sx = select(0.0, x, x == x);
+    let sy = select(0.0, y, y == y);
+    let cx = clamp(sx, 0.0, f32(w - 1u));
+    let cy = clamp(sy, 0.0, f32(h - 1u));
+    let x0 = u32(floor(cx));
+    let y0 = u32(floor(cy));
+    let x1 = min(x0 + 1u, w - 1u);
+    let y1 = min(y0 + 1u, h - 1u);
+    let tx = cx - f32(x0);
+    let ty = cy - f32(y0);
+    let p00 = unpack_rgba8(in_b[y0 * w + x0]);
+    let p10 = unpack_rgba8(in_b[y0 * w + x1]);
+    let p01 = unpack_rgba8(in_b[y1 * w + x0]);
+    let p11 = unpack_rgba8(in_b[y1 * w + x1]);
+    return mix(mix(p00, p10, tx), mix(p01, p11, tx), ty);
+}
+
+fn bilinear_from_ping(w: u32, h: u32, x: f32, y: f32) -> vec4<f32> {
+    let sx = select(0.0, x, x == x);
+    let sy = select(0.0, y, y == y);
+    let cx = clamp(sx, 0.0, f32(w - 1u));
+    let cy = clamp(sy, 0.0, f32(h - 1u));
+    let x0 = u32(floor(cx));
+    let y0 = u32(floor(cy));
+    let x1 = min(x0 + 1u, w - 1u);
+    let y1 = min(y0 + 1u, h - 1u);
+    let tx = cx - f32(x0);
+    let ty = cy - f32(y0);
+    let p00 = unpack_rgba8(ping_rgba[y0 * w + x0]);
+    let p10 = unpack_rgba8(ping_rgba[y0 * w + x1]);
+    let p01 = unpack_rgba8(ping_rgba[y1 * w + x0]);
+    let p11 = unpack_rgba8(ping_rgba[y1 * w + x1]);
+    return mix(mix(p00, p10, tx), mix(p01, p11, tx), ty);
+}
+
+fn sample_uv_in_a(w: u32, h: u32, u: f32, v: f32) -> vec4<f32> {
+    return bilinear_from_in_a(w, h, u * f32(w) - 0.5, v * f32(h) - 0.5);
+}
+
+fn sample_uv_in_b(w: u32, h: u32, u: f32, v: f32) -> vec4<f32> {
+    return bilinear_from_in_b(w, h, u * f32(w) - 0.5, v * f32(h) - 0.5);
+}
+
+fn sample_lin_in_a(w: u32, h: u32, u: f32, v: f32) -> vec4<f32> {
+    let c = sample_uv_in_a(w, h, u, v);
+    return vec4<f32>(cfx_srgb_to_linear(c.x), cfx_srgb_to_linear(c.y), cfx_srgb_to_linear(c.z), c.w);
+}
+
+fn sample_lin_in_b(w: u32, h: u32, u: f32, v: f32) -> vec4<f32> {
+    let c = sample_uv_in_b(w, h, u, v);
+    return vec4<f32>(cfx_srgb_to_linear(c.x), cfx_srgb_to_linear(c.y), cfx_srgb_to_linear(c.z), c.w);
+}
+
+fn sample_lin_ping(w: u32, h: u32, u: f32, v: f32) -> vec4<f32> {
+    let c = bilinear_from_ping(w, h, u * f32(w) - 0.5, v * f32(h) - 0.5);
+    return vec4<f32>(cfx_srgb_to_linear(c.x), cfx_srgb_to_linear(c.y), cfx_srgb_to_linear(c.z), c.w);
+}
+
+fn lerp_premul_linear_u32(fc: vec4<f32>, tc: vec4<f32>, t: f32) -> u32 {
+    let pr = mix(fc.x * fc.w, tc.x * tc.w, t);
+    let pg = mix(fc.y * fc.w, tc.y * tc.w, t);
+    let pb = mix(fc.z * fc.w, tc.z * tc.w, t);
+    let oa = mix(fc.w, tc.w, t);
+    if (oa > 1e-6) {
+        let inv_a = 1.0 / oa;
+        return pack_linear_rgba8(pr * inv_a, pg * inv_a, pb * inv_a, oa);
+    }
+    return 0u;
+}
+
+fn sample_zoom_in_a(w: u32, h: u32, u: f32, v: f32, cx: f32, cy: f32, strength: f32, samples: u32) -> vec4<f32> {
+    let n = select(samples, 1u, samples < 2u);
+    if (n == 1u || abs(strength) < 1e-4) {
+        return sample_lin_in_a(w, h, u, v);
+    }
+    let du = u - cx;
+    let dv = v - cy;
+    var acc_rgb = vec3<f32>(0.0);
+    var acc_a = 0.0;
+    let denom = f32(n - 1u);
+    for (var i: u32 = 0u; i < n; i = i + 1u) {
+        let f = f32(i) / denom;
+        let sc = 1.0 - strength * f;
+        let c = sample_lin_in_a(w, h, cx + du * sc, cy + dv * sc);
+        acc_rgb = acc_rgb + c.xyz * c.w;
+        acc_a = acc_a + c.w;
+    }
+    if (acc_a > 1e-6) {
+        return vec4<f32>(acc_rgb / acc_a, acc_a / f32(n));
+    }
+    return vec4<f32>(0.0);
+}
+
+fn sample_zoom_in_b(w: u32, h: u32, u: f32, v: f32, cx: f32, cy: f32, strength: f32, samples: u32) -> vec4<f32> {
+    let n = select(samples, 1u, samples < 2u);
+    if (n == 1u || abs(strength) < 1e-4) {
+        return sample_lin_in_b(w, h, u, v);
+    }
+    let du = u - cx;
+    let dv = v - cy;
+    var acc_rgb = vec3<f32>(0.0);
+    var acc_a = 0.0;
+    let denom = f32(n - 1u);
+    for (var i: u32 = 0u; i < n; i = i + 1u) {
+        let f = f32(i) / denom;
+        let sc = 1.0 - strength * f;
+        let c = sample_lin_in_b(w, h, cx + du * sc, cy + dv * sc);
+        acc_rgb = acc_rgb + c.xyz * c.w;
+        acc_a = acc_a + c.w;
+    }
+    if (acc_a > 1e-6) {
+        return vec4<f32>(acc_rgb / acc_a, acc_a / f32(n));
+    }
+    return vec4<f32>(0.0);
+}
+
+fn sample_zoom_ping(w: u32, h: u32, u: f32, v: f32, cx: f32, cy: f32, strength: f32, samples: u32) -> vec4<f32> {
+    let n = select(samples, 1u, samples < 2u);
+    if (n == 1u || abs(strength) < 1e-4) {
+        return sample_lin_ping(w, h, u, v);
+    }
+    let du = u - cx;
+    let dv = v - cy;
+    var acc_rgb = vec3<f32>(0.0);
+    var acc_a = 0.0;
+    let denom = f32(n - 1u);
+    for (var i: u32 = 0u; i < n; i = i + 1u) {
+        let f = f32(i) / denom;
+        let sc = 1.0 - strength * f;
+        let c = sample_lin_ping(w, h, cx + du * sc, cy + dv * sc);
+        acc_rgb = acc_rgb + c.xyz * c.w;
+        acc_a = acc_a + c.w;
+    }
+    if (acc_a > 1e-6) {
+        return vec4<f32>(acc_rgb / acc_a, acc_a / f32(n));
+    }
+    return vec4<f32>(0.0);
+}
+
+// --- 1-2. Separable premultiplied RGBA Gaussian blur ---
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_blur_h(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = u_fx.dims_op.x;
+    let h = u_fx.dims_op.y;
+    if (gid.x >= w || gid.y >= h) {
+        return;
+    }
+    let sigma = clamp(u_fx.p0.x, 0.0, 20.0);
+    let idx = gid.y * w + gid.x;
+    if (sigma < 0.1) {
+        let c0 = unpack_rgba8(in_a[idx]);
+        work_f32[idx] = vec4<f32>(c0.xyz * c0.w, c0.w);
+        return;
+    }
+    let rad = clamp(i32(ceil(sigma * 3.0)), 1, 60);
+    let inv2s2 = 1.0 / (2.0 * sigma * sigma);
+    let xi = i32(gid.x);
+    let max_x = i32(w) - 1;
+    let row = gid.y * w;
+    var acc = vec4<f32>(0.0);
+    var wsum = 0.0;
+    for (var k = -rad; k <= rad; k = k + 1) {
+        let sx = u32(clamp(xi + k, 0, max_x));
+        let kf = f32(k);
+        let wt = exp(-(kf * kf) * inv2s2);
+        let c = unpack_rgba8(in_a[row + sx]);
+        acc = acc + vec4<f32>(c.xyz * c.w, c.w) * wt;
+        wsum = wsum + wt;
+    }
+    work_f32[idx] = acc / max(wsum, 1e-6);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_blur_v(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = u_fx.dims_op.x;
+    let h = u_fx.dims_op.y;
+    if (gid.x >= w || gid.y >= h) {
+        return;
+    }
+    let sigma = clamp(u_fx.p0.x, 0.0, 20.0);
+    let idx = gid.y * w + gid.x;
+    if (sigma < 0.1) {
+        let pm = work_f32[idx];
+        if (pm.w > 1e-5) {
+            out_rgba[idx] = pack_rgba8(vec4<f32>(pm.xyz / pm.w, pm.w));
+        } else {
+            out_rgba[idx] = 0u;
+        }
+        return;
+    }
+    let rad = clamp(i32(ceil(sigma * 3.0)), 1, 60);
+    let inv2s2 = 1.0 / (2.0 * sigma * sigma);
+    let yi = i32(gid.y);
+    let max_y = i32(h) - 1;
+    var acc = vec4<f32>(0.0);
+    var wsum = 0.0;
+    for (var k = -rad; k <= rad; k = k + 1) {
+        let sy = u32(clamp(yi + k, 0, max_y));
+        let kf = f32(k);
+        let wt = exp(-(kf * kf) * inv2s2);
+        acc = acc + work_f32[sy * w + gid.x] * wt;
+        wsum = wsum + wt;
+    }
+    let pm = acc / max(wsum, 1e-6);
+    if (pm.w > 1e-5) {
+        out_rgba[idx] = pack_rgba8(vec4<f32>(pm.xyz / pm.w, pm.w));
+    } else {
+        out_rgba[idx] = 0u;
+    }
+}
+
+// --- 3. All 12 TransitionKind variants ---
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_transition(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = u_fx.dims_op.x;
+    let h = u_fx.dims_op.y;
+    if (gid.x >= w || gid.y >= h) {
+        return;
+    }
+    let idx = gid.y * w + gid.x;
+    let t = clamp(u_fx.p0.x, 0.0, 1.0);
+    if (t <= 0.0) {
+        out_rgba[idx] = in_a[idx];
+        return;
+    }
+    if (t >= 1.0) {
+        out_rgba[idx] = in_b[idx];
+        return;
+    }
+    let fe = clamp(u_fx.p0.y, 0.002, 0.45);
+    let hf_fe = fe * 0.5;
+    let kind = bitcast<u32>(u_fx.p0.z);
+    let seed = bitcast<u32>(u_fx.p0.w);
+    let wf = max(f32(w), 1.0);
+    let hf = max(f32(h), 1.0);
+    let u = (f32(gid.x) + 0.5) / wf;
+    let v = (f32(gid.y) + 0.5) / hf;
+
+    if (kind == 0u) {
+        let fc = sample_lin_in_a(w, h, u, v);
+        let tc = sample_lin_in_b(w, h, u, v);
+        out_rgba[idx] = lerp_premul_linear_u32(fc, tc, t);
+        return;
+    }
+    if (kind == 1u) {
+        let edge = mix(1.0 + hf_fe, -hf_fe, t);
+        let m = cfx_safe_smoothstep(edge - hf_fe, edge + hf_fe, u);
+        let fc = sample_lin_in_a(w, h, u, v);
+        let tc = sample_lin_in_b(w, h, u, v);
+        out_rgba[idx] = lerp_premul_linear_u32(fc, tc, m);
+        return;
+    }
+    if (kind == 2u) {
+        let edge = mix(-hf_fe, 1.0 + hf_fe, t);
+        let m = 1.0 - cfx_safe_smoothstep(edge - hf_fe, edge + hf_fe, u);
+        let fc = sample_lin_in_a(w, h, u, v);
+        let tc = sample_lin_in_b(w, h, u, v);
+        out_rgba[idx] = lerp_premul_linear_u32(fc, tc, m);
+        return;
+    }
+    if (kind == 3u) {
+        let edge = mix(1.0 + hf_fe, -hf_fe, t);
+        let m = cfx_safe_smoothstep(edge - hf_fe, edge + hf_fe, v);
+        let fc = sample_lin_in_a(w, h, u, v);
+        let tc = sample_lin_in_b(w, h, u, v);
+        out_rgba[idx] = lerp_premul_linear_u32(fc, tc, m);
+        return;
+    }
+    if (kind == 4u) {
+        let edge = mix(-hf_fe, 1.0 + hf_fe, t);
+        let m = 1.0 - cfx_safe_smoothstep(edge - hf_fe, edge + hf_fe, v);
+        let fc = sample_lin_in_a(w, h, u, v);
+        let tc = sample_lin_in_b(w, h, u, v);
+        out_rgba[idx] = lerp_premul_linear_u32(fc, tc, m);
+        return;
+    }
+    if (kind == 5u) {
+        let diag = (u + v) * 0.5;
+        let edge = mix(-hf_fe, 1.0 + hf_fe, t);
+        let m = 1.0 - cfx_safe_smoothstep(edge - hf_fe, edge + hf_fe, diag);
+        let fc = sample_lin_in_a(w, h, u, v);
+        let tc = sample_lin_in_b(w, h, u, v);
+        out_rgba[idx] = lerp_premul_linear_u32(fc, tc, m);
+        return;
+    }
+    if (kind == 6u) {
+        let aspect = wf / hf;
+        let dx = (u - 0.5) * aspect;
+        let dy = v - 0.5;
+        let max_r = sqrt(0.25 * aspect * aspect + 0.25);
+        let dist = sqrt(dx * dx + dy * dy) / max(max_r, 1e-4);
+        let rad = mix(-hf_fe, 1.0 + hf_fe, t);
+        let m = 1.0 - cfx_safe_smoothstep(rad - hf_fe, rad + hf_fe, dist);
+        let fc = sample_lin_in_a(w, h, u, v);
+        let tc = sample_lin_in_b(w, h, u, v);
+        out_rgba[idx] = lerp_premul_linear_u32(fc, tc, m);
+        return;
+    }
+    if (kind == 7u) {
+        let su = u + t;
+        if (su < 1.0) {
+            out_rgba[idx] = pack_rgba8(sample_uv_in_a(w, h, su, v));
+        } else {
+            out_rgba[idx] = pack_rgba8(sample_uv_in_b(w, h, su - 1.0, v));
+        }
+        return;
+    }
+    if (kind == 8u) {
+        let su = u - t;
+        if (su >= 0.0) {
+            out_rgba[idx] = pack_rgba8(sample_uv_in_a(w, h, su, v));
+        } else {
+            out_rgba[idx] = pack_rgba8(sample_uv_in_b(w, h, su + 1.0, v));
+        }
+        return;
+    }
+    if (kind == 9u) {
+        let pulse = sin(PI * t);
+        let blur_s = pulse * 0.35;
+        let fc = sample_zoom_in_a(w, h, u, v, 0.5, 0.5, blur_s, 8u);
+        let tc = sample_zoom_in_b(w, h, u, v, 0.5, 0.5, -blur_s * 0.65, 8u);
+        let m = cfx_safe_smoothstep(0.15, 0.85, t);
+        out_rgba[idx] = lerp_premul_linear_u32(fc, tc, m);
+        return;
+    }
+    if (kind == 10u) {
+        let pulse = sin(PI * t);
+        let slices = 16u;
+        let slice_idx = u32(clamp(v * f32(slices), 0.0, f32(slices - 1u)));
+        let t_step = u32(t * 8.0);
+        let h_sel = vfx_hash_01(vfx_seed_mix(slice_idx, seed + 17u));
+        let use_b = t >= h_sel;
+        let h_disp = vfx_hash_signed(vfx_seed_mix(slice_idx + t_step * 31u, seed + 3u));
+        let disp_u = h_disp * pulse * 0.09;
+        let rgb_u = pulse * (10.0 / wf);
+        let su = u + disp_u;
+        if (use_b) {
+            let cr = sample_uv_in_b(w, h, su + rgb_u, v);
+            let cg = sample_uv_in_b(w, h, su, v);
+            let cb = sample_uv_in_b(w, h, su - rgb_u, v);
+            out_rgba[idx] = pack_rgba8(vec4<f32>(cr.x, cg.y, cb.z, (cr.w + cg.w + cb.w) * (1.0 / 3.0)));
+        } else {
+            let cr = sample_uv_in_a(w, h, su + rgb_u, v);
+            let cg = sample_uv_in_a(w, h, su, v);
+            let cb = sample_uv_in_a(w, h, su - rgb_u, v);
+            out_rgba[idx] = pack_rgba8(vec4<f32>(cr.x, cg.y, cb.z, (cr.w + cg.w + cb.w) * (1.0 / 3.0)));
+        }
+        return;
+    }
+    // kind == 11u: LumaWipe
+    let sc = sample_uv_in_a(w, h, u, v);
+    let tc = sample_lin_in_b(w, h, u, v);
+    let luma = 0.2126 * sc.x + 0.7152 * sc.y + 0.0722 * sc.z;
+    let thresh = mix(1.0 + hf_fe, -hf_fe, t);
+    let m = cfx_safe_smoothstep(thresh - hf_fe, thresh + hf_fe, luma);
+    out_rgba[idx] = pack_linear_rgba8(
+        mix(cfx_srgb_to_linear(sc.x), tc.x, m),
+        mix(cfx_srgb_to_linear(sc.y), tc.y, m),
+        mix(cfx_srgb_to_linear(sc.z), tc.z, m),
+        mix(sc.w, tc.w, m)
+    );
+}
+
+// --- 4-8. All 5 VfxStack passes (EVERY pass reads ping_rgba -> writes out_rgba) ---
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_vfx_shake(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = u_fx.dims_op.x;
+    let h = u_fx.dims_op.y;
+    if (gid.x >= w || gid.y >= h) {
+        return;
+    }
+    let idx = gid.y * w + gid.x;
+    let dx = u_fx.shake0.x;
+    let dy = u_fx.shake0.y;
+    let cs = u_fx.shake0.z;
+    let sn = u_fx.shake0.w;
+    let inv_zoom = u_fx.shake1.x;
+    let cx = f32(w) * 0.5;
+    let cy = f32(h) * 0.5;
+    let ox = f32(gid.x) + 0.5 - cx;
+    let oy = f32(gid.y) + 0.5 - cy;
+    let rx = (ox * cs - oy * sn) * inv_zoom + cx + dx - 0.5;
+    let ry = (ox * sn + oy * cs) * inv_zoom + cy + dy - 0.5;
+    out_rgba[idx] = pack_rgba8(bilinear_from_ping(w, h, rx, ry));
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_vfx_radial(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = u_fx.dims_op.x;
+    let h = u_fx.dims_op.y;
+    if (gid.x >= w || gid.y >= h) {
+        return;
+    }
+    let idx = gid.y * w + gid.x;
+    let wf = max(f32(w), 1.0);
+    let hf = max(f32(h), 1.0);
+    let u = (f32(gid.x) + 0.5) / wf;
+    let v = (f32(gid.y) + 0.5) / hf;
+    let strength = u_fx.radial0.x;
+    let cx = u_fx.radial0.y;
+    let cy = u_fx.radial0.z;
+    let samples = bitcast<u32>(u_fx.radial0.w);
+    let c = sample_zoom_ping(w, h, u, v, cx, cy, strength, samples);
+    out_rgba[idx] = pack_linear_rgba8(c.x, c.y, c.z, c.w);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_vfx_dir(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = u_fx.dims_op.x;
+    let h = u_fx.dims_op.y;
+    if (gid.x >= w || gid.y >= h) {
+        return;
+    }
+    let idx = gid.y * w + gid.x;
+    let dir_x = u_fx.dir0.x;
+    let dir_y = u_fx.dir0.y;
+    let n_raw = bitcast<u32>(u_fx.dir0.z);
+    let n = select(n_raw, 1u, n_raw < 2u);
+    let fx = f32(gid.x);
+    let fy = f32(gid.y);
+    let denom = select(1.0, f32(n - 1u), n > 1u);
+    var acc_rgb = vec3<f32>(0.0);
+    var acc_a = 0.0;
+    for (var i: u32 = 0u; i < n; i = i + 1u) {
+        let f = f32(i) / denom - 0.5;
+        let c = bilinear_from_ping(w, h, fx + dir_x * f, fy + dir_y * f);
+        acc_rgb = acc_rgb + vec3<f32>(cfx_srgb_to_linear(c.x), cfx_srgb_to_linear(c.y), cfx_srgb_to_linear(c.z)) * c.w;
+        acc_a = acc_a + c.w;
+    }
+    if (acc_a > 1e-6) {
+        let inv_a = 1.0 / acc_a;
+        out_rgba[idx] = pack_linear_rgba8(acc_rgb.x * inv_a, acc_rgb.y * inv_a, acc_rgb.z * inv_a, acc_a / f32(n));
+    } else {
+        out_rgba[idx] = 0u;
+    }
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_vfx_glitch(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = u_fx.dims_op.x;
+    let h = u_fx.dims_op.y;
+    if (gid.x >= w || gid.y >= h) {
+        return;
+    }
+    let idx = gid.y * w + gid.x;
+    let wf = max(f32(w), 1.0);
+    let hf = max(f32(h), 1.0);
+    let amt = clamp(u_fx.glitch0.x, 0.0, 1.0);
+    let slices_raw = bitcast<u32>(u_fx.glitch0.y);
+    let slices = max(slices_raw, 1u);
+    let rgb_shift_px = u_fx.glitch0.z;
+    let scanlines = u_fx.glitch0.w;
+    let seed = bitcast<u32>(u_fx.glitch1.x);
+    let time_step = bitcast<u32>(u_fx.glitch1.y);
+    let v = (f32(gid.y) + 0.5) / hf;
+    let slice_idx = u32(clamp(v * f32(slices), 0.0, f32(slices - 1u)));
+    let h_gate = vfx_hash_01(vfx_seed_mix(slice_idx + time_step * 53u, seed + 11u));
+    let is_active = (amt > 1e-4) && (h_gate < (0.28 + 0.62 * amt));
+    var shift_x = 0.0;
+    if (is_active) {
+        shift_x = vfx_hash_signed(vfx_seed_mix(slice_idx + time_step * 97u, seed + 29u)) * amt * (wf * 0.06);
+    }
+    let rgb_off = amt * rgb_shift_px;
+    let fx = f32(gid.x) + shift_x;
+    let fy = f32(gid.y);
+    let cr = bilinear_from_ping(w, h, fx + rgb_off, fy);
+    let cg = bilinear_from_ping(w, h, fx, fy);
+    let cb = bilinear_from_ping(w, h, fx - rgb_off, fy);
+    var scan = 1.0;
+    if (scanlines > 1e-4 && (gid.y % 2u) == 1u) {
+        scan = 1.0 - clamp(scanlines, 0.0, 0.9) * 0.45;
+    }
+    out_rgba[idx] = pack_rgba8(vec4<f32>(
+        cr.x * scan,
+        cg.y * scan,
+        cb.z * scan,
+        (cr.w + cg.w + cb.w) * (1.0 / 3.0)
+    ));
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_vfx_flare(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = u_fx.dims_op.x;
+    let h = u_fx.dims_op.y;
+    if (gid.x >= w || gid.y >= h) {
+        return;
+    }
+    let idx = gid.y * w + gid.x;
+    let wf = max(f32(w), 1.0);
+    let hf = max(f32(h), 1.0);
+    let aspect = wf / hf;
+    let u = (f32(gid.x) + 0.5) / wf;
+    let v = (f32(gid.y) + 0.5) / hf;
+    let base_c = unpack_rgba8(ping_rgba[idx]);
+    let br = cfx_srgb_to_linear(base_c.x);
+    let bg = cfx_srgb_to_linear(base_c.y);
+    let bb = cfx_srgb_to_linear(base_c.z);
+    let ba = base_c.w;
+
+    let fl_x = u_fx.flare0.x;
+    let fl_y = u_fx.flare0.y;
+    let inten = max(u_fx.flare0.z, 0.0);
+    let sl = max(u_fx.flare0.w, 0.05);
+
+    let dx = (u - fl_x) * aspect;
+    let dy = v - fl_y;
+    let d2 = dx * dx + dy * dy;
+    let core = exp(-d2 * 95.0);
+    let halo = exp(-d2 * 12.0) * 0.35;
+    let ux = u - fl_x;
+    let streak_x = exp(-(ux * ux) / (sl * sl * 0.22));
+    let streak_y = exp(-(dy * dy) * 2600.0);
+    let streak = streak_x * streak_y * 0.95;
+
+    let ax = 0.5 - fl_x;
+    let ay = 0.5 - fl_y;
+    let g1x = (u - (0.5 + ax * 0.55)) * aspect;
+    let g1y = v - (0.5 + ay * 0.55);
+    let g1 = exp(-(g1x * g1x + g1y * g1y) * 420.0) * 0.28;
+
+    let g2x = (u - (0.5 + ax * 1.15)) * aspect;
+    let g2y = v - (0.5 + ay * 1.15);
+    let g2_r = sqrt(g2x * g2x + g2y * g2y);
+    let g2 = (1.0 - cfx_safe_smoothstep(0.04, 0.085, g2_r)) * 0.16;
+
+    let g3x = (u - (0.5 - ax * 0.35)) * aspect;
+    let g3y = v - (0.5 - ay * 0.35);
+    let g3 = exp(-(g3x * g3x + g3y * g3y) * 180.0) * 0.14;
+
+    let cr = cfx_srgb_to_linear(u_fx.flare1.x);
+    let cg = cfx_srgb_to_linear(u_fx.flare1.y);
+    let cb = cfx_srgb_to_linear(u_fx.flare1.z);
+
+    let add_r = inten * (core * (0.65 + 0.35 * cr) + (halo + streak) * cr + g1 * (0.5 * cr + 0.5 * cg) + g2 * cb + g3 * (cr * 0.8 + 0.2));
+    let add_g = inten * (core * (0.65 + 0.35 * cg) + (halo + streak) * cg + g1 * (0.8 * cg + 0.2 * cr) + g2 * (0.6 * cg + 0.4 * cb) + g3 * (cg * 0.7));
+    let add_b = inten * (core * (0.65 + 0.35 * cb) + (halo + streak) * cb + g1 * cb + g2 * (0.9 * cb + 0.1) + g3 * (cb * 0.5 + 0.5 * cr));
+
+    out_rgba[idx] = pack_linear_rgba8(br + add_r, bg + add_g, bb + add_b, ba);
+}
+
+// --- 9. All 29 ISO 32000-1 / Photoshop / Matte compositing blend modes ---
+
+fn soft_light_ch(d: f32, s: f32) -> f32 {
+    if (s <= 0.5) {
+        return d - (1.0 - 2.0 * s) * d * (1.0 - d);
+    }
+    var g = 0.0;
+    if (d <= 0.25) {
+        g = ((16.0 * d - 12.0) * d + 4.0) * d;
+    } else {
+        g = sqrt(max(d, 0.0));
+    }
+    return d + (2.0 * s - 1.0) * (g - d);
+}
+
+fn w3c_lum(c: vec3<f32>) -> f32 {
+    return 0.3 * c.x + 0.59 * c.y + 0.11 * c.z;
+}
+
+fn w3c_clip_color(c_in: vec3<f32>) -> vec3<f32> {
+    let l = w3c_lum(c_in);
+    let n = min(c_in.x, min(c_in.y, c_in.z));
+    let x = max(c_in.x, max(c_in.y, c_in.z));
+    var c = c_in;
+    if (n < 0.0 && l > n) {
+        c = vec3<f32>(l) + (c - vec3<f32>(l)) * (l / (l - n));
+    }
+    if (x > 1.0 && x > l) {
+        c = vec3<f32>(l) + (c - vec3<f32>(l)) * ((1.0 - l) / (x - l));
+    }
+    return clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn w3c_set_lum(c: vec3<f32>, l: f32) -> vec3<f32> {
+    let d = l - w3c_lum(c);
+    return w3c_clip_color(c + vec3<f32>(d));
+}
+
+fn w3c_sat(c: vec3<f32>) -> f32 {
+    return max(c.x, max(c.y, c.z)) - min(c.x, min(c.y, c.z));
+}
+
+fn w3c_set_sat_ord(c_min: f32, c_mid: f32, c_max: f32, s: f32) -> vec3<f32> {
+    if (c_max > c_min) {
+        return vec3<f32>(0.0, ((c_mid - c_min) * s) / (c_max - c_min), s);
+    }
+    return vec3<f32>(0.0);
+}
+
+fn w3c_set_sat(c: vec3<f32>, s: f32) -> vec3<f32> {
+    let r = c.x;
+    let g = c.y;
+    let b = c.z;
+    if (r <= g) {
+        if (g <= b) {
+            return w3c_set_sat_ord(r, g, b, s);
+        } else if (r <= b) {
+            let o = w3c_set_sat_ord(r, b, g, s);
+            return vec3<f32>(o.x, o.z, o.y);
+        } else {
+            let o = w3c_set_sat_ord(b, r, g, s);
+            return vec3<f32>(o.y, o.z, o.x);
+        }
+    } else {
+        if (r <= b) {
+            let o = w3c_set_sat_ord(g, r, b, s);
+            return vec3<f32>(o.y, o.x, o.z);
+        } else if (g <= b) {
+            let o = w3c_set_sat_ord(g, b, r, s);
+            return vec3<f32>(o.z, o.x, o.y);
+        } else {
+            let o = w3c_set_sat_ord(b, g, r, s);
+            return vec3<f32>(o.z, o.y, o.x);
+        }
+    }
+}
+
+fn blend_ch(mode_id: u32, d: f32, s: f32) -> f32 {
+    switch (mode_id) {
+        case 0u: { return s; }
+        case 1u: { return d * s; }
+        case 2u: { return d + s - d * s; }
+        case 3u: { return select(1.0 - 2.0 * (1.0 - d) * (1.0 - s), 2.0 * d * s, d <= 0.5); }
+        case 4u: { return soft_light_ch(d, s); }
+        case 5u: { return select(1.0 - 2.0 * (1.0 - d) * (1.0 - s), 2.0 * d * s, s <= 0.5); }
+        case 6u, 15u: { return clamp(d + s, 0.0, 1.0); }
+        case 7u: { return abs(d - s); }
+        case 8u: { return d + s - 2.0 * d * s; }
+        case 11u: { return min(d, s); }
+        case 12u: { return max(d, s); }
+        case 13u: {
+            if (d <= 0.0) { return 0.0; }
+            if (s >= 1.0) { return 1.0; }
+            return min(1.0, d / (1.0 - s));
+        }
+        case 14u: {
+            if (d >= 1.0) { return 1.0; }
+            if (s <= 0.0) { return 0.0; }
+            return 1.0 - min(1.0, (1.0 - d) / s);
+        }
+        case 16u: { return clamp(d + s - 1.0, 0.0, 1.0); }
+        case 19u: {
+            if (s <= 0.5) {
+                let s2 = 2.0 * s;
+                if (d >= 1.0) { return 1.0; }
+                if (s2 <= 0.0) { return 0.0; }
+                return 1.0 - min(1.0, (1.0 - d) / s2);
+            }
+            let s2 = 2.0 * (s - 0.5);
+            if (d <= 0.0) { return 0.0; }
+            if (s2 >= 1.0) { return 1.0; }
+            return min(1.0, d / (1.0 - s2));
+        }
+        case 20u: { return clamp(d + 2.0 * s - 1.0, 0.0, 1.0); }
+        case 21u: { return select(max(d, 2.0 * s - 1.0), min(d, 2.0 * s), s <= 0.5); }
+        case 22u: { return select(0.0, 1.0, d + s >= 1.0); }
+        case 23u: { return clamp(d - s, 0.0, 1.0); }
+        case 24u: {
+            if (s <= 1e-6) {
+                return select(1.0, 0.0, d <= 0.0);
+            }
+            return clamp(d / s, 0.0, 1.0);
+        }
+        default: { return d; }
+    }
+}
+
+fn blend_rgb_29(mode_id: u32, dst_rgb: vec3<f32>, src_rgb: vec3<f32>) -> vec3<f32> {
+    if (mode_id == 17u) {
+        return select(dst_rgb, src_rgb, w3c_lum(src_rgb) < w3c_lum(dst_rgb));
+    }
+    if (mode_id == 18u) {
+        return select(dst_rgb, src_rgb, w3c_lum(src_rgb) > w3c_lum(dst_rgb));
+    }
+    if (mode_id == 25u) {
+        return w3c_set_lum(w3c_set_sat(src_rgb, w3c_sat(dst_rgb)), w3c_lum(dst_rgb));
+    }
+    if (mode_id == 26u) {
+        return w3c_set_lum(w3c_set_sat(dst_rgb, w3c_sat(src_rgb)), w3c_lum(dst_rgb));
+    }
+    if (mode_id == 27u) {
+        return w3c_set_lum(src_rgb, w3c_lum(dst_rgb));
+    }
+    if (mode_id == 28u) {
+        return w3c_set_lum(dst_rgb, w3c_lum(src_rgb));
+    }
+    return vec3<f32>(
+        blend_ch(mode_id, dst_rgb.x, src_rgb.x),
+        blend_ch(mode_id, dst_rgb.y, src_rgb.y),
+        blend_ch(mode_id, dst_rgb.z, src_rgb.z)
+    );
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_blend_27(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = u_fx.dims_op.x;
+    let h = u_fx.dims_op.y;
+    if (gid.x >= w || gid.y >= h) {
+        return;
+    }
+    let idx = gid.y * w + gid.x;
+    let opacity = clamp(u_fx.p0.x, 0.0, 1.0);
+    let mode_id = bitcast<u32>(u_fx.p0.y);
+    let dst_p = unpack_rgba8(in_a[idx]);
+    let src_p = unpack_rgba8(in_b[idx]);
+    let sa = clamp(src_p.w * opacity, 0.0, 1.0);
+
+    if (sa <= 0.0) {
+        if (mode_id == 9u || mode_id == 10u) {
+            out_rgba[idx] = pack_rgba8(vec4<f32>(dst_p.xyz, 0.0));
+        } else {
+            out_rgba[idx] = in_a[idx];
+        }
+        return;
+    }
+    if (mode_id == 9u) {
+        out_rgba[idx] = pack_rgba8(vec4<f32>(dst_p.xyz, dst_p.w * sa));
+        return;
+    }
+    if (mode_id == 10u) {
+        let luma = clamp(0.2126 * src_p.x + 0.7152 * src_p.y + 0.0722 * src_p.z, 0.0, 1.0);
+        out_rgba[idx] = pack_rgba8(vec4<f32>(dst_p.xyz, dst_p.w * luma * sa));
+        return;
+    }
+    let da = dst_p.w;
+    let out_a = sa + da * (1.0 - sa);
+    if (out_a <= 1e-6) {
+        out_rgba[idx] = 0u;
+        return;
+    }
+    let b_rgb = blend_rgb_29(mode_id, dst_p.xyz, src_p.xyz);
+    let out_rgb = (sa * (1.0 - da) * src_p.xyz + sa * da * b_rgb + (1.0 - sa) * da * dst_p.xyz) / out_a;
+    out_rgba[idx] = pack_rgba8(vec4<f32>(
+        clamp(out_rgb, vec3<f32>(0.0), vec3<f32>(1.0)),
+        clamp(out_a, 0.0, 1.0)
+    ));
+}
+"""

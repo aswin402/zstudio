@@ -3012,6 +3012,7 @@ priv fn scene_telemetry_for_test(state: StudioState) -> (bool, str) {
     let bk = match state.last_render_backend {
         .VkPbr => "VK",
         .VkPathtrace => "VK-PT",
+        .VkGrade => "VK-G",
         .Cpu => "CPU",
     }
     (state.cached_scene_wt, "${state.cached_scene_dim_text} · ${bk}")
@@ -3899,7 +3900,7 @@ test "cycle10 live vulkan try_grade_vulkan_rgba matches cpu parity and preserves
         provide { GpuShim } {
             defer gpu_vk_shutdown()
 
-            // Local mask fallback must reject GPU grading even when Vulkan is present
+            // Single local mask now executes on Vulkan v2!
             let masked_grade = zvector.ColorGrade {
                 local_masks: [
                     zvector.LocalMask {
@@ -3909,14 +3910,38 @@ test "cycle10 live vulkan try_grade_vulkan_rgba matches cpu parity and preserves
                     },
                 ],
             }
-            assert !zstudio.gpu.can_gpu_grade(masked_grade)
+            assert zstudio.gpu.can_gpu_grade(masked_grade)
+
+            // Invalid .cube size (> 65) or > 16 local masks must reject GPU grading for CPU fallback.
+            let bad_lut_grade = zvector.ColorGrade {
+                lut: .Some(zvector.CubeLut3D {
+                    title: "oversized",
+                    size: 99u32,
+                    data: [],
+                }),
+                lut_strength: 1.0f32,
+            }
+            assert !zstudio.gpu.can_gpu_grade(bad_lut_grade)
+
+            let many_masks: Vec<zvector.LocalMask> = []
+            for _ in 0..17u64 {
+                many_masks.push(zvector.LocalMask {
+                    shapes: [(.Add, .Radial { cx: 0.5f32, cy: 0.5f32, rx: 0.25f32, ry: 0.25f32, feather: 0.3f32, invert: false })],
+                    grade: zvector.ColorGrade { exposure: 0.2f32 },
+                    opacity: 1.0f32,
+                })
+            }
+            let too_many_masks_grade = zvector.ColorGrade { local_masks: many_masks }
+            assert !zstudio.gpu.can_gpu_grade(too_many_masks_grade)
 
             if !gpu_vk_available() {
                 return ()
             }
 
             let src = build_cycle10_test_image(64u32, 48u32)
-            assert try_grade_vulkan_rgba(src, masked_grade, 42u32).is_none()
+            assert try_grade_vulkan_rgba(src, masked_grade, 42u32).is_some()
+            assert try_grade_vulkan_rgba(src, bad_lut_grade, 42u32).is_none()
+            assert try_grade_vulkan_rgba(src, too_many_masks_grade, 42u32).is_none()
 
             let cases: [(str, zvector.ColorGrade, f64, u32)] = [
                 ("Cinematic", zvector.ColorGrade { preset: .Cinematic }, 2.0, 14u32),
@@ -4060,4 +4085,330 @@ test "cycle10 bend mirror_axis and reset solid cad modifiers update overrides" {
     assert doc_r.overrides.entries.get_view("solid(bracket).twist").is_none()
     assert doc_r.overrides.entries.get_view("solid(bracket).bend").is_none()
     assert doc_r.overrides.entries.get_view("solid(bracket).mirror_axis").is_none()
+}
+
+priv fn cpu_ref_gaussian_blur_rgba(src: zmedia.ImageRgba, sigma: f32) -> zmedia.ImageRgba {
+    let w = src.width.to_i32()
+    let h = src.height.to_i32()
+    let wu = src.width.to_u64()
+    let hu = src.height.to_u64()
+    let n = wu * hu * 4u64
+    let r = std.f32.ceil(sigma * 3.0f32).to_i32()
+    let weights: Vec<f32> = Vec.with_capacity((r * 2 + 1).to_u64())
+    let sum: f32 = 0.0f32
+    let inv2s2 = 1.0f32 / (2.0f32 * sigma * sigma)
+    for k in -r..=r {
+        let kf = k.to_f32()
+        let v = std.f32.exp(-(kf * kf) * inv2s2)
+        weights.push(v)
+        sum += v
+    }
+    for i in 0..weights.len() {
+        weights[i] = weights[i] / sum
+    }
+    // Horizontal premultiplied RGBA pass
+    let tmp: Vec<f32> = Vec.filled(n, 0.0f32)
+    for y in 0..h {
+        let row = y.to_u64() * wu * 4u64
+        for x in 0..w {
+            let ar: f32 = 0.0f32
+            let ag: f32 = 0.0f32
+            let ab: f32 = 0.0f32
+            let aa: f32 = 0.0f32
+            for k in -r..=r {
+                let sx = if x + k < 0 { 0 } else if x + k >= w { w - 1 } else { x + k }
+                let idx = row + sx.to_u64() * 4u64
+                let wt = weights[(k + r).to_u64()]
+                let a = src.pixels[idx + 3u64].to_f32() / 255.0f32
+                ar += (src.pixels[idx].to_f32() / 255.0f32) * a * wt
+                ag += (src.pixels[idx + 1u64].to_f32() / 255.0f32) * a * wt
+                ab += (src.pixels[idx + 2u64].to_f32() / 255.0f32) * a * wt
+                aa += a * wt
+            }
+            let out_i = row + x.to_u64() * 4u64
+            tmp[out_i] = ar
+            tmp[out_i + 1u64] = ag
+            tmp[out_i + 2u64] = ab
+            tmp[out_i + 3u64] = aa
+        }
+    }
+    // Vertical pass + unpremultiply
+    let out_px: Vec<u8> = Vec.with_capacity(n)
+    for y in 0..h {
+        for x in 0..w {
+            let ar: f32 = 0.0f32
+            let ag: f32 = 0.0f32
+            let ab: f32 = 0.0f32
+            let aa: f32 = 0.0f32
+            for k in -r..=r {
+                let sy = if y + k < 0 { 0 } else if y + k >= h { h - 1 } else { y + k }
+                let idx = (sy.to_u64() * wu + x.to_u64()) * 4u64
+                let wt = weights[(k + r).to_u64()]
+                ar += tmp[idx] * wt
+                ag += tmp[idx + 1u64] * wt
+                ab += tmp[idx + 2u64] * wt
+                aa += tmp[idx + 3u64] * wt
+            }
+            if aa > 1e-6f32 {
+                out_px.push(std.f32.round(std.f32.clamp(ar / aa, 0.0f32, 1.0f32) * 255.0f32).to_u8())
+                out_px.push(std.f32.round(std.f32.clamp(ag / aa, 0.0f32, 1.0f32) * 255.0f32).to_u8())
+                out_px.push(std.f32.round(std.f32.clamp(ab / aa, 0.0f32, 1.0f32) * 255.0f32).to_u8())
+                out_px.push(std.f32.round(std.f32.clamp(aa, 0.0f32, 1.0f32) * 255.0f32).to_u8())
+            } else {
+                out_px.push(0u8)
+                out_px.push(0u8)
+                out_px.push(0u8)
+                out_px.push(0u8)
+            }
+        }
+    }
+    zmedia.ImageRgba { width: src.width, height: src.height, pixels: out_px }
+}
+
+priv fn build_cycle11_alt_image(w: u32, h: u32) -> zmedia.ImageRgba {
+    let n = w.to_u64() * h.to_u64() * 4u64
+    let px: Vec<u8> = Vec.with_capacity(n)
+    for y in 0..h {
+        for x in 0..w {
+            let u = x.to_f32() / std.f32.max(1.0f32, (w - 1u32).to_f32())
+            let v = y.to_f32() / std.f32.max(1.0f32, (h - 1u32).to_f32())
+            let r = std.f32.clamp((1.0f32 - u) * 210.0f32 + 25.0f32, 0.0f32, 255.0f32)
+            let g = std.f32.clamp((u * 0.5f32 + (1.0f32 - v) * 0.5f32) * 225.0f32 + 10.0f32, 0.0f32, 255.0f32)
+            let b = std.f32.clamp(v * 230.0f32 + 15.0f32, 0.0f32, 255.0f32)
+            let a_u8: u8 = (96u32 + ((x * 7u32 + y * 2u32) % 160u32)).to_u8()
+            px.push(std.f32.round(r).to_u8())
+            px.push(std.f32.round(g).to_u8())
+            px.push(std.f32.round(b).to_u8())
+            px.push(a_u8)
+        }
+    }
+    zmedia.ImageRgba { width: w, height: h, pixels: px }
+}
+
+test "cycle11 live vulkan grade v2 cube lut local masks and per-mask curve matches cpu parity" {
+    provide { std.tasks.PoolTasks } {
+        provide { GpuShim } {
+            defer gpu_vk_shutdown()
+            if !gpu_vk_available() {
+                return ()
+            }
+
+            let src = build_cycle10_test_image(64u32, 48u32)
+            // Build a 2x2x2 warm-tinted .cube 3D LUT (R fastest, G, B)
+            let cube_data: Vec<f32> = [
+                0.04f32, 0.01f32, 0.02f32,
+                0.96f32, 0.06f32, 0.04f32,
+                0.06f32, 0.92f32, 0.05f32,
+                0.98f32, 0.94f32, 0.08f32,
+                0.03f32, 0.05f32, 0.88f32,
+                0.95f32, 0.12f32, 0.90f32,
+                0.08f32, 0.90f32, 0.92f32,
+                1.00f32, 0.96f32, 0.91f32,
+            ]
+            let cube = zvector.CubeLut3D {
+                title: "cycle11_warm_2x2x2",
+                size: 2u32,
+                domain_min: [0.0f32, 0.0f32, 0.0f32],
+                domain_max: [1.0f32, 1.0f32, 1.0f32],
+                data: cube_data,
+            }
+            let grade = zvector.ColorGrade {
+                lut: .Some(cube),
+                lut_strength: 0.75f32,
+                local_masks: [
+                    zvector.LocalMask {
+                        shapes: [
+                            (.Add, .Radial { cx: 0.5f32, cy: 0.5f32, rx: 0.35f32, ry: 0.35f32, feather: 0.45f32, invert: false }),
+                            (.Subtract, .Linear { x0: 0.1f32, y0: 0.0f32, x1: 0.4f32, y1: 1.0f32 }),
+                        ],
+                        grade: zvector.ColorGrade {
+                            exposure: 0.4f32,
+                            curve_points: [(0.0f32, 0.0f32), (0.35f32, 0.42f32), (0.7f32, 0.78f32), (1.0f32, 1.0f32)],
+                        },
+                        opacity: 0.9f32,
+                    },
+                    zvector.LocalMask {
+                        shapes: [
+                            (.Add, .LumaRange { min_l: 0.35f32, max_l: 0.85f32, feather: 0.2f32 }),
+                            (.Intersect, .ColorRange { hue_deg: 210.0f32, hue_width: 45.0f32, min_sat: 0.06f32, feather: 20.0f32 }),
+                        ],
+                        grade: zvector.ColorGrade {
+                            saturation: 0.35f32,
+                            gain: zvector.ColorWheel { hue_deg: 40.0f32, sat: 0.25f32, luma: 0.05f32 },
+                        },
+                        opacity: 0.85f32,
+                    },
+                ],
+            }
+            assert zstudio.gpu.can_gpu_grade(grade)
+
+            let cpu = zvector.apply_color_grade_parallel(src, grade, 77u32)
+            let .Some(gpu) = try_grade_vulkan_rgba(src, grade, 77u32) else {
+                assert false
+                return ()
+            }
+            assert gpu.width == cpu.width && gpu.height == cpu.height
+            let (mean_d, max_rgb, max_a) = measure_rgba_parity(cpu, gpu)
+            provide { std.sys.Host } {
+                std.sys.Stdio.eprintln("[cycle11 grade v2 parity] cube+masks+curve: mean_abs=${mean_d}, max_rgb=${max_rgb}, max_alpha=${max_a}")
+            }
+            assert max_a == 0u32
+            assert max_rgb <= 3u32
+        }
+    }
+}
+
+test "cycle11 live vulkan comp fx 2d blur transitions vfx and psd blends match cpu parity" {
+    provide { std.tasks.PoolTasks } {
+        provide { GpuShim } {
+            defer gpu_vk_shutdown()
+            if !gpu_vk_available() {
+                return ()
+            }
+
+            let img_a = build_cycle10_test_image(256u32, 256u32)
+            let img_b = build_cycle11_alt_image(256u32, 256u32)
+
+            // 1) Separable Gaussian blur (256x256, sigma=4.0)
+            let blur_cpu = cpu_ref_gaussian_blur_rgba(img_a, 4.0f32)
+            let .Some(blur_gpu) = try_blur_vulkan_rgba(img_a, 4.0f32) else {
+                assert false
+                return ()
+            }
+            let (bm, br, ba) = measure_rgba_parity(blur_cpu, blur_gpu)
+            provide { std.sys.Host } {
+                std.sys.Stdio.eprintln("[cycle11 compfx parity] Blur(sigma=4): mean_abs=${bm}, max_rgb=${br}, max_alpha=${ba}")
+            }
+            assert bm <= 1.5 && br <= 4u32 && ba <= 2u32
+
+            // 2) Transitions: Crossfade, WipeLeft, ZoomBlur
+            let trans_cases: [(str, zvector.TransitionKind)] = [
+                ("Crossfade", .Crossfade),
+                ("WipeLeft", .WipeLeft),
+                ("ZoomBlur", .ZoomBlur),
+            ]
+            for ti in 0..trans_cases.len() {
+                let (tname, tkind) = trans_cases[ti]
+                let t_cpu = zvector.apply_transition_parallel(img_a, img_b, tkind, 0.45f32, 0.12f32, 19u32)
+                let .Some(t_gpu) = try_transition_vulkan_rgba(img_a, img_b, tkind, 0.45f32, 0.12f32, 19u32) else {
+                    assert false
+                    return ()
+                }
+                let (tm, tr, ta) = measure_rgba_parity(t_cpu, t_gpu)
+                provide { std.sys.Host } {
+                    std.sys.Stdio.eprintln("[cycle11 compfx parity] Transition(${tname}): mean_abs=${tm}, max_rgb=${tr}, max_alpha=${ta}")
+                }
+                assert tm <= 1.5 && tr <= 6u32 && ta <= 4u32
+            }
+
+            // 3) VFX stack: CameraShake + LensFlare
+            let vfx_stack = zvector.VfxStack {
+                shake: .Some(zvector.CameraShakeVfx { amp_px: 8.0f32, rot_deg: 2.0f32, freq: 9.0f32, seed: 7u64 }),
+                flare: .Some(zvector.LensFlareVfx { x: 0.62f32, y: 0.38f32, intensity: 0.75f32, streak_len: 0.6f32 }),
+            }
+            let v_cpu = zvector.apply_vfx_parallel(img_a, vfx_stack, 0.35f32)
+            let .Some(v_gpu) = try_vfx_vulkan_rgba(img_a, vfx_stack, 0.35f32) else {
+                assert false
+                return ()
+            }
+            let (vm, vr, va) = measure_rgba_parity(v_cpu, v_gpu)
+            provide { std.sys.Host } {
+                std.sys.Stdio.eprintln("[cycle11 compfx parity] VFX(Shake+Flare): mean_abs=${vm}, max_rgb=${vr}, max_alpha=${va}")
+            }
+            assert vm <= 2.0 && vr <= 8u32 && va <= 4u32
+
+            // 4) PSD Blends: SoftLight, ColorDodge, Hue, Screen
+            let blend_cases: [(str, zvector.BlendMode)] = [
+                ("SoftLight", .SoftLight),
+                ("ColorDodge", .ColorDodge),
+                ("Hue", .Hue),
+                ("Screen", .Screen),
+            ]
+            for bi in 0..blend_cases.len() {
+                let (bname, bmode) = blend_cases[bi]
+                let b_cpu = provide { zvector.GpuCompFx2D.CpuOnly } {
+                    zvector.composite_rgba_blend_parallel_gpu(img_a, img_b, 0.8f32, bmode)
+                }
+                let .Some(b_gpu) = try_blend_vulkan_rgba(img_a, img_b, 0.8f32, bmode) else {
+                    assert false
+                    return ()
+                }
+                let (bmm, brr, baa) = measure_rgba_parity(b_cpu, b_gpu)
+                provide { std.sys.Host } {
+                    std.sys.Stdio.eprintln("[cycle11 compfx parity] Blend(${bname}): mean_abs=${bmm}, max_rgb=${brr}, max_alpha=${baa}")
+                }
+                assert bmm <= 1.5 && brr <= 4u32 && baa <= 2u32
+            }
+        }
+    }
+}
+
+test "cycle11 cad mods v3 color wheels lift gamma gain and vkgrade hud round-trip" {
+    let src = """
+    units("mm")
+    fin = box(10, 4, 18) | mat("titanium", metallic=0.85, roughness=0.25)
+    comp "c11_ui" 320x180 @15fps 1s {
+      bg("#0b1120")
+      seq "main" 1.0s {
+        stage3d("fin", view="iso", z=0)
+        rect(name="card", x=20, y=20, w=120, h=80, fill="#38bdf8", z=4)
+      }
+    }
+    """
+    let st = open_from_source(src, .None, false)
+    st.cad_mods_open = true
+    st.outliner_kind = .Solids
+    st.selected_solid = 0
+    st.active_tab = .Inspector
+
+    // 1) CAD Modifiers v3 round-trip + ResetSolidCadMods single-undo batch
+    apply_msg(mut st, .SetSolidSubsurf(1u32))
+    apply_msg(mut st, .SetSolidShell(1.5f32))
+    apply_msg(mut st, .SetSolidRadialCount(6u32))
+    apply_msg(mut st, .SetSolidRadialRadius(15.0f32))
+    let doc_cm = st.session.doc_view()
+    assert active_solid_subsurf(doc_cm, "fin") == 1u32
+    assert std.f32.abs(active_solid_shell(doc_cm, "fin") - 1.5f32) < 0.01f32
+    assert active_solid_radial_count(doc_cm, "fin") == 6u32
+    assert std.f32.abs(active_solid_radial_radius(doc_cm, "fin") - 15.0f32) < 0.01f32
+    assert solid_has_cad_mods(doc_cm, "fin")
+    step_headless_studio(st)
+
+    let undo_before = st.undo_count
+    apply_msg(mut st, .ResetSolidCadMods)
+    assert st.undo_count == undo_before + 1u64
+    let doc_rst = st.session.doc_view()
+    assert !solid_has_cad_mods(doc_rst, "fin")
+    assert active_solid_subsurf(doc_rst, "fin") == 0u32
+    assert std.f32.abs(active_solid_shell(doc_rst, "fin")) < 0.01f32
+    assert active_solid_radial_count(doc_rst, "fin") == 1u32
+    assert std.f32.abs(active_solid_radial_radius(doc_rst, "fin")) < 0.01f32
+
+    // 2) Interactive 2D Polar OkLCh Color Wheels (Gain zone drag + coalescing + luma + reset)
+    st.active_tab = .Color
+    apply_msg(mut st, .SetColorWheelZone(2u8)) // Gain
+    assert st.active_color_wheel == 2u8
+    let u0 = st.undo_count
+    apply_msg(mut st, .WheelPointerDown(90.0f32, 58.0f32, 116.0f32))
+    apply_msg(mut st, .WheelPointerMove(84.0f32, 32.0f32, 116.0f32))
+    apply_msg(mut st, .WheelPointerUp)
+    assert st.undo_count == u0 + 1u64
+    let w_gain = active_color_wheel_value(st, 2u8)
+    assert w_gain.sat > 0.3f32
+    assert st.session.doc_view().overrides.entries.get_view("comp(c11_ui).grade.gain").is_some()
+
+    apply_msg(mut st, .SetColorWheelLuma(0.18f32))
+    assert std.f32.abs(active_color_wheel_value(st, 2u8).luma - 0.18f32) < 0.01f32
+    step_headless_studio(st)
+
+    apply_msg(mut st, .ResetActiveColorWheel)
+    assert st.session.doc_view().overrides.entries.get_view("comp(c11_ui).grade.gain").is_none()
+    let w_gain_rst = active_color_wheel_value(st, 2u8)
+    assert std.f32.abs(w_gain_rst.sat) < 0.001f32 && std.f32.abs(w_gain_rst.luma) < 0.001f32
+
+    // 3) RenderBackend.VkGrade displays "VK-G" in telemetry
+    st.last_render_backend = .VkGrade
+    let (_wt, hud_txt) = scene_telemetry_for_test(st)
+    assert hud_txt.contains("VK-G")
+    step_headless_studio(st)
 }

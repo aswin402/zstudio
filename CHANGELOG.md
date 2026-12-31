@@ -6,6 +6,43 @@ The format follows user-facing release notes organized by capability, highlighti
 
 ---
 
+## [0.9.2] — 2026-12-31
+
+**Hardware Vulkan `GpuPostGrade` v2 (`.cube` 3D LUT + Composable `local_masks`), Hardware Vulkan 2D Compositor & Post-FX Compute (`GpuCompFx2D`: Blur, 12 Transitions, 5 VFX Passes & 29 PSD Blends), Non-Destructive CAD Modifiers v3 (`Shell`, `Subsurf`, `Radial Array`), Interactive 2D Polar OkLCh Color Wheels (`Lift`/`Gamma`/`Gain`), and `Comp2D` `VK-G` HUD Fixes** — Cycle 11 studio milestone (`491/491` passing tests, `0` warnings, `0` new lint advice, `22/22` strict example lint clean, `0` external runtime binaries, `caps: []` across all 9 `pkg/` libraries).
+
+### ✨ New Features
+
+- **Hardware Vulkan `GpuPostGrade` v2 — `.cube` 3D LUT + Composable `local_masks` (`pkg/zstudio/gpu/src/grade_wgsl.blood`, `pkg/zvector/src/grade.blood`, `apps/zstudio-ui/src/gpu_shim.c`):**
+  - Expanded `GradeUniforms` to `320 B`, added `@binding(6)` trilinear `.cube` 3D LUT (`2..=65`), `@binding(7)` composable `local_masks` (`<= 16` masks × `<= 64` `Linear`/`Radial`/`LumaRange`/`ColorRange` shapes, staying at `7/8` storage buffers), per-mask 256-entry 1D curves (`zvector.build_monotone_curve_lut_256` packed into `@binding(1)`), and 9th compute pipeline `cs_local_masks`.
+  - Unlocks 100% hardware Vulkan film-grade acceleration for local-mask PhotoCraft compositions including `examples/photo-color-studio/studio.zs` (`SSIM = 0.99961`, `PSNR = 57.43 dB`).
+- **Hardware Vulkan 2D Compositor & Post-FX Compute (`pkg/zvector/src/{gpu_fx,raster}.blood`, `pkg/zstudio/gpu/src/comp_fx_wgsl.blood`, `pkg/zstudio/ir/src/eval.blood`, `apps/zstudio-ui`, `apps/zstudio-cli`):**
+  - Added zero-cap `zvector.GpuCompFx2D` service (`GpuCompFx2D.CpuOnly` default) and unified 9-entrypoint WGSL compute shader (`COMP_FX_2D_COMPUTE_WGSL` + `zstudio_gpu_comp_fx_2d`, `5/8` storage buffers, zero C11 warnings in Vulkan & `-U__linux__` stub modes) covering:
+    - ROI-cropped premultiplied Gaussian blur (`GaussianBlur`, `BackdropBlur`, `DropShadow` gated at `roi_px >= 65_536 && sigma >= 1.5`),
+    - All 12 video `TransitionKind`s (`Crossfade`, `Wipe*`, `Iris`, `Slide*`, `ZoomBlur`, `Glitch`, `LumaWipe`),
+    - All 5 chained `VfxStack` passes (`CameraShake`, `RadialBlur`, `DirectionalBlur`, `Glitch`, `LensFlare`) in a single command submission, and
+    - All 29 ISO/PSD + Matte `BlendMode`s (`composite_rgba_blend_parallel_gpu` + tightly gated `FloatBuf` dispatch).
+  - Wired `UiGpuCompFx2D` into `zstudio-ui` and `CliGpuCompFx2D` into `zstudio-cli` (`"backend": "vulkan_comp_fx"` / `"vulkan_grade"` / `"vulkan_stage3d"`).
+- **Non-Destructive CAD Modifiers v3 (`shell`, `subsurf`, `radial_count`, `radial_radius`) (`pkg/zstudio/ir/src/overrides.blood`, `apps/zstudio-ui`, `apps/zstudio-cli`, `apps/zstudio-mcp`):**
+  - Added 4 manifold-guarded solid overrides ordered `shell` (`<= 24k` faces, open top) → `subsurf` (`0..=2`, `<= 16k/lvl`, `crease_deg = 60°` solving low-subdivision box bending) → `taper`/`twist`/`bend`/`mirror_axis` → `radial_count`/`radial_radius` (`1..=12`, `<= 96k` faces) → world transforms → sculpt → taubin → smooth angle.
+  - Added `Subsurf 0|1|2` segmented pills, `Shell`, `Radial`, and conditional `Radius` sliders to Studio UI `CAD Modifiers` card + MCP `eval.overrides` (`3,843 <= 4,400` chars).
+- **Interactive 2D Polar OkLCh Color Wheels (`Lift | Gamma | Gain`) (`pkg/zstudio/ir/src/overrides.blood`, `apps/zstudio-ui`):**
+  - Added `comp(<name>).grade.{lift,gamma,gain}` `.Vec3([hue_deg, sat, luma])` IR overrides and a live `116×116` polar OkLCh wheel drag pad (`Lift | Gamma | Gain`, 36-segment chromatic ring, glowing puck, `Luma` slider, single-undo drag coalescing, `Reset`) running live on Vulkan (`VK-G`) with live broadcast scopes.
+
+### 🔧 Measured Performance & Parity (`v0.9.1` → `v0.9.2`)
+
+| Benchmark / Parity Check | `16-Core CPU` | `v0.9.2` Vulkan GPU (`--gpu`) | Speedup / Parity |
+|---|---:|---:|---:|
+| **`1920×1080` 24f Full-FX MP4 (`ZoomBlur` + `Shake`/`RadialBlur`/`LensFlare` + `Blur` + `KodakPortra` + Radial `mask_grade`)** | `29,234.0 ms` render (`32,806.3 ms` total) | **`6,068.0 ms` render (`9,466.2 ms` total)** | **`4.82×` faster render (`3.47×` total)**, **`SSIM = 0.99985`**, `PSNR = 64.25 dB`, `max_abs_diff = 2` |
+| **`motion-vfx-reel/reel.zs` (24f VFX + ZoomBlur + Blur + Grade MP4)** | `12,771.2 ms` render (`14,869.8 ms` total) | **`10,658.7 ms` render (`12,644.7 ms` total)** | **`1.20×` faster render**, **`SSIM = 0.99915`**, `PSNR = 45.42 dB` |
+| **`photo-color-studio/studio.zs` (12f Local-Mask `mask_grade` + `KodakPortra` MP4)** | `6,253.2 ms` render | **`6,114.1 ms` render (`vulkan_grade`)** | Unlocked on Vulkan (`SSIM = 0.99961`, `PSNR = 57.43 dB`, `max_abs_diff = 4`) |
+
+### 🐛 Bug Fixes
+
+- Added `RenderBackend.VkGrade` (`" · VK-G"`), appended the active backend suffix to `artboard_telemetry`, and fixed hybrid 2D+3D `Comp2D` HUD pill visibility in `apps/zstudio-ui/src/view.blood`.
+- Expanded the pure-Blood automated test suite from `477` to **`491 / 491` passing tests** (`+14` tests covering `zvector.GpuCompFx2D`, `build_monotone_curve_lut_256`, `grade_wgsl` v2 `.cube` + `local_masks` + `comp_fx_wgsl`, live Vulkan parity for all Grade v2 & CompFx2D passes, CAD Modifiers v3 watertight STL/MCP/UI parity, and interactive Color Wheels + `VK-G` HUD).
+
+---
+
 ## [0.9.1] — 2026-12-31
 
 **Hardware Vulkan 2D Film Grade & Post-FX Compute (`GpuPostGrade`), Live Vulkan `Comp2D` Acceleration & `< 2 ms` Interactive Color Tab Re-Grading, Timeline Audio Waveform Ribbon, Non-Destructive CAD Modifiers v2 (`Bend` & `Mirror`), and `22/22` Strict Example Lint Clean** — Cycle 10 studio milestone (`477/477` passing tests, `0` warnings, `0` new lint advice, `0` external runtime binaries, `caps: []` across all 9 `pkg/` libraries).

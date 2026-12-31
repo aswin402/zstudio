@@ -1413,23 +1413,41 @@ test "cycle10 test_can_gpu_grade_all_presets_and_fallbacks" {
         data: Vec.filled(24u64, 0.5f32),
     }
     let with_lut = zvector.ColorGrade { lut: .Some(cube), lut_strength: 1.0f32 }
-    assert !can_gpu_grade(with_lut)
+    assert can_gpu_grade(with_lut)
 
-    // Non-empty local_masks must fall back to CPU
-    let mask = zvector.LocalMask { opacity: 1.0f32, grade: zvector.ColorGrade { exposure: 0.2f32 } }
+    // Invalid .cube LUT (wrong size or truncated data) must fall back to CPU
+    let bad_cube = zvector.CubeLut3D {
+        title: "bad_trunc",
+        size: 2u32,
+        domain_min: [0.0f32, 0.0f32, 0.0f32],
+        domain_max: [1.0f32, 1.0f32, 1.0f32],
+        data: Vec.filled(12u64, 0.5f32),
+    }
+    assert !can_gpu_grade(zvector.ColorGrade { lut: .Some(bad_cube), lut_strength: 1.0f32 })
+
+    // Local masks up to 16 masks / 64 shapes now run natively on GPU
+    let mask = zvector.LocalMask {
+        shapes: [(.Add, .Radial { cx: 0.5f32, cy: 0.5f32, rx: 0.4f32, ry: 0.4f32, feather: 0.5f32, invert: false })],
+        opacity: 1.0f32,
+        grade: zvector.ColorGrade { exposure: 0.2f32 },
+    }
     let with_mask = zvector.ColorGrade { local_masks: [mask] }
-    assert !can_gpu_grade(with_mask)
+    assert can_gpu_grade(with_mask)
 }
 
 test "cycle10 test_pack_grade_for_gpu_abi_sizes_and_flags" {
     let matte = pack_grade_for_gpu(zvector.ColorGrade { preset: .Matte }, 640u32, 360u32, 42u32)
-    assert matte.ubo.len() == 272u64
+    assert matte.ubo.len() == 320u64
     assert matte.lut.len() == 4096u64
+    assert matte.cube_lut.len() >= 16u64
+    assert matte.mask_data.len() >= 16u64
     assert matte.dispatch_flags == 0u32
 
     let cinematic = pack_grade_for_gpu(zvector.ColorGrade { preset: .Cinematic }, 640u32, 360u32, 7u32)
-    assert cinematic.ubo.len() == 272u64
+    assert cinematic.ubo.len() == 320u64
     assert cinematic.lut.len() == 4096u64
+    assert cinematic.cube_lut.len() >= 16u64
+    assert cinematic.mask_data.len() >= 16u64
     assert cinematic.dispatch_flags == 1u32
 
     let editorial = pack_grade_for_gpu(zvector.ColorGrade { preset: .Editorial }, 640u32, 360u32, 7u32)
@@ -1439,8 +1457,10 @@ test "cycle10 test_pack_grade_for_gpu_abi_sizes_and_flags" {
     assert warm.dispatch_flags == 4u32
 
     let cyber = pack_grade_for_gpu(zvector.ColorGrade { preset: .CyberGrade }, 640u32, 360u32, 99u32)
-    assert cyber.ubo.len() == 272u64
+    assert cyber.ubo.len() == 320u64
     assert cyber.lut.len() == 4096u64
+    assert cyber.cube_lut.len() >= 16u64
+    assert cyber.mask_data.len() >= 16u64
     assert cyber.dispatch_flags == 5u32
 
     // Verify dims_seed header & flags
@@ -1492,6 +1512,140 @@ test "cycle10 test_pack_grade_for_gpu_abi_sizes_and_flags" {
     // Non-downscaled halation_sigma for 200x100
     assert std.f32.abs(read_f32_le(pv, 92u64) - 3.2f32) < 1e-4f32
     // Convenience wrappers match
-    assert build_grade_uniform_bytes(zvector.ColorGrade { preset: .Matte }, 640u32, 360u32, 42u32).len() == 272u64
+    assert build_grade_uniform_bytes(zvector.ColorGrade { preset: .Matte }, 640u32, 360u32, 42u32).len() == 320u64
     assert build_grade_lut_bytes(zvector.ColorGrade { preset: .Matte }).len() == 4096u64
+}
+
+test "cycle11: grade_wgsl v2 supports cube 3D LUT and composable local masks with per-mask curves" {
+    assert_balanced_wgsl_delims(GRADE_POST_COMPUTE_WGSL)
+    assert GRADE_POST_COMPUTE_WGSL.contains("fn cs_local_masks(")
+    assert GRADE_POST_COMPUTE_WGSL.contains("@group(0) @binding(6) var<storage, read> cube_lut_buf: array<vec4<f32>>;")
+    assert GRADE_POST_COMPUTE_WGSL.contains("@group(0) @binding(7) var<storage, read> mask_buf: array<vec4<f32>>;")
+    assert GRADE_POST_COMPUTE_WGSL.contains("fn sample_cube_lut_3d(")
+    assert GRADE_POST_COMPUTE_WGSL.contains("fn eval_local_mask_alpha(")
+    assert GRADE_POST_COMPUTE_WGSL.contains("fn apply_mask_grade_core(")
+
+    let cube = zvector.CubeLut3D {
+        title: "identity_2x2x2",
+        size: 2u32,
+        domain_min: [0.0f32, 0.0f32, 0.0f32],
+        domain_max: [1.0f32, 1.0f32, 1.0f32],
+        data: Vec.filled(24u64, 0.5f32),
+    }
+    let mask = zvector.LocalMask {
+        shapes: [
+            (.Add, .Linear { x0: 0.0f32, y0: 0.0f32, x1: 1.0f32, y1: 0.0f32 }),
+            (.Intersect, .Radial { cx: 0.5f32, cy: 0.5f32, rx: 0.45f32, ry: 0.45f32, feather: 0.5f32, invert: false }),
+            (.Add, .LumaRange { min_l: 0.2f32, max_l: 0.8f32, feather: 0.1f32 }),
+            (.Subtract, .ColorRange { hue_deg: 30.0f32, hue_width: 25.0f32, min_sat: 0.05f32, feather: 12.0f32 }),
+        ],
+        opacity: 0.85f32,
+        grade: zvector.ColorGrade {
+            exposure: 0.35f32,
+            saturation: 0.2f32,
+            levels_black: 0.05f32,
+            levels_gamma: 1.15f32,
+            curve_points: [(0.0f32, 0.02f32), (0.5f32, 0.56f32), (1.0f32, 0.98f32)],
+            lift: zvector.ColorWheel { hue_deg: 220.0f32, sat: 0.15f32, luma: 0.0f32 },
+            hsl_bands: [(1u8, zvector.HslBand { hue_deg: 5.0f32, sat: 0.1f32, luma: 0.05f32 })],
+        },
+    }
+    let grade = zvector.ColorGrade {
+        lut: .Some(cube),
+        lut_strength: 0.75f32,
+        local_masks: [mask],
+    }
+    assert can_gpu_grade(grade)
+
+    let packed = pack_grade_for_gpu(grade, 1280u32, 720u32, 13u32)
+    assert packed.ubo.len() == 320u64
+    assert packed.lut.len() == 4096u64 + 1024u64
+    assert packed.cube_lut.len() == 8u64 * 16u64
+    assert packed.mask_data.len() == (1u64 * 16u64 + 4u64 * 2u64) * 16u64
+    assert (packed.dispatch_flags & GRADE_DISPATCH_LOCAL_MASKS) != 0u32
+
+    let uv = packed.ubo.view_of()
+    let flags = read_u32_le(uv, 12u64)
+    assert (flags & GRADE_FLAG_CUBE_LUT) != 0u32
+    assert (flags & GRADE_FLAG_LOCAL_MASKS) != 0u32
+    assert read_u32_le(uv, 272u64) == 2u32
+    assert read_u32_le(uv, 276u64) == 1u32
+    assert read_u32_le(uv, 280u64) == 4u32
+    assert std.f32.abs(read_f32_le(uv, 300u64) - 0.75f32) < 1e-5f32
+
+    // Verify mask header flags: NEEDS_OKLCH(1) | WHEELS(2) | HSL(4) | OKLCH(8) | LEVELS(16) | CURVE(32) = 63
+    let mv = packed.mask_data.view_of()
+    assert read_u32_le(mv, 0u64) == 0u32
+    assert read_u32_le(mv, 4u64) == 4u32
+    assert std.f32.abs(read_f32_le(mv, 8u64) - 0.85f32) < 1e-5f32
+    assert read_u32_le(mv, 12u64) == 63u32
+    assert read_u32_le(mv, 76u64) == 0u32
+}
+
+test "cycle11: comp_fx_wgsl structure, entrypoints and packers for blur/transition/vfx/blend" {
+    let src = comp_fx_2d_compute_wgsl()
+    assert src == COMP_FX_2D_COMPUTE_WGSL
+    assert_balanced_wgsl_delims(src)
+    assert src.contains("struct CompFx2DUniforms")
+    assert src.contains("@group(0) @binding(0) var<uniform> u_fx: CompFx2DUniforms;")
+    assert src.contains("@group(0) @binding(1) var<storage, read> in_a: array<u32>;")
+    assert src.contains("@group(0) @binding(2) var<storage, read> in_b: array<u32>;")
+    assert src.contains("@group(0) @binding(3) var<storage, read_write> work_f32: array<vec4<f32>>;")
+    assert src.contains("@group(0) @binding(4) var<storage, read_write> ping_rgba: array<u32>;")
+    assert src.contains("@group(0) @binding(5) var<storage, read_write> out_rgba: array<u32>;")
+    assert src.contains("fn cs_blur_h(")
+    assert src.contains("fn cs_blur_v(")
+    assert src.contains("fn cs_transition(")
+    assert src.contains("fn cs_vfx_shake(")
+    assert src.contains("fn cs_vfx_radial(")
+    assert src.contains("fn cs_vfx_dir(")
+    assert src.contains("fn cs_vfx_glitch(")
+    assert src.contains("fn cs_vfx_flare(")
+    assert src.contains("fn cs_blend_27(")
+
+    // 1. Blur packer
+    let p_blur = pack_blur_2d_for_gpu(320u32, 240u32, 4.5f32)
+    assert p_blur.ubo.len() == 160u64
+    assert p_blur.op_mode == COMP_FX_OP_BLUR
+    assert p_blur.dispatch_flags == 0u32
+    assert std.f32.abs(read_f32_le(p_blur.ubo.view_of(), 16u64) - 4.5f32) < 1e-5f32
+
+    // 2. Transition packer
+    let p_tr = pack_transition_2d_for_gpu(320u32, 240u32, .Glitch, 0.5f32, 0.1f32, 77u32)
+    assert p_tr.ubo.len() == 160u64
+    assert p_tr.op_mode == COMP_FX_OP_TRANSITION
+    assert p_tr.dispatch_flags == 0u32
+    assert read_u32_le(p_tr.ubo.view_of(), 24u64) == 10u32
+    assert read_u32_le(p_tr.ubo.view_of(), 28u64) == 77u32
+
+    // 3. VFX packer (empty vs all 5 passes active)
+    let empty_vfx = zvector.VfxStack {}
+    assert !can_gpu_vfx(empty_vfx)
+    let p_vfx_empty = pack_vfx_2d_for_gpu(320u32, 240u32, empty_vfx, 1.0f32)
+    assert p_vfx_empty.ubo.len() == 160u64
+    assert p_vfx_empty.op_mode == COMP_FX_OP_VFX
+    assert p_vfx_empty.dispatch_flags == 0u32
+
+    let full_vfx = zvector.VfxStack {
+        shake: .Some(zvector.CameraShakeVfx { amp_px: 8.0f32, rot_deg: 2.0f32, freq: 10.0f32, seed: 3u64 }),
+        radial_blur: .Some(zvector.RadialBlurVfx { strength: 0.25f32, cx: 0.5f32, cy: 0.5f32, samples: 8u32 }),
+        dir_blur: .Some(zvector.DirectionalBlurVfx { angle_deg: 30.0f32, distance_px: 12.0f32, samples: 7u32 }),
+        glitch: .Some(zvector.GlitchVfx { amount: 0.4f32, slices: 12u32, rgb_shift_px: 5.0f32, scanlines: 0.3f32, seed: 9u32 }),
+        flare: .Some(zvector.LensFlareVfx { x: 0.6f32, y: 0.4f32, intensity: 0.8f32, color: zvector.Color.rgb(0.3f32, 0.7f32, 1.0f32), streak_len: 0.6f32 }),
+    }
+    assert can_gpu_vfx(full_vfx)
+    let p_vfx = pack_vfx_2d_for_gpu(320u32, 240u32, full_vfx, 1.25f32)
+    assert p_vfx.ubo.len() == 160u64
+    assert p_vfx.op_mode == COMP_FX_OP_VFX
+    assert p_vfx.dispatch_flags == (VFX_FLAG_SHAKE | VFX_FLAG_RADIAL | VFX_FLAG_DIR | VFX_FLAG_GLITCH | VFX_FLAG_FLARE)
+
+    // 4. Blend packer (verify mode IDs for Normal, AlphaMatte, LumaMatte, Luminosity)
+    let p_bl = pack_blend_2d_for_gpu(320u32, 240u32, 0.7f32, .Luminosity)
+    assert p_bl.ubo.len() == 160u64
+    assert p_bl.op_mode == COMP_FX_OP_BLEND
+    assert p_bl.dispatch_flags == 0u32
+    assert std.f32.abs(read_f32_le(p_bl.ubo.view_of(), 16u64) - 0.7f32) < 1e-5f32
+    assert read_u32_le(p_bl.ubo.view_of(), 20u64) == 28u32
+    assert read_u32_le(pack_blend_2d_for_gpu(16u32, 16u32, 1.0f32, .AlphaMatte).ubo.view_of(), 20u64) == 9u32
+    assert read_u32_le(pack_blend_2d_for_gpu(16u32, 16u32, 1.0f32, .LumaMatte).ubo.view_of(), 20u64) == 10u32
 }

@@ -1,0 +1,234 @@
+namespace zvector
+
+/// Optional hardware GPU compute backend for heavy 2D raster FX, video transitions,
+/// VFX stacks, and 29-mode PSD compositing. Returning `.None` falls back seamlessly to CPU.
+pub service GpuCompFx2D {
+    fn blur_rgba(img: zmedia.ImageRgba, sigma: f32) -> Option<zmedia.ImageRgba>;
+    fn transition_rgba(
+        from_img: zmedia.ImageRgba,
+        to_img: zmedia.ImageRgba,
+        kind: TransitionKind,
+        progress: f32,
+        feather: f32,
+        seed: u32,
+    ) -> Option<zmedia.ImageRgba>;
+    fn vfx_rgba(
+        img: zmedia.ImageRgba,
+        stack: VfxStack,
+        time_sec: f32,
+    ) -> Option<zmedia.ImageRgba>;
+    fn blend_rgba(
+        dst: zmedia.ImageRgba,
+        src: zmedia.ImageRgba,
+        opacity: f32,
+        mode: BlendMode,
+    ) -> Option<zmedia.ImageRgba>;
+}
+
+/// Default CPU-only layer: returns `.None` for all ops so `zvector` runs 100% on CPU.
+pub layer GpuCompFx2D.CpuOnly: GpuCompFx2D {
+    fn blur_rgba(_img: zmedia.ImageRgba, _sigma: f32) -> Option<zmedia.ImageRgba> {
+        .None
+    }
+    fn transition_rgba(
+        _from_img: zmedia.ImageRgba,
+        _to_img: zmedia.ImageRgba,
+        _kind: TransitionKind,
+        _progress: f32,
+        _feather: f32,
+        _seed: u32,
+    ) -> Option<zmedia.ImageRgba> {
+        .None
+    }
+    fn vfx_rgba(
+        _img: zmedia.ImageRgba,
+        _stack: VfxStack,
+        _time_sec: f32,
+    ) -> Option<zmedia.ImageRgba> {
+        .None
+    }
+    fn blend_rgba(
+        _dst: zmedia.ImageRgba,
+        _src: zmedia.ImageRgba,
+        _opacity: f32,
+        _mode: BlendMode,
+    ) -> Option<zmedia.ImageRgba> {
+        .None
+    }
+}
+
+/// Returns `true` for blend modes with high per-pixel math cost suitable for GPU dispatch.
+pub fn is_expensive_blend_mode(mode: BlendMode) -> bool {
+    match mode {
+        .SoftLight => true,
+        .ColorDodge => true,
+        .ColorBurn => true,
+        .VividLight => true,
+        .Hue => true,
+        .Saturation => true,
+        .Color => true,
+        .Luminosity => true,
+        _ => false,
+    }
+}
+
+priv fn composite_rgba8_pixel(
+    mut dst_px: [u8],
+    src_px: [u8],
+    idx: u64,
+    opacity: f32,
+    mode: BlendMode,
+) {
+    let sa_in = (src_px[idx + 3].to_f32() / 255.0) * opacity
+    let sa = clamp_f32(sa_in, 0.0, 1.0)
+    if sa <= 0.0 {
+        if mode is .AlphaMatte || mode is .LumaMatte {
+            dst_px[idx + 3] = 0
+        }
+        return
+    }
+    let sr = src_px[idx].to_f32() / 255.0
+    let sg = src_px[idx + 1].to_f32() / 255.0
+    let sb = src_px[idx + 2].to_f32() / 255.0
+    let dr = dst_px[idx].to_f32() / 255.0
+    let dg = dst_px[idx + 1].to_f32() / 255.0
+    let db = dst_px[idx + 2].to_f32() / 255.0
+    let da = dst_px[idx + 3].to_f32() / 255.0
+
+    if mode is .AlphaMatte {
+        dst_px[idx + 3] = f32_to_u8(da * sa)
+        return
+    }
+    if mode is .LumaMatte {
+        let luma = clamp_f32(0.2126 * sr + 0.7152 * sg + 0.0722 * sb, 0.0, 1.0)
+        dst_px[idx + 3] = f32_to_u8(da * luma * sa)
+        return
+    }
+
+    let out_a = sa + da * (1.0 - sa)
+    if out_a <= 1e-6 {
+        dst_px[idx] = 0
+        dst_px[idx + 1] = 0
+        dst_px[idx + 2] = 0
+        dst_px[idx + 3] = 0
+        return
+    }
+    let (br, bg, bb) = blend_rgb(mode, dr, dg, db, sr, sg, sb)
+    let rr = (sa * (1.0 - da) * sr + sa * da * br + (1.0 - sa) * da * dr) / out_a
+    let gg = (sa * (1.0 - da) * sg + sa * da * bg + (1.0 - sa) * da * dg) / out_a
+    let bb_out = (sa * (1.0 - da) * sb + sa * da * bb + (1.0 - sa) * da * db) / out_a
+    dst_px[idx] = f32_to_u8(rr)
+    dst_px[idx + 1] = f32_to_u8(gg)
+    dst_px[idx + 2] = f32_to_u8(bb_out)
+    dst_px[idx + 3] = f32_to_u8(out_a)
+}
+
+priv fn composite_rgba_blend_cpu_parallel(
+    dst: zmedia.ImageRgba,
+    src: zmedia.ImageRgba,
+    opacity: f32,
+    mode: BlendMode,
+) -> zmedia.ImageRgba needs { std.tasks.Tasks } {
+    let out_px: Vec<u8> = Vec.with_capacity(dst.pixels.len())
+    for i in 0..dst.pixels.len() {
+        out_px.push(dst.pixels[i])
+    }
+    if dst.width != src.width || dst.height != src.height || dst.width == 0 || dst.height == 0 {
+        return zmedia.ImageRgba { width: dst.width, height: dst.height, pixels: out_px }
+    }
+    let npix = dst.width.to_u64() * dst.height.to_u64()
+    if dst.pixels.len() < npix * 4 || src.pixels.len() < npix * 4 {
+        return zmedia.ImageRgba { width: dst.width, height: dst.height, pixels: out_px }
+    }
+    let is_matte = mode is .AlphaMatte || mode is .LumaMatte
+    if !is_matte && opacity <= 1e-4 {
+        return zmedia.ImageRgba { width: dst.width, height: dst.height, pixels: out_px }
+    }
+    let src_v = src.pixels.view_of()
+    if std.tasks.Tasks.width() <= 1 || dst.height < 32 || npix < 16384 {
+        for i in 0..npix {
+            composite_rgba8_pixel(mut out_px.items.slice_mut(0, npix * 4), src_v, i * 4, opacity, mode)
+        }
+        return zmedia.ImageRgba { width: dst.width, height: dst.height, pixels: out_px }
+    }
+    let wu = dst.width.to_u64()
+    let hu = dst.height.to_u64()
+    let row_stride = wu * 4
+    let chunk_rows = parallel_chunk_rows(hu)
+    let chunk_len = row_stride * chunk_rows
+    std.tasks.par_for_chunks_mut(mut out_px.items.slice_mut(0, npix * 4), chunk_len, { ci, mut chunk =>
+        let base_off = ci * chunk_len
+        let n_px = chunk.len() / 4
+        for i in 0..n_px {
+            let local_idx = i * 4
+            let global_idx = base_off + local_idx
+            let sa_in = (src_v[global_idx + 3].to_f32() / 255.0) * opacity
+            let sa = clamp_f32(sa_in, 0.0, 1.0)
+            if sa <= 0.0 {
+                if is_matte {
+                    chunk[local_idx + 3] = 0
+                }
+                continue
+            }
+            let sr = src_v[global_idx].to_f32() / 255.0
+            let sg = src_v[global_idx + 1].to_f32() / 255.0
+            let sb = src_v[global_idx + 2].to_f32() / 255.0
+            let dr = chunk[local_idx].to_f32() / 255.0
+            let dg = chunk[local_idx + 1].to_f32() / 255.0
+            let db = chunk[local_idx + 2].to_f32() / 255.0
+            let da = chunk[local_idx + 3].to_f32() / 255.0
+            if mode is .AlphaMatte {
+                chunk[local_idx + 3] = f32_to_u8(da * sa)
+                continue
+            }
+            if mode is .LumaMatte {
+                let luma = clamp_f32(0.2126 * sr + 0.7152 * sg + 0.0722 * sb, 0.0, 1.0)
+                chunk[local_idx + 3] = f32_to_u8(da * luma * sa)
+                continue
+            }
+            let out_a = sa + da * (1.0 - sa)
+            if out_a <= 1e-6 {
+                chunk[local_idx] = 0
+                chunk[local_idx + 1] = 0
+                chunk[local_idx + 2] = 0
+                chunk[local_idx + 3] = 0
+                continue
+            }
+            let (br, bg, bb) = blend_rgb(mode, dr, dg, db, sr, sg, sb)
+            let rr = (sa * (1.0 - da) * sr + sa * da * br + (1.0 - sa) * da * dr) / out_a
+            let gg = (sa * (1.0 - da) * sg + sa * da * bg + (1.0 - sa) * da * dg) / out_a
+            let bb_out = (sa * (1.0 - da) * sb + sa * da * bb + (1.0 - sa) * da * db) / out_a
+            chunk[local_idx] = f32_to_u8(rr)
+            chunk[local_idx + 1] = f32_to_u8(gg)
+            chunk[local_idx + 2] = f32_to_u8(bb_out)
+            chunk[local_idx + 3] = f32_to_u8(out_a)
+        }
+    })
+    zmedia.ImageRgba { width: dst.width, height: dst.height, pixels: out_px }
+}
+
+/// Composite `src` over `dst` using any of the 29 `BlendMode`s, routing large or expensive
+/// blends through `GpuCompFx2D.blend_rgba` and falling back seamlessly to parallel CPU math.
+pub fn composite_rgba_blend_parallel_gpu(
+    dst: zmedia.ImageRgba,
+    src: zmedia.ImageRgba,
+    opacity: f32,
+    mode: BlendMode,
+) -> zmedia.ImageRgba needs { std.tasks.Tasks, GpuCompFx2D } {
+    if dst.width == src.width && dst.height == src.height && dst.width > 0 && dst.height > 0 && opacity > 1e-4 {
+        let npix = dst.width.to_u64() * dst.height.to_u64()
+        if dst.pixels.len() >= npix * 4 && src.pixels.len() >= npix * 4 {
+            if npix >= 262144 || (npix >= 65536 && is_expensive_blend_mode(mode)) {
+                match GpuCompFx2D.blend_rgba(dst, src, opacity, mode) {
+                    .Some(out) => {
+                        if out.width == dst.width && out.height == dst.height && out.pixels.len() >= npix * 4 {
+                            return out
+                        }
+                    }
+                    .None => (),
+                }
+            }
+        }
+    }
+    composite_rgba_blend_cpu_parallel(dst, src, opacity, mode)
+}

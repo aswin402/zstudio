@@ -13,12 +13,28 @@ pub const GRADE_FLAG_HSL: u32 = 64u32
 pub const GRADE_FLAG_OKLCH: u32 = 128u32
 pub const GRADE_FLAG_VIGNETTE: u32 = 256u32
 pub const GRADE_FLAG_GRAIN: u32 = 512u32
+pub const GRADE_FLAG_CUBE_LUT: u32 = 1024u32
+pub const GRADE_FLAG_LOCAL_MASKS: u32 = 2048u32
+pub const GRADE_DISPATCH_LOCAL_MASKS: u32 = 8u32
 
-/// Packed GPU buffers for `GRADE_POST_COMPUTE_WGSL`: 272-byte uniform buffer,
-/// 4096-byte fused 256-entry RGBA float32 LUT, and dispatch bitmask (clarity/sharpen/halation).
+priv const MASK_FLAG_NEEDS_OKLCH_PIXEL: u32 = 1u32
+priv const MASK_FLAG_WHEELS: u32 = 2u32
+priv const MASK_FLAG_HSL: u32 = 4u32
+priv const MASK_FLAG_OKLCH: u32 = 8u32
+priv const MASK_FLAG_LEVELS: u32 = 16u32
+priv const MASK_FLAG_CURVE: u32 = 32u32
+
+priv const MAX_GPU_LOCAL_MASKS: u64 = 16u64
+priv const MAX_GPU_LOCAL_SHAPES: u64 = 64u64
+
+/// Packed GPU buffers for `GRADE_POST_COMPUTE_WGSL` v2: 320-byte uniform buffer,
+/// fused 256-entry RGBA float32 LUT (+ 1024 B per curved local mask), optional `.cube` 3D LUT,
+/// optional composable `local_masks` buffer, and multi-pass dispatch flags.
 pub struct PackedGradeGpu {
     pub ubo: Vec<u8>,
     pub lut: Vec<u8>,
+    pub cube_lut: Vec<u8>,
+    pub mask_data: Vec<u8>,
     pub dispatch_flags: u32,
 }
 
@@ -56,30 +72,115 @@ priv fn push_grade_wheel(mut dst: Vec<u8>, w: zvector.ColorWheel) {
     push_f32_le(mut dst, act)
 }
 
-/// Return `true` when `grade` can run entirely on the GPU compute film-grade shader.
-/// Falls back to CPU when an active `.cube` 3D LUT or any local mask is present.
-pub fn can_gpu_grade(grade: zvector.ColorGrade) -> bool {
-    let g = zvector.merge_preset_with_grade(grade)
-    let has_active_cube_lut = match g.lut {
-        .Some(l) => l.size >= 2u32 && std.f32.abs(g.lut_strength) > 1e-4f32,
-        .None => false,
-    }
-    if has_active_cube_lut {
-        return false
-    }
-    if !g.local_masks.is_empty() {
-        return false
-    }
-    true
+priv fn grade_has_levels(g: zvector.ColorGrade) -> bool {
+    std.f32.abs(g.levels_black) > 1e-5f32
+        || std.f32.abs(g.levels_gamma - 1.0f32) > 1e-5f32
+        || std.f32.abs(g.levels_white - 1.0f32) > 1e-5f32
+        || std.f32.abs(g.levels_out_black) > 1e-5f32
+        || std.f32.abs(g.levels_out_white - 1.0f32) > 1e-5f32
 }
 
-/// Serialize the resolved `ColorGrade` uniform buffer (exact 272 bytes), fused 256-entry RGBA
-/// tone/levels LUT (exact 4096 bytes), and multi-pass dispatch flags (`flags & 7`).
+priv fn mask_op_to_u32(op: zvector.MaskOp) -> u32 {
+    match op {
+        .Add => 0u32,
+        .Subtract => 1u32,
+        .Intersect => 2u32,
+    }
+}
+
+priv fn mask_shape_needs_oklch(s: zvector.MaskShape) -> bool {
+    match s {
+        .LumaRange { .. } => true,
+        .ColorRange { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn push_mask_shape(mut dst: Vec<u8>, op: zvector.MaskOp, shape: zvector.MaskShape) {
+    push_u32_le(mut dst, mask_op_to_u32(op))
+    match shape {
+        .Linear { x0, y0, x1, y1 } => {
+            push_u32_le(mut dst, 0u32)
+            push_f32_le(mut dst, x0)
+            push_f32_le(mut dst, y0)
+            push_f32_le(mut dst, x1)
+            push_f32_le(mut dst, y1)
+            push_f32_le(mut dst, 0.0f32)
+            push_f32_le(mut dst, 0.0f32)
+        }
+        .Radial { cx, cy, rx, ry, feather, invert } => {
+            push_u32_le(mut dst, 1u32)
+            push_f32_le(mut dst, cx)
+            push_f32_le(mut dst, cy)
+            push_f32_le(mut dst, rx)
+            push_f32_le(mut dst, ry)
+            push_f32_le(mut dst, feather)
+            push_f32_le(mut dst, if invert { 1.0f32 } else { 0.0f32 })
+        }
+        .LumaRange { min_l, max_l, feather } => {
+            push_u32_le(mut dst, 2u32)
+            push_f32_le(mut dst, min_l)
+            push_f32_le(mut dst, max_l)
+            push_f32_le(mut dst, feather)
+            push_f32_le(mut dst, 0.0f32)
+            push_f32_le(mut dst, 0.0f32)
+            push_f32_le(mut dst, 0.0f32)
+        }
+        .ColorRange { hue_deg, hue_width, min_sat, feather } => {
+            push_u32_le(mut dst, 3u32)
+            push_f32_le(mut dst, hue_deg)
+            push_f32_le(mut dst, hue_width)
+            push_f32_le(mut dst, min_sat)
+            push_f32_le(mut dst, feather)
+            push_f32_le(mut dst, 0.0f32)
+            push_f32_le(mut dst, 0.0f32)
+        }
+    }
+}
+
+priv fn push_zero_bytes(mut dst: Vec<u8>, count: u64) {
+    for _ in 0..count {
+        dst.push(0u8)
+    }
+}
+
+/// Return `true` when `grade` can run entirely on the GPU compute film-grade shader v2.
+/// Supports presets, fused levels/curves, `.cube` 3D LUTs up to `65^3`, and up to 16 composable
+/// `local_masks` with up to 64 shapes and per-mask 1D curves/levels/wheels/HSL.
+pub fn can_gpu_grade(grade: zvector.ColorGrade) -> bool {
+    let g = zvector.merge_preset_with_grade(grade)
+    if g.lut is .Some(l) {
+        if std.f32.abs(g.lut_strength) > 1e-4f32 {
+            let n = l.size.to_u64()
+            if l.size < 2u32 || l.size > 65u32 || l.data.len() < n * n * n * 3u64 {
+                return false
+            }
+        }
+    }
+    let active_masks: u64 = 0u64
+    let total_shapes: u64 = 0u64
+    for i in 0..g.local_masks.len() {
+        let m = g.local_masks[i]
+        if !m.shapes.is_empty() && m.opacity >= 1e-4f32 {
+            let mg = zvector.merge_preset_with_grade(m.grade)
+            if !mg.is_identity() {
+                active_masks = active_masks + 1u64
+                total_shapes = total_shapes + m.shapes.len()
+            }
+        }
+    }
+    active_masks <= MAX_GPU_LOCAL_MASKS && total_shapes <= MAX_GPU_LOCAL_SHAPES
+}
+
+/// Serialize the resolved `ColorGrade` uniform buffer (exact 320 bytes), fused 256-entry RGBA
+/// tone/levels LUT (+ 1024 B per curved local mask), optional `.cube` 3D LUT (`N^3 * 16 B` or
+/// 16 zero bytes), optional `local_masks` buffer (`(M * 16 + S * 2) * 16 B` or 16 zero bytes),
+/// and multi-pass dispatch flags (`flags & 7 | (if mask_count > 0 { 8 } else { 0 })`).
 pub fn pack_grade_for_gpu(grade: zvector.ColorGrade, width: u32, height: u32, seed: u32) -> PackedGradeGpu {
     let g = zvector.merge_preset_with_grade(grade)
     let (lut_f32, has_lut) = zvector.build_grade_fused_lut_256(g)
 
-    // Accumulate 8 HSL mixer bands by index 0..7.
+    // Accumulate 8 global HSL mixer bands by index 0..7.
     let hsl_h: [f32; 8] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
     let hsl_s: [f32; 8] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
     let hsl_l: [f32; 8] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
@@ -106,6 +207,186 @@ pub fn pack_grade_for_gpu(grade: zvector.ColorGrade, width: u32, height: u32, se
         || std.f32.abs(g.vibrance) > 1e-5f32
         || std.f32.abs(g.saturation) > 1e-5f32
 
+    // Pack optional .cube 3D LUT (N^3 * 16 B vec4<f32>, or 16 zero bytes).
+    let lut3d_size: u32 = 0u32
+    let lut3d_strength: f32 = 0.0f32
+    let dmin_r: f32 = 0.0f32
+    let dmin_g: f32 = 0.0f32
+    let dmin_b: f32 = 0.0f32
+    let dmax_r: f32 = 1.0f32
+    let dmax_g: f32 = 1.0f32
+    let dmax_b: f32 = 1.0f32
+    let cube_lut: Vec<u8> = Vec.with_capacity(16u64)
+    let has_cube_lut = false
+    if g.lut is .Some(l) {
+        let n = l.size.to_u64()
+        let n3 = n * n * n
+        if std.f32.abs(g.lut_strength) > 1e-4f32 && l.size >= 2u32 && l.size <= 65u32 && l.data.len() >= n3 * 3u64 {
+            has_cube_lut = true
+            lut3d_size = l.size
+            lut3d_strength = grade_clamp_f32(g.lut_strength, 0.0f32, 1.0f32)
+            dmin_r = l.domain_min[0]
+            dmin_g = l.domain_min[1]
+            dmin_b = l.domain_min[2]
+            dmax_r = l.domain_max[0]
+            dmax_g = l.domain_max[1]
+            dmax_b = l.domain_max[2]
+            cube_lut = Vec.with_capacity(n3 * 16u64)
+            for idx in 0..n3 {
+                let base = idx * 3u64
+                push_f32_le(mut cube_lut, l.data[base])
+                push_f32_le(mut cube_lut, l.data[base + 1u64])
+                push_f32_le(mut cube_lut, l.data[base + 2u64])
+                push_f32_le(mut cube_lut, 0.0f32)
+            }
+        }
+    }
+    if !has_cube_lut {
+        push_zero_bytes(mut cube_lut, 16u64)
+    }
+
+    // Collect active non-identity local masks (up to 16 masks, 64 shapes total).
+    let active_mask_indices: Vec<u64> = []
+    let total_shapes: u64 = 0u64
+    for i in 0..g.local_masks.len() {
+        if active_mask_indices.len() >= MAX_GPU_LOCAL_MASKS {
+            break
+        }
+        let m = g.local_masks[i]
+        let sc = m.shapes.len()
+        if sc > 0u64 && m.opacity >= 1e-4f32 && total_shapes + sc <= MAX_GPU_LOCAL_SHAPES {
+            let mg = zvector.merge_preset_with_grade(m.grade)
+            if !mg.is_identity() {
+                active_mask_indices.push(i)
+                total_shapes = total_shapes + sc
+            }
+        }
+    }
+    let mask_count: u32 = active_mask_indices.len().to_u32()
+    let total_shape_count: u32 = total_shapes.to_u32()
+
+    // Base 4096-byte fused LUT + 1024 bytes per curved local mask.
+    let lut: Vec<u8> = Vec.with_capacity(4096u64)
+    for i in 0..1024u64 {
+        let v: f32 = if i < lut_f32.len() { lut_f32[i] } else { 0.0f32 }
+        push_f32_le(mut lut, v)
+    }
+
+    // Pack local masks: [0..M) * 256 B followed by [0..S) * 32 B.
+    let mask_data: Vec<u8> = if mask_count > 0u32 {
+        Vec.with_capacity((active_mask_indices.len() * 16u64 + total_shapes * 2u64) * 16u64)
+    } else {
+        let z: Vec<u8> = Vec.with_capacity(16u64)
+        push_zero_bytes(mut z, 16u64)
+        z
+    }
+    if mask_count > 0u32 {
+        let shape_cursor: u32 = 0u32
+        let curve_slot_cursor: u32 = 0u32
+        for ai in 0..active_mask_indices.len() {
+            let m = g.local_masks[active_mask_indices[ai]]
+            let mg = zvector.merge_preset_with_grade(m.grade)
+            let sc: u32 = m.shapes.len().to_u32()
+
+            let needs_oklch_px = false
+            for si in 0..m.shapes.len() {
+                if mask_shape_needs_oklch(m.shapes[si].1) {
+                    needs_oklch_px = true
+                }
+            }
+
+            let mh: [f32; 8] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+            let ms: [f32; 8] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+            let ml: [f32; 8] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+            for hi in 0..mg.hsl_bands.len() {
+                let (bidx, band) = mg.hsl_bands[hi]
+                let bi = bidx.to_u64()
+                if bi < 8u64 {
+                    mh[bi] = mh[bi] + band.hue_deg
+                    ms[bi] = grade_clamp_f32(ms[bi] + band.sat, -1.0f32, 1.0f32)
+                    ml[bi] = grade_clamp_f32(ml[bi] + band.luma, -1.0f32, 1.0f32)
+                }
+            }
+            let m_has_hsl = false
+            for bi in 0..8u64 {
+                if std.f32.abs(mh[bi]) >= 1e-4f32 || std.f32.abs(ms[bi]) >= 1e-5f32 || std.f32.abs(ml[bi]) >= 1e-5f32 {
+                    m_has_hsl = true
+                }
+            }
+            let m_has_wheels = grade_wheel_active(mg.lift) || grade_wheel_active(mg.gamma) || grade_wheel_active(mg.gain)
+            let m_has_oklch = m_has_wheels
+                || m_has_hsl
+                || std.f32.abs(mg.vibrance) > 1e-5f32
+                || std.f32.abs(mg.saturation) > 1e-5f32
+            let m_has_levels = grade_has_levels(mg)
+            let m_has_curve = mg.curve_points.len() >= 2u64
+
+            let m_flags: u32 = 0u32
+            if needs_oklch_px { m_flags = m_flags | MASK_FLAG_NEEDS_OKLCH_PIXEL }
+            if m_has_wheels { m_flags = m_flags | MASK_FLAG_WHEELS }
+            if m_has_hsl { m_flags = m_flags | MASK_FLAG_HSL }
+            if m_has_oklch { m_flags = m_flags | MASK_FLAG_OKLCH }
+            if m_has_levels { m_flags = m_flags | MASK_FLAG_LEVELS }
+            let curve_slot: u32 = 0u32
+            if m_has_curve {
+                m_flags = m_flags | MASK_FLAG_CURVE
+                curve_slot = curve_slot_cursor
+                curve_slot_cursor = curve_slot_cursor + 1u32
+                let c_lut = zvector.build_monotone_curve_lut_256(mg.curve_points.view_of())
+                for ci in 0..256u64 {
+                    let cv: f32 = if ci < c_lut.len() { c_lut[ci] } else { ci.to_f32() / 255.0f32 }
+                    push_f32_le(mut lut, cv)
+                }
+            }
+
+            // base+0: (shape_start, shape_count, opacity, m_flags)
+            push_u32_le(mut mask_data, shape_cursor)
+            push_u32_le(mut mask_data, sc)
+            push_f32_le(mut mask_data, grade_clamp_f32(m.opacity, 0.0f32, 1.0f32))
+            push_u32_le(mut mask_data, m_flags)
+            // base+1: (exposure, contrast, highlights, shadows)
+            push_f32_le(mut mask_data, mg.exposure)
+            push_f32_le(mut mask_data, mg.contrast)
+            push_f32_le(mut mask_data, mg.highlights)
+            push_f32_le(mut mask_data, mg.shadows)
+            // base+2: (whites, blacks, temp, tint)
+            push_f32_le(mut mask_data, mg.whites)
+            push_f32_le(mut mask_data, mg.blacks)
+            push_f32_le(mut mask_data, mg.temp)
+            push_f32_le(mut mask_data, mg.tint)
+            // base+3: (vibrance, saturation, levels_black, levels_gamma)
+            push_f32_le(mut mask_data, mg.vibrance)
+            push_f32_le(mut mask_data, mg.saturation)
+            push_f32_le(mut mask_data, mg.levels_black)
+            push_f32_le(mut mask_data, mg.levels_gamma)
+            // base+4: (levels_white, levels_out_black, levels_out_white, curve_slot)
+            push_f32_le(mut mask_data, mg.levels_white)
+            push_f32_le(mut mask_data, mg.levels_out_black)
+            push_f32_le(mut mask_data, mg.levels_out_white)
+            push_u32_le(mut mask_data, curve_slot)
+            // base+5..7: lift, gamma, gain
+            push_grade_wheel(mut mask_data, mg.lift)
+            push_grade_wheel(mut mask_data, mg.gamma)
+            push_grade_wheel(mut mask_data, mg.gain)
+            // base+8..15: hsl[0..7]
+            for bi in 0..8u64 {
+                push_f32_le(mut mask_data, mh[bi])
+                push_f32_le(mut mask_data, ms[bi])
+                push_f32_le(mut mask_data, ml[bi])
+                push_f32_le(mut mask_data, grade_hsl_center_deg(bi))
+            }
+            shape_cursor = shape_cursor + sc
+        }
+        // Append all shapes immediately after the mask headers.
+        for ai in 0..active_mask_indices.len() {
+            let m = g.local_masks[active_mask_indices[ai]]
+            for si in 0..m.shapes.len() {
+                let (op, shp) = m.shapes[si]
+                push_mask_shape(mut mask_data, op, shp)
+            }
+        }
+    }
+
     let flags: u32 = 0u32
     if std.f32.abs(g.clarity) > 1e-4f32 { flags = flags | GRADE_FLAG_CLARITY }
     if g.sharpen > 1e-4f32 { flags = flags | GRADE_FLAG_SHARPEN }
@@ -117,6 +398,8 @@ pub fn pack_grade_for_gpu(grade: zvector.ColorGrade, width: u32, height: u32, se
     if has_oklch { flags = flags | GRADE_FLAG_OKLCH }
     if std.f32.abs(g.vignette) > 1e-4f32 { flags = flags | GRADE_FLAG_VIGNETTE }
     if g.grain > 1e-4f32 { flags = flags | GRADE_FLAG_GRAIN }
+    if has_cube_lut { flags = flags | GRADE_FLAG_CUBE_LUT }
+    if mask_count > 0u32 { flags = flags | GRADE_FLAG_LOCAL_MASKS }
 
     let wf = std.f32.max(width.to_f32(), 1.0f32)
     let hf = std.f32.max(height.to_f32(), 1.0f32)
@@ -131,7 +414,7 @@ pub fn pack_grade_for_gpu(grade: zvector.ColorGrade, width: u32, height: u32, se
         grade_clamp_f32(std.f32.min(wf, hf) * 0.032f32, 2.0f32, 12.0f32)
     }
 
-    let ubo: Vec<u8> = Vec.with_capacity(272u64)
+    let ubo: Vec<u8> = Vec.with_capacity(320u64)
     // [0..16] dims_seed
     push_u32_le(mut ubo, width)
     push_u32_le(mut ubo, height)
@@ -175,17 +458,27 @@ pub fn pack_grade_for_gpu(grade: zvector.ColorGrade, width: u32, height: u32, se
         push_f32_le(mut ubo, hsl_l[bi])
         push_f32_le(mut ubo, grade_hsl_center_deg(bi))
     }
+    // [272..288] v2_counts
+    push_u32_le(mut ubo, lut3d_size)
+    push_u32_le(mut ubo, mask_count)
+    push_u32_le(mut ubo, total_shape_count)
+    push_u32_le(mut ubo, 0u32)
+    // [288..304] lut3d_dmin
+    push_f32_le(mut ubo, dmin_r)
+    push_f32_le(mut ubo, dmin_g)
+    push_f32_le(mut ubo, dmin_b)
+    push_f32_le(mut ubo, lut3d_strength)
+    // [304..320] lut3d_dmax
+    push_f32_le(mut ubo, dmax_r)
+    push_f32_le(mut ubo, dmax_g)
+    push_f32_le(mut ubo, dmax_b)
+    push_f32_le(mut ubo, 0.0f32)
 
-    let lut: Vec<u8> = Vec.with_capacity(4096u64)
-    for i in 0..1024u64 {
-        let v: f32 = if i < lut_f32.len() { lut_f32[i] } else { 0.0f32 }
-        push_f32_le(mut lut, v)
-    }
-
-    PackedGradeGpu { ubo, lut, dispatch_flags: flags & 7u32 }
+    let dispatch_flags: u32 = (flags & 7u32) | (if mask_count > 0u32 { GRADE_DISPATCH_LOCAL_MASKS } else { 0u32 })
+    PackedGradeGpu { ubo, lut, cube_lut, mask_data, dispatch_flags }
 }
 
-/// Build the 272-byte `GradeUniforms` buffer for `GRADE_POST_COMPUTE_WGSL`.
+/// Build the 320-byte `GradeUniforms` v2 buffer for `GRADE_POST_COMPUTE_WGSL`.
 pub fn build_grade_uniform_bytes(grade: zvector.ColorGrade, width: u32, height: u32, seed: u32) -> Vec<u8> {
     let packed = pack_grade_for_gpu(grade, width, height, seed)
     packed.ubo
@@ -216,6 +509,9 @@ struct GradeUniforms {
     gamma: vec4<f32>,
     gain: vec4<f32>,
     hsl: array<vec4<f32>, 8>,
+    v2_counts: vec4<u32>,
+    lut3d_dmin: vec4<f32>,
+    lut3d_dmax: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u_grade: GradeUniforms;
@@ -224,6 +520,8 @@ struct GradeUniforms {
 @group(0) @binding(3) var<storage, read_write> work_rgb: array<vec4<f32>>;
 @group(0) @binding(4) var<storage, read_write> aux_buf: array<vec4<f32>>;
 @group(0) @binding(5) var<storage, read_write> out_rgba: array<u32>;
+@group(0) @binding(6) var<storage, read> cube_lut_buf: array<vec4<f32>>;
+@group(0) @binding(7) var<storage, read> mask_buf: array<vec4<f32>>;
 
 const PI: f32 = 3.14159265359;
 const FLAG_CLARITY: u32 = 1u;
@@ -236,6 +534,8 @@ const FLAG_HSL: u32 = 64u;
 const FLAG_OKLCH: u32 = 128u;
 const FLAG_VIGNETTE: u32 = 256u;
 const FLAG_GRAIN: u32 = 512u;
+const FLAG_CUBE_LUT: u32 = 1024u;
+const FLAG_LOCAL_MASKS: u32 = 2048u;
 
 fn safe_smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
     if (abs(e1 - e0) < 1e-6) {
@@ -376,6 +676,307 @@ fn sample_fused_lut(v: f32, ch: u32) -> f32 {
         return mix(e0.y, e1.y, f);
     }
     return mix(e0.z, e1.z, f);
+}
+
+fn vec4_comp(v: vec4<f32>, c: u32) -> f32 {
+    if (c == 0u) {
+        return v.x;
+    }
+    if (c == 1u) {
+        return v.y;
+    }
+    if (c == 2u) {
+        return v.z;
+    }
+    return v.w;
+}
+
+fn sample_mask_curve(slot: u32, x: f32) -> f32 {
+    let pos = clamp(x, 0.0, 1.0) * 255.0;
+    let i0 = u32(floor(pos));
+    let i1 = min(i0 + 1u, 255u);
+    let f = pos - f32(i0);
+    let base_v = 256u + slot * 64u;
+    let v0 = vec4_comp(lut_buf[base_v + (i0 >> 2u)], i0 & 3u);
+    let v1 = vec4_comp(lut_buf[base_v + (i1 >> 2u)], i1 & 3u);
+    return mix(v0, v1, f);
+}
+
+fn apply_levels_channel(x: f32, blk: f32, gm_in: f32, wht: f32, out_blk: f32, out_wht: f32) -> f32 {
+    let span = max(wht - blk, 1e-4);
+    let t = clamp((x - blk) / span, 0.0, 1.0);
+    let gm = clamp(gm_in, 0.1, 10.0);
+    let curved = select(0.0, pow(max(t, 1e-7), 1.0 / gm), t > 0.0);
+    return clamp(out_blk + curved * (out_wht - out_blk), 0.0, 1.0);
+}
+
+fn sample_cube_lut_3d(r: f32, g: f32, b: f32) -> vec3<f32> {
+    let lut_size = u_grade.v2_counts.x;
+    if (lut_size < 2u) {
+        return vec3<f32>(r, g, b);
+    }
+    let dmin = u_grade.lut3d_dmin.xyz;
+    let dmax = u_grade.lut3d_dmax.xyz;
+    let dr = max(dmax.x - dmin.x, 1e-6);
+    let dg = max(dmax.y - dmin.y, 1e-6);
+    let db = max(dmax.z - dmin.z, 1e-6);
+    let max_idx = f32(lut_size - 1u);
+    let ur = clamp((r - dmin.x) / dr, 0.0, 1.0) * max_idx;
+    let ug = clamp((g - dmin.y) / dg, 0.0, 1.0) * max_idx;
+    let ub = clamp((b - dmin.z) / db, 0.0, 1.0) * max_idx;
+    let last = lut_size - 1u;
+    let r0 = u32(floor(ur));
+    let g0 = u32(floor(ug));
+    let b0 = u32(floor(ub));
+    let r1 = select(last, r0 + 1u, r0 < last);
+    let g1 = select(last, g0 + 1u, g0 < last);
+    let b1 = select(last, b0 + 1u, b0 < last);
+    let fr = ur - f32(r0);
+    let fg = ug - f32(g0);
+    let fb = ub - f32(b0);
+
+    let i000 = (b0 * lut_size + g0) * lut_size + r0;
+    let i100 = (b0 * lut_size + g0) * lut_size + r1;
+    let i010 = (b0 * lut_size + g1) * lut_size + r0;
+    let i110 = (b0 * lut_size + g1) * lut_size + r1;
+    let i001 = (b1 * lut_size + g0) * lut_size + r0;
+    let i101 = (b1 * lut_size + g0) * lut_size + r1;
+    let i011 = (b1 * lut_size + g1) * lut_size + r0;
+    let i111 = (b1 * lut_size + g1) * lut_size + r1;
+
+    let c00 = mix(cube_lut_buf[i000].xyz, cube_lut_buf[i100].xyz, fr);
+    let c10 = mix(cube_lut_buf[i010].xyz, cube_lut_buf[i110].xyz, fr);
+    let c01 = mix(cube_lut_buf[i001].xyz, cube_lut_buf[i101].xyz, fr);
+    let c11 = mix(cube_lut_buf[i011].xyz, cube_lut_buf[i111].xyz, fr);
+
+    let c0 = mix(c00, c10, fg);
+    let c1 = mix(c01, c11, fg);
+    return mix(c0, c1, fb);
+}
+
+fn eval_mask_shape(kind: u32, p0: f32, p1: f32, p2: f32, p3: f32, p4: f32, p5: f32, u: f32, v: f32, pl: f32, pc: f32, ph: f32) -> f32 {
+    if (kind == 0u) {
+        let dx = p2 - p0;
+        let dy = p3 - p1;
+        let len2 = dx * dx + dy * dy;
+        if (len2 < 1e-6) {
+            return 1.0;
+        }
+        let t = clamp(((u - p0) * dx + (v - p1) * dy) / len2, 0.0, 1.0);
+        return 1.0 - safe_smoothstep(0.0, 1.0, t);
+    }
+    if (kind == 1u) {
+        let nx = (u - p0) / max(p2, 1e-4);
+        let ny = (v - p1) / max(p3, 1e-4);
+        let dist = sqrt(nx * nx + ny * ny);
+        let f = clamp(p4, 0.01, 1.0);
+        let inner = max(0.0, 1.0 - f);
+        let a_val = 1.0 - safe_smoothstep(inner, 1.0, dist);
+        return select(a_val, 1.0 - a_val, p5 > 0.5);
+    }
+    if (kind == 2u) {
+        let f = max(p2, 0.005);
+        let lo = safe_smoothstep(p0 - f, p0 + f * 0.5, pl);
+        let hi = 1.0 - safe_smoothstep(p1 - f * 0.5, p1 + f, pl);
+        return clamp(lo * hi, 0.0, 1.0);
+    }
+    let dist = hue_diff_deg(ph, p0);
+    let hw = max(p1, 1.0);
+    let f = max(p3, 1.0);
+    let hue_w = 1.0 - safe_smoothstep(hw, hw + f, dist);
+    let sat_w = safe_smoothstep(max(0.0, p2 - 0.03), p2 + 0.03, pc);
+    return clamp(hue_w * sat_w, 0.0, 1.0);
+}
+
+fn eval_local_mask_alpha(mask_count: u32, shape_start: u32, shape_count: u32, opacity: f32, u: f32, v: f32, pl: f32, pc: f32, ph: f32) -> f32 {
+    if (shape_count == 0u) {
+        return 0.0;
+    }
+    var acc = 0.0;
+    for (var si: u32 = 0u; si < shape_count; si = si + 1u) {
+        let sb = mask_count * 16u + (shape_start + si) * 2u;
+        let s0 = mask_buf[sb];
+        let s1 = mask_buf[sb + 1u];
+        let shp_op = bitcast<u32>(s0.x);
+        let shp_kind = bitcast<u32>(s0.y);
+        let sv = eval_mask_shape(shp_kind, s0.z, s0.w, s1.x, s1.y, s1.z, s1.w, u, v, pl, pc, ph);
+        if (si == 0u && shp_op == 0u) {
+            acc = sv;
+        } else if (shp_op == 0u) {
+            acc = clamp(acc + sv, 0.0, 1.0);
+        } else if (shp_op == 1u) {
+            acc = clamp(acc - sv, 0.0, 1.0);
+        } else {
+            acc = clamp(acc * sv, 0.0, 1.0);
+        }
+    }
+    return clamp(acc * clamp(opacity, 0.0, 1.0), 0.0, 1.0);
+}
+
+fn apply_mask_grade_core(in_rgb: vec3<f32>, base: u32, m_flags: u32) -> vec3<f32> {
+    var r = max(0.0, in_rgb.x);
+    var g = max(0.0, in_rgb.y);
+    var b = max(0.0, in_rgb.z);
+
+    let m1 = mask_buf[base + 1u];
+    let m2 = mask_buf[base + 2u];
+    let m3 = mask_buf[base + 3u];
+    let m4 = mask_buf[base + 4u];
+
+    let exposure = m1.x;
+    let contrast = m1.y;
+    let highlights = m1.z;
+    let shadows = m1.w;
+    let whites = m2.x;
+    let blacks = m2.y;
+    let temp = m2.z;
+    let tint = m2.w;
+    let vibrance = m3.x;
+    let saturation = m3.y;
+
+    if (abs(exposure) > 1e-5) {
+        let ev_gain = exp2(exposure);
+        r = r * ev_gain;
+        g = g * ev_gain;
+        b = b * ev_gain;
+    }
+    if (abs(temp) > 1e-5 || abs(tint) > 1e-5) {
+        let wb_r = exp2(temp * 0.42 + tint * 0.14);
+        let wb_g = exp2(-tint * 0.28);
+        let wb_b = exp2(-temp * 0.42 + tint * 0.14);
+        r = r * wb_r;
+        g = g * wb_g;
+        b = b * wb_b;
+    }
+    if (abs(highlights) > 1e-5 || abs(shadows) > 1e-5 || abs(whites) > 1e-5 || abs(blacks) > 1e-5) {
+        let lum = max(0.0, 0.2126 * r + 0.7152 * g + 0.0722 * b);
+        let lum_p = clamp(select(0.0, pow(max(lum, 1e-6), 1.0 / 2.2), lum > 0.0), 0.0, 1.5);
+        let sh_w = 1.0 - safe_smoothstep(0.02, 0.55, lum_p);
+        let hi_w = safe_smoothstep(0.35, 0.92, lum_p);
+        let wh_w = safe_smoothstep(0.65, 1.05, lum_p);
+        let bl_w = 1.0 - safe_smoothstep(0.0, 0.30, lum_p);
+        let ev_delta = shadows * 0.85 * sh_w + highlights * 0.80 * hi_w + whites * 0.55 * wh_w + blacks * 0.45 * bl_w;
+        let sc = exp2(ev_delta);
+        let lift_black = blacks * 0.035 * bl_w;
+        r = max(0.0, r * sc + lift_black);
+        g = max(0.0, g * sc + lift_black);
+        b = max(0.0, b * sc + lift_black);
+    }
+    if (abs(contrast) > 1e-5) {
+        let pivot = 0.18;
+        let c_pow = exp2(contrast * 0.85);
+        r = select(0.0, pivot * pow(max(r, 1e-6) / pivot, c_pow), r > 1e-6);
+        g = select(0.0, pivot * pow(max(g, 1e-6) / pivot, c_pow), g > 1e-6);
+        b = select(0.0, pivot * pow(max(b, 1e-6) / pivot, c_pow), b > 1e-6);
+    }
+    if ((m_flags & 8u) != 0u) {
+        let pre_r = r;
+        let pre_g = g;
+        let pre_b = b;
+        let lab = linear_rgb_to_oklab(r, g, b);
+        if ((m_flags & 2u) == 0u && (m_flags & 4u) == 0u && abs(vibrance) <= 1e-5) {
+            let s_scale = max(0.0, 1.0 + saturation);
+            let rgb_s = oklab_to_linear_rgb(lab.x, lab.y * s_scale, lab.z * s_scale);
+            r = max(0.0, rgb_s.x);
+            g = max(0.0, rgb_s.y);
+            b = max(0.0, rgb_s.z);
+        } else {
+            let lch0 = oklab_to_oklch(lab.x, lab.y, lab.z);
+            var cl = lch0.x;
+            var cc = lch0.y;
+            var ch = lch0.z;
+            if ((m_flags & 2u) != 0u) {
+                let m_lift = mask_buf[base + 5u];
+                let m_gamma = mask_buf[base + 6u];
+                let m_gain = mask_buf[base + 7u];
+                let l_n = clamp(cl, 0.0, 1.0);
+                let w_lift = 1.0 - safe_smoothstep(0.0, 0.52, l_n);
+                let w_gain = safe_smoothstep(0.45, 1.0, l_n);
+                let w_gamma = max(0.0, 1.0 - w_lift * 0.85 - w_gain * 0.85);
+                cl = clamp(cl + m_lift.z * 0.35 * w_lift + m_gamma.z * 0.35 * w_gamma + m_gain.z * 0.35 * w_gain, 0.0, 1.35);
+                var oab = oklch_to_oklab(cl, cc, ch);
+                if (m_lift.w > 0.5) {
+                    let amt = m_lift.y * 0.14 * w_lift;
+                    oab.y = oab.y + amt * cos(m_lift.x);
+                    oab.z = oab.z + amt * sin(m_lift.x);
+                }
+                if (m_gamma.w > 0.5) {
+                    let amt = m_gamma.y * 0.14 * w_gamma;
+                    oab.y = oab.y + amt * cos(m_gamma.x);
+                    oab.z = oab.z + amt * sin(m_gamma.x);
+                }
+                if (m_gain.w > 0.5) {
+                    let amt = m_gain.y * 0.14 * w_gain;
+                    oab.y = oab.y + amt * cos(m_gain.x);
+                    oab.z = oab.z + amt * sin(m_gain.x);
+                }
+                let nlch = oklab_to_oklch(oab.x, oab.y, oab.z);
+                cl = nlch.x;
+                cc = nlch.y;
+                ch = nlch.z;
+            }
+            if ((m_flags & 4u) != 0u && cc > 1e-4) {
+                let sel_hue = linear_rgb_hue_deg(pre_r, pre_g, pre_b);
+                var dh = 0.0;
+                var ds = 0.0;
+                var dl = 0.0;
+                for (var bi: u32 = 0u; bi < 8u; bi = bi + 1u) {
+                    let band = mask_buf[base + 8u + bi];
+                    let dist = hue_diff_deg(sel_hue, band.w);
+                    let half_w = 42.0;
+                    if (dist < half_w) {
+                        let u_h = dist / half_w;
+                        let wt = 0.5 * (1.0 + cos(u_h * PI));
+                        dh = dh + band.x * wt;
+                        ds = ds + band.y * wt;
+                        dl = dl + band.z * wt;
+                    }
+                }
+                ch = ch + dh;
+                ch = ch - 360.0 * floor(ch / 360.0);
+                cc = max(0.0, cc * max(0.0, 1.0 + ds));
+                cl = clamp(cl + dl * 0.22 * clamp(cc * 6.0, 0.0, 1.0), 0.0, 1.35);
+            }
+            if (abs(vibrance) > 1e-5) {
+                let low_sat_w = clamp(1.0 - cc / 0.28, 0.15, 1.0);
+                let skin_dist = hue_diff_deg(ch, 38.0);
+                var skin_protect = 1.0;
+                if (skin_dist < 26.0 && vibrance > 0.0) {
+                    skin_protect = 0.35 + 0.65 * (skin_dist / 26.0);
+                }
+                let v_scale = max(0.0, 1.0 + vibrance * 0.90 * low_sat_w * skin_protect);
+                cc = cc * v_scale;
+            }
+            if (abs(saturation) > 1e-5) {
+                cc = cc * max(0.0, 1.0 + saturation);
+            }
+            let flab = oklch_to_oklab(cl, cc, ch);
+            let rgb_f = oklab_to_linear_rgb(flab.x, flab.y, flab.z);
+            r = max(0.0, rgb_f.x);
+            g = max(0.0, rgb_f.y);
+            b = max(0.0, rgb_f.z);
+        }
+    }
+    if ((m_flags & 16u) != 0u || (m_flags & 32u) != 0u) {
+        var cr = linear_to_srgb(soft_shoulder(r));
+        var cg = linear_to_srgb(soft_shoulder(g));
+        var cb = linear_to_srgb(soft_shoulder(b));
+        if ((m_flags & 16u) != 0u) {
+            cr = apply_levels_channel(cr, m3.z, m3.w, m4.x, m4.y, m4.z);
+            cg = apply_levels_channel(cg, m3.z, m3.w, m4.x, m4.y, m4.z);
+            cb = apply_levels_channel(cb, m3.z, m3.w, m4.x, m4.y, m4.z);
+        }
+        if ((m_flags & 32u) != 0u) {
+            let curve_slot = bitcast<u32>(m4.w);
+            cr = sample_mask_curve(curve_slot, cr);
+            cg = sample_mask_curve(curve_slot, cg);
+            cb = sample_mask_curve(curve_slot, cb);
+        }
+        r = srgb_to_linear(cr);
+        g = srgb_to_linear(cg);
+        b = srgb_to_linear(cb);
+    }
+    return vec3<f32>(r, g, b);
 }
 
 fn gauss_weight(d: f32, sigma: f32) -> f32 {
@@ -734,6 +1335,54 @@ fn cs_grade_core(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 @compute @workgroup_size(8, 8, 1)
+fn cs_local_masks(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = u_grade.dims_seed.x;
+    let h = u_grade.dims_seed.y;
+    if (gid.x >= w || gid.y >= h) {
+        return;
+    }
+    let idx = gid.y * w + gid.x;
+    let mask_count = u_grade.v2_counts.y;
+    var rgb = work_rgb[idx].xyz;
+    if (mask_count > 0u) {
+        let wf = max(f32(w), 1.0);
+        let hf = max(f32(h), 1.0);
+        let u = (f32(gid.x) + 0.5) / wf;
+        let v = (f32(gid.y) + 0.5) / hf;
+        for (var mi: u32 = 0u; mi < mask_count; mi = mi + 1u) {
+            let base = mi * 16u;
+            let hdr = mask_buf[base];
+            let shape_start = bitcast<u32>(hdr.x);
+            let shape_count = bitcast<u32>(hdr.y);
+            let opacity = hdr.z;
+            let m_flags = bitcast<u32>(hdr.w);
+            var pl = 0.0;
+            var pc = 0.0;
+            var ph = 0.0;
+            if ((m_flags & 1u) != 0u) {
+                let lab = linear_rgb_to_oklab(max(0.0, rgb.x), max(0.0, rgb.y), max(0.0, rgb.z));
+                let lch = oklab_to_oklch(lab.x, lab.y, lab.z);
+                pl = lch.x;
+                pc = lch.y;
+                ph = lch.z;
+            }
+            let alpha = eval_local_mask_alpha(mask_count, shape_start, shape_count, opacity, u, v, pl, pc, ph);
+            if (alpha > 1e-4) {
+                let graded_rgb = apply_mask_grade_core(rgb, base, m_flags);
+                rgb = mix(rgb, graded_rgb, alpha);
+            }
+        }
+    }
+    var bright = 0.0;
+    if ((u_grade.dims_seed.w & FLAG_HALATION) != 0u) {
+        let lum = max(0.0, 0.2126 * rgb.x + 0.7152 * rgb.y + 0.0722 * rgb.z);
+        let l_perc = select(0.0, pow(clamp(lum, 1e-6, 4.0), 1.0 / 2.2), lum > 0.0);
+        bright = select(0.0, (l_perc - 0.72) / 0.28, l_perc > 0.72);
+    }
+    work_rgb[idx] = vec4<f32>(rgb, bright);
+}
+
+@compute @workgroup_size(8, 8, 1)
 fn cs_blur_h_halation(@builtin(global_invocation_id) gid: vec3<u32>) {
     let w = u_grade.dims_seed.x;
     let h = u_grade.dims_seed.y;
@@ -792,6 +1441,14 @@ fn cs_finalize(@builtin(global_invocation_id) gid: vec3<u32>) {
     var sr = linear_to_srgb(soft_shoulder(rgb.x));
     var sg = linear_to_srgb(soft_shoulder(rgb.y));
     var sb = linear_to_srgb(soft_shoulder(rgb.z));
+
+    if ((flags & FLAG_CUBE_LUT) != 0u) {
+        let lut_rgb = sample_cube_lut_3d(sr, sg, sb);
+        let lut_str = u_grade.lut3d_dmin.w;
+        sr = mix(sr, lut_rgb.x, lut_str);
+        sg = mix(sg, lut_rgb.y, lut_str);
+        sb = mix(sb, lut_rgb.z, lut_str);
+    }
 
     let wf = max(f32(w), 1.0);
     let hf = max(f32(h), 1.0);

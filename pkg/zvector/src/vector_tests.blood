@@ -3320,7 +3320,7 @@ test "cycle2 roi puppet warp liquify fast copy and sparse blur bit parity" {
     for i in 0..ref_b_exact.data.len() {
         assert opt_b.data[i] == ref_b_exact.data[i]
     }
-    provide { std.tasks.PoolTasks } {
+    provide { std.tasks.PoolTasks, GpuCompFx2D.CpuOnly } {
         let opt_b_par = apply_gaussian_blur_parallel(move sparse_b2, 3.5)
         assert opt_b_par.data.len() == ref_b_exact.data.len()
         for i in 0..ref_b_exact.data.len() {
@@ -3704,3 +3704,153 @@ test "cycle6 vector scalar vs parallel parity solid gradient curves and effects"
     // 256-entry gradient LUT + solid-normal fast path stays within <= 2 RGBA8 levels everywhere
     assert max_diff <= 2
 }
+
+priv layer MockGpuCompFx2D: GpuCompFx2D {
+    fn blur_rgba(img: zmedia.ImageRgba, _sigma: f32) -> Option<zmedia.ImageRgba> {
+        let n = img.width.to_u64() * img.height.to_u64()
+        let out: Vec<u8> = Vec.with_capacity(n * 4)
+        for _ in 0..n {
+            out.push(17)
+            out.push(193)
+            out.push(73)
+            out.push(255)
+        }
+        .Some(zmedia.ImageRgba { width: img.width, height: img.height, pixels: out })
+    }
+    fn transition_rgba(
+        _from_img: zmedia.ImageRgba,
+        _to_img: zmedia.ImageRgba,
+        _kind: TransitionKind,
+        _progress: f32,
+        _feather: f32,
+        _seed: u32,
+    ) -> Option<zmedia.ImageRgba> {
+        .None
+    }
+    fn vfx_rgba(
+        _img: zmedia.ImageRgba,
+        _stack: VfxStack,
+        _time_sec: f32,
+    ) -> Option<zmedia.ImageRgba> {
+        .None
+    }
+    fn blend_rgba(
+        dst: zmedia.ImageRgba,
+        _src: zmedia.ImageRgba,
+        _opacity: f32,
+        _mode: BlendMode,
+    ) -> Option<zmedia.ImageRgba> {
+        let n = dst.width.to_u64() * dst.height.to_u64()
+        let out: Vec<u8> = Vec.with_capacity(n * 4)
+        for _ in 0..n {
+            out.push(42)
+            out.push(128)
+            out.push(244)
+            out.push(255)
+        }
+        .Some(zmedia.ImageRgba { width: dst.width, height: dst.height, pixels: out })
+    }
+}
+
+test "cycle11: build_monotone_curve_lut_256 preserves endpoints and monotonicity" {
+    let empty_pts: [(f32, f32); 0] = []
+    let id_lut = build_monotone_curve_lut_256(empty_pts)
+    assert id_lut.len() == 256
+    assert abs_f32_t(id_lut[0] - 0.0) <= 1e-6
+    assert abs_f32_t(id_lut[255] - 1.0) <= 1e-6
+    assert abs_f32_t(id_lut[128] - (128.0 / 255.0)) <= 1e-6
+
+    let s_pts: [(f32, f32); 5] = [(0.0, 0.0), (0.25, 0.14), (0.5, 0.52), (0.75, 0.88), (1.0, 1.0)]
+    let s_lut = build_monotone_curve_lut_256(s_pts)
+    assert s_lut.len() == 256
+    assert abs_f32_t(s_lut[0] - 0.0) <= 1e-4
+    assert abs_f32_t(s_lut[255] - 1.0) <= 1e-4
+    for i in 1..256u64 {
+        assert s_lut[i] >= s_lut[i - 1] - 1e-5
+    }
+    assert s_lut[64] < 0.25
+    assert s_lut[192] > 0.75
+}
+
+test "cycle11: GpuCompFx2D intercepts large ROI blur inside render_rgba_parallel_gpu and CpuOnly falls back" {
+    let c = Canvas2D.new(320, 320, Color.rgba(0.0, 0.0, 0.0, 1.0))?
+    let sid = c.add_shape(
+        VectorPath.rect(10.0, 10.0, 300.0, 300.0),
+        .Some(.Solid(Color.rgba(0.9, 0.2, 0.1, 1.0))),
+        .None,
+    )
+    c.add_effect(sid, .GaussianBlur { sigma: 8.0 })?
+
+    let img_par = zmedia.ImageRgba { width: 1, height: 1, pixels: [0, 0, 0, 0] }
+    let img_cpu_gpu = zmedia.ImageRgba { width: 1, height: 1, pixels: [0, 0, 0, 0] }
+    let img_mock = zmedia.ImageRgba { width: 1, height: 1, pixels: [0, 0, 0, 0] }
+    provide { std.tasks.PoolTasks } {
+        img_par = render_rgba_parallel(c)?
+    }
+    provide { std.tasks.PoolTasks, GpuCompFx2D.CpuOnly } {
+        img_cpu_gpu = render_rgba_parallel_gpu(c)?
+    }
+    provide { std.tasks.PoolTasks, MockGpuCompFx2D } {
+        img_mock = render_rgba_parallel_gpu(c)?
+    }
+
+    assert img_par.width == img_cpu_gpu.width && img_par.height == img_cpu_gpu.height
+    assert img_par.pixels.len() == img_cpu_gpu.pixels.len()
+    for i in 0..img_par.pixels.len() {
+        assert img_par.pixels[i] == img_cpu_gpu.pixels[i]
+    }
+    let (mr, mg, mb, ma) = px_rgba(img_mock, 160, 160)
+    assert mr == 17 && mg == 193 && mb == 73 && ma == 255
+}
+
+test "cycle11: composite_rgba_blend_parallel_gpu intercepts large/expensive blends and CpuOnly matches CPU" {
+    assert is_expensive_blend_mode(.SoftLight)
+    assert is_expensive_blend_mode(.ColorDodge)
+    assert is_expensive_blend_mode(.ColorBurn)
+    assert is_expensive_blend_mode(.VividLight)
+    assert is_expensive_blend_mode(.Hue)
+    assert is_expensive_blend_mode(.Saturation)
+    assert is_expensive_blend_mode(.Color)
+    assert is_expensive_blend_mode(.Luminosity)
+    assert !is_expensive_blend_mode(.Normal)
+    assert !is_expensive_blend_mode(.Multiply)
+
+    let w: u32 = 256
+    let h: u32 = 256
+    let npix = w.to_u64() * h.to_u64()
+    let dst_px: Vec<u8> = Vec.with_capacity(npix * 4)
+    let src_px: Vec<u8> = Vec.with_capacity(npix * 4)
+    for _ in 0..npix {
+        dst_px.push(100)
+        dst_px.push(140)
+        dst_px.push(180)
+        dst_px.push(255)
+        src_px.push(200)
+        src_px.push(80)
+        src_px.push(60)
+        src_px.push(255)
+    }
+    let dst = zmedia.ImageRgba { width: w, height: h, pixels: dst_px }
+    let src = zmedia.ImageRgba { width: w, height: h, pixels: src_px }
+
+    let out_mock = zmedia.ImageRgba { width: 1, height: 1, pixels: [0, 0, 0, 0] }
+    let out_gpu_cpu = zmedia.ImageRgba { width: 1, height: 1, pixels: [0, 0, 0, 0] }
+    let out_cpu = zmedia.ImageRgba { width: 1, height: 1, pixels: [0, 0, 0, 0] }
+    provide { std.tasks.PoolTasks, MockGpuCompFx2D } {
+        out_mock = composite_rgba_blend_parallel_gpu(dst, src, 0.75, .SoftLight)
+    }
+    provide { std.tasks.PoolTasks, GpuCompFx2D.CpuOnly } {
+        out_gpu_cpu = composite_rgba_blend_parallel_gpu(dst, src, 0.75, .SoftLight)
+    }
+    provide { std.tasks.PoolTasks } {
+        out_cpu = composite_rgba_blend_cpu_parallel(dst, src, 0.75, .SoftLight)
+    }
+
+    let (mr, mg, mb, ma) = px_rgba(out_mock, 128, 128)
+    assert mr == 42 && mg == 128 && mb == 244 && ma == 255
+    assert out_gpu_cpu.pixels.len() == out_cpu.pixels.len()
+    for i in 0..out_cpu.pixels.len() {
+        assert out_gpu_cpu.pixels[i] == out_cpu.pixels[i]
+    }
+}
+

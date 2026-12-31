@@ -5,7 +5,7 @@ Pure-Blood, zero-FFI (`caps: []`) 16-core parallel 2D vector scene graph, analyt
 ## Install
 
 ```sh
-blood pkg add github:aswin402/zstudio@v0.9.1 --path pkg/zvector
+blood pkg add github:aswin402/zstudio@v0.9.2 --path pkg/zvector
 ```
 
 Zero runtime capabilities (`caps: []`), zero C/C++ FFI, deterministic CPU rendering.

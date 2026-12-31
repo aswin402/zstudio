@@ -33,12 +33,12 @@
 <table>
   <tr>
     <td width="50%" valign="top">
-      <h3>Hardware Vulkan <code>VK-PT</code> v3, 2D Film Post-Grade &amp; CLI <code>--gpu</code></h3>
-      <p>Real-time 3-pass <code>wgpu-native v29</code> 3D PBR viewport paired with <code>VK-PT</code> v3 (GPU UV PBR texture arrays, Kopta/Wald <code>O(N)</code> bottom-up BVH refit + zero-realloc Vulkan retention, zero-race Temporal SVGF, Emissive CDF NEE + MIS, Equi-Angular Volumetric God Rays, live compute ZSL), an 8-pass Vulkan 2D film post-grade compute pipeline covering all 8 presets (<code>2.31x</code> faster 1080p graded MP4, <code>SSIM 0.99988</code>), and live Vulkan <code>Comp2D</code> acceleration.</p>
+      <h3>Hardware Vulkan <code>VK-PT</code> v3, Grade v2, 2D VFX Compute &amp; CLI <code>--gpu</code></h3>
+      <p>Real-time 3-pass <code>wgpu-native v29</code> 3D PBR viewport paired with <code>VK-PT</code> v3 (GPU UV PBR arrays, <code>O(N)</code> bottom-up BVH refit, zero-race Temporal SVGF, Emissive CDF NEE, Volumetric God Rays, live ZSL), 9-pass Vulkan Grade v2 (all 8 presets + <code>.cube</code> 3D LUTs + composable <code>local_masks</code>, <code>SSIM 0.99961–0.99988</code>), and Vulkan <code>GpuCompFx2D</code> compute (Blur, 12 Transitions, 5 VFX passes, 29 PSD Blends — <code>4.82x</code> faster 1080p full-FX MP4).</p>
     </td>
     <td width="50%" valign="top">
-      <h3>Native Studio UI: 7-Brush Sculpt, CAD Modifiers, Waveform, Nodes &amp; Piano Roll</h3>
-      <p>Native Vulkan desktop Studio UI (<code>zstudio-ui</code>) with live <code>VK</code> / <code>VK-PT</code> / <code>CPU</code> toggle, instant ungraded-frame Color Tab Vulkan re-grading, mirrored 96-bar timeline audio waveform ribbon, 7-brush Interactive 3D Sculpt (<code>Shift+S</code> + Symmetry X), 6 non-destructive CAD Modifiers (<code>Smooth °</code>, <code>Taubin</code>, <code>Taper</code>, <code>Twist °</code>, <code>Bend °</code>, <code>Mirror X/Y/Z</code>), Visual ZSL Node Graph (<code>Shift+N</code>), Piano Roll (<code>Shift+K</code>), PulseAudio <code>Scrub</code>, and 3D Paint (<code>Shift+P</code>).</p>
+      <h3>Native Studio UI: 7-Brush Sculpt, 10 CAD Modifiers, Polar Color Wheels &amp; Piano Roll</h3>
+      <p>Native Vulkan desktop Studio UI (<code>zstudio-ui</code>) with live <code>VK</code> / <code>VK-PT</code> / <code>VK-G</code> / <code>CPU</code> HUD, interactive 2D Polar OkLCh Color Wheels (<code>Lift | Gamma | Gain</code>) with cached ungraded-frame GPU re-grading, mirrored 96-bar timeline audio waveform, 7-brush 3D Sculpt (<code>Shift+S</code> + Symmetry X), 10 non-destructive CAD Modifiers (<code>Shell</code>, <code>Subsurf</code>, <code>Smooth °</code>, <code>Taubin</code>, <code>Taper</code>, <code>Twist °</code>, <code>Bend °</code>, <code>Mirror</code>, <code>Radial</code>), Visual ZSL Node Graph (<code>Shift+N</code>), Piano Roll (<code>Shift+K</code>), and PulseAudio <code>Scrub</code>.</p>
     </td>
   </tr>
   <tr>
@@ -194,6 +194,9 @@ forge.zs UV-PBR (1280x720, 16)    16-Core CPU         ████████�
 forge.zs Shaded MP4 (12f)         CLI --gpu Cached    ███████████████████████████████████       2,564.8 ms  (1.15x vs CPU)
 forge.zs Shaded MP4 (12f)         16-Core CPU         ████████████████████████████████████████  2,943.0 ms  (1.00x)
 
+1080p Full-FX MP4 (24f, VFX+Mask) CLI --gpu Grade+FX  ████████                                  6,068.0 ms  (4.82x vs CPU, SSIM 0.9999)
+1080p Full-FX MP4 (24f, VFX+Mask) 16-Core CPU         ████████████████████████████████████████ 29,234.0 ms  (1.00x)
+
 1080p CyberGrade MP4 (30f)        CLI --gpu Grade     █████████████████                         3,440.1 ms  (2.31x vs CPU, SSIM 0.999)
 1080p CyberGrade MP4 (30f)        16-Core CPU         ████████████████████████████████████████  7,962.6 ms  (1.00x)
 ```
@@ -290,12 +293,12 @@ armor_core = box(13.2, 13.2, 8.6) | move(0, 0, 7.9)
 Install any of the 6 zero-capability (`caps: []`) pure-Blood libraries directly into your own Blood `0.0.24` project:
 
 ```sh
-blood pkg add github:aswin402/zstudio@v0.9.1 --path pkg/zcad
-blood pkg add github:aswin402/zstudio@v0.9.1 --path pkg/zvector
-blood pkg add github:aswin402/zstudio@v0.9.1 --path pkg/zmedia
-blood pkg add github:aswin402/zstudio@v0.9.1 --path pkg/zfont
-blood pkg add github:aswin402/zstudio@v0.9.1 --path pkg/zlayout
-blood pkg add github:aswin402/zstudio@v0.9.1 --path pkg/zmotion
+blood pkg add github:aswin402/zstudio@v0.9.2 --path pkg/zcad
+blood pkg add github:aswin402/zstudio@v0.9.2 --path pkg/zvector
+blood pkg add github:aswin402/zstudio@v0.9.2 --path pkg/zmedia
+blood pkg add github:aswin402/zstudio@v0.9.2 --path pkg/zfont
+blood pkg add github:aswin402/zstudio@v0.9.2 --path pkg/zlayout
+blood pkg add github:aswin402/zstudio@v0.9.2 --path pkg/zmotion
 ```
 
 | Layer | Package | Path | Capabilities | Highlights |
@@ -364,7 +367,8 @@ blood pkg add github:aswin402/zstudio@v0.9.1 --path pkg/zmotion
 - [x] **v0.8.0** — `VK-PT` v3 GPU UV PBR `texture_2d_array<f32>` + analytic triangle tangents + grazing-angle SVGF slope depth scaling (`forge.zs` `1.56x` vs CPU), zero-race `3x` `denoise_buf` Temporal SVGF reprojection &amp; live Vulkan path-traced orbiting, CLI `--gpu` multi-frame `.Stage3D` video acceleration (`3.97x` faster volumetric PT MP4 on `world.zs`, `1.13x` faster shaded UV-PBR MP4 on `forge.zs`), Interactive 3D Sculpt Brush (`Shift+S`: Inflate/Flatten/Smooth/Crease + Symmetry X) with non-destructive `sculpt_strokes` IR &amp; CLI/MCP export parity, and `sample_preset_env_base` + flat-CSR fast paths (`453/453` tests)
 - [x] **v0.9.0** — Kopta/Wald `O(N)` bottom-up SAH-BVH refit with scale-invariant `1.35x` drift guard, zero-realloc Vulkan SSBO &amp; bind-group retention + env-hash caching (`gpu_shim.c`), persistent `Mutex<CliGpuCache>` inside `CliGpu.Vulkan` (`4.50x` faster volumetric PT MP4 on `world.zs`, `3.03x` faster ZSL+glass PT MP4 on `cyber.zs`), 7-brush Sculpt v2 (`Grab`, `Pinch`, `ClayStrips` + Symmetry X), centered `deform(.Twist)`, non-destructive CAD Modifiers (`smooth_angle`, `taubin_iters`, `taper`, `twist`) across IR/UI/CLI/MCP, and live Vulkan Temporal SVGF orbit + BVH refit tests (`465/465` tests)
 - [x] **v0.9.1** — Hardware Vulkan 2D Film Grade &amp; Post-FX compute pipeline (`GRADE_POST_COMPUTE_WGSL` + `zstudio_gpu_grade_rgba` covering all 8 presets, `SSIM 0.99988`, `2.31x` faster 1080p 30f CyberGrade MP4), live Vulkan `Comp2D` rendering &amp; cached ungraded-frame interactive Color Tab re-grading, 96-bar mirrored timeline audio waveform ribbon, non-destructive CAD Modifiers v2 (`bend`, `mirror_axis`) across IR/UI/CLI/MCP, updated `skills/zstudio/SKILL.md`, and `22/22` flagship examples strictly lint-clean (`477/477` tests)
-- [ ] **v1.0.0** — Zero-copy GPU viewport presentation, hardware GPU 2D compositor / H.264 acceleration, cross-platform macOS/Windows `zstudio-ui` release builds, and stabilized 1.0 `.zs` DSL &amp; community crate APIs
+- [x] **v0.9.2** — Hardware Vulkan `GpuPostGrade` v2 (`.cube` 3D LUT + composable `local_masks` + per-mask curves, `7/8` storage buffers, unlocking `studio.zs` at `SSIM 0.99961`), Vulkan `GpuCompFx2D` compute (Gaussian Blur, 12 Transitions, 5 VFX passes, 29 PSD Blends — `4.82x` faster 1080p full-FX MP4 at `SSIM 0.99985`), non-destructive CAD Modifiers v3 (`shell`, `subsurf`, `radial_count`, `radial_radius`), interactive 2D Polar OkLCh Color Wheels (`Lift | Gamma | Gain`), and `Comp2D` `VK-G` HUD fixes (`491/491` tests)
+- [ ] **v1.0.0** — Zero-copy GPU viewport presentation, hardware GPU H.264 acceleration, cross-platform macOS/Windows `zstudio-ui` release builds, and stabilized 1.0 `.zs` DSL &amp; community crate APIs
 
 Full release notes live in [`CHANGELOG.md`](CHANGELOG.md).
 
@@ -406,11 +410,11 @@ Inspired by [Blood](https://github.com/blood-lang), [Sculta](https://github.com/
 </div>
 
 <!-- MARKDOWN LINKS & IMAGES -->
-[release-shield]: https://img.shields.io/badge/RELEASE-v0.9.1-ff2414?style=for-the-badge&labelColor=0d090a
+[release-shield]: https://img.shields.io/badge/RELEASE-v0.9.2-ff2414?style=for-the-badge&labelColor=0d090a
 [release-url]: ./CHANGELOG.md
 [runtime-shield]: https://img.shields.io/badge/BLOOD-0.0.24-ff8c42?style=for-the-badge&labelColor=0d090a
 [quickstart-url]: #quick-start
-[tests-shield]: https://img.shields.io/badge/TESTS-477%2F477%20PASS-ffd07b?style=for-the-badge&labelColor=0d090a
+[tests-shield]: https://img.shields.io/badge/TESTS-491%2F491%20PASS-ffd07b?style=for-the-badge&labelColor=0d090a
 [ci-shield]: https://img.shields.io/github/actions/workflow/status/aswin402/zstudio/ci.yml?branch=main&style=for-the-badge&labelColor=0d090a&color=5ee6b0&label=CI
 [ci-url]: https://github.com/aswin402/zstudio/actions/workflows/ci.yml
 [license-shield]: https://img.shields.io/github/license/aswin402/zstudio?style=for-the-badge&labelColor=0d090a&color=78dcff

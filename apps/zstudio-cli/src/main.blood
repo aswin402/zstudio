@@ -441,6 +441,72 @@ priv fn doc_uses_color_grade(doc: zstudio.ir.Document, comp_name: str) -> bool {
     doc_uses_color_grade_rec(doc, comp_name, 0)
 }
 
+priv fn doc_uses_comp_fx_2d_rec(doc: zstudio.ir.Document, comp_name: str, depth: u32) -> bool {
+    if depth > 8 {
+        return false
+    }
+    let .Some(ci) = find_comp_idx(doc, comp_name) else {
+        return false
+    }
+    let comp = doc.comps[ci]
+    if comp.vfx is .Some(st) {
+        if zstudio.gpu.can_gpu_vfx(st) {
+            return true
+        }
+    }
+    if !comp.transitions.is_empty() {
+        return true
+    }
+    for li in 0..comp.layers.len() {
+        let layer = comp.layers[li]
+        for ei in 0..layer.effects.len() {
+            match layer.effects[ei] {
+                .GaussianBlur { sigma } => {
+                    if sigma >= 1.5f32 {
+                        return true
+                    }
+                }
+                .BoxBlur { radius } => {
+                    if radius >= 2.0f32 {
+                        return true
+                    }
+                }
+                .DropShadow(sh) => {
+                    if sh.blur_radius >= 1.5f32 {
+                        return true
+                    }
+                }
+                .OuterGlow { radius, .. } => {
+                    if radius >= 1.5f32 {
+                        return true
+                    }
+                }
+                .InnerGlow { radius, .. } => {
+                    if radius >= 1.5f32 {
+                        return true
+                    }
+                }
+                .BackdropBlur { sigma } => {
+                    if sigma >= 1.5f32 {
+                        return true
+                    }
+                }
+                _ => {}
+            }
+        }
+        if layer.kind is .Precomp { comp_name: sub, .. } {
+            if doc_uses_comp_fx_2d_rec(doc, sub, depth + 1) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn doc_uses_comp_fx_2d(doc: zstudio.ir.Document, comp_name: str) -> bool {
+    doc_uses_comp_fx_2d_rec(doc, comp_name, 0)
+}
+
 priv fn render_comp_frame(
     doc: zstudio.ir.Document,
     cname: str,
@@ -452,22 +518,33 @@ priv fn render_comp_frame(
     let gpu_avail = use_gpu && CliGpu.available()
     let stage3d_gpu = gpu_avail && doc_gpu_stage3d_eligible(doc, cname, render_mode)
     let grade_gpu = gpu_avail && doc_uses_color_grade(doc, cname)
-    let res = if stage3d_gpu && grade_gpu {
-        provide { CliGpuStage3D, CliGpuPostGrade } {
-            zstudio.ir.render_frame_parallel_gpu(doc, cname, tick, frame_opts) catch {
-                zstudio.ir.Error { detail, .. } => fail cli_err("render failed: $detail"),
-            }
-        }
-    } else if stage3d_gpu {
-        provide { CliGpuStage3D, zstudio.ir.GpuPostGrade.CpuOnly } {
-            zstudio.ir.render_frame_parallel_gpu(doc, cname, tick, frame_opts) catch {
-                zstudio.ir.Error { detail, .. } => fail cli_err("render failed: $detail"),
-            }
-        }
-    } else if grade_gpu {
-        provide { zstudio.ir.GpuStage3D.CpuOnly, CliGpuPostGrade } {
-            zstudio.ir.render_frame_parallel_gpu(doc, cname, tick, frame_opts) catch {
-                zstudio.ir.Error { detail, .. } => fail cli_err("render failed: $detail"),
+    let comp_fx_gpu = gpu_avail && doc_uses_comp_fx_2d(doc, cname)
+    let res = if stage3d_gpu || grade_gpu || comp_fx_gpu {
+        provide { CliGpuCompFx2D } {
+            if stage3d_gpu && grade_gpu {
+                provide { CliGpuStage3D, CliGpuPostGrade } {
+                    zstudio.ir.render_frame_parallel_gpu(doc, cname, tick, frame_opts) catch {
+                        zstudio.ir.Error { detail, .. } => fail cli_err("render failed: $detail"),
+                    }
+                }
+            } else if stage3d_gpu {
+                provide { CliGpuStage3D, zstudio.ir.GpuPostGrade.CpuOnly } {
+                    zstudio.ir.render_frame_parallel_gpu(doc, cname, tick, frame_opts) catch {
+                        zstudio.ir.Error { detail, .. } => fail cli_err("render failed: $detail"),
+                    }
+                }
+            } else if grade_gpu {
+                provide { zstudio.ir.GpuStage3D.CpuOnly, CliGpuPostGrade } {
+                    zstudio.ir.render_frame_parallel_gpu(doc, cname, tick, frame_opts) catch {
+                        zstudio.ir.Error { detail, .. } => fail cli_err("render failed: $detail"),
+                    }
+                }
+            } else {
+                provide { zstudio.ir.GpuStage3D.CpuOnly, zstudio.ir.GpuPostGrade.CpuOnly } {
+                    zstudio.ir.render_frame_parallel_gpu(doc, cname, tick, frame_opts) catch {
+                        zstudio.ir.Error { detail, .. } => fail cli_err("render failed: $detail"),
+                    }
+                }
             }
         }
     } else {
@@ -479,6 +556,8 @@ priv fn render_comp_frame(
         "vulkan_stage3d"
     } else if grade_gpu {
         "vulkan_grade"
+    } else if comp_fx_gpu {
+        "vulkan_comp_fx"
     } else {
         "cpu"
     }
@@ -784,35 +863,50 @@ priv fn render_frames_seq(
         let gpu_avail = use_gpu && CliGpu.available()
         let stage3d_gpu = gpu_avail && doc_gpu_stage3d_eligible(doc, cname, render_cfg.mode)
         let grade_gpu = gpu_avail && doc_uses_color_grade(doc, cname)
+        let comp_fx_gpu = gpu_avail && doc_uses_comp_fx_2d(doc, cname)
         seq_audio_opt = seq_audio.mixed_audio()
-        if stage3d_gpu && grade_gpu {
-            provide { CliGpuStage3D, CliGpuPostGrade } {
-                for f in start_f..end_f {
-                    let tick = zmotion.Tick.from_frame(f, fps)
-                    let res = zstudio.ir.render_frame_parallel_with_cache_gpu(doc, cname, tick, fopts, seq_audio, mut frame_cache) catch {
-                        zstudio.ir.Error { detail, .. } => fail cli_err("frame render failed: $detail"),
+        if stage3d_gpu || grade_gpu || comp_fx_gpu {
+            provide { CliGpuCompFx2D } {
+                if stage3d_gpu && grade_gpu {
+                    provide { CliGpuStage3D, CliGpuPostGrade } {
+                        for f in start_f..end_f {
+                            let tick = zmotion.Tick.from_frame(f, fps)
+                            let res = zstudio.ir.render_frame_parallel_with_cache_gpu(doc, cname, tick, fopts, seq_audio, mut frame_cache) catch {
+                                zstudio.ir.Error { detail, .. } => fail cli_err("frame render failed: $detail"),
+                            }
+                            frames.push(res.rgba)
+                        }
                     }
-                    frames.push(res.rgba)
-                }
-            }
-        } else if stage3d_gpu {
-            provide { CliGpuStage3D, zstudio.ir.GpuPostGrade.CpuOnly } {
-                for f in start_f..end_f {
-                    let tick = zmotion.Tick.from_frame(f, fps)
-                    let res = zstudio.ir.render_frame_parallel_with_cache_gpu(doc, cname, tick, fopts, seq_audio, mut frame_cache) catch {
-                        zstudio.ir.Error { detail, .. } => fail cli_err("frame render failed: $detail"),
+                } else if stage3d_gpu {
+                    provide { CliGpuStage3D, zstudio.ir.GpuPostGrade.CpuOnly } {
+                        for f in start_f..end_f {
+                            let tick = zmotion.Tick.from_frame(f, fps)
+                            let res = zstudio.ir.render_frame_parallel_with_cache_gpu(doc, cname, tick, fopts, seq_audio, mut frame_cache) catch {
+                                zstudio.ir.Error { detail, .. } => fail cli_err("frame render failed: $detail"),
+                            }
+                            frames.push(res.rgba)
+                        }
                     }
-                    frames.push(res.rgba)
-                }
-            }
-        } else if grade_gpu {
-            provide { zstudio.ir.GpuStage3D.CpuOnly, CliGpuPostGrade } {
-                for f in start_f..end_f {
-                    let tick = zmotion.Tick.from_frame(f, fps)
-                    let res = zstudio.ir.render_frame_parallel_with_cache_gpu(doc, cname, tick, fopts, seq_audio, mut frame_cache) catch {
-                        zstudio.ir.Error { detail, .. } => fail cli_err("frame render failed: $detail"),
+                } else if grade_gpu {
+                    provide { zstudio.ir.GpuStage3D.CpuOnly, CliGpuPostGrade } {
+                        for f in start_f..end_f {
+                            let tick = zmotion.Tick.from_frame(f, fps)
+                            let res = zstudio.ir.render_frame_parallel_with_cache_gpu(doc, cname, tick, fopts, seq_audio, mut frame_cache) catch {
+                                zstudio.ir.Error { detail, .. } => fail cli_err("frame render failed: $detail"),
+                            }
+                            frames.push(res.rgba)
+                        }
                     }
-                    frames.push(res.rgba)
+                } else {
+                    provide { zstudio.ir.GpuStage3D.CpuOnly, zstudio.ir.GpuPostGrade.CpuOnly } {
+                        for f in start_f..end_f {
+                            let tick = zmotion.Tick.from_frame(f, fps)
+                            let res = zstudio.ir.render_frame_parallel_with_cache_gpu(doc, cname, tick, fopts, seq_audio, mut frame_cache) catch {
+                                zstudio.ir.Error { detail, .. } => fail cli_err("frame render failed: $detail"),
+                            }
+                            frames.push(res.rgba)
+                        }
+                    }
                 }
             }
         } else {
@@ -2803,6 +2897,8 @@ priv fn cmd_bench(args: [str]) -> CliOutput needs { std.sys.Fs, std.tasks.Tasks,
                     backend_tag = "vulkan_stage3d"
                 } else if doc_uses_color_grade(doc, cname) {
                     backend_tag = "vulkan_grade"
+                } else if doc_uses_comp_fx_2d(doc, cname) {
+                    backend_tag = "vulkan_comp_fx"
                 }
             }
         }

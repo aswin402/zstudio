@@ -5,7 +5,7 @@ Pure-Blood, zero-FFI (`caps: []`) TrueType font parser, Bezier glyph outline ext
 ## Install
 
 ```sh
-blood pkg add github:aswin402/zstudio@v0.9.1 --path pkg/zfont
+blood pkg add github:aswin402/zstudio@v0.9.2 --path pkg/zfont
 ```
 
 Zero runtime capabilities (`caps: []`), zero FreeType/HarfBuzz C dependencies, deterministic glyph geometry.

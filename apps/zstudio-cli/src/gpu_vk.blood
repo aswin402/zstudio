@@ -137,6 +137,10 @@ extern service GpuShim {
         ubo_len: u64,
         @ptr lut: [u8],
         lut_len: u64,
+        @ptr cube_lut: [u8],
+        cube_lut_len: u64,
+        @ptr mask_data: [u8],
+        mask_data_len: u64,
         @ptr in_rgba: [u8],
         in_rgba_len: u64,
         width: u32,
@@ -145,6 +149,22 @@ extern service GpuShim {
         @ptr mut out_rgba: [u8],
         out_rgba_len: u64,
     ) -> i32 = "zstudio_gpu_grade_rgba"
+    fn comp_fx_2d(
+        @ptr wgsl: [u8],
+        wgsl_len: u64,
+        @ptr ubo: [u8],
+        ubo_len: u64,
+        @ptr in_a: [u8],
+        in_a_len: u64,
+        @ptr in_b: [u8],
+        in_b_len: u64,
+        width: u32,
+        height: u32,
+        op_mode: u32,
+        dispatch_flags: u32,
+        @ptr mut out_rgba: [u8],
+        out_rgba_len: u64,
+    ) -> i32 = "zstudio_gpu_comp_fx_2d"
     fn shutdown() = "zstudio_gpu_shutdown"
 }
 
@@ -174,6 +194,17 @@ pub service CliGpu {
         config: zcad.RenderConfig,
     ) -> Option<zmedia.ImageRgba>
     fn grade_rgba(img: zmedia.ImageRgba, grade: zvector.ColorGrade, seed: u32) -> Option<zmedia.ImageRgba>
+    fn blur_rgba(img: zmedia.ImageRgba, sigma: f32) -> Option<zmedia.ImageRgba>
+    fn transition_rgba(
+        from_img: zmedia.ImageRgba,
+        to_img: zmedia.ImageRgba,
+        kind: zvector.TransitionKind,
+        progress: f32,
+        feather: f32,
+        seed: u32,
+    ) -> Option<zmedia.ImageRgba>
+    fn vfx_rgba(img: zmedia.ImageRgba, stack: zvector.VfxStack, time_sec: f32) -> Option<zmedia.ImageRgba>
+    fn blend_rgba(dst: zmedia.ImageRgba, src: zmedia.ImageRgba, opacity: f32, mode: zvector.BlendMode) -> Option<zmedia.ImageRgba>
 }
 
 priv fn fnv1a_u64(h: u64, v: u64) -> u64 {
@@ -647,6 +678,25 @@ pub layer CliGpu.CpuOnly: CliGpu {
     fn grade_rgba(img: zmedia.ImageRgba, grade: zvector.ColorGrade, seed: u32) -> Option<zmedia.ImageRgba> {
         .None
     }
+    fn blur_rgba(_img: zmedia.ImageRgba, _sigma: f32) -> Option<zmedia.ImageRgba> {
+        .None
+    }
+    fn transition_rgba(
+        _from_img: zmedia.ImageRgba,
+        _to_img: zmedia.ImageRgba,
+        _kind: zvector.TransitionKind,
+        _progress: f32,
+        _feather: f32,
+        _seed: u32,
+    ) -> Option<zmedia.ImageRgba> {
+        .None
+    }
+    fn vfx_rgba(_img: zmedia.ImageRgba, _stack: zvector.VfxStack, _time_sec: f32) -> Option<zmedia.ImageRgba> {
+        .None
+    }
+    fn blend_rgba(_dst: zmedia.ImageRgba, _src: zmedia.ImageRgba, _opacity: f32, _mode: zvector.BlendMode) -> Option<zmedia.ImageRgba> {
+        .None
+    }
 }
 
 priv fn vulkan_render_3d_camera(
@@ -1088,6 +1138,10 @@ priv fn vulkan_grade_rgba(
         packed.ubo.len(),
         packed.lut.view_of(),
         packed.lut.len(),
+        packed.cube_lut.view_of(),
+        packed.cube_lut.len(),
+        packed.mask_data.view_of(),
+        packed.mask_data.len(),
         img.pixels.view_of(),
         out_len,
         img.width,
@@ -1102,6 +1156,211 @@ priv fn vulkan_grade_rgba(
     .Some(zmedia.ImageRgba {
         width: img.width,
         height: img.height,
+        pixels: out_px,
+    })
+}
+
+priv const COMP_FX_MIN_PIXELS: u64 = 65536u64
+
+priv fn vulkan_blur_rgba(
+    img: zmedia.ImageRgba,
+    sigma: f32,
+) -> Option<zmedia.ImageRgba> needs { GpuShim } {
+    if GpuShim.available() == 0 || img.width == 0 || img.height == 0 {
+        return .None
+    }
+    if !std.f32.is_finite(sigma) || sigma < 1.5f32 || sigma > 20.0f32 {
+        return .None
+    }
+    let npix = img.width.to_u64() * img.height.to_u64()
+    if npix < COMP_FX_MIN_PIXELS {
+        return .None
+    }
+    let out_len = npix * 4u64
+    if img.pixels.len() < out_len {
+        return .None
+    }
+    let packed = zstudio.gpu.pack_blur_2d_for_gpu(img.width, img.height, sigma)
+    let wgsl_src = std.bytes.of_str(zstudio.gpu.comp_fx_2d_compute_wgsl())
+    let dummy_b: Vec<u8> = Vec.filled(16u64, 0u8)
+    let out_px: Vec<u8> = Vec.filled(out_len, 0u8)
+    let ok = GpuShim.comp_fx_2d(
+        wgsl_src.view_of(),
+        wgsl_src.len(),
+        packed.ubo.view_of(),
+        packed.ubo.len(),
+        img.pixels.view_of(),
+        out_len,
+        dummy_b.view_of(),
+        0u64,
+        img.width,
+        img.height,
+        packed.op_mode,
+        packed.dispatch_flags,
+        mut out_px.items.slice_mut(0u64, out_len),
+        out_len,
+    )
+    if ok == 0 {
+        return .None
+    }
+    .Some(zmedia.ImageRgba {
+        width: img.width,
+        height: img.height,
+        pixels: out_px,
+    })
+}
+
+priv fn vulkan_transition_rgba(
+    from_img: zmedia.ImageRgba,
+    to_img: zmedia.ImageRgba,
+    kind: zvector.TransitionKind,
+    progress: f32,
+    feather: f32,
+    seed: u32,
+) -> Option<zmedia.ImageRgba> needs { GpuShim } {
+    if GpuShim.available() == 0 || from_img.width == 0 || from_img.height == 0 {
+        return .None
+    }
+    if from_img.width != to_img.width || from_img.height != to_img.height {
+        return .None
+    }
+    if !(progress > 0.0f32 && progress < 1.0f32) {
+        return .None
+    }
+    let npix = from_img.width.to_u64() * from_img.height.to_u64()
+    if npix < COMP_FX_MIN_PIXELS {
+        return .None
+    }
+    let out_len = npix * 4u64
+    if from_img.pixels.len() < out_len || to_img.pixels.len() < out_len {
+        return .None
+    }
+    let packed = zstudio.gpu.pack_transition_2d_for_gpu(from_img.width, from_img.height, kind, progress, feather, seed)
+    let wgsl_src = std.bytes.of_str(zstudio.gpu.comp_fx_2d_compute_wgsl())
+    let out_px: Vec<u8> = Vec.filled(out_len, 0u8)
+    let ok = GpuShim.comp_fx_2d(
+        wgsl_src.view_of(),
+        wgsl_src.len(),
+        packed.ubo.view_of(),
+        packed.ubo.len(),
+        from_img.pixels.view_of(),
+        out_len,
+        to_img.pixels.view_of(),
+        out_len,
+        from_img.width,
+        from_img.height,
+        packed.op_mode,
+        packed.dispatch_flags,
+        mut out_px.items.slice_mut(0u64, out_len),
+        out_len,
+    )
+    if ok == 0 {
+        return .None
+    }
+    .Some(zmedia.ImageRgba {
+        width: from_img.width,
+        height: from_img.height,
+        pixels: out_px,
+    })
+}
+
+priv fn vulkan_vfx_rgba(
+    img: zmedia.ImageRgba,
+    stack: zvector.VfxStack,
+    time_sec: f32,
+) -> Option<zmedia.ImageRgba> needs { GpuShim } {
+    if GpuShim.available() == 0 || img.width == 0 || img.height == 0 {
+        return .None
+    }
+    if !zstudio.gpu.can_gpu_vfx(stack) {
+        return .None
+    }
+    let npix = img.width.to_u64() * img.height.to_u64()
+    if npix < COMP_FX_MIN_PIXELS {
+        return .None
+    }
+    let out_len = npix * 4u64
+    if img.pixels.len() < out_len {
+        return .None
+    }
+    let packed = zstudio.gpu.pack_vfx_2d_for_gpu(img.width, img.height, stack, time_sec)
+    let wgsl_src = std.bytes.of_str(zstudio.gpu.comp_fx_2d_compute_wgsl())
+    let dummy_b: Vec<u8> = Vec.filled(16u64, 0u8)
+    let out_px: Vec<u8> = Vec.filled(out_len, 0u8)
+    let ok = GpuShim.comp_fx_2d(
+        wgsl_src.view_of(),
+        wgsl_src.len(),
+        packed.ubo.view_of(),
+        packed.ubo.len(),
+        img.pixels.view_of(),
+        out_len,
+        dummy_b.view_of(),
+        0u64,
+        img.width,
+        img.height,
+        packed.op_mode,
+        packed.dispatch_flags,
+        mut out_px.items.slice_mut(0u64, out_len),
+        out_len,
+    )
+    if ok == 0 {
+        return .None
+    }
+    .Some(zmedia.ImageRgba {
+        width: img.width,
+        height: img.height,
+        pixels: out_px,
+    })
+}
+
+priv fn vulkan_blend_rgba(
+    dst: zmedia.ImageRgba,
+    src: zmedia.ImageRgba,
+    opacity: f32,
+    mode: zvector.BlendMode,
+) -> Option<zmedia.ImageRgba> needs { GpuShim } {
+    if GpuShim.available() == 0 || dst.width == 0 || dst.height == 0 {
+        return .None
+    }
+    if dst.width != src.width || dst.height != src.height {
+        return .None
+    }
+    if opacity <= 1e-4f32 {
+        return .None
+    }
+    let npix = dst.width.to_u64() * dst.height.to_u64()
+    if npix < COMP_FX_MIN_PIXELS {
+        return .None
+    }
+    let out_len = npix * 4u64
+    if dst.pixels.len() < out_len || src.pixels.len() < out_len {
+        return .None
+    }
+    let packed = zstudio.gpu.pack_blend_2d_for_gpu(dst.width, dst.height, opacity, mode)
+    let wgsl_src = std.bytes.of_str(zstudio.gpu.comp_fx_2d_compute_wgsl())
+    let out_px: Vec<u8> = Vec.filled(out_len, 0u8)
+    let ok = GpuShim.comp_fx_2d(
+        wgsl_src.view_of(),
+        wgsl_src.len(),
+        packed.ubo.view_of(),
+        packed.ubo.len(),
+        dst.pixels.view_of(),
+        out_len,
+        src.pixels.view_of(),
+        out_len,
+        dst.width,
+        dst.height,
+        packed.op_mode,
+        packed.dispatch_flags,
+        mut out_px.items.slice_mut(0u64, out_len),
+        out_len,
+    )
+    if ok == 0 {
+        return .None
+    }
+    .Some(zmedia.ImageRgba {
+        width: dst.width,
+        height: dst.height,
         pixels: out_px,
     })
 }
@@ -1175,6 +1434,29 @@ pub layer CliGpu.Vulkan: CliGpu needs { GpuShim } {
     fn grade_rgba(img: zmedia.ImageRgba, grade: zvector.ColorGrade, seed: u32) -> Option<zmedia.ImageRgba> {
         vulkan_grade_rgba(img, grade, seed)
     }
+
+    fn blur_rgba(img: zmedia.ImageRgba, sigma: f32) -> Option<zmedia.ImageRgba> {
+        vulkan_blur_rgba(img, sigma)
+    }
+
+    fn transition_rgba(
+        from_img: zmedia.ImageRgba,
+        to_img: zmedia.ImageRgba,
+        kind: zvector.TransitionKind,
+        progress: f32,
+        feather: f32,
+        seed: u32,
+    ) -> Option<zmedia.ImageRgba> {
+        vulkan_transition_rgba(from_img, to_img, kind, progress, feather, seed)
+    }
+
+    fn vfx_rgba(img: zmedia.ImageRgba, stack: zvector.VfxStack, time_sec: f32) -> Option<zmedia.ImageRgba> {
+        vulkan_vfx_rgba(img, stack, time_sec)
+    }
+
+    fn blend_rgba(dst: zmedia.ImageRgba, src: zmedia.ImageRgba, opacity: f32, mode: zvector.BlendMode) -> Option<zmedia.ImageRgba> {
+        vulkan_blend_rgba(dst, src, opacity, mode)
+    }
 }
 
 /// Adapter layer bridging `CliGpu` into `zstudio.ir.GpuStage3D` for composition `Stage3D` rendering.
@@ -1223,5 +1505,40 @@ pub layer CliGpuPostGrade: zstudio.ir.GpuPostGrade needs { CliGpu } {
         seed: u32,
     ) -> Option<zmedia.ImageRgba> {
         CliGpu.grade_rgba(img, grade, seed)
+    }
+}
+
+/// Adapter layer bridging `CliGpu` into `zvector.GpuCompFx2D` for blur, transition, VFX, and blend compute passes.
+pub layer CliGpuCompFx2D: zvector.GpuCompFx2D needs { CliGpu } {
+    fn blur_rgba(img: zmedia.ImageRgba, sigma: f32) -> Option<zmedia.ImageRgba> {
+        CliGpu.blur_rgba(img, sigma)
+    }
+
+    fn transition_rgba(
+        from_img: zmedia.ImageRgba,
+        to_img: zmedia.ImageRgba,
+        kind: zvector.TransitionKind,
+        progress: f32,
+        feather: f32,
+        seed: u32,
+    ) -> Option<zmedia.ImageRgba> {
+        CliGpu.transition_rgba(from_img, to_img, kind, progress, feather, seed)
+    }
+
+    fn vfx_rgba(
+        img: zmedia.ImageRgba,
+        stack: zvector.VfxStack,
+        time_sec: f32,
+    ) -> Option<zmedia.ImageRgba> {
+        CliGpu.vfx_rgba(img, stack, time_sec)
+    }
+
+    fn blend_rgba(
+        dst: zmedia.ImageRgba,
+        src: zmedia.ImageRgba,
+        opacity: f32,
+        mode: zvector.BlendMode,
+    ) -> Option<zmedia.ImageRgba> {
+        CliGpu.blend_rgba(dst, src, opacity, mode)
     }
 }

@@ -3704,7 +3704,45 @@ priv fn composite_buf_band_par(
     })
 }
 
-priv fn composite_buf_parallel(mut dst: FloatBuf, src: FloatBuf, opacity: f32, mode: BlendMode) needs { std.tasks.Tasks } {
+priv fn pack_float_buf_roi_rgba8(src: FloatBuf, rx0: u64, ry0: u64, rw: u32, rh: u32) -> zmedia.ImageRgba {
+    let row_stride = src.width.to_u64() * 4
+    let rwu = rw.to_u64()
+    let rhu = rh.to_u64()
+    let pixels: Vec<u8> = Vec.with_capacity(rwu * rhu * 4)
+    let src_v = src.data.view_of()
+    for ly in 0..rhu {
+        let srow = (ry0 + ly) * row_stride
+        for lx in 0..rwu {
+            let sidx = srow + (rx0 + lx) * 4
+            pixels.push(f32_to_u8(src_v[sidx]))
+            pixels.push(f32_to_u8(src_v[sidx + 1]))
+            pixels.push(f32_to_u8(src_v[sidx + 2]))
+            pixels.push(f32_to_u8(src_v[sidx + 3]))
+        }
+    }
+    zmedia.ImageRgba { width: rw, height: rh, pixels }
+}
+
+priv fn unpack_rgba8_into_float_buf_roi(mut dst: FloatBuf, img: zmedia.ImageRgba, rx0: u64, ry0: u64, rw: u32, rh: u32) {
+    let row_stride = dst.width.to_u64() * 4
+    let rwu = rw.to_u64()
+    let rhu = rh.to_u64()
+    let px = img.pixels.view_of()
+    for ly in 0..rhu {
+        let drow = (ry0 + ly) * row_stride
+        let srow = ly * rwu * 4
+        for lx in 0..rwu {
+            let didx = drow + (rx0 + lx) * 4
+            let sidx = srow + lx * 4
+            dst.data[didx] = px[sidx].to_f32() / 255.0
+            dst.data[didx + 1] = px[sidx + 1].to_f32() / 255.0
+            dst.data[didx + 2] = px[sidx + 2].to_f32() / 255.0
+            dst.data[didx + 3] = px[sidx + 3].to_f32() / 255.0
+        }
+    }
+}
+
+priv fn composite_buf_parallel(mut dst: FloatBuf, src: FloatBuf, opacity: f32, mode: BlendMode) needs { std.tasks.Tasks, GpuCompFx2D } {
     let wu = dst.width.to_u64()
     let hu = dst.height.to_u64()
     let row_stride = wu * 4
@@ -3724,6 +3762,25 @@ priv fn composite_buf_parallel(mut dst: FloatBuf, src: FloatBuf, opacity: f32, m
         x1_excl = (bx1 + 1).to_u64()
         y_start = by0.to_u64()
         y_end = (by1 + 1).to_u64()
+        if is_expensive_blend_mode(mode) && opacity > 1e-4 {
+            let rw = (x1_excl - x0).to_u32()
+            let rh = (y_end - y_start).to_u32()
+            let rwu = rw.to_u64()
+            let rhu = rh.to_u64()
+            if rwu * rhu >= 524288 {
+                let dst_roi = pack_float_buf_roi_rgba8(dst, x0, y_start, rw, rh)
+                let src_roi = pack_float_buf_roi_rgba8(src, x0, y_start, rw, rh)
+                match GpuCompFx2D.blend_rgba(dst_roi, src_roi, opacity, mode) {
+                    .Some(out) => {
+                        if out.width == rw && out.height == rh && out.pixels.len() >= rwu * rhu * 4 {
+                            unpack_rgba8_into_float_buf_roi(mut dst, out, x0, y_start, rw, rh)
+                            return
+                        }
+                    }
+                    .None => (),
+                }
+            }
+        }
     }
 
     if dst.height < 32 || (y_end - y_start) < 16 {
@@ -3899,10 +3956,42 @@ priv fn box_blur_3pass_rgba_parallel(move src: FloatBuf, sigma: f32) -> FloatBuf
     out
 }
 
-priv fn apply_gaussian_blur_parallel(move src: FloatBuf, sigma_in: f32) -> FloatBuf needs { std.tasks.Tasks } {
+priv fn apply_gaussian_blur_parallel(move src: FloatBuf, sigma_in: f32) -> FloatBuf needs { std.tasks.Tasks, GpuCompFx2D } {
     let sigma = clamp_f32(sigma_in, 0.0, 20.0)
     if sigma < 0.1 {
         return src
+    }
+    if sigma >= 1.5 {
+        let w = src.width.to_i32()
+        let h = src.height.to_i32()
+        let row_stride = src.width.to_u64() * 4
+        let (bx0, by0, bx1, by1) = active_alpha_bbox_parallel(src.data.view_of(), w, h, row_stride)
+        if bx1 < bx0 || by1 < by0 {
+            return src
+        }
+        let pad = std.f32.ceil(sigma * 3.0).to_i32() + 2
+        let rx0 = if bx0 > pad { bx0 - pad } else { 0 }
+        let ry0 = if by0 > pad { by0 - pad } else { 0 }
+        let rx1 = if bx1 + pad < w { bx1 + pad } else { w - 1 }
+        let ry1 = if by1 + pad < h { by1 + pad } else { h - 1 }
+        let rw = (rx1 - rx0 + 1).to_u32()
+        let rh = (ry1 - ry0 + 1).to_u32()
+        let rwu = rw.to_u64()
+        let rhu = rh.to_u64()
+        if rwu * rhu >= 65536 {
+            let rx0u = rx0.to_u64()
+            let ry0u = ry0.to_u64()
+            let roi_img = pack_float_buf_roi_rgba8(src, rx0u, ry0u, rw, rh)
+            match GpuCompFx2D.blur_rgba(roi_img, sigma) {
+                .Some(blurred) => {
+                    if blurred.width == rw && blurred.height == rh && blurred.pixels.len() >= rwu * rhu * 4 {
+                        unpack_rgba8_into_float_buf_roi(mut src, blurred, rx0u, ry0u, rw, rh)
+                        return src
+                    }
+                }
+                .None => (),
+            }
+        }
     }
     if sigma >= 4.0 && src.height >= 32 {
         return box_blur_3pass_rgba_parallel(move src, sigma)
@@ -3924,7 +4013,7 @@ priv fn apply_gaussian_blur_parallel(move src: FloatBuf, sigma_in: f32) -> Float
     blur_pass_v_parallel(tmp, r, weights.view_of())
 }
 
-priv fn apply_backdrop_blur_under_parallel(mut target: FloatBuf, layer: FloatBuf, sigma_in: f32) needs { std.tasks.Tasks } {
+priv fn apply_backdrop_blur_under_parallel(mut target: FloatBuf, layer: FloatBuf, sigma_in: f32) needs { std.tasks.Tasks, GpuCompFx2D } {
     let sigma = clamp_f32(sigma_in, 0.0, 24.0)
     if sigma < 0.1 {
         return
@@ -3995,7 +4084,7 @@ priv fn apply_backdrop_blur_under_parallel(mut target: FloatBuf, layer: FloatBuf
     }
 }
 
-priv fn apply_effects_parallel(move buf: FloatBuf, effects: [LayerEffect]) -> FloatBuf needs { std.tasks.Tasks } {
+priv fn apply_effects_parallel(move buf: FloatBuf, effects: [LayerEffect]) -> FloatBuf needs { std.tasks.Tasks, GpuCompFx2D } {
     let cur = buf
     for eff in effects {
         match eff {
@@ -4331,7 +4420,7 @@ priv fn render_node_parallel(
     parent_xf: Transform2D,
     mut target: FloatBuf,
     depth: u32,
-) needs { std.tasks.Tasks } {
+) needs { std.tasks.Tasks, GpuCompFx2D } {
     if depth > 64 || node_id.to_u64() >= canvas.nodes.len() {
         return
     }
@@ -4551,8 +4640,8 @@ priv fn render_node_parallel(
     }
 }
 
-/// Multi-core parallel rasterizer matching `render_rgba` across horizontal work-stolen row bands.
-pub fn render_rgba_parallel(canvas: Canvas2D) -> zmedia.ImageRgba needs { std.tasks.Tasks } fails { Error } {
+/// Multi-core parallel rasterizer with optional `GpuCompFx2D` acceleration for heavy blur/blend passes.
+pub fn render_rgba_parallel_gpu(canvas: Canvas2D) -> zmedia.ImageRgba needs { std.tasks.Tasks, GpuCompFx2D } fails { Error } {
     if canvas.width == 0 || canvas.height == 0 {
         fail make_error(.InvalidCanvas, "canvas width and height must be > 0")
     }
@@ -4568,4 +4657,11 @@ pub fn render_rgba_parallel(canvas: Canvas2D) -> zmedia.ImageRgba needs { std.ta
         render_node_parallel(canvas, root_id, id_xf, mut buf, 0)
     }
     to_rgba8_parallel(buf)
+}
+
+/// Multi-core parallel rasterizer matching `render_rgba` across horizontal work-stolen row bands.
+pub fn render_rgba_parallel(canvas: Canvas2D) -> zmedia.ImageRgba needs { std.tasks.Tasks } fails { Error } {
+    provide { GpuCompFx2D.CpuOnly } {
+        render_rgba_parallel_gpu(canvas)?
+    }
 }
