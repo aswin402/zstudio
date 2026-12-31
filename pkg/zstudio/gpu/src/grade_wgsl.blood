@@ -1,0 +1,841 @@
+namespace zstudio.gpu
+
+// Pure-Blood WGSL compute shader and uniform/LUT packer for Hardware Vulkan 2D Film Grade & Post-FX.
+// Binary ABI matches `apps/zstudio-ui/src/gpu_shim.c` and CPU math matches `zvector.apply_color_grade`.
+
+pub const GRADE_FLAG_CLARITY: u32 = 1u32
+pub const GRADE_FLAG_SHARPEN: u32 = 2u32
+pub const GRADE_FLAG_HALATION: u32 = 4u32
+pub const GRADE_FLAG_CA: u32 = 8u32
+pub const GRADE_FLAG_LUT: u32 = 16u32
+pub const GRADE_FLAG_WHEELS: u32 = 32u32
+pub const GRADE_FLAG_HSL: u32 = 64u32
+pub const GRADE_FLAG_OKLCH: u32 = 128u32
+pub const GRADE_FLAG_VIGNETTE: u32 = 256u32
+pub const GRADE_FLAG_GRAIN: u32 = 512u32
+
+/// Packed GPU buffers for `GRADE_POST_COMPUTE_WGSL`: 272-byte uniform buffer,
+/// 4096-byte fused 256-entry RGBA float32 LUT, and dispatch bitmask (clarity/sharpen/halation).
+pub struct PackedGradeGpu {
+    pub ubo: Vec<u8>,
+    pub lut: Vec<u8>,
+    pub dispatch_flags: u32,
+}
+
+priv fn grade_clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+priv fn grade_wheel_active(w: zvector.ColorWheel) -> bool {
+    std.f32.abs(w.sat) >= 1e-5f32 || std.f32.abs(w.luma) >= 1e-5f32
+}
+
+priv fn grade_hsl_center_deg(idx: u64) -> f32 {
+    if idx == 0u64 { 0.0f32 }
+    else if idx == 1u64 { 30.0f32 }
+    else if idx == 2u64 { 60.0f32 }
+    else if idx == 3u64 { 120.0f32 }
+    else if idx == 4u64 { 180.0f32 }
+    else if idx == 5u64 { 225.0f32 }
+    else if idx == 6u64 { 275.0f32 }
+    else { 320.0f32 }
+}
+
+priv fn push_grade_wheel(mut dst: Vec<u8>, w: zvector.ColorWheel) {
+    let rad = w.hue_deg * (std.f32.PI / 180.0f32)
+    let act: f32 = if grade_wheel_active(w) { 1.0f32 } else { 0.0f32 }
+    push_f32_le(mut dst, rad)
+    push_f32_le(mut dst, w.sat)
+    push_f32_le(mut dst, w.luma)
+    push_f32_le(mut dst, act)
+}
+
+/// Return `true` when `grade` can run entirely on the GPU compute film-grade shader.
+/// Falls back to CPU when an active `.cube` 3D LUT or any local mask is present.
+pub fn can_gpu_grade(grade: zvector.ColorGrade) -> bool {
+    let g = zvector.merge_preset_with_grade(grade)
+    let has_active_cube_lut = match g.lut {
+        .Some(l) => l.size >= 2u32 && std.f32.abs(g.lut_strength) > 1e-4f32,
+        .None => false,
+    }
+    if has_active_cube_lut {
+        return false
+    }
+    if !g.local_masks.is_empty() {
+        return false
+    }
+    true
+}
+
+/// Serialize the resolved `ColorGrade` uniform buffer (exact 272 bytes), fused 256-entry RGBA
+/// tone/levels LUT (exact 4096 bytes), and multi-pass dispatch flags (`flags & 7`).
+pub fn pack_grade_for_gpu(grade: zvector.ColorGrade, width: u32, height: u32, seed: u32) -> PackedGradeGpu {
+    let g = zvector.merge_preset_with_grade(grade)
+    let (lut_f32, has_lut) = zvector.build_grade_fused_lut_256(g)
+
+    // Accumulate 8 HSL mixer bands by index 0..7.
+    let hsl_h: [f32; 8] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let hsl_s: [f32; 8] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let hsl_l: [f32; 8] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    for i in 0..g.hsl_bands.len() {
+        let (band_idx, band) = g.hsl_bands[i]
+        let bi = band_idx.to_u64()
+        if bi < 8u64 {
+            hsl_h[bi] = hsl_h[bi] + band.hue_deg
+            hsl_s[bi] = grade_clamp_f32(hsl_s[bi] + band.sat, -1.0f32, 1.0f32)
+            hsl_l[bi] = grade_clamp_f32(hsl_l[bi] + band.luma, -1.0f32, 1.0f32)
+        }
+    }
+
+    let has_hsl = false
+    for bi in 0..8u64 {
+        if std.f32.abs(hsl_h[bi]) >= 1e-4f32 || std.f32.abs(hsl_s[bi]) >= 1e-5f32 || std.f32.abs(hsl_l[bi]) >= 1e-5f32 {
+            has_hsl = true
+        }
+    }
+
+    let has_wheels = grade_wheel_active(g.lift) || grade_wheel_active(g.gamma) || grade_wheel_active(g.gain)
+    let has_oklch = has_wheels
+        || has_hsl
+        || std.f32.abs(g.vibrance) > 1e-5f32
+        || std.f32.abs(g.saturation) > 1e-5f32
+
+    let flags: u32 = 0u32
+    if std.f32.abs(g.clarity) > 1e-4f32 { flags = flags | GRADE_FLAG_CLARITY }
+    if g.sharpen > 1e-4f32 { flags = flags | GRADE_FLAG_SHARPEN }
+    if g.halation > 1e-4f32 { flags = flags | GRADE_FLAG_HALATION }
+    if std.f32.abs(g.chromatic_aberration) > 1e-4f32 { flags = flags | GRADE_FLAG_CA }
+    if has_lut { flags = flags | GRADE_FLAG_LUT }
+    if has_wheels { flags = flags | GRADE_FLAG_WHEELS }
+    if has_hsl { flags = flags | GRADE_FLAG_HSL }
+    if has_oklch { flags = flags | GRADE_FLAG_OKLCH }
+    if std.f32.abs(g.vignette) > 1e-4f32 { flags = flags | GRADE_FLAG_VIGNETTE }
+    if g.grain > 1e-4f32 { flags = flags | GRADE_FLAG_GRAIN }
+
+    let wf = std.f32.max(width.to_f32(), 1.0f32)
+    let hf = std.f32.max(height.to_f32(), 1.0f32)
+    let grain_scale = 1.0f32 / grade_clamp_f32(g.grain_size, 0.5f32, 3.0f32)
+    let vig_feather = grade_clamp_f32(g.vignette_feather, 0.08f32, 1.0f32)
+    let clarity_sigma = grade_clamp_f32(std.f32.min(wf, hf) * 0.015f32, 2.0f32, 10.0f32)
+    let halation_sigma = if width >= 320u32 && height >= 200u32 {
+        let hw = (width / 2u32).to_f32()
+        let hh = (height / 2u32).to_f32()
+        2.0f32 * grade_clamp_f32(std.f32.min(hw, hh) * 0.032f32, 2.0f32, 12.0f32)
+    } else {
+        grade_clamp_f32(std.f32.min(wf, hf) * 0.032f32, 2.0f32, 12.0f32)
+    }
+
+    let ubo: Vec<u8> = Vec.with_capacity(272u64)
+    // [0..16] dims_seed
+    push_u32_le(mut ubo, width)
+    push_u32_le(mut ubo, height)
+    push_u32_le(mut ubo, seed)
+    push_u32_le(mut ubo, flags)
+    // [16..32] tone0
+    push_f32_le(mut ubo, g.exposure)
+    push_f32_le(mut ubo, g.contrast)
+    push_f32_le(mut ubo, g.highlights)
+    push_f32_le(mut ubo, g.shadows)
+    // [32..48] tone1
+    push_f32_le(mut ubo, g.whites)
+    push_f32_le(mut ubo, g.blacks)
+    push_f32_le(mut ubo, g.temp)
+    push_f32_le(mut ubo, g.tint)
+    // [48..64] color0
+    push_f32_le(mut ubo, g.vibrance)
+    push_f32_le(mut ubo, g.saturation)
+    push_f32_le(mut ubo, g.clarity)
+    push_f32_le(mut ubo, g.sharpen)
+    // [64..80] fx0
+    push_f32_le(mut ubo, g.grain)
+    push_f32_le(mut ubo, grain_scale)
+    push_f32_le(mut ubo, g.vignette)
+    push_f32_le(mut ubo, vig_feather)
+    // [80..96] fx1
+    push_f32_le(mut ubo, g.halation)
+    push_f32_le(mut ubo, g.chromatic_aberration)
+    push_f32_le(mut ubo, clarity_sigma)
+    push_f32_le(mut ubo, halation_sigma)
+    // [96..112] lift
+    push_grade_wheel(mut ubo, g.lift)
+    // [112..128] gamma
+    push_grade_wheel(mut ubo, g.gamma)
+    // [128..144] gain
+    push_grade_wheel(mut ubo, g.gain)
+    // [144..272] hsl[8]
+    for bi in 0..8u64 {
+        push_f32_le(mut ubo, hsl_h[bi])
+        push_f32_le(mut ubo, hsl_s[bi])
+        push_f32_le(mut ubo, hsl_l[bi])
+        push_f32_le(mut ubo, grade_hsl_center_deg(bi))
+    }
+
+    let lut: Vec<u8> = Vec.with_capacity(4096u64)
+    for i in 0..1024u64 {
+        let v: f32 = if i < lut_f32.len() { lut_f32[i] } else { 0.0f32 }
+        push_f32_le(mut lut, v)
+    }
+
+    PackedGradeGpu { ubo, lut, dispatch_flags: flags & 7u32 }
+}
+
+/// Build the 272-byte `GradeUniforms` buffer for `GRADE_POST_COMPUTE_WGSL`.
+pub fn build_grade_uniform_bytes(grade: zvector.ColorGrade, width: u32, height: u32, seed: u32) -> Vec<u8> {
+    let packed = pack_grade_for_gpu(grade, width, height, seed)
+    packed.ubo
+}
+
+/// Build the 4096-byte fused 256-entry RGBA float32 LUT buffer for `GRADE_POST_COMPUTE_WGSL`.
+pub fn build_grade_lut_bytes(grade: zvector.ColorGrade) -> Vec<u8> {
+    let packed = pack_grade_for_gpu(grade, 1u32, 1u32, 0u32)
+    packed.lut
+}
+
+/// Return the pure-WGSL 2D film-grade & post-FX compute shader source.
+pub fn grade_post_compute_wgsl() -> str {
+    GRADE_POST_COMPUTE_WGSL
+}
+
+/// Pure-WGSL compute shader implementing 32-bit linear + OkLCh film grading, clarity, sharpen,
+/// 8-band HSL mixer, fused levels/tone-curve LUT, optical halation, CA, vignette, and film grain.
+pub const GRADE_POST_COMPUTE_WGSL: str = """
+struct GradeUniforms {
+    dims_seed: vec4<u32>,
+    tone0: vec4<f32>,
+    tone1: vec4<f32>,
+    color0: vec4<f32>,
+    fx0: vec4<f32>,
+    fx1: vec4<f32>,
+    lift: vec4<f32>,
+    gamma: vec4<f32>,
+    gain: vec4<f32>,
+    hsl: array<vec4<f32>, 8>,
+};
+
+@group(0) @binding(0) var<uniform> u_grade: GradeUniforms;
+@group(0) @binding(1) var<storage, read> lut_buf: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> in_rgba: array<u32>;
+@group(0) @binding(3) var<storage, read_write> work_rgb: array<vec4<f32>>;
+@group(0) @binding(4) var<storage, read_write> aux_buf: array<vec4<f32>>;
+@group(0) @binding(5) var<storage, read_write> out_rgba: array<u32>;
+
+const PI: f32 = 3.14159265359;
+const FLAG_CLARITY: u32 = 1u;
+const FLAG_SHARPEN: u32 = 2u;
+const FLAG_HALATION: u32 = 4u;
+const FLAG_CA: u32 = 8u;
+const FLAG_LUT: u32 = 16u;
+const FLAG_WHEELS: u32 = 32u;
+const FLAG_HSL: u32 = 64u;
+const FLAG_OKLCH: u32 = 128u;
+const FLAG_VIGNETTE: u32 = 256u;
+const FLAG_GRAIN: u32 = 512u;
+
+fn safe_smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+    if (abs(e1 - e0) < 1e-6) {
+        return select(0.0, 1.0, x >= e1);
+    }
+    let t = clamp((x - e0) / (e1 - e0), 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+fn srgb_to_linear(c: f32) -> f32 {
+    let x = clamp(c, 0.0, 1.0);
+    if (x <= 0.04045) {
+        return x / 12.92;
+    }
+    return pow((x + 0.055) / 1.055, 2.4);
+}
+
+fn linear_to_srgb(c: f32) -> f32 {
+    let x = clamp(c, 0.0, 1.0);
+    if (x <= 0.0031308) {
+        return x * 12.92;
+    }
+    return 1.055 * pow(x, 1.0 / 2.4) - 0.055;
+}
+
+fn soft_shoulder(x: f32) -> f32 {
+    if (x <= 0.0) {
+        return 0.0;
+    }
+    let knee = 0.98;
+    if (x <= knee) {
+        return x;
+    }
+    let excess = x - knee;
+    let span = 1.0 - knee;
+    return knee + span * (excess / (excess + span * 0.15));
+}
+
+fn cbrt_signed(x: f32) -> f32 {
+    if (x == 0.0) {
+        return 0.0;
+    }
+    if (x > 0.0) {
+        return pow(x, 1.0 / 3.0);
+    }
+    return -pow(-x, 1.0 / 3.0);
+}
+
+fn linear_rgb_to_oklab(r: f32, g: f32, b: f32) -> vec3<f32> {
+    let l = 0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b;
+    let m = 0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b;
+    let s = 0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b;
+
+    let l_ = cbrt_signed(l);
+    let m_ = cbrt_signed(m);
+    let s_ = cbrt_signed(s);
+
+    let out_l = 0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_;
+    let out_a = 1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_;
+    let out_b = 0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_;
+    return vec3<f32>(out_l, out_a, out_b);
+}
+
+fn oklab_to_linear_rgb(l: f32, a: f32, b: f32) -> vec3<f32> {
+    let l_ = l + 0.3963377774 * a + 0.2158037573 * b;
+    let m_ = l - 0.1055613458 * a - 0.0638541728 * b;
+    let s_ = l - 0.0894841775 * a - 1.2914855480 * b;
+
+    let l3 = l_ * l_ * l_;
+    let m3 = m_ * m_ * m_;
+    let s3 = s_ * s_ * s_;
+
+    let r = 4.0767416621 * l3 - 3.3077115913 * m3 + 0.2309699292 * s3;
+    let g = -1.2684380046 * l3 + 2.6097574011 * m3 - 0.3413193965 * s3;
+    let out_b = -0.0041960863 * l3 - 0.7034186147 * m3 + 1.7076147010 * s3;
+    return vec3<f32>(r, g, out_b);
+}
+
+fn oklab_to_oklch(l: f32, a: f32, b: f32) -> vec3<f32> {
+    let c = sqrt(a * a + b * b);
+    var h = 0.0;
+    if (c > 1e-12) {
+        h = atan2(b, a) * (180.0 / PI);
+        if (h < 0.0) {
+            h = h + 360.0;
+        }
+    }
+    return vec3<f32>(l, c, h);
+}
+
+fn oklch_to_oklab(l: f32, c: f32, h_deg: f32) -> vec3<f32> {
+    let rad = h_deg * (PI / 180.0);
+    return vec3<f32>(l, c * cos(rad), c * sin(rad));
+}
+
+fn hue_diff_deg(a: f32, b: f32) -> f32 {
+    let d = a - b;
+    return abs(d - 360.0 * round(d / 360.0));
+}
+
+fn linear_rgb_hue_deg(r: f32, g: f32, b: f32) -> f32 {
+    let sr = linear_to_srgb(clamp(r, 0.0, 1.0));
+    let sg = linear_to_srgb(clamp(g, 0.0, 1.0));
+    let sb = linear_to_srgb(clamp(b, 0.0, 1.0));
+    let mx = max(sr, max(sg, sb));
+    let mn = min(sr, min(sg, sb));
+    let d = mx - mn;
+    if (d < 1e-5) {
+        return 0.0;
+    }
+    var h = 0.0;
+    if (mx == sr) {
+        h = ((sg - sb) / d) * 60.0;
+    } else if (mx == sg) {
+        h = (2.0 + (sb - sr) / d) * 60.0;
+    } else {
+        h = (4.0 + (sr - sg) / d) * 60.0;
+    }
+    if (h < 0.0) {
+        h = h + 360.0;
+    } else if (h >= 360.0) {
+        h = h - 360.0;
+    }
+    return h;
+}
+
+fn sample_fused_lut(v: f32, ch: u32) -> f32 {
+    let pos = clamp(v, 0.0, 1.0) * 255.0;
+    let i0 = u32(floor(pos));
+    let i1 = min(i0 + 1u, 255u);
+    let f = pos - f32(i0);
+    let e0 = lut_buf[i0];
+    let e1 = lut_buf[i1];
+    if (ch == 0u) {
+        return mix(e0.x, e1.x, f);
+    }
+    if (ch == 1u) {
+        return mix(e0.y, e1.y, f);
+    }
+    return mix(e0.z, e1.z, f);
+}
+
+fn gauss_weight(d: f32, sigma: f32) -> f32 {
+    let s = max(sigma, 0.35);
+    return exp(-(d * d) / (2.0 * s * s));
+}
+
+fn hash_u32(x: u32) -> u32 {
+    var v = x * 0x45D9F3Bu;
+    v = v ^ (v >> 16u);
+    v = v * 0x45D9F3Bu;
+    v = v ^ (v >> 16u);
+    return v;
+}
+
+fn hash_2d(ix: i32, iy: i32, seed: u32) -> f32 {
+    let h = bitcast<u32>(ix) * 374761393u + bitcast<u32>(iy) * 668265263u + seed * 1442695041u;
+    let m = hash_u32(h);
+    return (f32(m & 0x00FFFFFFu) / 16777216.0) * 2.0 - 1.0;
+}
+
+fn grain_noise(u: f32, v: f32, seed: u32) -> f32 {
+    let fx = floor(u);
+    let fy = floor(v);
+    let ix = i32(fx);
+    let iy = i32(fy);
+    let tx = u - fx;
+    let ty = v - fy;
+    let sx = tx * tx * (3.0 - 2.0 * tx);
+    let sy = ty * ty * (3.0 - 2.0 * ty);
+    let n00 = hash_2d(ix, iy, seed);
+    let n10 = hash_2d(ix + 1, iy, seed);
+    let n01 = hash_2d(ix, iy + 1, seed);
+    let n11 = hash_2d(ix + 1, iy + 1, seed);
+    return mix(mix(n00, n10, sx), mix(n01, n11, sx), sy);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_unpack(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = u_grade.dims_seed.x;
+    let h = u_grade.dims_seed.y;
+    if (gid.x >= w || gid.y >= h) {
+        return;
+    }
+    let idx = gid.y * w + gid.x;
+    let flags = u_grade.dims_seed.w;
+    var r = 0.0;
+    var g = 0.0;
+    var b = 0.0;
+    if ((flags & FLAG_CA) != 0u) {
+        let wf = max(f32(w), 1.0);
+        let hf = max(f32(h), 1.0);
+        let cx = wf * 0.5;
+        let cy = hf * 0.5;
+        let max_rad = max(sqrt(cx * cx + cy * cy), 1.0);
+        let ca_strength = u_grade.fx1.y * max(wf, hf) * 0.0045;
+        let xf = f32(gid.x) + 0.5;
+        let yf = f32(gid.y) + 0.5;
+        let dx = xf - cx;
+        let dy = yf - cy;
+        let rn = sqrt(dx * dx + dy * dy) / max_rad;
+        let shift = ca_strength * rn * rn;
+        let ux = select(0.0, dx / (rn * max_rad), rn > 1e-4);
+        let uy = select(0.0, dy / (rn * max_rad), rn > 1e-4);
+        let rx_u = u32(clamp(xf + ux * shift, 0.0, wf - 1.0));
+        let ry_u = u32(clamp(yf + uy * shift, 0.0, hf - 1.0));
+        let bx_u = u32(clamp(xf - ux * shift, 0.0, wf - 1.0));
+        let by_u = u32(clamp(yf - uy * shift, 0.0, hf - 1.0));
+        let px_r = in_rgba[ry_u * w + rx_u];
+        let px_g = in_rgba[idx];
+        let px_b = in_rgba[by_u * w + bx_u];
+        r = srgb_to_linear(f32(px_r & 0xFFu) / 255.0);
+        g = srgb_to_linear(f32((px_g >> 8u) & 0xFFu) / 255.0);
+        b = srgb_to_linear(f32((px_b >> 16u) & 0xFFu) / 255.0);
+    } else {
+        let px_in = in_rgba[idx];
+        r = srgb_to_linear(f32(px_in & 0xFFu) / 255.0);
+        g = srgb_to_linear(f32((px_in >> 8u) & 0xFFu) / 255.0);
+        b = srgb_to_linear(f32((px_in >> 16u) & 0xFFu) / 255.0);
+    }
+    let luma = max(0.0, 0.2126 * r + 0.7152 * g + 0.0722 * b);
+    work_rgb[idx] = vec4<f32>(r, g, b, luma);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_blur_h_clarity(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = u_grade.dims_seed.x;
+    let h = u_grade.dims_seed.y;
+    if (gid.x >= w || gid.y >= h) {
+        return;
+    }
+    let sigma = max(u_grade.fx1.z, 0.35);
+    let rad = clamp(i32(ceil(sigma * 2.5)), 1, 24);
+    let max_x = i32(w) - 1;
+    let xi = i32(gid.x);
+    let row = gid.y * w;
+    var sum = 0.0;
+    var wsum = 0.0;
+    for (var k = -rad; k <= rad; k = k + 1) {
+        let sx = u32(clamp(xi + k, 0, max_x));
+        let wt = gauss_weight(f32(k), sigma);
+        sum = sum + work_rgb[row + sx].w * wt;
+        wsum = wsum + wt;
+    }
+    let idx = row + gid.x;
+    aux_buf[idx] = vec4<f32>(sum / max(wsum, 1e-6), 0.0, 0.0, 0.0);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_apply_clarity(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = u_grade.dims_seed.x;
+    let h = u_grade.dims_seed.y;
+    if (gid.x >= w || gid.y >= h) {
+        return;
+    }
+    let sigma = max(u_grade.fx1.z, 0.35);
+    let rad = clamp(i32(ceil(sigma * 2.5)), 1, 24);
+    let max_y = i32(h) - 1;
+    let yi = i32(gid.y);
+    var sum = 0.0;
+    var wsum = 0.0;
+    for (var k = -rad; k <= rad; k = k + 1) {
+        let sy = u32(clamp(yi + k, 0, max_y));
+        let wt = gauss_weight(f32(k), sigma);
+        sum = sum + aux_buf[sy * w + gid.x].x * wt;
+        wsum = wsum + wt;
+    }
+    let blurred = sum / max(wsum, 1e-6);
+    let idx = gid.y * w + gid.x;
+    let c = work_rgb[idx];
+    let l = c.w;
+    let lc = clamp(l, 0.0, 1.0);
+    let mid_w = clamp(4.0 * lc * (1.0 - lc), 0.12, 1.0);
+    let detail = l - blurred;
+    let delta = detail * (u_grade.color0.z * 0.65) * mid_w;
+    let sc = select(1.0, clamp((l + delta) / l, 0.25, 2.5), l > 1e-4);
+    let rgb = max(vec3<f32>(0.0), c.xyz * sc);
+    let new_luma = max(0.0, dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722)));
+    work_rgb[idx] = vec4<f32>(rgb, new_luma);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_blur_h_sharpen(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = u_grade.dims_seed.x;
+    let h = u_grade.dims_seed.y;
+    if (gid.x >= w || gid.y >= h) {
+        return;
+    }
+    let sigma = 1.2;
+    let rad = 3;
+    let max_x = i32(w) - 1;
+    let xi = i32(gid.x);
+    let row = gid.y * w;
+    var sum = 0.0;
+    var wsum = 0.0;
+    for (var k = -rad; k <= rad; k = k + 1) {
+        let sx = u32(clamp(xi + k, 0, max_x));
+        let wt = gauss_weight(f32(k), sigma);
+        sum = sum + work_rgb[row + sx].w * wt;
+        wsum = wsum + wt;
+    }
+    let idx = row + gid.x;
+    aux_buf[idx] = vec4<f32>(sum / max(wsum, 1e-6), 0.0, 0.0, 0.0);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_apply_sharpen(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = u_grade.dims_seed.x;
+    let h = u_grade.dims_seed.y;
+    if (gid.x >= w || gid.y >= h) {
+        return;
+    }
+    let sigma = 1.2;
+    let rad = 3;
+    let max_y = i32(h) - 1;
+    let yi = i32(gid.y);
+    var sum = 0.0;
+    var wsum = 0.0;
+    for (var k = -rad; k <= rad; k = k + 1) {
+        let sy = u32(clamp(yi + k, 0, max_y));
+        let wt = gauss_weight(f32(k), sigma);
+        sum = sum + aux_buf[sy * w + gid.x].x * wt;
+        wsum = wsum + wt;
+    }
+    let blurred = sum / max(wsum, 1e-6);
+    let idx = gid.y * w + gid.x;
+    let c = work_rgb[idx];
+    let l = c.w;
+    let detail = l - blurred;
+    let delta = detail * (u_grade.color0.w * 0.65);
+    let sc = select(1.0, clamp((l + delta) / l, 0.2, 3.0), l > 1e-4);
+    work_rgb[idx] = vec4<f32>(max(vec3<f32>(0.0), c.xyz * sc), l);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_grade_core(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = u_grade.dims_seed.x;
+    let h = u_grade.dims_seed.y;
+    if (gid.x >= w || gid.y >= h) {
+        return;
+    }
+    let idx = gid.y * w + gid.x;
+    let flags = u_grade.dims_seed.w;
+    let c = work_rgb[idx];
+    var r = max(0.0, c.x);
+    var g = max(0.0, c.y);
+    var b = max(0.0, c.z);
+
+    let exposure = u_grade.tone0.x;
+    let contrast = u_grade.tone0.y;
+    let highlights = u_grade.tone0.z;
+    let shadows = u_grade.tone0.w;
+    let whites = u_grade.tone1.x;
+    let blacks = u_grade.tone1.y;
+    let temp = u_grade.tone1.z;
+    let tint = u_grade.tone1.w;
+    let vibrance = u_grade.color0.x;
+    let saturation = u_grade.color0.y;
+
+    if (abs(exposure) > 1e-5) {
+        let ev_gain = exp2(exposure);
+        r = r * ev_gain;
+        g = g * ev_gain;
+        b = b * ev_gain;
+    }
+    if (abs(temp) > 1e-5 || abs(tint) > 1e-5) {
+        let wb_r = exp2(temp * 0.42 + tint * 0.14);
+        let wb_g = exp2(-tint * 0.28);
+        let wb_b = exp2(-temp * 0.42 + tint * 0.14);
+        r = r * wb_r;
+        g = g * wb_g;
+        b = b * wb_b;
+    }
+    if (abs(highlights) > 1e-5 || abs(shadows) > 1e-5 || abs(whites) > 1e-5 || abs(blacks) > 1e-5) {
+        let lum = max(0.0, 0.2126 * r + 0.7152 * g + 0.0722 * b);
+        let lum_p = clamp(select(0.0, pow(max(lum, 1e-6), 1.0 / 2.2), lum > 0.0), 0.0, 1.5);
+        let sh_w = 1.0 - safe_smoothstep(0.02, 0.55, lum_p);
+        let hi_w = safe_smoothstep(0.35, 0.92, lum_p);
+        let wh_w = safe_smoothstep(0.65, 1.05, lum_p);
+        let bl_w = 1.0 - safe_smoothstep(0.0, 0.30, lum_p);
+        let ev_delta = shadows * 0.85 * sh_w + highlights * 0.80 * hi_w + whites * 0.55 * wh_w + blacks * 0.45 * bl_w;
+        let sc = exp2(ev_delta);
+        let lift_black = blacks * 0.035 * bl_w;
+        r = max(0.0, r * sc + lift_black);
+        g = max(0.0, g * sc + lift_black);
+        b = max(0.0, b * sc + lift_black);
+    }
+    if (abs(contrast) > 1e-5) {
+        let pivot = 0.18;
+        let c_pow = exp2(contrast * 0.85);
+        r = select(0.0, pivot * pow(max(r, 1e-6) / pivot, c_pow), r > 1e-6);
+        g = select(0.0, pivot * pow(max(g, 1e-6) / pivot, c_pow), g > 1e-6);
+        b = select(0.0, pivot * pow(max(b, 1e-6) / pivot, c_pow), b > 1e-6);
+    }
+    if ((flags & FLAG_OKLCH) != 0u) {
+        let pre_r = r;
+        let pre_g = g;
+        let pre_b = b;
+        let lab = linear_rgb_to_oklab(r, g, b);
+        if ((flags & FLAG_WHEELS) == 0u && (flags & FLAG_HSL) == 0u && abs(vibrance) <= 1e-5) {
+            let s_scale = max(0.0, 1.0 + saturation);
+            let rgb_s = oklab_to_linear_rgb(lab.x, lab.y * s_scale, lab.z * s_scale);
+            r = max(0.0, rgb_s.x);
+            g = max(0.0, rgb_s.y);
+            b = max(0.0, rgb_s.z);
+        } else {
+            let lch0 = oklab_to_oklch(lab.x, lab.y, lab.z);
+            var cl = lch0.x;
+            var cc = lch0.y;
+            var ch = lch0.z;
+            if ((flags & FLAG_WHEELS) != 0u) {
+                let l_n = clamp(cl, 0.0, 1.0);
+                let w_lift = 1.0 - safe_smoothstep(0.0, 0.52, l_n);
+                let w_gain = safe_smoothstep(0.45, 1.0, l_n);
+                let w_gamma = max(0.0, 1.0 - w_lift * 0.85 - w_gain * 0.85);
+                cl = clamp(cl + u_grade.lift.z * 0.35 * w_lift + u_grade.gamma.z * 0.35 * w_gamma + u_grade.gain.z * 0.35 * w_gain, 0.0, 1.35);
+                var oab = oklch_to_oklab(cl, cc, ch);
+                if (u_grade.lift.w > 0.5) {
+                    let amt = u_grade.lift.y * 0.14 * w_lift;
+                    oab.y = oab.y + amt * cos(u_grade.lift.x);
+                    oab.z = oab.z + amt * sin(u_grade.lift.x);
+                }
+                if (u_grade.gamma.w > 0.5) {
+                    let amt = u_grade.gamma.y * 0.14 * w_gamma;
+                    oab.y = oab.y + amt * cos(u_grade.gamma.x);
+                    oab.z = oab.z + amt * sin(u_grade.gamma.x);
+                }
+                if (u_grade.gain.w > 0.5) {
+                    let amt = u_grade.gain.y * 0.14 * w_gain;
+                    oab.y = oab.y + amt * cos(u_grade.gain.x);
+                    oab.z = oab.z + amt * sin(u_grade.gain.x);
+                }
+                let nlch = oklab_to_oklch(oab.x, oab.y, oab.z);
+                cl = nlch.x;
+                cc = nlch.y;
+                ch = nlch.z;
+            }
+            if ((flags & FLAG_HSL) != 0u && cc > 1e-4) {
+                let sel_hue = linear_rgb_hue_deg(pre_r, pre_g, pre_b);
+                var dh = 0.0;
+                var ds = 0.0;
+                var dl = 0.0;
+                for (var bi: u32 = 0u; bi < 8u; bi = bi + 1u) {
+                    let band = u_grade.hsl[bi];
+                    let dist = hue_diff_deg(sel_hue, band.w);
+                    let half_w = 42.0;
+                    if (dist < half_w) {
+                        let u = dist / half_w;
+                        let wt = 0.5 * (1.0 + cos(u * PI));
+                        dh = dh + band.x * wt;
+                        ds = ds + band.y * wt;
+                        dl = dl + band.z * wt;
+                    }
+                }
+                ch = ch + dh;
+                ch = ch - 360.0 * floor(ch / 360.0);
+                cc = max(0.0, cc * max(0.0, 1.0 + ds));
+                cl = clamp(cl + dl * 0.22 * clamp(cc * 6.0, 0.0, 1.0), 0.0, 1.35);
+            }
+            if (abs(vibrance) > 1e-5) {
+                let low_sat_w = clamp(1.0 - cc / 0.28, 0.15, 1.0);
+                let skin_dist = hue_diff_deg(ch, 38.0);
+                var skin_protect = 1.0;
+                if (skin_dist < 26.0 && vibrance > 0.0) {
+                    skin_protect = 0.35 + 0.65 * (skin_dist / 26.0);
+                }
+                let v_scale = max(0.0, 1.0 + vibrance * 0.90 * low_sat_w * skin_protect);
+                cc = cc * v_scale;
+            }
+            if (abs(saturation) > 1e-5) {
+                cc = cc * max(0.0, 1.0 + saturation);
+            }
+            let flab = oklch_to_oklab(cl, cc, ch);
+            let rgb_f = oklab_to_linear_rgb(flab.x, flab.y, flab.z);
+            r = max(0.0, rgb_f.x);
+            g = max(0.0, rgb_f.y);
+            b = max(0.0, rgb_f.z);
+        }
+    }
+    if ((flags & FLAG_LUT) != 0u) {
+        let cr = sample_fused_lut(linear_to_srgb(soft_shoulder(r)), 0u);
+        let cg = sample_fused_lut(linear_to_srgb(soft_shoulder(g)), 1u);
+        let cb = sample_fused_lut(linear_to_srgb(soft_shoulder(b)), 2u);
+        r = srgb_to_linear(cr);
+        g = srgb_to_linear(cg);
+        b = srgb_to_linear(cb);
+    }
+
+    var bright = 0.0;
+    if ((flags & FLAG_HALATION) != 0u) {
+        let lum = max(0.0, 0.2126 * r + 0.7152 * g + 0.0722 * b);
+        let l_perc = select(0.0, pow(clamp(lum, 1e-6, 4.0), 1.0 / 2.2), lum > 0.0);
+        bright = select(0.0, (l_perc - 0.72) / 0.28, l_perc > 0.72);
+    }
+    work_rgb[idx] = vec4<f32>(r, g, b, bright);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_blur_h_halation(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = u_grade.dims_seed.x;
+    let h = u_grade.dims_seed.y;
+    if (gid.x >= w || gid.y >= h) {
+        return;
+    }
+    let sigma = max(u_grade.fx1.w, 0.35);
+    let rad = clamp(i32(ceil(sigma * 2.5)), 1, 32);
+    let max_x = i32(w) - 1;
+    let xi = i32(gid.x);
+    let row = gid.y * w;
+    var sum = 0.0;
+    var wsum = 0.0;
+    for (var k = -rad; k <= rad; k = k + 1) {
+        let sx = u32(clamp(xi + k, 0, max_x));
+        let wt = gauss_weight(f32(k), sigma);
+        sum = sum + work_rgb[row + sx].w * wt;
+        wsum = wsum + wt;
+    }
+    let idx = row + gid.x;
+    aux_buf[idx] = vec4<f32>(sum / max(wsum, 1e-6), 0.0, 0.0, 0.0);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_finalize(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = u_grade.dims_seed.x;
+    let h = u_grade.dims_seed.y;
+    if (gid.x >= w || gid.y >= h) {
+        return;
+    }
+    let idx = gid.y * w + gid.x;
+    let flags = u_grade.dims_seed.w;
+    let seed = u_grade.dims_seed.z;
+    var rgb = work_rgb[idx].xyz;
+
+    if ((flags & FLAG_HALATION) != 0u) {
+        let sigma = max(u_grade.fx1.w, 0.35);
+        let rad = clamp(i32(ceil(sigma * 2.5)), 1, 32);
+        let max_y = i32(h) - 1;
+        let yi = i32(gid.y);
+        var sum = 0.0;
+        var wsum = 0.0;
+        for (var k = -rad; k <= rad; k = k + 1) {
+            let sy = u32(clamp(yi + k, 0, max_y));
+            let wt = gauss_weight(f32(k), sigma);
+            sum = sum + aux_buf[sy * w + gid.x].x * wt;
+            wsum = wsum + wt;
+        }
+        let glow = sum / max(wsum, 1e-6);
+        if (glow > 1e-4) {
+            let amt = glow * (u_grade.fx1.x * 0.55);
+            rgb = rgb + vec3<f32>(amt, amt * 0.32, amt * 0.08);
+        }
+    }
+
+    var sr = linear_to_srgb(soft_shoulder(rgb.x));
+    var sg = linear_to_srgb(soft_shoulder(rgb.y));
+    var sb = linear_to_srgb(soft_shoulder(rgb.z));
+
+    let wf = max(f32(w), 1.0);
+    let hf = max(f32(h), 1.0);
+
+    if ((flags & FLAG_VIGNETTE) != 0u) {
+        let cx = wf * 0.5;
+        let cy = hf * 0.5;
+        let dx = (f32(gid.x) + 0.5 - cx) / max(cx, 1.0);
+        let dy = (f32(gid.y) + 0.5 - cy) / max(cy, 1.0);
+        let dist = sqrt(dx * dx + dy * dy) / 1.4142135;
+        let vig_amt = u_grade.fx0.z;
+        let vig_f = u_grade.fx0.w;
+        let inner = max(0.0, 0.92 - vig_f * 0.72);
+        let mask = safe_smoothstep(inner, 1.02, dist);
+        var mult = 1.0;
+        if (vig_amt > 0.0) {
+            mult = 1.0 - vig_amt * 0.78 * mask;
+        } else {
+            mult = 1.0 + (-vig_amt) * 0.45 * mask;
+        }
+        sr = clamp(sr * mult, 0.0, 1.0);
+        sg = clamp(sg * mult, 0.0, 1.0);
+        sb = clamp(sb * mult, 0.0, 1.0);
+    }
+
+    if ((flags & FLAG_GRAIN) != 0u) {
+        let lum = clamp(0.2126 * sr + 0.7152 * sg + 0.0722 * sb, 0.0, 1.0);
+        let bell = 4.0 * lum * (1.0 - lum);
+        let ref_dim = max(1.0, sqrt(wf * hf));
+        let freq = min(ref_dim, 900.0) * 0.65 * u_grade.fx0.y;
+        let u_n = (f32(gid.x) + 0.5) / wf;
+        let v_n = (f32(gid.y) + 0.5) / hf;
+        let n_l = grain_noise(u_n * freq, v_n * freq, seed);
+        let n_c = grain_noise(u_n * freq * 1.13 + 37.0, v_n * freq * 1.13 + 19.0, seed + 7919u);
+        let amp = u_grade.fx0.x * 0.14 * bell;
+        sr = clamp(sr + (n_l + n_c * 0.18) * amp, 0.0, 1.0);
+        sg = clamp(sg + (n_l - n_c * 0.08) * amp, 0.0, 1.0);
+        sb = clamp(sb + (n_l - n_c * 0.18) * amp, 0.0, 1.0);
+    }
+
+    let r8 = u32(clamp(sr, 0.0, 1.0) * 255.0 + 0.5);
+    let g8 = u32(clamp(sg, 0.0, 1.0) * 255.0 + 0.5);
+    let b8 = u32(clamp(sb, 0.0, 1.0) * 255.0 + 0.5);
+    let alpha_orig = in_rgba[idx] & 0xFF000000u;
+    out_rgba[idx] = r8 | (g8 << 8u) | (b8 << 16u) | alpha_orig;
+}
+"""

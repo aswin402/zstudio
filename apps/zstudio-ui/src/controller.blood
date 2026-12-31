@@ -1179,6 +1179,33 @@ pub fn active_solid_twist(doc: zstudio.ir.Document, solid_name: str) -> f32 {
     0.0
 }
 
+/// Effective non-destructive Z-axis bend angle in degrees (`-90..90`, default `0`).
+pub fn active_solid_bend(doc: zstudio.ir.Document, solid_name: str) -> f32 {
+    let path = "solid(${solid_name}).bend"
+    if find_override_number(doc, path) is .Some(v) {
+        return std.f32.clamp(v, -90.0, 90.0)
+    }
+    0.0
+}
+
+/// Effective non-destructive mirror axis (`""`, `"x"`, `"y"`, or `"z"`).
+pub fn active_solid_mirror_axis(doc: zstudio.ir.Document, solid_name: str) -> str {
+    let path = "solid(${solid_name}).mirror_axis"
+    if find_override_text(doc, path) is .Some(raw) {
+        let ax = raw.trim()
+        if ax == "x" || ax == "X" {
+            return "x"
+        }
+        if ax == "y" || ax == "Y" {
+            return "y"
+        }
+        if ax == "z" || ax == "Z" {
+            return "z"
+        }
+    }
+    ""
+}
+
 /// Whether `solid_name` has any active non-destructive CAD modifier override.
 pub fn solid_has_cad_mods(doc: zstudio.ir.Document, solid_name: str) -> bool {
     let prefix = "solid(${solid_name})."
@@ -1189,6 +1216,8 @@ pub fn solid_has_cad_mods(doc: zstudio.ir.Document, solid_name: str) -> bool {
             || path == "${prefix}taubin_iters"
             || path == "${prefix}taper"
             || path == "${prefix}twist"
+            || path == "${prefix}bend"
+            || path == "${prefix}mirror_axis"
         {
             return true
         }
@@ -3610,8 +3639,232 @@ pub fn try_pathtrace_viewport_vulkan(mut state: StudioState, spp_batch: u32) -> 
     try_pathtrace_viewport_vulkan_ex(mut state, spp_batch, false)
 }
 
-/// Render viewport via hardware Vulkan `wgpu-native v29` (raster PBR/ZSL or compute PT) when eligible, otherwise 16-core CPU `zcad`.
+priv fn clone_u32_vec(src: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(src.len())
+    for i in 0..src.len() {
+        out.push(src[i])
+    }
+    out
+}
+
+priv fn clear_comp_ungraded_cache(mut state: StudioState) {
+    state.cached_comp_ungraded_rgba = .None
+    state.cached_comp_ungraded_sig = 0
+    state.cached_comp_ungraded_fast = false
+    state.cached_comp_ungraded_stage_rect = .None
+    state.cached_comp_ungraded_mrt_w = 0
+    state.cached_comp_ungraded_mrt_h = 0
+    state.cached_comp_ungraded_mrt_object_id = []
+}
+
+/// Compute a signature covering every scene, camera, frame, and non-grade override input
+/// that affects the ungraded `Comp2D` raster. Excludes `comp(<comp_name>).grade.*` overrides
+/// so interactive Color Tab slider drags hit the cached ungraded RGBA buffer in < 2 ms.
+pub fn compute_comp_ungraded_sig(
+    state: StudioState,
+    doc: zstudio.ir.Document,
+    comp_name: str,
+) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    h = hash_mix(h, state.reload_count)
+    h = hash_mix_str(h, state.last_source_text)
+    h = hash_mix_str(h, comp_name)
+    h = hash_mix(h, state.current_frame)
+    h = hash_mix(h, if state.proxy_half { 1u64 } else { 0u64 })
+    h = hash_mix(h, if state.gpu_vk_enabled { 1u64 } else { 0u64 })
+    h = hash_mix(h, render_mode_index(state.render_mode))
+    h = hash_mix(h, channel_inspect_index(state.channel_inspect))
+    h = hash_mix(h, quant_i64(state.section_ratio.to_f64(), 100.0))
+    let env_id: u64 = match state.env_override {
+        .Some(ep) => env_preset_id(ep),
+        .None => 0u64,
+    }
+    h = hash_mix(h, env_id)
+    h = hash_mix(h, if state.orbit_active { 1u64 } else { 0u64 })
+    if state.orbit_active {
+        h = hash_mix(h, quant_i64(state.orbit_yaw, 10.0))
+        h = hash_mix(h, quant_i64(state.orbit_pitch, 10.0))
+        h = hash_mix(h, quant_i64(state.orbit_zoom, 100.0))
+        h = hash_mix(h, quant_i64(state.orbit_pan_x, 1000.0))
+        h = hash_mix(h, quant_i64(state.orbit_pan_y, 1000.0))
+    }
+    let iso_id: u64 = match state.isolated_solid {
+        .Some(si) => si + 1u64,
+        .None => 0u64,
+    }
+    let foc_id: u64 = match state.focus_solid {
+        .Some(si) => si + 1u64,
+        .None => 0u64,
+    }
+    h = hash_mix(h, iso_id)
+    h = hash_mix(h, foc_id)
+    h = hash_mix(h, state.pt_target_spp.to_u64())
+    h = hash_mix(h, state.pt_bounces.to_u64())
+    h = hash_mix(h, if state.pt_denoise { 1u64 } else { 0u64 })
+    let grade_prefix = "comp(${comp_name}).grade."
+    let entries = doc.overrides.entries
+    for i in 0..entries.len() {
+        let .Some(key) = entries.key_view_at(i) else { continue }
+        if key.starts_with(grade_prefix) {
+            continue
+        }
+        h = hash_mix_str(h, key)
+        if entries.value_view_at(i) is .Some(val) {
+            match val {
+                .Number(n) => {
+                    h = hash_mix(h, 1u64)
+                    h = hash_mix(h, std.f64.to_bits(n))
+                }
+                .Text(s) => {
+                    h = hash_mix(h, 2u64)
+                    h = hash_mix_str(h, s)
+                }
+                .Bool(b) => {
+                    h = hash_mix(h, 3u64)
+                    h = hash_mix(h, if b { 1u64 } else { 0u64 })
+                }
+                .Color(c) => {
+                    h = hash_mix(h, 4u64)
+                    h = hash_mix(h, std.f32.to_bits(c.r).to_u64())
+                    h = hash_mix(h, std.f32.to_bits(c.g).to_u64())
+                    h = hash_mix(h, std.f32.to_bits(c.b).to_u64())
+                    h = hash_mix(h, std.f32.to_bits(c.a).to_u64())
+                }
+                .Vec3(v) => {
+                    h = hash_mix(h, 5u64)
+                    h = hash_mix(h, std.f64.to_bits(v.x))
+                    h = hash_mix(h, std.f64.to_bits(v.y))
+                    h = hash_mix(h, std.f64.to_bits(v.z))
+                }
+            }
+        }
+    }
+    h
+}
+
+/// Render `Comp2D` using live Vulkan `UiGpuStage3D` / `UiGpuPostGrade` with an ungraded RGBA cache.
+/// Color Tab slider edits reuse the cached ungraded frame and re-run only the 2D film grade pass.
+/// Keeps `state.viewport_raw_rgba` as `.None` unless `state.split_compare` is enabled.
+pub fn render_viewport_comp2d_gpu_or_cpu(
+    mut state: StudioState,
+    force_fast: bool,
+) needs { std.tasks.Tasks, GpuShim } {
+    let t0 = std.perf.now_ns()
+    let (_fast, eff_fast, _foc_name) = prepare_render_pass(mut state, force_fast)
+    let doc = state.session.doc_view()
+    if doc.comps.is_empty() {
+        finish_render_pass(mut state, t0, false)
+        return ()
+    }
+    if try_serve_cached_comp_frame(mut state, t0) {
+        return ()
+    }
+    let comp = doc.comps[0]
+    let cname = comp.name.clone()
+    let tick = zmotion.Tick.from_frame(state.current_frame, comp.fps)
+    let sig = compute_comp_ungraded_sig(state, doc, cname)
+    let cache_hit = match state.cached_comp_ungraded_rgba {
+        .Some(_) => state.cached_comp_ungraded_sig == sig && (eff_fast || !state.cached_comp_ungraded_fast),
+        .None => false,
+    }
+    if !cache_hit {
+        let opts = make_frame_render_options(state, doc, eff_fast, true)
+        let res = if state.gpu_vk_enabled {
+            provide { UiGpuStage3D, UiGpuPostGrade } {
+                try zstudio.ir.render_frame_parallel_gpu(doc, cname, tick, opts)
+            }
+        } else {
+            provide { zstudio.ir.GpuStage3D.CpuOnly, zstudio.ir.GpuPostGrade.CpuOnly } {
+                try zstudio.ir.render_frame_parallel_gpu(doc, cname, tick, opts)
+            }
+        }
+        match res {
+            .Ok(r) => {
+                state.cached_comp_ungraded_rgba = .Some(r.rgba)
+                state.cached_comp_ungraded_sig = sig
+                state.cached_comp_ungraded_fast = eff_fast
+                state.cached_comp_ungraded_stage_rect = r.stage_rect
+                match r.mrt {
+                    .Some(m) => {
+                        state.cached_comp_ungraded_mrt_w = m.rgba.width
+                        state.cached_comp_ungraded_mrt_h = m.rgba.height
+                        state.cached_comp_ungraded_mrt_object_id = m.object_id
+                    }
+                    .None => {
+                        state.cached_comp_ungraded_mrt_w = 0
+                        state.cached_comp_ungraded_mrt_h = 0
+                        state.cached_comp_ungraded_mrt_object_id = []
+                    }
+                }
+            }
+            .Err(err) => {
+                state.status_text = "Render error: ${err.detail}"
+                finish_render_pass(mut state, t0, false)
+                return ()
+            }
+        }
+    }
+    let .Some(ungraded) = state.cached_comp_ungraded_rgba else {
+        finish_render_pass(mut state, t0, false)
+        return ()
+    }
+    state.viewport_stage_rect = state.cached_comp_ungraded_stage_rect
+    state.viewport_mrt_w = state.cached_comp_ungraded_mrt_w
+    state.viewport_mrt_h = state.cached_comp_ungraded_mrt_h
+    state.viewport_object_id = clone_u32_vec(state.cached_comp_ungraded_mrt_object_id.view_of())
+
+    let eff_grade_opt = zstudio.ir.resolve_effective_comp_grade_for_frame(doc, cname, tick)
+    let seed = (tick.value & 0xFFFFFFFFu64).to_u32()
+    let graded_on_gpu = false
+    let final_rgba: zmedia.ImageRgba = match eff_grade_opt {
+        .Some(g) => {
+            if g.is_identity() {
+                clone_image_rgba(ungraded)
+            } else {
+                let gpu_res: Option<zmedia.ImageRgba> = if state.gpu_vk_enabled {
+                    try_grade_vulkan_rgba(ungraded, g, seed)
+                } else {
+                    .None
+                }
+                match gpu_res {
+                    .Some(gpu_img) => {
+                        graded_on_gpu = true
+                        gpu_img
+                    }
+                    .None => zvector.apply_color_grade_parallel(ungraded, g, seed),
+                }
+            }
+        }
+        .None => clone_image_rgba(ungraded),
+    }
+
+    if state.total_frames > 1 && state.total_frames <= 180 && (state.playing || !eff_fast) {
+        state.frame_cache.insert(state.current_frame, clone_image_rgba(final_rgba))
+    }
+    if state.split_compare {
+        let raw_copy = clone_image_rgba(ungraded)
+        let composed = compose_split_image(raw_copy, final_rgba, state.split_ratio)
+        let hist_copy = clone_image_rgba(final_rgba)
+        state.viewport_raw_rgba = .Some(move raw_copy)
+        state.viewport_graded_rgba = .Some(move final_rgba)
+        finalize_presented_frame(mut state, hist_copy, move composed)
+    } else {
+        state.viewport_raw_rgba = .None
+        state.viewport_graded_rgba = .None
+        let hist_copy = clone_image_rgba(final_rgba)
+        finalize_presented_frame(mut state, hist_copy, move final_rgba)
+    }
+    state.pt_current_spp = if eff_fast { 0 } else { state.pt_target_spp }
+    state.last_render_backend = if graded_on_gpu { .VkPbr } else { .Cpu }
+    finish_render_pass(mut state, t0, true)
+}
+
+/// Render viewport via hardware Vulkan `wgpu-native v29` (Comp2D live grade, raster PBR/ZSL, or compute PT) when eligible, otherwise 16-core CPU `zcad`.
 pub fn render_viewport_gpu_or_cpu(mut state: StudioState, force_fast: bool) needs { std.tasks.Tasks, GpuShim } {
+    if state.viewport_mode == .Comp2D && state.session.doc_view().comps.len() > 0 {
+        render_viewport_comp2d_gpu_or_cpu(mut state, force_fast)
+        return ()
+    }
     if state.render_mode == .Pathtrace {
         state.pt_current_spp = 0
         state.pt_cam_sig = 0
@@ -3664,6 +3917,12 @@ pub fn flush_pending_render_gpu_or_cpu(mut state: StudioState) -> bool needs { s
         && !state.turntable_playing
     {
         if std.perf.now_ns() >= state.hd_settle_deadline_ns {
+            if state.viewport_mode == .Comp2D && state.session.doc_view().comps.len() > 0 {
+                state.needs_hd_render = false
+                state.pt_step_pending = false
+                render_viewport_comp2d_gpu_or_cpu(mut state, false)
+                return true
+            }
             if state.render_mode == .Shaded {
                 if try_render_viewport_vulkan(mut state, false) {
                     state.needs_hd_render = false
@@ -4455,6 +4714,7 @@ priv fn commit_reloaded_session(
     state.viewport_raw_rgba = .None
     state.viewport_graded_rgba = .None
     state.viewport_base_rgba = .None
+    clear_comp_ungraded_cache(mut state)
     state.render_rev = state.render_rev.wrapping_add(1)
     state.dragging_split = false
     state.dragging_2d = false
@@ -5993,6 +6253,7 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
             state.proxy_half = !state.proxy_half
             state.frame_cache.clear()
             state.frame_cache_sig = 0
+            clear_comp_ungraded_cache(mut state)
             state.toast_text = .Some(if state.proxy_half { "Proxy ½× ON" } else { "Proxy ½× OFF" })
             state.status_text = if state.proxy_half { "Proxy preview ½×" } else { "Full resolution preview" }
             schedule_hd_render(mut state)
@@ -8116,6 +8377,83 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
                 state.status_text = "Twist -> ${format_fixed1(clamped.to_f64())}°"
             }
         }
+        .SetSolidBend(val) => {
+            if state.read_only {
+                return ()
+            }
+            let clamped = std.f32.clamp(if std.f32.is_finite(val) { val } else { 0.0 }, -90.0, 90.0)
+            let doc = state.session.doc_view()
+            if doc.solids.parts.is_empty() {
+                return ()
+            }
+            let si = if state.selected_solid < doc.solids.parts.len() { state.selected_solid } else { 0 }
+            let sname = doc.solids.parts[si].0.clone()
+            let path = "solid(${sname}).bend"
+            let cmd = if std.f32.abs(clamped) < 0.05 {
+                if doc.overrides.entries.get_view(path).is_none() {
+                    return ()
+                }
+                zstudio.ir.Command.ClearOverride { path }
+            } else {
+                zstudio.ir.Command.SetOverride {
+                    path,
+                    value: .Number(clamped.to_f64()),
+                }
+            }
+            if apply_override_cmds_batch(mut state, [cmd], false) {
+                state.cached_vk_scene_key = 0u64
+                state.cached_vk_pt_key = 0u64
+                state.status_text = if std.f32.abs(clamped) < 0.05 {
+                    "Bend -> 0.0°"
+                } else {
+                    "Bend -> ${format_fixed1(clamped.to_f64())}°"
+                }
+            }
+        }
+        .CycleSolidMirrorAxis => {
+            if state.read_only {
+                return ()
+            }
+            let doc = state.session.doc_view()
+            if doc.solids.parts.is_empty() {
+                return ()
+            }
+            let si = if state.selected_solid < doc.solids.parts.len() { state.selected_solid } else { 0 }
+            let sname = doc.solids.parts[si].0.clone()
+            let cur = active_solid_mirror_axis(doc, sname)
+            let next_ax = if cur == "" {
+                "x"
+            } else if cur == "x" {
+                "y"
+            } else if cur == "y" {
+                "z"
+            } else {
+                ""
+            }
+            let path = "solid(${sname}).mirror_axis"
+            let cmd = if next_ax.is_empty() {
+                zstudio.ir.Command.ClearOverride { path }
+            } else {
+                zstudio.ir.Command.SetOverride {
+                    path,
+                    value: .Text(next_ax.clone()),
+                }
+            }
+            if apply_override_cmds_batch(mut state, [cmd], false) {
+                state.cached_vk_scene_key = 0u64
+                state.cached_vk_pt_key = 0u64
+                let lbl = if next_ax == "x" {
+                    "X"
+                } else if next_ax == "y" {
+                    "Y"
+                } else if next_ax == "z" {
+                    "Z"
+                } else {
+                    "Off"
+                }
+                state.status_text = "Mirror -> ${lbl}"
+            }
+        }
         .ResetSolidCadMods => {
             if state.read_only {
                 return ()
@@ -8138,6 +8476,8 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
                     || path == "${prefix}taubin_iters"
                     || path == "${prefix}taper"
                     || path == "${prefix}twist"
+                    || path == "${prefix}bend"
+                    || path == "${prefix}mirror_axis"
                 {
                     cmds.push(.ClearOverride { path: path.to_owned() })
                 }

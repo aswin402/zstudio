@@ -1213,7 +1213,7 @@ comp "main" 64x48 @24fps 1s {
 
             // 1) CliGpuStage3D with CliGpu.CpuOnly returns .None and falls back cleanly inside render_frame_parallel_gpu
             provide { CliGpu.CpuOnly } {
-                provide { CliGpuStage3D } {
+                provide { CliGpuStage3D, CliGpuPostGrade } {
                     let s3d_opt = zstudio.ir.GpuStage3D.render_studio(doc.solids, 64, 48, .Iso, zcad.RenderConfig { mode: .Shaded })
                     assert s3d_opt.is_none()
                     let cam_opt = zstudio.ir.GpuStage3D.render_camera(
@@ -1482,6 +1482,173 @@ test "cycle9 CliGpuCache key helpers CAD modifiers export parity and live Vulkan
                     }
                 }
             }
+        }
+    }
+}
+
+priv fn read_u32_le_bytes(b: [u8], off: u64) -> u32 {
+    b[off].to_u32()
+        | (b[off + 1u64].to_u32() << 8u32)
+        | (b[off + 2u64].to_u32() << 16u32)
+        | (b[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn read_f32_le_bytes(b: [u8], off: u64) -> f64 {
+    std.f32.from_bits(read_u32_le_bytes(b, off)).to_f64()
+}
+
+priv fn stl_signed_volume(b: [u8]) -> (u32, f64) {
+    if b.len() < 84u64 {
+        return (0u32, 0.0)
+    }
+    let tri_count = read_u32_le_bytes(b, 80u64)
+    let vol6: f64 = 0.0
+    for i in 0..tri_count.to_u64() {
+        let off = 84u64 + i * 50u64
+        if off + 50u64 > b.len() {
+            return (0u32, 0.0)
+        }
+        let ax = read_f32_le_bytes(b, off + 12u64)
+        let ay = read_f32_le_bytes(b, off + 16u64)
+        let az = read_f32_le_bytes(b, off + 20u64)
+        let bx = read_f32_le_bytes(b, off + 24u64)
+        let by = read_f32_le_bytes(b, off + 28u64)
+        let bz = read_f32_le_bytes(b, off + 32u64)
+        let cx = read_f32_le_bytes(b, off + 36u64)
+        let cy = read_f32_le_bytes(b, off + 40u64)
+        let cz = read_f32_le_bytes(b, off + 44u64)
+        vol6 += ax * (by * cz - bz * cy)
+            + ay * (bz * cx - bx * cz)
+            + az * (bx * cy - by * cx)
+    }
+    (tri_count, vol6 / 6.0)
+}
+
+test "cycle10: CliGpuPostGrade Vulkan grade parity and CpuOnly fallback" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let td = std.r#test.TempDir.with_prefix("zstudio_cli_c10_grade_")?
+            defer td.close_quiet()
+            let zs_path = std.path.join(td.path(), "graded.zs")
+            let src = """
+comp "main" 96x64 @24fps 1s {
+  bg("#162133")
+  rect(name="panel", x=8, y=8, w=80, h=48, rx=6, fill="#e86f4c", fill_to="#2b7da8", grad_dir="h")
+  circle(name="glow", cx=48, cy=32, r=16, fill="#f5d27a")
+  grade(preset="cinematic", exposure=0.25, vignette=0.25)
+}
+"""
+            std.sys.Fs.write_atomic(zs_path, std.bytes.of_str(src).view_of())?
+            let (sess, _d) = load_source_and_prepare_session(.Some(zs_path.clone()), "", std.path.join(td.path(), "tx.journal"), false, [], false) catch {
+                CliError { .. } => { assert false; return () }
+            }
+            let doc = sess.doc_view()
+            let test_grade = zvector.ColorGrade {
+                preset: .Cinematic,
+                exposure: 0.25f32,
+                vignette: 0.25f32,
+            }
+
+            let cpu_ref = zstudio.ir.render_frame_parallel(doc, "main", zmotion.Tick { value: 0 }, zstudio.ir.FrameRenderOptions {}) catch {
+                zstudio.ir.Error { .. } => { assert false; return () }
+            }
+
+            // 1) CpuOnly returns .None and falls back byte-for-byte to CPU inside render_frame_parallel_gpu
+            provide { CliGpu.CpuOnly } {
+                provide { CliGpuStage3D, CliGpuPostGrade } {
+                    assert zstudio.ir.GpuPostGrade.grade_rgba(cpu_ref.rgba, test_grade, 0u32).is_none()
+                    let gpu_fb = zstudio.ir.render_frame_parallel_gpu(doc, "main", zmotion.Tick { value: 0 }, zstudio.ir.FrameRenderOptions {}) catch {
+                        zstudio.ir.Error { .. } => { assert false; return () }
+                    }
+                    assert gpu_fb.rgba.pixels.len() == cpu_ref.rgba.pixels.len()
+                    for pi in 0..cpu_ref.rgba.pixels.len() {
+                        assert gpu_fb.rgba.pixels[pi] == cpu_ref.rgba.pixels[pi]
+                    }
+                }
+            }
+
+            // bench --gpu with CpuOnly reports cpu backend cleanly
+            let r_bench_cpu = run_cli(["bench", zs_path.clone(), "--gpu", "--at", "0.0", "--json"], "")
+            assert r_bench_cpu.exit_code == 0
+            assert r_bench_cpu.stdout.contains("\"backend\":\"cpu\"")
+
+            // 2) Live Vulkan grade parity vs CPU when Vulkan is available
+            provide { GpuShim } {
+                defer GpuShim.shutdown()
+                if GpuShim.available() != 0 {
+                    provide { CliGpu.Vulkan } {
+                        provide { CliGpuStage3D, CliGpuPostGrade } {
+                            let gpu_out = zstudio.ir.render_frame_parallel_gpu(doc, "main", zmotion.Tick { value: 0 }, zstudio.ir.FrameRenderOptions {}) catch {
+                                zstudio.ir.Error { .. } => { assert false; return () }
+                            }
+                            assert gpu_out.rgba.width == cpu_ref.rgba.width
+                            assert gpu_out.rgba.height == cpu_ref.rgba.height
+                            assert gpu_out.rgba.pixels.len() == cpu_ref.rgba.pixels.len()
+                            let npix = gpu_out.rgba.width.to_u64() * gpu_out.rgba.height.to_u64()
+                            let abs_sum: u64 = 0u64
+                            for pi in 0..npix {
+                                let base = pi * 4u64
+                                for ch in 0..3u64 {
+                                    let a = gpu_out.rgba.pixels[base + ch].to_i64()
+                                    let b = cpu_ref.rgba.pixels[base + ch].to_i64()
+                                    let d = if a >= b { a - b } else { b - a }
+                                    abs_sum += d.to_u64()
+                                }
+                                // Exact alpha preservation
+                                assert gpu_out.rgba.pixels[base + 3u64] == cpu_ref.rgba.pixels[base + 3u64]
+                            }
+                            let mean_abs_diff = abs_sum.to_f64() / (npix * 3u64).to_f64()
+                            assert mean_abs_diff <= 2.0
+                        }
+                        let r_bench_vk = run_cli_with_gpu(["bench", zs_path, "--gpu", "--at", "0.0", "--json"], "")
+                        assert r_bench_vk.exit_code == 0
+                        assert r_bench_vk.stdout.contains("\"backend\":\"vulkan_grade\"")
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "cycle10: CLI solid bend and mirror_axis overrides export watertight STL" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let td = std.r#test.TempDir.with_prefix("zstudio_cli_c10_mods_")?
+            defer td.close_quiet()
+            let zs_path = std.path.join(td.path(), "part.zs")
+            let ov_path = "$zs_path.overrides.json"
+            let stl_path = std.path.join(td.path(), "part.stl")
+            let src = "units(\"mm\")\npart = box(6.0, 6.0, 20.0) | move(4.0, 0.0, 0.0) | mat(\"steel\", metallic=0.8, roughness=0.3)\n"
+            std.sys.Fs.write_atomic(zs_path, std.bytes.of_str(src).view_of())?
+
+            let patch = zstudio.ir.OverridePatch.new()
+            patch.entries.insert("solid(part).bend", .Number(30.0))
+            patch.entries.insert("solid(part).mirror_axis", .Text("x"))
+            std.sys.Fs.write_atomic(ov_path, std.bytes.of_str(patch.to_json()).view_of())?
+
+            let r_lint = run_cli(["lint", zs_path.clone(), "--strict", "--json"], "")
+            assert r_lint.exit_code == 0
+            assert r_lint.stdout.contains("\"errors\":0")
+            assert r_lint.stdout.contains("\"warnings\":0")
+
+            let r_exp = run_cli(["render", zs_path.clone(), "--part", "part", "--out", stl_path.clone()], "")
+            assert r_exp.exit_code == 0
+
+            let (sess, _d) = load_source_and_prepare_session(.Some(zs_path), "", std.path.join(td.path(), "tx.journal"), false, [], false) catch {
+                CliError { .. } => { assert false; return () }
+            }
+            let eff_scene = select_scene_for_export(sess.doc_view(), .Some("part")) catch {
+                CliError { .. } => { assert false; return () }
+            }
+            let expected_faces = eff_scene.parts[0].1.fa.len().to_u32()
+            let rep = zcad.verify_manifold(eff_scene.parts[0].1)
+            assert rep.watertight
+            assert rep.non_manifold_edges == 0
+
+            let stl_bytes = std.sys.Fs.read(stl_path)?
+            let (tri_count, vol) = stl_signed_volume(stl_bytes.view_of())
+            assert tri_count == expected_faces
+            assert vol > 0.0
         }
     }
 }

@@ -15,7 +15,7 @@ comp "film" 320x180 @15fps 2s {
   seq "detail" after("open", -0.2s) 1.2s {
     stage3d("housing", view="quad", z=0)
     rect(name="badge", x=92, y=152, w=136, h=20, rx=6, fill="#38bdf8", z=8)
-    text("WATERTIGHT CAD", name="badge_text", size=12, x=92, y=156, w=136, h=14, align="center", color="#0b1120", z=10)
+    text("WATERTIGHT CAD", name="badge_text", size=12, x=92, y=153, w=136, h=18, align="center", color="#0b1120", z=10)
     tone(freq=330, dur=0.45s, wave="sine", gain=0.22)
   }
 }

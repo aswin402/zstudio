@@ -402,6 +402,45 @@ priv fn doc_gpu_stage3d_eligible(doc: zstudio.ir.Document, cname: str, render_mo
     true
 }
 
+priv fn doc_uses_color_grade_rec(doc: zstudio.ir.Document, comp_name: str, depth: u32) -> bool {
+    if depth > 8 {
+        return false
+    }
+    let .Some(ci) = find_comp_idx(doc, comp_name) else {
+        return false
+    }
+    let comp = doc.comps[ci]
+    if comp.grade is .Some(cg) {
+        if !cg.is_identity() && zstudio.gpu.can_gpu_grade(cg) {
+            return true
+        }
+    }
+    for li in 0..comp.layers.len() {
+        let layer = comp.layers[li]
+        if layer.grade is .Some(lg) {
+            if !lg.is_identity() && zstudio.gpu.can_gpu_grade(lg) {
+                return true
+            }
+        }
+        for ti in 0..layer.tracks.len() {
+            let prop = layer.tracks[ti].property
+            if prop.starts_with("grade_") || prop.starts_with("grade.") {
+                return true
+            }
+        }
+        if layer.kind is .Precomp { comp_name: sub, .. } {
+            if doc_uses_color_grade_rec(doc, sub, depth + 1) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn doc_uses_color_grade(doc: zstudio.ir.Document, comp_name: str) -> bool {
+    doc_uses_color_grade_rec(doc, comp_name, 0)
+}
+
 priv fn render_comp_frame(
     doc: zstudio.ir.Document,
     cname: str,
@@ -410,9 +449,23 @@ priv fn render_comp_frame(
     render_mode: zcad.RenderMode,
     use_gpu: bool,
 ) -> (zstudio.ir.RenderResult, str) needs { std.tasks.Tasks, CliGpu } fails { CliError } {
-    let gpu_on = use_gpu && doc_gpu_stage3d_eligible(doc, cname, render_mode) && CliGpu.available()
-    let res = if gpu_on {
-        provide { CliGpuStage3D } {
+    let gpu_avail = use_gpu && CliGpu.available()
+    let stage3d_gpu = gpu_avail && doc_gpu_stage3d_eligible(doc, cname, render_mode)
+    let grade_gpu = gpu_avail && doc_uses_color_grade(doc, cname)
+    let res = if stage3d_gpu && grade_gpu {
+        provide { CliGpuStage3D, CliGpuPostGrade } {
+            zstudio.ir.render_frame_parallel_gpu(doc, cname, tick, frame_opts) catch {
+                zstudio.ir.Error { detail, .. } => fail cli_err("render failed: $detail"),
+            }
+        }
+    } else if stage3d_gpu {
+        provide { CliGpuStage3D, zstudio.ir.GpuPostGrade.CpuOnly } {
+            zstudio.ir.render_frame_parallel_gpu(doc, cname, tick, frame_opts) catch {
+                zstudio.ir.Error { detail, .. } => fail cli_err("render failed: $detail"),
+            }
+        }
+    } else if grade_gpu {
+        provide { zstudio.ir.GpuStage3D.CpuOnly, CliGpuPostGrade } {
             zstudio.ir.render_frame_parallel_gpu(doc, cname, tick, frame_opts) catch {
                 zstudio.ir.Error { detail, .. } => fail cli_err("render failed: $detail"),
             }
@@ -422,7 +475,13 @@ priv fn render_comp_frame(
             zstudio.ir.Error { detail, .. } => fail cli_err("render failed: $detail"),
         }
     }
-    let backend = if gpu_on { "vulkan_stage3d" } else { "cpu" }
+    let backend = if stage3d_gpu {
+        "vulkan_stage3d"
+    } else if grade_gpu {
+        "vulkan_grade"
+    } else {
+        "cpu"
+    }
     (res, backend)
 }
 
@@ -722,10 +781,32 @@ priv fn render_frames_seq(
         // frames sequentially so each frame owns all CPU cores & L3 cache without nested contention.
         let seq_audio = zstudio.ir.prepare_sequence_audio(doc, cname)
         let frame_cache = zstudio.ir.SequenceFrameCache.new()
-        let gpu_on = use_gpu && doc_gpu_stage3d_eligible(doc, cname, render_cfg.mode) && CliGpu.available()
+        let gpu_avail = use_gpu && CliGpu.available()
+        let stage3d_gpu = gpu_avail && doc_gpu_stage3d_eligible(doc, cname, render_cfg.mode)
+        let grade_gpu = gpu_avail && doc_uses_color_grade(doc, cname)
         seq_audio_opt = seq_audio.mixed_audio()
-        if gpu_on {
-            provide { CliGpuStage3D } {
+        if stage3d_gpu && grade_gpu {
+            provide { CliGpuStage3D, CliGpuPostGrade } {
+                for f in start_f..end_f {
+                    let tick = zmotion.Tick.from_frame(f, fps)
+                    let res = zstudio.ir.render_frame_parallel_with_cache_gpu(doc, cname, tick, fopts, seq_audio, mut frame_cache) catch {
+                        zstudio.ir.Error { detail, .. } => fail cli_err("frame render failed: $detail"),
+                    }
+                    frames.push(res.rgba)
+                }
+            }
+        } else if stage3d_gpu {
+            provide { CliGpuStage3D, zstudio.ir.GpuPostGrade.CpuOnly } {
+                for f in start_f..end_f {
+                    let tick = zmotion.Tick.from_frame(f, fps)
+                    let res = zstudio.ir.render_frame_parallel_with_cache_gpu(doc, cname, tick, fopts, seq_audio, mut frame_cache) catch {
+                        zstudio.ir.Error { detail, .. } => fail cli_err("frame render failed: $detail"),
+                    }
+                    frames.push(res.rgba)
+                }
+            }
+        } else if grade_gpu {
+            provide { zstudio.ir.GpuStage3D.CpuOnly, CliGpuPostGrade } {
                 for f in start_f..end_f {
                     let tick = zmotion.Tick.from_frame(f, fps)
                     let res = zstudio.ir.render_frame_parallel_with_cache_gpu(doc, cname, tick, fopts, seq_audio, mut frame_cache) catch {
@@ -2716,12 +2797,13 @@ priv fn cmd_bench(args: [str]) -> CliOutput needs { std.sys.Fs, std.tasks.Tasks,
         let (frames, fps, audio_opt) = render_frames_seq(session, comp_opt, frames_opt, render_cfg, use_gpu) catch {
             CliError { detail } => return err_out(detail),
         }
-        if use_gpu {
-            if resolve_comp_name(doc, comp_opt) is .Some(cname)
-                && doc_gpu_stage3d_eligible(doc, cname, render_cfg.mode)
-                && CliGpu.available()
-            {
-                backend_tag = "vulkan_stage3d"
+        if use_gpu && CliGpu.available() {
+            if resolve_comp_name(doc, comp_opt) is .Some(cname) {
+                if doc_gpu_stage3d_eligible(doc, cname, render_cfg.mode) {
+                    backend_tag = "vulkan_stage3d"
+                } else if doc_uses_color_grade(doc, cname) {
+                    backend_tag = "vulkan_grade"
+                }
             }
         }
         let t2 = std.sys.Clock.now()

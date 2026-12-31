@@ -6,6 +6,39 @@ The format follows user-facing release notes organized by capability, highlighti
 
 ---
 
+## [0.9.1] — 2026-12-31
+
+**Hardware Vulkan 2D Film Grade & Post-FX Compute (`GpuPostGrade`), Live Vulkan `Comp2D` Acceleration & `< 2 ms` Interactive Color Tab Re-Grading, Timeline Audio Waveform Ribbon, Non-Destructive CAD Modifiers v2 (`Bend` & `Mirror`), and `22/22` Strict Example Lint Clean** — Cycle 10 studio milestone (`477/477` passing tests, `0` warnings, `0` new lint advice, `0` external runtime binaries, `caps: []` across all 9 `pkg/` libraries).
+
+### ✨ New Features
+
+- **Hardware Vulkan 2D Film Grade & Post-FX Compute (`pkg/zstudio/gpu/src/grade_wgsl.blood`, `pkg/zvector/src/grade.blood`, `pkg/zstudio/ir/src/eval.blood`, `apps/zstudio-ui/src/gpu_shim.c`, `apps/zstudio-cli`):**
+  - Added pure-Blood 8-entrypoint WGSL compute pipeline (`GRADE_POST_COMPUTE_WGSL`: `cs_unpack`, `cs_blur_h_clarity`, `cs_apply_clarity`, `cs_blur_h_sharpen`, `cs_apply_sharpen`, `cs_grade_core`, `cs_blur_h_halation`, `cs_finalize`) with a 272-byte uniform packer and 4096-byte fused 256-entry RGB/Levels/Curves LUT (`zvector.build_grade_fused_lut_256`), accelerating **all 8 built-in film presets** (`Cinematic`, `KodakPortra`, `FujiVelvia`, `Noir`, `Editorial`, `CyberGrade`, `WarmFilm`, `Matte`), sRGB-HSV 8-band HSL, OkLCh color wheels, optical halation, chromatic aberration, clarity, sharpen, vignette, deterministic film grain, and verbatim alpha preservation.
+  - Added zero-realloc cached Vulkan compute dispatch (`zstudio_gpu_grade_rgba`, 5 storage buffers `<= 8`, zero C11 warnings in both Vulkan and `-U__linux__` CI stub modes) plus zero-cap `zstudio.ir.GpuPostGrade` service (`GpuPostGrade.CpuOnly` fallback) and `resolve_effective_comp_grade_for_frame`.
+  - Wired `CliGpuPostGrade` into `zstudio render --gpu`, `eval --gpu`, and `bench --gpu` (`"backend": "vulkan_grade"` for 2D graded comps and combined `"vulkan_stage3d"` + post-grade for hybrid scenes).
+- **Live Vulkan `Comp2D` Acceleration, Instant Color Tab Re-Grading & Timeline Audio Waveform Ribbon (`apps/zstudio-ui/src/{gpu_vk,state,controller,view}.blood`):**
+  - Routed `Comp2D` rendering in `zstudio-ui` (both interactive & HD settle) through `UiGpuStage3D` + `UiGpuPostGrade`.
+  - Added dedicated ungraded frame caching (`cached_comp_ungraded_*`, preserving `viewport_raw_rgba.is_none()` when `!split_compare`) so dragging Color Tab sliders skips full 2D/3D composition re-evaluation and re-grades directly on Vulkan while eliminating the 2× double render during `split_compare`.
+  - Rendered a 96-bar mirrored emerald audio waveform ribbon (`draw_mirrored_waveform_bars`, 0 triangles) directly inside the timeline `draw_keyframe_ruler` reusing `state.cached_waveform_peaks`.
+- **Non-Destructive CAD Modifiers v2 (`bend`, `mirror_axis`) (`pkg/zstudio/ir/src/overrides.blood`, `apps/zstudio-ui`, `apps/zstudio-cli`, `apps/zstudio-mcp`):**
+  - Added `solid(<name>).bend` (`-180..180°`, UI `-90..90°`) and `solid(<name>).mirror_axis` (`x|y|z` around `bb.center()`, preserving outward winding, positive volume, UVs, and exact vertex/face counts for 100% BVH-refit compatibility) across IR overrides, Studio UI `CAD Modifiers` Inspector card (`Bend °` slider + `Mirror: Off/X/Y/Z` pill + `Reset`), CLI STL/3D exports, and MCP `eval` schema (`3,882 <= 4,400` chars).
+
+### 🔧 Measured Performance & Parity (`v0.9.0` → `v0.9.1`)
+
+| Benchmark / Parity Check | `16-Core CPU` | `v0.9.1` Vulkan GPU (`--gpu`) | Result |
+|---|---:|---:|---:|
+| **`1920×1080` 30-Frame `CyberGrade` MP4 (Clarity + 8-band HSL + Halation + CA + Grain)** | `7,962.6 ms` render (`10,493.4 ms` total) | **`3,440.1 ms` render (`5,656.0 ms` total)** | **`2.31×` faster render** (`~9×` faster raw film post-grade, `SSIM = 0.99897`, `PSNR = 48.37 dB`) |
+| **`studio_pro.zs` (`1280×720`) CPU vs GPU Film Grade Diff** | Reference | `vulkan_grade` | **`SSIM = 0.99988`**, **`PSNR = 62.43 dB`**, `MAE = 0.031 / 255` |
+| **All 6 Tested Film Presets + Custom Grade (`zstudio-ui` Live Vulkan Parity)** | Reference | `try_grade_vulkan_rgba` | **`max_rgb <= 1 / 255`** (`0 / 255` bit-exact custom), **`max_alpha = 0`** |
+
+### 🐛 Fixes & Polish
+
+- Fixed a 1-pixel `badge_text` vertical box overflow (`h=14` → `h=18`) in `examples/hybrid-product-film/film.zs`, bringing **`22 / 22`** flagship `.zs` examples to **`0` errors and `0` warnings** under `zstudio lint --strict`.
+- Updated `skills/zstudio/SKILL.md` from `v0.3.1` to `v0.9.1` covering `--gpu` Vulkan `VK-PT` v3, `zstudio bench`, 7-brush `sculpt_strokes`, `pbr_mat`, all 6 CAD modifiers (`smooth_angle`, `taubin_iters`, `taper`, `twist`, `bend`, `mirror_axis`), GPU post-grade, and timeline audio waveform.
+- Expanded the pure-Blood automated test suite from `465` to **`477 / 477` passing tests** (`+12` tests covering `GRADE_POST_COMPUTE_WGSL` & ABI packing, `GpuPostGrade` service & `resolve_effective_comp_grade_for_frame`, live Vulkan grade parity across presets, `Comp2D` ungraded cache hits, CLI `CliGpuPostGrade`, and `bend`/`mirror_axis` watertight STL/MCP/UI parity).
+
+---
+
 ## [0.9.0] — 2026-12-31
 
 **`O(N)` Bottom-Up SAH-BVH Refit, Zero-Realloc Vulkan Buffer & Bind-Group Retention, Persistent CLI Multi-Frame `CliGpuCache`, 7-Brush Sculpt v2 (`Grab` / `Pinch` / `ClayStrips`), and Non-Destructive CAD Modifiers (`Taper` / `Twist` / `Taubin` / `Smooth °`)** — Cycle 9 studio milestone (`465/465` passing tests, `0` warnings, `0` new lint advice, `0` external runtime binaries, `caps: []` across all 9 `pkg/` libraries).

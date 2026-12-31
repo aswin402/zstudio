@@ -130,6 +130,21 @@ extern service GpuShim {
         @ptr mut out_rgba: [u8],
         out_rgba_len: u64,
     ) -> i32 = "zstudio_gpu_pathtrace_3d_pbr"
+    fn grade_rgba(
+        @ptr wgsl: [u8],
+        wgsl_len: u64,
+        @ptr ubo: [u8],
+        ubo_len: u64,
+        @ptr lut: [u8],
+        lut_len: u64,
+        @ptr in_rgba: [u8],
+        in_rgba_len: u64,
+        width: u32,
+        height: u32,
+        dispatch_flags: u32,
+        @ptr mut out_rgba: [u8],
+        out_rgba_len: u64,
+    ) -> i32 = "zstudio_gpu_grade_rgba"
     fn shutdown() = "zstudio_gpu_shutdown"
 }
 
@@ -551,4 +566,247 @@ pub fn try_pathtrace_vulkan_3d(
         sample_idx,
         spp_batch,
     )
+}
+
+priv fn scene_needs_cpu_raster_vk(scene: zcad.Scene3D) -> bool {
+    for i in 0..scene.materials.len() {
+        if scene.materials[i].transmission > 0.05f32 {
+            return true
+        }
+    }
+    scene.fog.enabled && scene.fog.volumetric
+}
+
+priv fn studio_camera_for_preset_vk(
+    scene: zcad.Scene3D,
+    width: u32,
+    height: u32,
+    view: zcad.ViewPreset,
+) -> (zcad.Vec3, zcad.Vec3, zcad.Vec3, f64) {
+    let bb = zcad.BBox3.empty()
+    for i in 0..scene.parts.len() {
+        bb = bb.union(scene.parts[i].1.bbox())
+    }
+    if !bb.is_valid() {
+        bb = zcad.BBox3 {
+            min: zcad.Vec3 { x: -1.0, y: -1.0, z: -1.0 },
+            max: zcad.Vec3 { x: 1.0, y: 1.0, z: 1.0 },
+        }
+    }
+    let aspect = width.to_f64() / std.f64.max(1.0, height.to_f64())
+    let (yaw, pitch) = zcad.orbit_angles_for_preset(view)
+    zcad.orbit_camera_aspect(bb, yaw, pitch, 1.0, 0.0, 0.0, aspect)
+}
+
+priv fn try_pathtrace_camera_vk_batches(
+    scene: zcad.Scene3D,
+    width: u32,
+    height: u32,
+    eye: zcad.Vec3,
+    target: zcad.Vec3,
+    up: zcad.Vec3,
+    fov_deg: f64,
+    config: zcad.RenderConfig,
+) -> Option<zmedia.ImageRgba> needs { GpuShim } {
+    if width == 0 || height == 0 || scene.parts.is_empty() {
+        return .None
+    }
+    if config.mode != .Pathtrace || config.channel_inspect != .Final || config.section_z.is_some() {
+        return .None
+    }
+    if !gpu_vk_available() {
+        return .None
+    }
+    let (packed, _) = zstudio.gpu.pack_pt_scene_with_refit(scene)
+    let pbr = zstudio.gpu.pack_pbr_texture_arrays(scene, 512u32)
+    let has_pbr = false
+    for i in 0..scene.materials.len() {
+        if scene.materials[i].pbr_maps is .Some(pm) && pm.width > 0 && pm.height > 0 {
+            has_pbr = true
+        }
+    }
+    let pbr_hash = if has_pbr { hash_pbr_arrays(pbr) } else { 0u64 }
+    let (env_bytes, env_w, env_h) = zstudio.gpu.pack_env_rgba16f(scene)
+    let pt_wgsl = zstudio.gpu.build_scene_pt_wgsl(scene)
+    let target_spp = std.num.max(1u32, config.pt_samples)
+    let is_vol = scene.fog.enabled && scene.fog.volumetric
+    let max_batch: u32 = if is_vol && packed.n_tris > 8000u32 {
+        1u32
+    } else if is_vol || packed.n_tris > 12000u32 || (pbr.tex_size > 1u32 && packed.n_tris > 6000u32) {
+        2u32
+    } else if pbr.tex_size > 1u32 {
+        4u32
+    } else if packed.n_tris > 4000u32 {
+        8u32
+    } else {
+        16u32
+    }
+    let done_spp: u32 = 0u32
+    let last_img: Option<zmedia.ImageRgba> = .None
+    let id_mat = identity_mat4_f32()
+    while done_spp < target_spp {
+        let batch = std.num.min(max_batch, target_spp - done_spp)
+        let is_final = (done_spp + batch) >= target_spp
+        let batch_cfg = zcad.RenderConfig {
+            mode: config.mode,
+            transparent_bg: config.transparent_bg,
+            tonemap: config.tonemap,
+            fast_preview: config.fast_preview,
+            section_z: config.section_z,
+            bloom_strength: config.bloom_strength,
+            bloom_threshold: config.bloom_threshold,
+            floor_reflectivity: config.floor_reflectivity,
+            dof_strength: config.dof_strength,
+            dof_focus_dist: config.dof_focus_dist,
+            pt_samples: config.pt_samples,
+            pt_bounces: config.pt_bounces,
+            pt_denoise: config.pt_denoise && is_final,
+            channel_inspect: config.channel_inspect,
+        }
+        match try_pathtrace_vulkan_3d_pbr_hashed(
+            packed,
+            pbr,
+            pbr_hash,
+            env_bytes.view_of(),
+            env_w,
+            env_h,
+            pt_wgsl,
+            scene,
+            eye,
+            target,
+            up,
+            fov_deg,
+            batch_cfg,
+            width,
+            height,
+            done_spp,
+            batch,
+            id_mat,
+            false,
+        ) {
+            .Some(img) => {
+                last_img = .Some(img)
+                done_spp += batch
+            }
+            .None => {
+                return .None
+            }
+        }
+    }
+    last_img
+}
+
+/// Hardware Vulkan 2D film color grade & post-FX compute pass (`GRADE_POST_COMPUTE_WGSL`).
+/// Returns `.None` when Vulkan is unavailable, dimensions/buffers are invalid, or `grade`
+/// requires CPU fallback (active `.cube` 3D LUT or local masks).
+pub fn try_grade_vulkan_rgba(
+    img: zmedia.ImageRgba,
+    grade: zvector.ColorGrade,
+    seed: u32,
+) -> Option<zmedia.ImageRgba> needs { GpuShim } {
+    if img.width == 0 || img.height == 0 {
+        return .None
+    }
+    let out_len = img.width.to_u64() * img.height.to_u64() * 4u64
+    if img.pixels.len() < out_len {
+        return .None
+    }
+    if !gpu_vk_available() {
+        return .None
+    }
+    if !zstudio.gpu.can_gpu_grade(grade) {
+        return .None
+    }
+    if grade.is_identity() || zvector.merge_preset_with_grade(grade).is_identity() {
+        return .Some(clone_image_rgba(img))
+    }
+    let packed = zstudio.gpu.pack_grade_for_gpu(grade, img.width, img.height, seed)
+    let wgsl_src = std.bytes.of_str(zstudio.gpu.grade_post_compute_wgsl())
+    let out_px: Vec<u8> = Vec.filled(out_len, 0u8)
+    let ok = GpuShim.grade_rgba(
+        wgsl_src.view_of(),
+        wgsl_src.len(),
+        packed.ubo.view_of(),
+        packed.ubo.len(),
+        packed.lut.view_of(),
+        packed.lut.len(),
+        img.pixels.view_of(),
+        img.pixels.len(),
+        img.width,
+        img.height,
+        packed.dispatch_flags,
+        mut out_px.items.slice_mut(0u64, out_len),
+        out_len,
+    )
+    if ok == 0 {
+        return .None
+    }
+    .Some(zmedia.ImageRgba {
+        width: img.width,
+        height: img.height,
+        pixels: out_px,
+    })
+}
+
+/// Zero-arg hardware Vulkan `zstudio.ir.GpuStage3D` layer for live `Comp2D` `Stage3D` layers.
+/// Supports `.Shaded` and `.Pathtrace` modes with `.Final` channel inspection and no section plane.
+pub layer UiGpuStage3D: zstudio.ir.GpuStage3D needs { GpuShim } {
+    fn render_studio(
+        scene: zcad.Scene3D,
+        width: u32,
+        height: u32,
+        view: zcad.ViewPreset,
+        config: zcad.RenderConfig,
+    ) -> Option<zmedia.ImageRgba> {
+        if width == 0 || height == 0 || scene.parts.is_empty() || view is .Quad {
+            return .None
+        }
+        if config.channel_inspect != .Final || config.section_z.is_some() {
+            return .None
+        }
+        let (eye, target, up, fov_deg) = studio_camera_for_preset_vk(scene, width, height, view)
+        if config.mode == .Pathtrace {
+            try_pathtrace_camera_vk_batches(scene, width, height, eye, target, up, fov_deg, config)
+        } else if config.mode == .Shaded && !scene_needs_cpu_raster_vk(scene) {
+            try_render_vulkan_3d(scene, width, height, eye, target, up, fov_deg, config)
+        } else {
+            .None
+        }
+    }
+
+    fn render_camera(
+        scene: zcad.Scene3D,
+        width: u32,
+        height: u32,
+        eye: zcad.Vec3,
+        target: zcad.Vec3,
+        up: zcad.Vec3,
+        fov_deg: f64,
+        config: zcad.RenderConfig,
+    ) -> Option<zmedia.ImageRgba> {
+        if width == 0 || height == 0 || scene.parts.is_empty() {
+            return .None
+        }
+        if config.channel_inspect != .Final || config.section_z.is_some() {
+            return .None
+        }
+        if config.mode == .Pathtrace {
+            try_pathtrace_camera_vk_batches(scene, width, height, eye, target, up, fov_deg, config)
+        } else if config.mode == .Shaded && !scene_needs_cpu_raster_vk(scene) {
+            try_render_vulkan_3d(scene, width, height, eye, target, up, fov_deg, config)
+        } else {
+            .None
+        }
+    }
+}
+
+/// Zero-arg hardware Vulkan `zstudio.ir.GpuPostGrade` layer backed by `try_grade_vulkan_rgba`.
+pub layer UiGpuPostGrade: zstudio.ir.GpuPostGrade needs { GpuShim } {
+    fn grade_rgba(
+        img: zmedia.ImageRgba,
+        grade: zvector.ColorGrade,
+        seed: u32,
+    ) -> Option<zmedia.ImageRgba> {
+        try_grade_vulkan_rgba(img, grade, seed)
+    }
 }

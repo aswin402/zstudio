@@ -27,6 +27,25 @@ pub layer GpuStage3D.CpuOnly: GpuStage3D {
     ) -> Option<zmedia.ImageRgba> { .None }
 }
 
+/// Optional GPU-accelerated 2D film color grading backend for composition & layer post-FX.
+/// Returns `.Some(graded)` when hardware accelerated, or `.None` to seamlessly fall back to CPU.
+pub service GpuPostGrade {
+    fn grade_rgba(
+        img: zmedia.ImageRgba,
+        grade: zvector.ColorGrade,
+        seed: u32,
+    ) -> Option<zmedia.ImageRgba>;
+}
+
+/// Default no-op `GpuPostGrade` layer that routes all grading to the multi-core CPU backend.
+pub layer GpuPostGrade.CpuOnly: GpuPostGrade {
+    fn grade_rgba(
+        _img: zmedia.ImageRgba,
+        _grade: zvector.ColorGrade,
+        _seed: u32,
+    ) -> Option<zmedia.ImageRgba> { .None }
+}
+
 /// Interactive camera override parameters for `render_frame_with`.
 @derive(Copy)
 pub struct OrbitCamOverride {
@@ -1946,7 +1965,7 @@ priv fn apply_layer_raster_fx(
     move plate: zmedia.ImageRgba,
     layer: Layer,
     seed: u32,
-) -> zmedia.ImageRgba needs { std.tasks.Tasks } {
+) -> zmedia.ImageRgba needs { std.tasks.Tasks, GpuPostGrade } {
     let out = plate
     if layer.chroma_key is .Some(ck) {
         out = zvector.apply_chroma_key_parallel(out, ck)
@@ -2878,7 +2897,7 @@ priv fn emit_layer_into_canvas(
     mut last_stage_rect: Option<(f32, f32, f32, f32)>,
     use_frame_cache: bool,
     mut frame_cache: SequenceFrameCache,
-) needs { std.tasks.Tasks, GpuStage3D } fails { Error } {
+) needs { std.tasks.Tasks, GpuStage3D, GpuPostGrade } fails { Error } {
     let seed = (eval_tick.value & 0xFFFFFFFFu64).to_u32()
     let eval_t = eval_tick.to_seconds()
     if emit_layer_nonraster_common(
@@ -3117,7 +3136,7 @@ priv fn render_matte_source_img(
     depth: u32,
     use_frame_cache: bool,
     mut frame_cache: SequenceFrameCache,
-) -> Option<zmedia.ImageRgba> needs { std.tasks.Tasks, GpuStage3D } fails { Error } {
+) -> Option<zmedia.ImageRgba> needs { std.tasks.Tasks, GpuStage3D, GpuPostGrade } fails { Error } {
     for ei in 0..entries.len() {
         let entry = entries[ei]
         let li = entry.layer_idx
@@ -3178,7 +3197,7 @@ priv fn render_scene_pass_parallel(
     depth: u32,
     use_frame_cache: bool,
     mut frame_cache: SequenceFrameCache,
-) -> (zvector.Canvas2D, zmedia.ImageRgba, Option<zcad.FrameMrt>, Option<(f32, f32, f32, f32)>) needs { std.tasks.Tasks, GpuStage3D } fails { Error } {
+) -> (zvector.Canvas2D, zmedia.ImageRgba, Option<zcad.FrameMrt>, Option<(f32, f32, f32, f32)>) needs { std.tasks.Tasks, GpuStage3D, GpuPostGrade } fails { Error } {
     let canvas = zvector.Canvas2D.new(cw_p, ch_p, comp.background) catch {
         zvector.Error { detail, .. } => fail make_error(.EvalFailed, detail)
     }
@@ -3443,9 +3462,17 @@ priv fn render_scene_pass_parallel(
     (canvas, raw_rgba, last_mrt, last_stage_rect)
 }
 
-priv fn apply_opt_layer_grade_parallel(move img: zmedia.ImageRgba, grade: Option<zvector.ColorGrade>, seed: u32) -> zmedia.ImageRgba needs { std.tasks.Tasks } {
+priv fn apply_opt_layer_grade_parallel(move img: zmedia.ImageRgba, grade: Option<zvector.ColorGrade>, seed: u32) -> zmedia.ImageRgba needs { std.tasks.Tasks, GpuPostGrade } {
     match grade {
-        .Some(lg) => zvector.apply_color_grade_parallel(img, lg, seed),
+        .Some(lg) => {
+            if lg.is_identity() {
+                return img
+            }
+            match GpuPostGrade.grade_rgba(img, lg, seed) {
+                .Some(gimg) => gimg,
+                .None => zvector.apply_color_grade_parallel(img, lg, seed),
+            }
+        }
         .None => img,
     }
 }
@@ -3521,6 +3548,37 @@ priv fn resolve_effective_comp_grade(
     if eff.is_identity() { .None } else { .Some(eff) }
 }
 
+/// Resolve the effective composition `ColorGrade` for `comp_name` at `tick`, matching
+/// `render_single_tick_parallel_resolved` (including `comp(<name>).grade.*` overrides,
+/// keyframe tracks, audio reactivity, and expressions). Returns `.None` if the composition
+/// is missing or its effective grade is identity.
+pub fn resolve_effective_comp_grade_for_frame(
+    doc: Document,
+    comp_name: str,
+    tick: zmotion.Tick,
+) -> Option<zvector.ColorGrade> {
+    let .Some(ci) = find_comp_index(doc, comp_name) else {
+        return .None
+    }
+    let (eff_comp, visible) = resolve_effective_comp(doc, doc.comps[ci])
+    let eff_brand = resolve_effective_brand(doc)
+    let eff_tick = remap_comp_tick(eff_comp, tick)
+    let audio_ctx = prepare_audio_react_state(eff_comp)
+    let (react_metrics, _) = eval_audio_frame_metrics_with_spec(audio_ctx, eff_tick.to_seconds())
+    let parent_of: Vec<Option<u64>> = {
+        let (_, p) = compute_frame_layout_entries(eff_comp) catch {
+            Error { .. } => {
+                let fallback_p: Vec<Option<u64>> = Vec.filled(eff_comp.layers.len(), .None)
+                let fallback_e: Vec<PaintEntry> = []
+                (fallback_e, fallback_p)
+            }
+        }
+        p
+    }
+    let expr_map = build_expr_overrides(eff_comp, visible.view_of(), parent_of.view_of(), eff_tick, eff_brand.bpm, react_metrics)
+    resolve_effective_comp_grade(eff_comp, eff_tick, false, react_metrics, expr_map)
+}
+
 priv fn apply_comp_grade_and_tracks_parallel(
     comp: Composition,
     move rgba: zmedia.ImageRgba,
@@ -3528,12 +3586,15 @@ priv fn apply_comp_grade_and_tracks_parallel(
     skip_comp_grade: bool,
     react: Option<AudioFrameMetrics>,
     expr_map: std.OrderedMap<str, f64>,
-) -> (zmedia.ImageRgba, bool) needs { std.tasks.Tasks } {
+) -> (zmedia.ImageRgba, bool) needs { std.tasks.Tasks, GpuPostGrade } {
     let .Some(eff) = resolve_effective_comp_grade(comp, tick, skip_comp_grade, react, expr_map) else {
         return (rgba, false)
     }
     let seed = (tick.value & 0xFFFFFFFFu64).to_u32()
-    (zvector.apply_color_grade_parallel(rgba, eff, seed), true)
+    match GpuPostGrade.grade_rgba(rgba, eff, seed) {
+        .Some(gimg) => (gimg, true),
+        .None => (zvector.apply_color_grade_parallel(rgba, eff, seed), true),
+    }
 }
 
 priv fn make_temporal_sub_opts(options: FrameRenderOptions, include_svg: bool) -> FrameRenderOptions {
@@ -3570,7 +3631,7 @@ priv fn render_single_tick_parallel_resolved(
     precomputed_audio: Option<AudioReactState>,
     use_frame_cache: bool,
     mut frame_cache: SequenceFrameCache,
-) -> RenderResult needs { std.tasks.Tasks, GpuStage3D } fails { Error } {
+) -> RenderResult needs { std.tasks.Tasks, GpuStage3D, GpuPostGrade } fails { Error } {
     let eff_brand = resolve_effective_brand(doc)
     if comp.width == 0 || comp.height == 0 {
         fail make_error(.EvalFailed, "composition '${comp.name}' has zero dimensions")
@@ -3672,7 +3733,7 @@ priv fn render_single_tick_parallel(
     precomputed_audio: Option<AudioReactState>,
     use_frame_cache: bool,
     mut frame_cache: SequenceFrameCache,
-) -> RenderResult needs { std.tasks.Tasks, GpuStage3D } fails { Error } {
+) -> RenderResult needs { std.tasks.Tasks, GpuStage3D, GpuPostGrade } fails { Error } {
     let .Some(ci) = find_comp_index(doc, comp_name) else {
         fail make_error(.UnknownComp, "unknown composition '$comp_name'")
     }
@@ -3695,7 +3756,7 @@ priv fn render_frame_with_temporal_parallel(
     precomputed_audio: Option<AudioReactState>,
     use_frame_cache: bool,
     mut frame_cache: SequenceFrameCache,
-) -> RenderResult needs { std.tasks.Tasks, GpuStage3D } fails { Error } {
+) -> RenderResult needs { std.tasks.Tasks, GpuStage3D, GpuPostGrade } fails { Error } {
     let .Some(ci) = find_comp_index(doc, comp_name) else {
         fail make_error(.UnknownComp, "unknown composition '$comp_name'")
     }
@@ -4410,7 +4471,7 @@ pub fn SequenceFrameCache.new() -> SequenceFrameCache {
     SequenceFrameCache { precomps: [], plates: [], stage_scenes: [], doc_revision: 0, has_revision: false }
 }
 
-/// Multi-core parallel frame evaluator with an ambient `GpuStage3D` backend,
+/// Multi-core parallel frame evaluator with ambient `GpuStage3D` and `GpuPostGrade` backends,
 /// reusing both `SequenceAudioCache` and `SequenceFrameCache`.
 pub fn render_frame_parallel_with_cache_gpu(
     doc: Document,
@@ -4419,17 +4480,17 @@ pub fn render_frame_parallel_with_cache_gpu(
     options: FrameRenderOptions,
     audio_cache: SequenceAudioCache,
     mut frame_cache: SequenceFrameCache,
-) -> RenderResult needs { std.tasks.Tasks, GpuStage3D } fails { Error } {
+) -> RenderResult needs { std.tasks.Tasks, GpuStage3D, GpuPostGrade } fails { Error } {
     render_frame_with_temporal_parallel(doc, comp_name, tick, options, true, audio_cache.inner, true, mut frame_cache)?
 }
 
-/// Multi-core parallel frame evaluator with an ambient `GpuStage3D` backend.
+/// Multi-core parallel frame evaluator with ambient `GpuStage3D` and `GpuPostGrade` backends.
 pub fn render_frame_parallel_gpu(
     doc: Document,
     comp_name: str,
     tick: zmotion.Tick,
     options: FrameRenderOptions,
-) -> RenderResult needs { std.tasks.Tasks, GpuStage3D } fails { Error } {
+) -> RenderResult needs { std.tasks.Tasks, GpuStage3D, GpuPostGrade } fails { Error } {
     let dummy_cache = SequenceFrameCache.new()
     render_frame_with_temporal_parallel(doc, comp_name, tick, options, false, .None, false, mut dummy_cache)?
 }
@@ -4443,7 +4504,7 @@ pub fn render_frame_parallel_with_cache(
     audio_cache: SequenceAudioCache,
     mut frame_cache: SequenceFrameCache,
 ) -> RenderResult needs { std.tasks.Tasks } fails { Error } {
-    provide { GpuStage3D.CpuOnly } {
+    provide { GpuStage3D.CpuOnly, GpuPostGrade.CpuOnly } {
         render_frame_parallel_with_cache_gpu(doc, comp_name, tick, options, audio_cache, mut frame_cache)?
     }
 }
@@ -4457,7 +4518,7 @@ pub fn render_frame_parallel_with_audio(
     cached_audio: SequenceAudioCache,
 ) -> RenderResult needs { std.tasks.Tasks } fails { Error } {
     let dummy_cache = SequenceFrameCache.new()
-    provide { GpuStage3D.CpuOnly } {
+    provide { GpuStage3D.CpuOnly, GpuPostGrade.CpuOnly } {
         render_frame_with_temporal_parallel(doc, comp_name, tick, options, true, cached_audio.inner, false, mut dummy_cache)?
     }
 }
@@ -4470,7 +4531,7 @@ pub fn render_frame_parallel(
     tick: zmotion.Tick,
     options: FrameRenderOptions,
 ) -> RenderResult needs { std.tasks.Tasks } fails { Error } {
-    provide { GpuStage3D.CpuOnly } {
+    provide { GpuStage3D.CpuOnly, GpuPostGrade.CpuOnly } {
         render_frame_parallel_gpu(doc, comp_name, tick, options)?
     }
 }

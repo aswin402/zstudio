@@ -240,6 +240,34 @@ typedef struct {
     WGPUBindGroup pt_bg;
     int pt_bg_valid;
     int pt_history_valid;
+
+    // Compute 2D Film Grade & Post-FX state
+    uint64_t grade_shader_hash;
+    WGPUBindGroupLayout grade_bgl;
+    WGPUPipelineLayout grade_pl;
+    WGPUComputePipeline grade_unpack_pipe;
+    WGPUComputePipeline grade_blur_h_clarity_pipe;
+    WGPUComputePipeline grade_apply_clarity_pipe;
+    WGPUComputePipeline grade_blur_h_sharpen_pipe;
+    WGPUComputePipeline grade_apply_sharpen_pipe;
+    WGPUComputePipeline grade_core_pipe;
+    WGPUComputePipeline grade_blur_h_halation_pipe;
+    WGPUComputePipeline grade_finalize_pipe;
+
+    WGPUBuffer grade_ubo;
+    uint64_t grade_ubo_cap;
+    WGPUBuffer grade_lut_ssbo;
+    uint64_t grade_lut_cap;
+
+    uint64_t grade_target_cap_pix;
+    WGPUBuffer grade_in_ssbo;
+    WGPUBuffer grade_work_ssbo;
+    WGPUBuffer grade_aux_ssbo;
+    WGPUBuffer grade_out_ssbo;
+    WGPUBuffer grade_readback_buf;
+
+    WGPUBindGroup grade_bg;
+    int grade_bg_valid;
 } GpuVkState;
 
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -860,6 +888,79 @@ static void release_pt_pipeline_locked(void) {
     g_st.pt_shader_hash = 0;
 }
 
+static void release_grade_targets_locked(void) {
+    if (g_st.grade_bg) {
+        g_st.fn.bindGroupRelease(g_st.grade_bg);
+        g_st.grade_bg = NULL;
+    }
+    g_st.grade_bg_valid = 0;
+    if (g_st.grade_readback_buf) {
+        g_st.fn.bufferRelease(g_st.grade_readback_buf);
+        g_st.grade_readback_buf = NULL;
+    }
+    if (g_st.grade_out_ssbo) {
+        g_st.fn.bufferRelease(g_st.grade_out_ssbo);
+        g_st.grade_out_ssbo = NULL;
+    }
+    if (g_st.grade_aux_ssbo) {
+        g_st.fn.bufferRelease(g_st.grade_aux_ssbo);
+        g_st.grade_aux_ssbo = NULL;
+    }
+    if (g_st.grade_work_ssbo) {
+        g_st.fn.bufferRelease(g_st.grade_work_ssbo);
+        g_st.grade_work_ssbo = NULL;
+    }
+    if (g_st.grade_in_ssbo) {
+        g_st.fn.bufferRelease(g_st.grade_in_ssbo);
+        g_st.grade_in_ssbo = NULL;
+    }
+    g_st.grade_target_cap_pix = 0;
+}
+
+static void release_grade_pipeline_locked(void) {
+    if (g_st.grade_bg) {
+        g_st.fn.bindGroupRelease(g_st.grade_bg);
+        g_st.grade_bg = NULL;
+    }
+    g_st.grade_bg_valid = 0;
+    if (g_st.fn.computePipelineRelease) {
+        WGPUComputePipeline *pipes[8] = {
+            &g_st.grade_finalize_pipe,
+            &g_st.grade_blur_h_halation_pipe,
+            &g_st.grade_core_pipe,
+            &g_st.grade_apply_sharpen_pipe,
+            &g_st.grade_blur_h_sharpen_pipe,
+            &g_st.grade_apply_clarity_pipe,
+            &g_st.grade_blur_h_clarity_pipe,
+            &g_st.grade_unpack_pipe,
+        };
+        for (int i = 0; i < 8; ++i) {
+            if (*pipes[i]) {
+                g_st.fn.computePipelineRelease(*pipes[i]);
+                *pipes[i] = NULL;
+            }
+        }
+    } else {
+        g_st.grade_finalize_pipe = NULL;
+        g_st.grade_blur_h_halation_pipe = NULL;
+        g_st.grade_core_pipe = NULL;
+        g_st.grade_apply_sharpen_pipe = NULL;
+        g_st.grade_blur_h_sharpen_pipe = NULL;
+        g_st.grade_apply_clarity_pipe = NULL;
+        g_st.grade_blur_h_clarity_pipe = NULL;
+        g_st.grade_unpack_pipe = NULL;
+    }
+    if (g_st.grade_pl) {
+        g_st.fn.pipelineLayoutRelease(g_st.grade_pl);
+        g_st.grade_pl = NULL;
+    }
+    if (g_st.grade_bgl) {
+        g_st.fn.bindGroupLayoutRelease(g_st.grade_bgl);
+        g_st.grade_bgl = NULL;
+    }
+    g_st.grade_shader_hash = 0;
+}
+
 static void shutdown_locked(void) {
     if (g_st.fn.deviceRelease) {
         release_targets_locked();
@@ -872,6 +973,8 @@ static void shutdown_locked(void) {
         release_pt_targets_locked();
         release_pt_scene_locked();
         release_pt_pipeline_locked();
+        release_grade_targets_locked();
+        release_grade_pipeline_locked();
 
         if (g_st.cam_ubo) {
             g_st.fn.bufferRelease(g_st.cam_ubo);
@@ -898,6 +1001,16 @@ static void shutdown_locked(void) {
             g_st.pt_ubo = NULL;
         }
         g_st.pt_ubo_cap = 0;
+        if (g_st.grade_ubo) {
+            g_st.fn.bufferRelease(g_st.grade_ubo);
+            g_st.grade_ubo = NULL;
+        }
+        g_st.grade_ubo_cap = 0;
+        if (g_st.grade_lut_ssbo) {
+            g_st.fn.bufferRelease(g_st.grade_lut_ssbo);
+            g_st.grade_lut_ssbo = NULL;
+        }
+        g_st.grade_lut_cap = 0;
         if (g_st.queue) {
             g_st.fn.queueRelease(g_st.queue);
             g_st.queue = NULL;
@@ -1610,6 +1723,120 @@ static int ensure_pt_pipeline_locked(const uint8_t *pt_wgsl, uint64_t pt_wgsl_le
     }
 
     g_st.pt_shader_hash = sh;
+    return 1;
+}
+
+static int ensure_grade_pipeline_locked(const uint8_t *wgsl, uint64_t wgsl_len) {
+    if (!g_st.fn.compute_available) {
+        return 0;
+    }
+    uint64_t sh = fnv1a_mix(UINT64_C(14695981039346656037), wgsl, wgsl_len);
+    if (g_st.grade_bgl &&
+        g_st.grade_unpack_pipe &&
+        g_st.grade_blur_h_clarity_pipe &&
+        g_st.grade_apply_clarity_pipe &&
+        g_st.grade_blur_h_sharpen_pipe &&
+        g_st.grade_apply_sharpen_pipe &&
+        g_st.grade_core_pipe &&
+        g_st.grade_blur_h_halation_pipe &&
+        g_st.grade_finalize_pipe &&
+        g_st.grade_shader_hash == sh) {
+        return 1;
+    }
+
+    release_grade_pipeline_locked();
+    atomic_store(&g_device_error, 0);
+
+    WGPUShaderModule mod = create_wgsl_module(wgsl, wgsl_len);
+    if (!mod || atomic_load(&g_device_error)) {
+        if (mod) g_st.fn.shaderModuleRelease(mod);
+        return 0;
+    }
+
+    WGPUBindGroupLayoutEntry entries[6];
+    // b0: u_grade uniform
+    entries[0] = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+    entries[0].binding = 0;
+    entries[0].visibility = WGPUShaderStage_Compute;
+    entries[0].buffer.type = WGPUBufferBindingType_Uniform;
+    entries[0].buffer.hasDynamicOffset = WGPU_FALSE;
+    entries[0].buffer.minBindingSize = 0;
+
+    // b1..b2: lut_buf, in_rgba (ReadOnlyStorage)
+    for (uint32_t bi = 1; bi <= 2; ++bi) {
+        entries[bi] = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+        entries[bi].binding = bi;
+        entries[bi].visibility = WGPUShaderStage_Compute;
+        entries[bi].buffer.type = WGPUBufferBindingType_ReadOnlyStorage;
+        entries[bi].buffer.hasDynamicOffset = WGPU_FALSE;
+        entries[bi].buffer.minBindingSize = 0;
+    }
+
+    // b3..b5: work_rgb, aux_buf, out_rgba (Storage; 5 storage buffers total)
+    for (uint32_t bi = 3; bi <= 5; ++bi) {
+        entries[bi] = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+        entries[bi].binding = bi;
+        entries[bi].visibility = WGPUShaderStage_Compute;
+        entries[bi].buffer.type = WGPUBufferBindingType_Storage;
+        entries[bi].buffer.hasDynamicOffset = WGPU_FALSE;
+        entries[bi].buffer.minBindingSize = 0;
+    }
+
+    WGPUBindGroupLayoutDescriptor bgl_desc = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+    bgl_desc.entryCount = 6;
+    bgl_desc.entries = entries;
+    g_st.grade_bgl = g_st.fn.deviceCreateBindGroupLayout(g_st.device, &bgl_desc);
+    if (!g_st.grade_bgl) {
+        g_st.fn.shaderModuleRelease(mod);
+        release_grade_pipeline_locked();
+        return 0;
+    }
+
+    WGPUPipelineLayoutDescriptor pl_desc = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
+    pl_desc.bindGroupLayoutCount = 1;
+    pl_desc.bindGroupLayouts = &g_st.grade_bgl;
+    g_st.grade_pl = g_st.fn.deviceCreatePipelineLayout(g_st.device, &pl_desc);
+    if (!g_st.grade_pl) {
+        g_st.fn.shaderModuleRelease(mod);
+        release_grade_pipeline_locked();
+        return 0;
+    }
+
+    struct {
+        WGPUComputePipeline *out;
+        const char *entry;
+        size_t entry_len;
+    } specs[8] = {
+        { &g_st.grade_unpack_pipe,          "cs_unpack",          9u  },
+        { &g_st.grade_blur_h_clarity_pipe,  "cs_blur_h_clarity",  17u },
+        { &g_st.grade_apply_clarity_pipe,   "cs_apply_clarity",   16u },
+        { &g_st.grade_blur_h_sharpen_pipe,  "cs_blur_h_sharpen",  17u },
+        { &g_st.grade_apply_sharpen_pipe,   "cs_apply_sharpen",   16u },
+        { &g_st.grade_core_pipe,            "cs_grade_core",      13u },
+        { &g_st.grade_blur_h_halation_pipe, "cs_blur_h_halation", 18u },
+        { &g_st.grade_finalize_pipe,        "cs_finalize",        11u },
+    };
+
+    int all_ok = 1;
+    for (int i = 0; i < 8; ++i) {
+        WGPUComputePipelineDescriptor cp_desc = WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
+        cp_desc.layout = g_st.grade_pl;
+        cp_desc.compute.module = mod;
+        cp_desc.compute.entryPoint.data = specs[i].entry;
+        cp_desc.compute.entryPoint.length = specs[i].entry_len;
+        *specs[i].out = g_st.fn.deviceCreateComputePipeline(g_st.device, &cp_desc);
+        if (!*specs[i].out) {
+            all_ok = 0;
+        }
+    }
+
+    g_st.fn.shaderModuleRelease(mod);
+    if (!all_ok || atomic_load(&g_device_error)) {
+        release_grade_pipeline_locked();
+        return 0;
+    }
+
+    g_st.grade_shader_hash = sh;
     return 1;
 }
 
@@ -3353,6 +3580,295 @@ int32_t zstudio_gpu_pathtrace_3d(
     );
 }
 
+static int ensure_grade_targets_locked(uint32_t width, uint32_t height) {
+    uint64_t npix = (uint64_t)width * (uint64_t)height;
+    if (npix == 0u || npix > UINT64_MAX / 16u) {
+        return 0;
+    }
+    if (g_st.grade_target_cap_pix >= npix &&
+        g_st.grade_in_ssbo && g_st.grade_work_ssbo &&
+        g_st.grade_aux_ssbo && g_st.grade_out_ssbo &&
+        g_st.grade_readback_buf) {
+        return 1;
+    }
+    release_grade_targets_locked();
+
+    uint64_t rgba_sz = npix * 4u;
+    uint64_t vec4_sz = npix * 16u;
+
+    WGPUBufferDescriptor in_desc = WGPU_BUFFER_DESCRIPTOR_INIT;
+    in_desc.size = rgba_sz;
+    in_desc.usage = WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst;
+    g_st.grade_in_ssbo = g_st.fn.deviceCreateBuffer(g_st.device, &in_desc);
+    if (!g_st.grade_in_ssbo) {
+        release_grade_targets_locked();
+        return 0;
+    }
+
+    WGPUBufferDescriptor work_desc = WGPU_BUFFER_DESCRIPTOR_INIT;
+    work_desc.size = vec4_sz;
+    work_desc.usage = WGPUBufferUsage_Storage;
+    g_st.grade_work_ssbo = g_st.fn.deviceCreateBuffer(g_st.device, &work_desc);
+    if (!g_st.grade_work_ssbo) {
+        release_grade_targets_locked();
+        return 0;
+    }
+
+    WGPUBufferDescriptor aux_desc = WGPU_BUFFER_DESCRIPTOR_INIT;
+    aux_desc.size = vec4_sz;
+    aux_desc.usage = WGPUBufferUsage_Storage;
+    g_st.grade_aux_ssbo = g_st.fn.deviceCreateBuffer(g_st.device, &aux_desc);
+    if (!g_st.grade_aux_ssbo) {
+        release_grade_targets_locked();
+        return 0;
+    }
+
+    WGPUBufferDescriptor out_desc = WGPU_BUFFER_DESCRIPTOR_INIT;
+    out_desc.size = rgba_sz;
+    out_desc.usage = WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc;
+    g_st.grade_out_ssbo = g_st.fn.deviceCreateBuffer(g_st.device, &out_desc);
+    if (!g_st.grade_out_ssbo) {
+        release_grade_targets_locked();
+        return 0;
+    }
+
+    WGPUBufferDescriptor rb_desc = WGPU_BUFFER_DESCRIPTOR_INIT;
+    rb_desc.size = rgba_sz;
+    rb_desc.usage = WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead;
+    g_st.grade_readback_buf = g_st.fn.deviceCreateBuffer(g_st.device, &rb_desc);
+    if (!g_st.grade_readback_buf) {
+        release_grade_targets_locked();
+        return 0;
+    }
+
+    g_st.grade_target_cap_pix = npix;
+    g_st.grade_bg_valid = 0;
+    return 1;
+}
+
+static int ensure_grade_bind_group_locked(void) {
+    if (g_st.grade_bg_valid && g_st.grade_bg) {
+        return 1;
+    }
+    if (g_st.grade_bg) {
+        g_st.fn.bindGroupRelease(g_st.grade_bg);
+        g_st.grade_bg = NULL;
+    }
+    if (!g_st.grade_bgl || !g_st.grade_ubo || !g_st.grade_lut_ssbo ||
+        !g_st.grade_in_ssbo || !g_st.grade_work_ssbo ||
+        !g_st.grade_aux_ssbo || !g_st.grade_out_ssbo ||
+        g_st.grade_target_cap_pix == 0u) {
+        return 0;
+    }
+
+    uint64_t rgba_cap = g_st.grade_target_cap_pix * 4u;
+    uint64_t vec4_cap = g_st.grade_target_cap_pix * 16u;
+    WGPUBindGroupEntry entries[6];
+
+    entries[0] = WGPU_BIND_GROUP_ENTRY_INIT;
+    entries[0].binding = 0;
+    entries[0].buffer = g_st.grade_ubo;
+    entries[0].offset = 0;
+    entries[0].size = g_st.grade_ubo_cap;
+
+    entries[1] = WGPU_BIND_GROUP_ENTRY_INIT;
+    entries[1].binding = 1;
+    entries[1].buffer = g_st.grade_lut_ssbo;
+    entries[1].offset = 0;
+    entries[1].size = g_st.grade_lut_cap;
+
+    entries[2] = WGPU_BIND_GROUP_ENTRY_INIT;
+    entries[2].binding = 2;
+    entries[2].buffer = g_st.grade_in_ssbo;
+    entries[2].offset = 0;
+    entries[2].size = rgba_cap;
+
+    entries[3] = WGPU_BIND_GROUP_ENTRY_INIT;
+    entries[3].binding = 3;
+    entries[3].buffer = g_st.grade_work_ssbo;
+    entries[3].offset = 0;
+    entries[3].size = vec4_cap;
+
+    entries[4] = WGPU_BIND_GROUP_ENTRY_INIT;
+    entries[4].binding = 4;
+    entries[4].buffer = g_st.grade_aux_ssbo;
+    entries[4].offset = 0;
+    entries[4].size = vec4_cap;
+
+    entries[5] = WGPU_BIND_GROUP_ENTRY_INIT;
+    entries[5].binding = 5;
+    entries[5].buffer = g_st.grade_out_ssbo;
+    entries[5].offset = 0;
+    entries[5].size = rgba_cap;
+
+    WGPUBindGroupDescriptor desc = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+    desc.layout = g_st.grade_bgl;
+    desc.entryCount = 6;
+    desc.entries = entries;
+    g_st.grade_bg = g_st.fn.deviceCreateBindGroup(g_st.device, &desc);
+    if (!g_st.grade_bg) {
+        return 0;
+    }
+    g_st.grade_bg_valid = 1;
+    return 1;
+}
+
+int32_t zstudio_gpu_grade_rgba(
+    const uint8_t *wgsl, uint64_t wgsl_len,
+    const uint8_t *ubo, uint64_t ubo_len,
+    const uint8_t *lut, uint64_t lut_len,
+    const uint8_t *in_rgba, uint64_t in_rgba_len,
+    uint32_t width, uint32_t height,
+    uint32_t dispatch_flags,
+    uint8_t *out_rgba, uint64_t out_rgba_len
+) {
+    if (!wgsl || wgsl_len == 0u ||
+        !ubo || ubo_len < 272u || ubo_len > (UINT64_C(1) << 24) ||
+        !lut || lut_len < 16u || lut_len > (UINT64_C(1) << 28) ||
+        !in_rgba || !out_rgba ||
+        width == 0u || height == 0u ||
+        width > 16384u || height > 16384u) {
+        return 0;
+    }
+    uint64_t npix = (uint64_t)width * (uint64_t)height;
+    uint64_t rgba_bytes = npix * 4u;
+    if (npix == 0u || in_rgba_len < rgba_bytes || out_rgba_len < rgba_bytes) {
+        return 0;
+    }
+
+    pthread_mutex_lock(&g_mu);
+    if (!ensure_device_locked() || !g_st.fn.compute_available) {
+        pthread_mutex_unlock(&g_mu);
+        return 0;
+    }
+
+    atomic_store(&g_device_error, 0);
+
+    uint64_t lut_need = lut_len < 4096u ? 4096u : lut_len;
+    if (!ensure_grade_pipeline_locked(wgsl, wgsl_len) ||
+        !ensure_uniform_buffer(&g_st.grade_ubo, &g_st.grade_ubo_cap, ubo_len,
+            WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst, &g_st.grade_bg_valid) ||
+        !ensure_uniform_buffer(&g_st.grade_lut_ssbo, &g_st.grade_lut_cap, lut_need,
+            WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst, &g_st.grade_bg_valid) ||
+        !ensure_grade_targets_locked(width, height) ||
+        !ensure_grade_bind_group_locked()) {
+        pthread_mutex_unlock(&g_mu);
+        return 0;
+    }
+
+    if (!upload_buffer_bytes(g_st.grade_ubo, g_st.grade_ubo_cap, ubo, ubo_len) ||
+        !upload_buffer_bytes(g_st.grade_lut_ssbo, g_st.grade_lut_cap, lut, lut_len) ||
+        !upload_buffer_bytes(g_st.grade_in_ssbo, g_st.grade_target_cap_pix * 4u, in_rgba, rgba_bytes)) {
+        pthread_mutex_unlock(&g_mu);
+        return 0;
+    }
+
+    WGPUCommandEncoderDescriptor enc_desc = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
+    WGPUCommandEncoder enc = g_st.fn.deviceCreateCommandEncoder(g_st.device, &enc_desc);
+    if (!enc) {
+        pthread_mutex_unlock(&g_mu);
+        return 0;
+    }
+
+    WGPUComputePipeline passes[8];
+    int n_passes = 0;
+    passes[n_passes++] = g_st.grade_unpack_pipe;
+    if ((dispatch_flags & 1u) != 0u) {
+        passes[n_passes++] = g_st.grade_blur_h_clarity_pipe;
+        passes[n_passes++] = g_st.grade_apply_clarity_pipe;
+    }
+    if ((dispatch_flags & 2u) != 0u) {
+        passes[n_passes++] = g_st.grade_blur_h_sharpen_pipe;
+        passes[n_passes++] = g_st.grade_apply_sharpen_pipe;
+    }
+    passes[n_passes++] = g_st.grade_core_pipe;
+    if ((dispatch_flags & 4u) != 0u) {
+        passes[n_passes++] = g_st.grade_blur_h_halation_pipe;
+    }
+    passes[n_passes++] = g_st.grade_finalize_pipe;
+
+    uint32_t wg_x = (width + 7u) / 8u;
+    uint32_t wg_y = (height + 7u) / 8u;
+    for (int pi = 0; pi < n_passes; ++pi) {
+        WGPUComputePassDescriptor cp_desc = WGPU_COMPUTE_PASS_DESCRIPTOR_INIT;
+        WGPUComputePassEncoder cp = g_st.fn.commandEncoderBeginComputePass(enc, &cp_desc);
+        if (!cp) {
+            g_st.fn.commandEncoderRelease(enc);
+            pthread_mutex_unlock(&g_mu);
+            return 0;
+        }
+        g_st.fn.computePassEncoderSetPipeline(cp, passes[pi]);
+        g_st.fn.computePassEncoderSetBindGroup(cp, 0, g_st.grade_bg, 0, NULL);
+        g_st.fn.computePassEncoderDispatchWorkgroups(cp, wg_x, wg_y, 1u);
+        g_st.fn.computePassEncoderEnd(cp);
+        g_st.fn.computePassEncoderRelease(cp);
+    }
+
+    g_st.fn.commandEncoderCopyBufferToBuffer(
+        enc, g_st.grade_out_ssbo, 0, g_st.grade_readback_buf, 0, rgba_bytes
+    );
+
+    WGPUCommandBufferDescriptor cmd_desc = WGPU_COMMAND_BUFFER_DESCRIPTOR_INIT;
+    WGPUCommandBuffer cmd = g_st.fn.commandEncoderFinish(enc, &cmd_desc);
+    g_st.fn.commandEncoderRelease(enc);
+    if (!cmd) {
+        pthread_mutex_unlock(&g_mu);
+        return 0;
+    }
+
+    g_st.fn.queueSubmit(g_st.queue, 1, &cmd);
+    g_st.fn.commandBufferRelease(cmd);
+    g_st.fn.devicePoll(g_st.device, WGPU_TRUE, NULL);
+
+    if (atomic_load(&g_device_error) || atomic_load(&g_device_lost)) {
+        pthread_mutex_unlock(&g_mu);
+        return 0;
+    }
+
+    MapReqCtx map_ctx;
+    map_ctx.done = 0;
+    map_ctx.status = WGPUMapAsyncStatus_Error;
+
+    WGPUBufferMapCallbackInfo map_cb = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
+    map_cb.mode = WGPUCallbackMode_AllowSpontaneous;
+    map_cb.callback = on_buffer_mapped;
+    map_cb.userdata1 = &map_ctx;
+
+    g_st.fn.bufferMapAsync(
+        g_st.grade_readback_buf,
+        WGPUMapMode_Read,
+        0,
+        (size_t)rgba_bytes,
+        map_cb
+    );
+    for (int poll_i = 0; poll_i < 32 && !map_ctx.done; ++poll_i) {
+        g_st.fn.devicePoll(g_st.device, WGPU_TRUE, NULL);
+    }
+
+    if (!map_ctx.done || map_ctx.status != WGPUMapAsyncStatus_Success) {
+        pthread_mutex_unlock(&g_mu);
+        return 0;
+    }
+
+    const uint8_t *mapped = (const uint8_t *)g_st.fn.bufferGetConstMappedRange(
+        g_st.grade_readback_buf,
+        0,
+        (size_t)rgba_bytes
+    );
+    if (!mapped) {
+        g_st.fn.bufferUnmap(g_st.grade_readback_buf);
+        pthread_mutex_unlock(&g_mu);
+        return 0;
+    }
+
+    memcpy(out_rgba, mapped, (size_t)rgba_bytes);
+    g_st.fn.bufferUnmap(g_st.grade_readback_buf);
+
+    int ok = (!atomic_load(&g_device_error) && !atomic_load(&g_device_lost)) ? 1 : 0;
+    pthread_mutex_unlock(&g_mu);
+    return ok;
+}
+
 void zstudio_gpu_shutdown(void) {
     pthread_mutex_lock(&g_mu);
     shutdown_locked();
@@ -3503,6 +4019,25 @@ int32_t zstudio_gpu_pathtrace_3d(
     (void)lights; (void)lights_len;
     (void)env_rgba16f; (void)env_w; (void)env_h;
     (void)width; (void)height;
+    (void)out_rgba; (void)out_rgba_len;
+    return 0;
+}
+
+int32_t zstudio_gpu_grade_rgba(
+    const uint8_t *wgsl, uint64_t wgsl_len,
+    const uint8_t *ubo, uint64_t ubo_len,
+    const uint8_t *lut, uint64_t lut_len,
+    const uint8_t *in_rgba, uint64_t in_rgba_len,
+    uint32_t width, uint32_t height,
+    uint32_t dispatch_flags,
+    uint8_t *out_rgba, uint64_t out_rgba_len
+) {
+    (void)wgsl; (void)wgsl_len;
+    (void)ubo; (void)ubo_len;
+    (void)lut; (void)lut_len;
+    (void)in_rgba; (void)in_rgba_len;
+    (void)width; (void)height;
+    (void)dispatch_flags;
     (void)out_rgba; (void)out_rgba_len;
     return 0;
 }

@@ -4750,6 +4750,16 @@ priv layer GpuStage3D.MockMagenta: GpuStage3D {
     }
 }
 
+priv layer GpuPostGrade.MockAmber: GpuPostGrade {
+    fn grade_rgba(
+        img: zmedia.ImageRgba,
+        _grade: zvector.ColorGrade,
+        _seed: u32,
+    ) -> Option<zmedia.ImageRgba> {
+        .Some(make_solid_color_img(img.width, img.height, 255, 160, 0, 255))
+    }
+}
+
 test "cycle8: sculpt_strokes JSON roundtrip, tx override, watertightness, and non-destructive base" {
     let s0 = zcad.SculptStroke3D {
         kind: .Inflate,
@@ -4860,7 +4870,7 @@ test "cycle8: GpuStage3D intercepts Stage3D layers and CpuOnly falls back to CPU
     let opts = FrameRenderOptions {}
 
     // Camera view (.None) intercepted by MockMagenta -> cyan (0, 255, 255, 255).
-    let gpu_cam = provide { std.tasks.PoolTasks, GpuStage3D.MockMagenta } {
+    let gpu_cam = provide { std.tasks.PoolTasks, GpuStage3D.MockMagenta, GpuPostGrade.CpuOnly } {
         render_frame_parallel_gpu(doc, "main", tick, opts)?
     }
     let idx = (90u64 * 160u64 + 120u64) * 4u64
@@ -4875,7 +4885,7 @@ test "cycle8: GpuStage3D intercepts Stage3D layers and CpuOnly falls back to CPU
     assert gmrt.depth.is_empty()
 
     // CpuOnly matches render_frame_parallel pixel-for-pixel and populates CPU MRT depth.
-    let cpu_via_gpu = provide { std.tasks.PoolTasks, GpuStage3D.CpuOnly } {
+    let cpu_via_gpu = provide { std.tasks.PoolTasks, GpuStage3D.CpuOnly, GpuPostGrade.CpuOnly } {
         render_frame_parallel_gpu(doc, "main", tick, opts)?
     }
     let cpu_ref = provide { std.tasks.PoolTasks } {
@@ -4897,7 +4907,7 @@ test "cycle8: GpuStage3D intercepts Stage3D layers and CpuOnly falls back to CPU
         fov_deg: 38.0,
         view: .Some(.Iso),
     }
-    let gpu_studio = provide { std.tasks.PoolTasks, GpuStage3D.MockMagenta } {
+    let gpu_studio = provide { std.tasks.PoolTasks, GpuStage3D.MockMagenta, GpuPostGrade.CpuOnly } {
         render_frame_parallel_gpu(doc, "main", tick, opts)?
     }
     assert gpu_studio.rgba.pixels[idx] == 255
@@ -5134,5 +5144,250 @@ test "cycle9: non-destructive CAD modifiers (taper, twist, taubin_iters, smooth_
     let sc_rm = zcad.verify_manifold(sc_eff)
     assert sc_rm.watertight && sc_rm.open_edges == 0 && sc_rm.non_manifold_edges == 0 && sc_rm.genus == 0
     assert sc_sess.doc_view().solids.parts[0].1.analytic is .Sphere { .. }
+}
+
+test "cycle10: non-destructive CAD modifiers v2 (bend, mirror_axis) stay watertight" {
+    assert is_known_solid_prop("bend")
+    assert is_known_solid_prop("mirror_axis")
+
+    // Build an asymmetric L-corner solid so mirroring across x/y/z each changes vertex positions.
+    let base_a = zcad.box_solid(4.0, 2.0, 2.0)?
+    let base_b = zcad.translate(zcad.box_solid(1.4, 1.2, 1.6)?, zcad.Vec3.new(1.4, 0.7, 0.9))
+    let part = zcad.csg_union(base_a, base_b)?
+    let base_nv = part.vx.len()
+    let base_nf = part.fa.len()
+    let base_vx = part.vx.clone()
+    let base_vy = part.vy.clone()
+    let base_vz = part.vz.clone()
+    let base_c = part.bbox().center()
+
+    let part_m = part.clone()
+    let doc = Document {
+        brand: empty_brand(),
+        params: std.OrderedMap.new(),
+        solids: zcad.Scene3D {
+            units: "mm",
+            parts: [("part", part)],
+            materials: [zcad.Material.matte("clay", 0.7, 0.72, 0.75)],
+        },
+        comps: [],
+        overrides: OverridePatch.new(),
+        revision: 0,
+    }
+    let doc_m = Document {
+        brand: empty_brand(),
+        params: std.OrderedMap.new(),
+        solids: zcad.Scene3D {
+            units: "mm",
+            parts: [("part", part_m)],
+            materials: [zcad.Material.matte("clay", 0.7, 0.72, 0.75)],
+        },
+        comps: [],
+        overrides: OverridePatch.new(),
+        revision: 0,
+    }
+
+    assert validate_override_path(doc, "solid(part).bend").is_none()
+    assert validate_override_path(doc, "solid(part).mirror_axis").is_none()
+
+    // 1. bend = 35.0 deforms geometry while keeping watertight & non-destructive.
+    let sess = TxSession.new(doc)
+    let _ = sess.apply(.SetOverride { path: "solid(part).bend", value: .Number(35.0) }, true)?
+    let findings_bend = lint_document(sess.doc_view())
+    assert count_errors(findings_bend) == 0
+    assert !has_code_any(findings_bend, "STALE_OVERRIDE_PATH")
+
+    let bent = resolve_effective_scene(sess.doc_view())?.parts[0].1
+    let bent_rm = zcad.verify_manifold(bent)
+    assert bent_rm.watertight
+    assert bent_rm.non_manifold_edges == 0
+    assert bent_rm.open_edges == 0
+    assert bent_rm.volume > 0.0
+    let bent_moved: u64 = 0
+    for i in 0..base_nv {
+        if std.f64.abs(bent.vx[i] - base_vx[i]) > 1e-5
+            || std.f64.abs(bent.vy[i] - base_vy[i]) > 1e-5
+            || std.f64.abs(bent.vz[i] - base_vz[i]) > 1e-5
+        {
+            bent_moved += 1
+        }
+    }
+    assert bent_moved > 0
+
+    // Verify bend clamps to [-180.0, 180.0].
+    let _ = sess.apply(.SetOverride { path: "solid(part).bend", value: .Number(180.0) }, false)?
+    let bent_180 = resolve_effective_scene(sess.doc_view())?.parts[0].1
+    let _ = sess.apply(.SetOverride { path: "solid(part).bend", value: .Number(260.0) }, false)?
+    let bent_260 = resolve_effective_scene(sess.doc_view())?.parts[0].1
+    for i in 0..base_nv {
+        assert std.f64.abs(bent_180.vx[i] - bent_260.vx[i]) < 1e-9
+        assert std.f64.abs(bent_180.vy[i] - bent_260.vy[i]) < 1e-9
+        assert std.f64.abs(bent_180.vz[i] - bent_260.vz[i]) < 1e-9
+    }
+
+    // 2. mirror_axis "x", "y", "z" (and case-insensitive) mirrors around bb.center(),
+    // preserves exact vertex/face counts, positive volume, and watertightness.
+    let axes: [str; 3] = ["x", "y", "z"]
+    let upper_axes: [str; 3] = ["X", "Y", "Z"]
+    let sess_m = TxSession.new(doc_m)
+    for ai in 0..3u64 {
+        let _ = sess_m.apply(.SetOverride { path: "solid(part).mirror_axis", value: .Text(axes[ai].clone()) }, false)?
+        let findings_m = lint_document(sess_m.doc_view())
+        assert count_errors(findings_m) == 0
+        assert !has_code_any(findings_m, "STALE_OVERRIDE_PATH")
+
+        let mir = resolve_effective_scene(sess_m.doc_view())?.parts[0].1
+        assert mir.vx.len() == base_nv
+        assert mir.fa.len() == base_nf
+        let rm = zcad.verify_manifold(mir)
+        assert rm.watertight
+        assert rm.non_manifold_edges == 0
+        assert rm.open_edges == 0
+        assert rm.volume > 0.0
+
+        let moved_ax: u64 = 0
+        for i in 0..base_nv {
+            if ai == 0 {
+                assert std.f64.abs(mir.vx[i] - (2.0 * base_c.x - base_vx[i])) < 1e-9
+                assert std.f64.abs(mir.vy[i] - base_vy[i]) < 1e-9
+                assert std.f64.abs(mir.vz[i] - base_vz[i]) < 1e-9
+                if std.f64.abs(mir.vx[i] - base_vx[i]) > 1e-5 { moved_ax += 1 }
+            } else if ai == 1 {
+                assert std.f64.abs(mir.vx[i] - base_vx[i]) < 1e-9
+                assert std.f64.abs(mir.vy[i] - (2.0 * base_c.y - base_vy[i])) < 1e-9
+                assert std.f64.abs(mir.vz[i] - base_vz[i]) < 1e-9
+                if std.f64.abs(mir.vy[i] - base_vy[i]) > 1e-5 { moved_ax += 1 }
+            } else {
+                assert std.f64.abs(mir.vx[i] - base_vx[i]) < 1e-9
+                assert std.f64.abs(mir.vy[i] - base_vy[i]) < 1e-9
+                assert std.f64.abs(mir.vz[i] - (2.0 * base_c.z - base_vz[i])) < 1e-9
+                if std.f64.abs(mir.vz[i] - base_vz[i]) > 1e-5 { moved_ax += 1 }
+            }
+        }
+        assert moved_ax > 0
+
+        // Uppercase matches lowercase identically.
+        let _ = sess_m.apply(.SetOverride { path: "solid(part).mirror_axis", value: .Text(upper_axes[ai].clone()) }, false)?
+        let mir_u = resolve_effective_scene(sess_m.doc_view())?.parts[0].1
+        for i in 0..base_nv {
+            assert std.f64.abs(mir_u.vx[i] - mir.vx[i]) < 1e-9
+            assert std.f64.abs(mir_u.vy[i] - mir.vy[i]) < 1e-9
+            assert std.f64.abs(mir_u.vz[i] - mir.vz[i]) < 1e-9
+        }
+    }
+
+    // "none" and "" are no-ops.
+    let _ = sess_m.apply(.SetOverride { path: "solid(part).mirror_axis", value: .Text("none") }, false)?
+    let noop_none = resolve_effective_scene(sess_m.doc_view())?.parts[0].1
+    for i in 0..base_nv {
+        assert noop_none.vx[i] == base_vx[i]
+        assert noop_none.vy[i] == base_vy[i]
+        assert noop_none.vz[i] == base_vz[i]
+    }
+    let _ = sess_m.apply(.SetOverride { path: "solid(part).mirror_axis", value: .Text("") }, false)?
+    let noop_empty = resolve_effective_scene(sess_m.doc_view())?.parts[0].1
+    for i in 0..base_nv {
+        assert noop_empty.vx[i] == base_vx[i]
+        assert noop_empty.vy[i] == base_vy[i]
+        assert noop_empty.vz[i] == base_vz[i]
+    }
+
+    // Base doc.solids MUST remain untouched (non-destructive).
+    let base_after = sess_m.doc_view().solids.parts[0].1
+    for i in 0..base_nv {
+        assert base_after.vx[i] == base_vx[i]
+        assert base_after.vy[i] == base_vy[i]
+        assert base_after.vz[i] == base_vz[i]
+    }
+}
+
+test "cycle10: GpuPostGrade intercepts comp/layer grading and CpuOnly falls back to CPU" {
+    let doc = make_hybrid_doc()
+    let comp_g = zvector.ColorGrade { exposure: 0.75, contrast: 0.15, saturation: 0.25 }
+    doc.comps[0].grade = .Some(comp_g)
+    let tick = zmotion.Tick { value: 0 }
+    let opts = FrameRenderOptions {}
+
+    // Composition-level grading intercepted by MockAmber -> solid amber (255, 160, 0, 255).
+    let gpu_graded = provide { std.tasks.PoolTasks, GpuStage3D.CpuOnly, GpuPostGrade.MockAmber } {
+        render_frame_parallel_gpu(doc, "main", tick, opts)?
+    }
+    let idx = (45u64 * 80u64) * 4u64
+    assert gpu_graded.rgba.pixels[idx] == 255
+    assert gpu_graded.rgba.pixels[idx + 1] == 160
+    assert gpu_graded.rgba.pixels[idx + 2] == 0
+    assert gpu_graded.rgba.pixels[idx + 3] == 255
+
+    // GpuPostGrade.CpuOnly matches render_frame_parallel pixel-for-pixel.
+    let cpu_via_gpu = provide { std.tasks.PoolTasks, GpuStage3D.CpuOnly, GpuPostGrade.CpuOnly } {
+        render_frame_parallel_gpu(doc, "main", tick, opts)?
+    }
+    let cpu_ref = provide { std.tasks.PoolTasks } {
+        render_frame_parallel(doc, "main", tick, opts)?
+    }
+    assert pixels_equal(cpu_via_gpu.rgba.pixels.view_of(), cpu_ref.rgba.pixels.view_of())
+    assert !pixels_equal(gpu_graded.rgba.pixels.view_of(), cpu_ref.rgba.pixels.view_of())
+
+    // skip_comp_grade bypasses composition-level GpuPostGrade dispatch.
+    let skip_opts = FrameRenderOptions { skip_comp_grade: true }
+    let skipped = provide { std.tasks.PoolTasks, GpuStage3D.CpuOnly, GpuPostGrade.MockAmber } {
+        render_frame_parallel_gpu(doc, "main", tick, skip_opts)?
+    }
+    assert !(skipped.rgba.pixels[idx] == 255 && skipped.rgba.pixels[idx + 1] == 160 && skipped.rgba.pixels[idx + 2] == 0)
+
+    // Layer-level grading intercepted by MockAmber as well.
+    let layer_doc = make_hybrid_doc()
+    layer_doc.comps[0].grade = .None
+    layer_doc.comps[0].layers[0].grade = .Some(zvector.ColorGrade { exposure: 0.5 })
+    let layer_gpu = provide { std.tasks.PoolTasks, GpuStage3D.CpuOnly, GpuPostGrade.MockAmber } {
+        render_frame_parallel_gpu(layer_doc, "main", tick, opts)?
+    }
+    let stage_idx = (45u64 * 160u64 + 120u64) * 4u64
+    assert layer_gpu.rgba.pixels[stage_idx] == 255
+    assert layer_gpu.rgba.pixels[stage_idx + 1] == 160
+    assert layer_gpu.rgba.pixels[stage_idx + 2] == 0
+}
+
+test "cycle10: resolve_effective_comp_grade_for_frame reflects base grade and overrides" {
+    let doc = make_hybrid_doc()
+    let tick = zmotion.Tick { value: 0 }
+
+    // Missing comp returns .None.
+    assert resolve_effective_comp_grade_for_frame(doc, "no_such_comp", tick).is_none()
+
+    // No base grade & no overrides returns .None.
+    assert resolve_effective_comp_grade_for_frame(doc, "main", tick).is_none()
+
+    // Base .zs grade(...) is returned accurately.
+    doc.comps[0].grade = .Some(zvector.ColorGrade {
+        exposure: 0.4,
+        contrast: 0.2,
+        saturation: -0.1,
+    })
+    let .Some(base_eff) = resolve_effective_comp_grade_for_frame(doc, "main", tick) else {
+        assert false
+        return ()
+    }
+    assert std.f32.abs(base_eff.exposure - 0.4) < 1e-6
+    assert std.f32.abs(base_eff.contrast - 0.2) < 1e-6
+    assert std.f32.abs(base_eff.saturation - (-0.1)) < 1e-6
+
+    // comp(main).grade.exposure & comp(main).grade.saturation overrides are reflected.
+    let sess = TxSession.new(doc)
+    let _ = sess.apply(.SetOverride { path: "comp(main).grade.exposure", value: .Number(1.25) }, false)?
+    let _ = sess.apply(.SetOverride { path: "comp(main).grade.saturation", value: .Number(0.55) }, false)?
+    let .Some(ov_eff) = resolve_effective_comp_grade_for_frame(sess.doc_view(), "main", tick) else {
+        assert false
+        return ()
+    }
+    assert std.f32.abs(ov_eff.exposure - 1.25) < 1e-6
+    assert std.f32.abs(ov_eff.contrast - 0.2) < 1e-6
+    assert std.f32.abs(ov_eff.saturation - 0.55) < 1e-6
+
+    // Resetting all grade fields to identity yields .None.
+    let _ = sess.apply(.SetOverride { path: "comp(main).grade.exposure", value: .Number(0.0) }, false)?
+    let _ = sess.apply(.SetOverride { path: "comp(main).grade.contrast", value: .Number(0.0) }, false)?
+    let _ = sess.apply(.SetOverride { path: "comp(main).grade.saturation", value: .Number(0.0) }, false)?
+    assert resolve_effective_comp_grade_for_frame(sess.doc_view(), "main", tick).is_none()
 }
 
