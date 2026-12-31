@@ -843,3 +843,146 @@ test "cycle6 pt_wgsl sah-bvh packer uniform bytes and compute shader" {
     assert PATHTRACE_COMPUTE_WGSL.contains("linear_to_srgb_exact")
     assert PATHTRACE_COMPUTE_WGSL.contains("bitcast<u32>(")
 }
+
+test "cycle7 build_scene_pt_wgsl zsl voronoi and 3-pass svgf bindings" {
+    let plain_scene = make_test_scene()
+    let plain_pt = build_scene_pt_wgsl(plain_scene)
+    assert plain_pt == PATHTRACE_COMPUTE_WGSL
+
+    let g_vor = zcad.ShaderGraph {
+        nodes: [
+            zcad.ZslNode { kind: .Voronoi3D, a: 2.5f32, b: 1.0f32 },
+            zcad.ZslNode { kind: .ConstColor, a: 0.1f32, b: 0.4f32, c: 0.9f32 },
+            zcad.ZslNode { kind: .ConstColor, a: 0.95f32, b: 0.6f32, c: 0.15f32 },
+            zcad.ZslNode { kind: .Mix, in0: 0u32, in1: 1u32, in2: 2u32 },
+            zcad.ZslNode { kind: .ConstScalar, a: 0.25f32 },
+        ],
+        color_out: .Some(3u32),
+        roughness_out: .Some(4u32),
+        metallic_out: .None,
+        emissive_out: .Some(0u32),
+        emissive_strength: 1.5f32,
+        bump_out: .Some(0u32),
+        bump_strength: 0.2f32,
+    }
+    let m0 = zcad.Material { name: "vor_zsl", color: [0.8f32, 0.8f32, 0.8f32, 1.0f32], shader: .Some(g_vor) }
+    let box_s = zcad.box_solid(2.0, 2.0, 2.0) catch { zcad.Error { .. } => zcad.PolySolid.new() }
+    let zsl_scene = zcad.Scene3D { units: "mm", parts: [("b", box_s)], materials: [m0] }
+    let wgsl = build_scene_pt_wgsl(zsl_scene)
+
+    assert_balanced_wgsl_delims(wgsl)
+    assert wgsl.contains("fn eval_scene_zsl(")
+    assert wgsl.contains("fn zsl_voronoi3d(")
+    assert wgsl.contains("fn zsl_eval_bump_0(")
+    assert wgsl.contains("fn cs_denoise(")
+    assert wgsl.contains("fn cs_denoise_p1(")
+    assert wgsl.contains("fn cs_denoise_p2(")
+    assert wgsl.contains("@binding(8)")
+    assert wgsl.contains("@binding(9)")
+    assert wgsl.contains("eval_emissive_nee")
+    assert wgsl.contains("eval_equiangular_volumetric")
+    assert wgsl.contains("atrous_svgf_tap")
+    assert !wgsl.contains("dpdx(")
+    assert !wgsl.contains("dpdy(")
+}
+
+test "cycle7 pack_pt_scene_for_gpu emissive cdf and reverse tri flags" {
+    let box_em = zcad.box_solid(2.0, 2.0, 2.0) catch { zcad.Error { .. } => zcad.PolySolid.new() }
+    let mat_em = zcad.Material {
+        name: "lamp",
+        color: [1.0f32, 0.9f32, 0.7f32, 1.0f32],
+        emissive: [0.5f32, 0.5f32, 1.0f32],
+        emissive_strength: 4.0f32,
+    }
+    let scene = zcad.Scene3D {
+        units: "mm",
+        parts: [("lamp", box_em)],
+        materials: [mat_em],
+    }
+    let pt = pack_pt_scene_for_gpu(scene)
+    assert pt.n_emissive > 0u32
+    assert pt.n_emissive == pt.n_tris
+    assert pt.n_std_lights == 3u32
+    assert pt.n_lights == pt.n_std_lights + pt.n_emissive
+    assert pt.light_bytes.len() == pt.n_lights.to_u64() * 64u64
+
+    // Verify sRGB->linear conversion on packed material emissive (0.5 sRGB -> ~0.214 lin * 4.0 = ~0.856)
+    let mat_em_r = read_f32_le(pt.mat_bytes.view_of(), 48u64)
+    assert mat_em_r > 0.7f32 && mat_em_r < 1.1f32
+
+    // Verify monotonic power CDF ending at 1.0 and valid reverse flags on emissive tris
+    let lb = pt.light_bytes.view_of()
+    let tb = pt.tri_bytes.view_of()
+    let prev_cdf: f32 = 0.0f32
+    for ei in 0..pt.n_emissive {
+        let base = (pt.n_std_lights + ei).to_u64() * 64u64
+        let kind = read_f32_le(lb, base + 12u64)
+        let area = read_f32_le(lb, base + 28u64)
+        let ti = read_u32_le(lb, base + 32u64)
+        let p_sel = read_f32_le(lb, base + 36u64)
+        let cdf = read_f32_le(lb, base + 40u64)
+        let total_p = read_f32_le(lb, base + 44u64)
+        assert kind == 4.0f32
+        assert area > 0.0f32
+        assert ti < pt.n_tris
+        assert p_sel > 0.0f32 && p_sel <= 1.0001f32
+        assert cdf >= prev_cdf
+        assert total_p > 0.0f32
+        prev_cdf = cdf
+
+        let tri_flags = read_u32_le(tb, ti.to_u64() * 96u64 + 44u64)
+        let em_slot = tri_flags >> 1u32
+        assert em_slot == ei + 1u32
+    }
+    assert std.f32.abs(prev_cdf - 1.0f32) < 1e-5f32
+}
+
+test "cycle7 build_pt_uniform_bytes_ext exact 192 bytes volumetric fog and counts" {
+    let base_scene = make_test_scene()
+    let scene_vol = zcad.Scene3D {
+        units: "mm",
+        parts: base_scene.parts,
+        materials: base_scene.materials,
+        fog: zcad.SceneFog {
+            enabled: true,
+            volumetric: true,
+            color: [0.4f32, 0.5f32, 0.8f32],
+            density: 0.08f32,
+            near: 1.0f32,
+            far: 40.0f32,
+            anisotropy: 1.2f32,
+            vol_steps: 40u32,
+        },
+    }
+    let pt = pack_pt_scene_for_gpu(scene_vol)
+    let eye = zcad.Vec3 { x: 4.0, y: -4.0, z: 3.0 }
+    let target = zcad.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    let up = zcad.Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+    let cfg = zcad.RenderConfig { mode: .Shaded, pt_bounces: 4u32, pt_denoise: true }
+    let u144 = build_pt_uniform_bytes(
+        eye, target, up, 40.0, scene_vol, cfg, 64u32, 48u32, 0u32, 1u32,
+        pt.n_nodes, pt.n_tris, pt.n_mats, pt.n_std_lights + pt.n_emissive,
+    )
+    let u192 = build_pt_uniform_bytes_ext(
+        eye, target, up, 40.0, scene_vol, cfg, 64u32, 48u32, 0u32, 1u32,
+        pt.n_nodes, pt.n_tris, pt.n_mats, pt.n_std_lights, pt.n_emissive,
+    )
+    assert u144.len() == 144u64
+    assert u192.len() == 192u64
+    for i in 0..144u64 {
+        assert u192[i] == u144[i]
+    }
+    let ub = u192.view_of()
+    for fi in 36..44u64 {
+        assert std.f32.is_finite(read_f32_le(ub, fi * 4u64))
+    }
+    // density, anisotropy clamped to 0.9, scene_rad > 0
+    assert std.f32.abs(read_f32_le(ub, 156u64) - 0.08f32) < 1e-6f32
+    assert std.f32.abs(read_f32_le(ub, 168u64) - 0.9f32) < 1e-6f32
+    assert read_f32_le(ub, 172u64) > 0.0f32
+    // ext_counts: fog_mode=2 (vol), vol_steps clamped to 24, n_emissive, n_std_lights
+    assert read_u32_le(ub, 176u64) == 2u32
+    assert read_u32_le(ub, 180u64) == 24u32
+    assert read_u32_le(ub, 184u64) == pt.n_emissive
+    assert read_u32_le(ub, 188u64) == pt.n_std_lights
+}

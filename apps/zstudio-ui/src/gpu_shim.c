@@ -2,7 +2,12 @@
 // Loads symbols from the already-linked process (dlsym RTLD_DEFAULT) first,
 // then falls back to dlopen("libwgpu_native.so") / "/usr/local/lib/libwgpu_native.so".
 // Safely returns 0 on headless / non-Vulkan hosts with zero link-time dependency.
-#if defined(__linux__)
+#if defined(__linux__) && defined(__has_include)
+#  if __has_include(<webgpu/webgpu.h>) && __has_include(<webgpu/wgpu.h>)
+#    define ZSTUDIO_HAS_WGPU_HEADERS 1
+#  endif
+#endif
+#if defined(ZSTUDIO_HAS_WGPU_HEADERS)
 
 #include <dlfcn.h>
 #include <pthread.h>
@@ -196,6 +201,8 @@ typedef struct {
     WGPUPipelineLayout pt_pl;
     WGPUComputePipeline pt_pipe;
     WGPUComputePipeline pt_denoise_pipe;
+    WGPUComputePipeline pt_denoise_p1_pipe;
+    WGPUComputePipeline pt_denoise_p2_pipe;
 
     WGPUBuffer pt_ubo;
     uint64_t pt_ubo_cap;
@@ -223,6 +230,8 @@ typedef struct {
     uint32_t pt_target_h;
     uint64_t pt_out_size;
     WGPUBuffer pt_accum_ssbo;
+    WGPUBuffer pt_gbuf_ssbo;
+    WGPUBuffer pt_denoise_ssbo;
     WGPUBuffer pt_out_ssbo;
     WGPUBuffer pt_readback_buf;
 
@@ -727,6 +736,14 @@ static void release_pt_targets_locked(void) {
         g_st.fn.bufferRelease(g_st.pt_out_ssbo);
         g_st.pt_out_ssbo = NULL;
     }
+    if (g_st.pt_denoise_ssbo) {
+        g_st.fn.bufferRelease(g_st.pt_denoise_ssbo);
+        g_st.pt_denoise_ssbo = NULL;
+    }
+    if (g_st.pt_gbuf_ssbo) {
+        g_st.fn.bufferRelease(g_st.pt_gbuf_ssbo);
+        g_st.pt_gbuf_ssbo = NULL;
+    }
     if (g_st.pt_accum_ssbo) {
         g_st.fn.bufferRelease(g_st.pt_accum_ssbo);
         g_st.pt_accum_ssbo = NULL;
@@ -786,6 +803,14 @@ static void release_pt_pipeline_locked(void) {
         g_st.pt_bg = NULL;
     }
     g_st.pt_bg_valid = 0;
+    if (g_st.pt_denoise_p2_pipe && g_st.fn.computePipelineRelease) {
+        g_st.fn.computePipelineRelease(g_st.pt_denoise_p2_pipe);
+        g_st.pt_denoise_p2_pipe = NULL;
+    }
+    if (g_st.pt_denoise_p1_pipe && g_st.fn.computePipelineRelease) {
+        g_st.fn.computePipelineRelease(g_st.pt_denoise_p1_pipe);
+        g_st.pt_denoise_p1_pipe = NULL;
+    }
     if (g_st.pt_denoise_pipe && g_st.fn.computePipelineRelease) {
         g_st.fn.computePipelineRelease(g_st.pt_denoise_pipe);
         g_st.pt_denoise_pipe = NULL;
@@ -1451,7 +1476,7 @@ static int ensure_pt_pipeline_locked(const uint8_t *pt_wgsl, uint64_t pt_wgsl_le
         return 0;
     }
 
-    WGPUBindGroupLayoutEntry entries[8];
+    WGPUBindGroupLayoutEntry entries[10];
     // b0: u_pt uniform
     entries[0] = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
     entries[0].binding = 0;
@@ -1478,24 +1503,18 @@ static int ensure_pt_pipeline_locked(const uint8_t *pt_wgsl, uint64_t pt_wgsl_le
     entries[5].texture.viewDimension = WGPUTextureViewDimension_2D;
     entries[5].texture.multisampled = WGPU_FALSE;
 
-    // b6: accum_buf (read-write storage)
-    entries[6] = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
-    entries[6].binding = 6;
-    entries[6].visibility = WGPUShaderStage_Compute;
-    entries[6].buffer.type = WGPUBufferBindingType_Storage;
-    entries[6].buffer.hasDynamicOffset = WGPU_FALSE;
-    entries[6].buffer.minBindingSize = 0;
-
-    // b7: out_rgba (read-write storage)
-    entries[7] = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
-    entries[7].binding = 7;
-    entries[7].visibility = WGPUShaderStage_Compute;
-    entries[7].buffer.type = WGPUBufferBindingType_Storage;
-    entries[7].buffer.hasDynamicOffset = WGPU_FALSE;
-    entries[7].buffer.minBindingSize = 0;
+    // b6..b9: accum_buf, out_rgba, gbuf_aov, denoise_buf (read-write storage; total 8 storage buffers)
+    for (uint32_t bi = 6; bi <= 9; ++bi) {
+        entries[bi] = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+        entries[bi].binding = bi;
+        entries[bi].visibility = WGPUShaderStage_Compute;
+        entries[bi].buffer.type = WGPUBufferBindingType_Storage;
+        entries[bi].buffer.hasDynamicOffset = WGPU_FALSE;
+        entries[bi].buffer.minBindingSize = 0;
+    }
 
     WGPUBindGroupLayoutDescriptor bgl_desc = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
-    bgl_desc.entryCount = 8;
+    bgl_desc.entryCount = 10;
     bgl_desc.entries = entries;
     g_st.pt_bgl = g_st.fn.deviceCreateBindGroupLayout(g_st.device, &bgl_desc);
     if (!g_st.pt_bgl) {
@@ -1521,14 +1540,30 @@ static int ensure_pt_pipeline_locked(const uint8_t *pt_wgsl, uint64_t pt_wgsl_le
     cp_desc.compute.entryPoint.length = 7;
 
     g_st.pt_pipe = g_st.fn.deviceCreateComputePipeline(g_st.device, &cp_desc);
+
     WGPUComputePipelineDescriptor dn_desc = WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
     dn_desc.layout = g_st.pt_pl;
     dn_desc.compute.module = pt_mod;
     dn_desc.compute.entryPoint.data = "cs_denoise";
     dn_desc.compute.entryPoint.length = 10;
     g_st.pt_denoise_pipe = g_st.fn.deviceCreateComputePipeline(g_st.device, &dn_desc);
+
+    WGPUComputePipelineDescriptor dn1_desc = WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
+    dn1_desc.layout = g_st.pt_pl;
+    dn1_desc.compute.module = pt_mod;
+    dn1_desc.compute.entryPoint.data = "cs_denoise_p1";
+    dn1_desc.compute.entryPoint.length = 13;
+    g_st.pt_denoise_p1_pipe = g_st.fn.deviceCreateComputePipeline(g_st.device, &dn1_desc);
+
+    WGPUComputePipelineDescriptor dn2_desc = WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
+    dn2_desc.layout = g_st.pt_pl;
+    dn2_desc.compute.module = pt_mod;
+    dn2_desc.compute.entryPoint.data = "cs_denoise_p2";
+    dn2_desc.compute.entryPoint.length = 13;
+    g_st.pt_denoise_p2_pipe = g_st.fn.deviceCreateComputePipeline(g_st.device, &dn2_desc);
+
     g_st.fn.shaderModuleRelease(pt_mod);
-    if (!g_st.pt_pipe || !g_st.pt_denoise_pipe || atomic_load(&g_device_error)) {
+    if (!g_st.pt_pipe || !g_st.pt_denoise_pipe || !g_st.pt_denoise_p1_pipe || !g_st.pt_denoise_p2_pipe || atomic_load(&g_device_error)) {
         release_pt_pipeline_locked();
         return 0;
     }
@@ -2384,19 +2419,39 @@ static int ensure_pt_scene_locked(
 
 static int ensure_pt_targets_locked(uint32_t width, uint32_t height) {
     if (g_st.pt_target_w == width && g_st.pt_target_h == height &&
-        g_st.pt_accum_ssbo && g_st.pt_out_ssbo && g_st.pt_readback_buf) {
+        g_st.pt_accum_ssbo && g_st.pt_gbuf_ssbo && g_st.pt_denoise_ssbo &&
+        g_st.pt_out_ssbo && g_st.pt_readback_buf) {
         return 1;
     }
     release_pt_targets_locked();
 
     uint64_t out_sz = (uint64_t)width * (uint64_t)height * 4u;
     uint64_t acc_sz = (uint64_t)width * (uint64_t)height * 16u;
+    uint64_t aux_sz = acc_sz * 2u;
 
     WGPUBufferDescriptor acc_desc = WGPU_BUFFER_DESCRIPTOR_INIT;
     acc_desc.size = acc_sz;
     acc_desc.usage = WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst;
     g_st.pt_accum_ssbo = g_st.fn.deviceCreateBuffer(g_st.device, &acc_desc);
     if (!g_st.pt_accum_ssbo) {
+        release_pt_targets_locked();
+        return 0;
+    }
+
+    WGPUBufferDescriptor gbuf_desc = WGPU_BUFFER_DESCRIPTOR_INIT;
+    gbuf_desc.size = aux_sz;
+    gbuf_desc.usage = WGPUBufferUsage_Storage;
+    g_st.pt_gbuf_ssbo = g_st.fn.deviceCreateBuffer(g_st.device, &gbuf_desc);
+    if (!g_st.pt_gbuf_ssbo) {
+        release_pt_targets_locked();
+        return 0;
+    }
+
+    WGPUBufferDescriptor dn_desc = WGPU_BUFFER_DESCRIPTOR_INIT;
+    dn_desc.size = aux_sz;
+    dn_desc.usage = WGPUBufferUsage_Storage;
+    g_st.pt_denoise_ssbo = g_st.fn.deviceCreateBuffer(g_st.device, &dn_desc);
+    if (!g_st.pt_denoise_ssbo) {
         release_pt_targets_locked();
         return 0;
     }
@@ -2436,7 +2491,8 @@ static int ensure_pt_bind_group_locked(void) {
     }
 
     uint64_t acc_sz = (uint64_t)g_st.pt_target_w * (uint64_t)g_st.pt_target_h * 16u;
-    WGPUBindGroupEntry entries[8];
+    uint64_t aux_sz = acc_sz * 2u;
+    WGPUBindGroupEntry entries[10];
 
     entries[0] = WGPU_BIND_GROUP_ENTRY_INIT;
     entries[0].binding = 0;
@@ -2484,9 +2540,21 @@ static int ensure_pt_bind_group_locked(void) {
     entries[7].offset = 0;
     entries[7].size = g_st.pt_out_size;
 
+    entries[8] = WGPU_BIND_GROUP_ENTRY_INIT;
+    entries[8].binding = 8;
+    entries[8].buffer = g_st.pt_gbuf_ssbo;
+    entries[8].offset = 0;
+    entries[8].size = aux_sz;
+
+    entries[9] = WGPU_BIND_GROUP_ENTRY_INIT;
+    entries[9].binding = 9;
+    entries[9].buffer = g_st.pt_denoise_ssbo;
+    entries[9].offset = 0;
+    entries[9].size = aux_sz;
+
     WGPUBindGroupDescriptor desc = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
     desc.layout = g_st.pt_bgl;
-    desc.entryCount = 8;
+    desc.entryCount = 10;
     desc.entries = entries;
     g_st.pt_bg = g_st.fn.deviceCreateBindGroup(g_st.device, &desc);
     if (!g_st.pt_bg) {
@@ -2920,8 +2988,19 @@ int32_t zstudio_gpu_pathtrace_3d(
 
     atomic_store(&g_device_error, 0);
 
+    uint8_t ubo192[192];
+    memset(ubo192, 0, sizeof(ubo192));
+    uint64_t copy_ubo = pt_ubo_len < 192u ? pt_ubo_len : 192u;
+    memcpy(ubo192, pt_ubo, (size_t)copy_ubo);
+    if (pt_ubo_len < 192u) {
+        // Legacy 144-byte caller: copy params0.w (n_lights) into ext_counts.w (n_std_lights).
+        memcpy(ubo192 + 188, ubo192 + 76, 4);
+    }
+    uint32_t pt_flags = 0u;
+    memcpy(&pt_flags, ubo192 + 140, 4);
+
     if (!ensure_pt_pipeline_locked(pt_wgsl, pt_wgsl_len) ||
-        !ensure_uniform_buffer(&g_st.pt_ubo, &g_st.pt_ubo_cap, 144u,
+        !ensure_uniform_buffer(&g_st.pt_ubo, &g_st.pt_ubo_cap, 192u,
             WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst, &g_st.pt_bg_valid) ||
         !ensure_pt_scene_locked(
             scene_hash, bvh_nodes, bvh_len, tris, tris_len,
@@ -2933,7 +3012,7 @@ int32_t zstudio_gpu_pathtrace_3d(
         return 0;
     }
 
-    if (!upload_buffer_bytes(g_st.pt_ubo, g_st.pt_ubo_cap, pt_ubo, 144u)) {
+    if (!upload_buffer_bytes(g_st.pt_ubo, g_st.pt_ubo_cap, ubo192, 192u)) {
         pthread_mutex_unlock(&g_mu);
         return 0;
     }
@@ -2960,15 +3039,22 @@ int32_t zstudio_gpu_pathtrace_3d(
     g_st.fn.computePassEncoderEnd(cp);
     g_st.fn.computePassEncoderRelease(cp);
 
-    if (g_st.pt_denoise_pipe) {
-        WGPUComputePassDescriptor dn_pass_desc = WGPU_COMPUTE_PASS_DESCRIPTOR_INIT;
-        WGPUComputePassEncoder cp_dn = g_st.fn.commandEncoderBeginComputePass(enc, &dn_pass_desc);
-        if (cp_dn) {
-            g_st.fn.computePassEncoderSetPipeline(cp_dn, g_st.pt_denoise_pipe);
-            g_st.fn.computePassEncoderSetBindGroup(cp_dn, 0, g_st.pt_bg, 0, NULL);
-            g_st.fn.computePassEncoderDispatchWorkgroups(cp_dn, wg_x, wg_y, 1u);
-            g_st.fn.computePassEncoderEnd(cp_dn);
-            g_st.fn.computePassEncoderRelease(cp_dn);
+    if ((pt_flags & 2u) != 0u && g_st.pt_denoise_pipe && g_st.pt_denoise_p1_pipe && g_st.pt_denoise_p2_pipe) {
+        WGPUComputePipeline dn_pipes[3] = {
+            g_st.pt_denoise_pipe,
+            g_st.pt_denoise_p1_pipe,
+            g_st.pt_denoise_p2_pipe,
+        };
+        for (int dp = 0; dp < 3; ++dp) {
+            WGPUComputePassDescriptor dn_pass_desc = WGPU_COMPUTE_PASS_DESCRIPTOR_INIT;
+            WGPUComputePassEncoder cp_dn = g_st.fn.commandEncoderBeginComputePass(enc, &dn_pass_desc);
+            if (cp_dn) {
+                g_st.fn.computePassEncoderSetPipeline(cp_dn, dn_pipes[dp]);
+                g_st.fn.computePassEncoderSetBindGroup(cp_dn, 0, g_st.pt_bg, 0, NULL);
+                g_st.fn.computePassEncoderDispatchWorkgroups(cp_dn, wg_x, wg_y, 1u);
+                g_st.fn.computePassEncoderEnd(cp_dn);
+                g_st.fn.computePassEncoderRelease(cp_dn);
+            }
         }
     }
 

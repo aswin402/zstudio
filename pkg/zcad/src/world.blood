@@ -311,6 +311,145 @@ pub fn terrain(
     out
 }
 
+priv fn build_terrain_from_heights(
+    width: f64,
+    depth: f64,
+    height_scale: f64,
+    nx: u64,
+    ny: u64,
+    heights: [f64],
+) -> PolySolid {
+    let stride = nx + 1
+    let hw = width * 0.5
+    let hd = depth * 0.5
+    let inv_nx = 1.0 / nx.to_f64()
+    let inv_ny = 1.0 / ny.to_f64()
+
+    let out = PolySolid.new()
+    out.smooth_angle_deg = 55.0
+
+    for iy in 0..=ny {
+        let y = -hd + depth * iy.to_f64() * inv_ny
+        let r0 = iy * stride
+        for ix in 0..=nx {
+            let x = -hw + width * ix.to_f64() * inv_nx
+            let z = 0.4 + height_scale * heights[r0 + ix]
+            let _ = solid_push_v(mut out, Vec3 { x, y, z })
+        }
+    }
+
+    for iy in 0..ny {
+        let r0 = iy * stride
+        let r1 = (iy + 1) * stride
+        for ix in 0..nx {
+            let a = (r0 + ix).to_u32()
+            let b = (r0 + ix + 1).to_u32()
+            let c = (r1 + ix + 1).to_u32()
+            let d = (r1 + ix).to_u32()
+            solid_push_f(mut out, a, b, c, 0)
+            solid_push_f(mut out, a, c, d, 0)
+        }
+    }
+
+    let perim_len = 2 * (nx + ny)
+    let top_perim: Vec<u32> = Vec.with_capacity(perim_len)
+    let bot_perim: Vec<u32> = Vec.with_capacity(perim_len)
+
+    for ix in 0..nx {
+        let tv = ix.to_u32()
+        top_perim.push(tv)
+        bot_perim.push(solid_push_v(mut out, Vec3 { x: out.vx[tv.to_u64()], y: -hd, z: 0.0 }))
+    }
+    for iy in 0..ny {
+        let tv = (iy * stride + nx).to_u32()
+        top_perim.push(tv)
+        bot_perim.push(solid_push_v(mut out, Vec3 { x: hw, y: out.vy[tv.to_u64()], z: 0.0 }))
+    }
+    for k in 0..nx {
+        let ix = nx - k
+        let tv = (ny * stride + ix).to_u32()
+        top_perim.push(tv)
+        bot_perim.push(solid_push_v(mut out, Vec3 { x: out.vx[tv.to_u64()], y: hd, z: 0.0 }))
+    }
+    for k in 0..ny {
+        let iy = ny - k
+        let tv = (iy * stride).to_u32()
+        top_perim.push(tv)
+        bot_perim.push(solid_push_v(mut out, Vec3 { x: -hw, y: out.vy[tv.to_u64()], z: 0.0 }))
+    }
+
+    let bot_center = solid_push_v(mut out, Vec3 { x: 0.0, y: 0.0, z: 0.0 })
+
+    for k in 0..perim_len {
+        let kn = (k + 1) % perim_len
+        let t0 = top_perim[k]
+        let t1 = top_perim[kn]
+        let b0 = bot_perim[k]
+        let b1 = bot_perim[kn]
+        solid_push_f(mut out, t1, t0, b0, 0)
+        solid_push_f(mut out, t1, b0, b1, 0)
+        solid_push_f(mut out, bot_center, b1, b0, 0)
+    }
+
+    solid_orient_outward(mut out)
+    out
+}
+
+/// Multi-core parallel heightfield terrain generator parallelizing noise evaluation rows
+/// via `std.tasks.par_for_chunks_mut` while matching `terrain` bit-for-bit.
+pub fn terrain_parallel(
+    width: f64,
+    depth: f64,
+    height_scale: f64,
+    res_x: u32,
+    res_y: u32,
+    noise_scale: f64,
+    octaves: u32,
+    kind: TerrainKind,
+    seed: u64,
+) -> PolySolid needs { std.tasks.Tasks } fails { Error } {
+    if width <= 0.0 || depth <= 0.0 || !std.f64.is_finite(width) || !std.f64.is_finite(depth) {
+        fail make_error(.InvalidParameter, "terrain width and depth must be finite and > 0")
+    }
+    if height_scale < 0.0 || !std.f64.is_finite(height_scale) {
+        fail make_error(.InvalidParameter, "terrain height_scale must be finite and >= 0")
+    }
+    if noise_scale <= 0.0 || !std.f64.is_finite(noise_scale) {
+        fail make_error(.InvalidParameter, "terrain noise_scale must be finite and > 0")
+    }
+    let nx = std.num.clamp(res_x, 2u32, 256u32).to_u64()
+    let ny = std.num.clamp(res_y, 2u32, 256u32).to_u64()
+    let stride = nx + 1
+    let rows = ny + 1
+    let total = stride * rows
+    if total < 256 || std.tasks.Tasks.width() <= 1 {
+        return terrain(width, depth, height_scale, res_x, res_y, noise_scale, octaves, kind, seed)?
+    }
+    let hw = width * 0.5
+    let hd = depth * 0.5
+    let inv_nx = 1.0 / nx.to_f64()
+    let inv_ny = 1.0 / ny.to_f64()
+    let heights: Vec<f64> = Vec.filled(total, 0.0)
+    let workers = std.num.max(std.tasks.Tasks.width(), 1)
+    let rows_per_chunk = std.num.max((rows + workers * 2 - 1) / (workers * 2), 1)
+    let chunk_len = rows_per_chunk * stride
+
+    std.tasks.par_for_chunks_mut(mut heights.items.slice_mut(0, total), chunk_len, { ci, mut chunk =>
+        let iy0 = ci * rows_per_chunk
+        let nrows = chunk.len() / stride
+        for ly in 0..nrows {
+            let iy = iy0 + ly
+            let y = -hd + depth * iy.to_f64() * inv_ny
+            let crow = ly * stride
+            for ix in 0..=nx {
+                let x = -hw + width * ix.to_f64() * inv_nx
+                chunk[crow + ix] = world_eval_height(x, y, noise_scale, octaves, kind, seed)
+            }
+        }
+    })
+    build_terrain_from_heights(width, depth, height_scale, nx, ny, heights.view_of())
+}
+
 // --- Poisson-Disk Normal-Aligned 3D Surface Scatter ---
 
 priv fn world_cdf_search(cdf: [f64], target: f64) -> u64 {

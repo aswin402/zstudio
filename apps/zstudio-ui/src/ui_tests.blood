@@ -3191,3 +3191,258 @@ test "cycle6 zsl node graph live port wiring pbr out routing solid cycle and nod
     assert sg6.nodes.len() == 7
     assert sg6.color_out == .Some(6u32)
 }
+
+test "cycle7 vulkan live vk_pt v2 zsl shader volumetric fog emissive nee and 3pass aov svgf denoise" {
+    provide { std.tasks.PoolTasks } {
+        provide { GpuShim } {
+            let orb = zcad.sphere(6.0, 24u32, 16u32)?
+            let neon = zcad.translate(zcad.box_solid(16.0, 2.2, 2.2)?, zcad.Vec3 { x: 0.0, y: 11.0, z: 7.0 })
+            neon.fmat = Vec.filled(neon.fa.len(), 1u32)
+            let (_pname, sg) = zsl_preset_graph(2u8) // PlasmaRim: Voronoi3D + Fresnel + Emissive + Bump
+            let mat_zsl = zcad.Material {
+                name: "voronoi_orb",
+                color: [0.78, 0.86, 0.96, 1.0],
+                metallic: 0.35,
+                roughness: 0.28,
+                shader: .Some(sg),
+            }
+            let mat_neon = zcad.Material {
+                name: "neon_bar",
+                color: [0.9, 0.98, 1.0, 1.0],
+                metallic: 0.0,
+                roughness: 0.2,
+                emissive: [0.22, 0.92, 1.0],
+                emissive_strength: 6.5,
+            }
+            let lights: Vec<zcad.SceneLight> = [
+                zcad.SceneLight { kind: .Point, position: zcad.Vec3 { x: 18.0, y: -16.0, z: 22.0 }, color: [1.0, 0.92, 0.82], intensity: 2.8 },
+            ]
+            let fog = zcad.SceneFog {
+                enabled: true,
+                volumetric: true,
+                color: [0.09, 0.16, 0.28],
+                density: 0.032,
+                near: 4.0,
+                far: 80.0,
+                anisotropy: 0.65,
+                vol_steps: 12u32,
+            }
+            let scene = zcad.Scene3D {
+                units: "mm",
+                parts: [("voronoi_orb", orb), ("neon_bar", neon)],
+                materials: [mat_zsl, mat_neon],
+                lights,
+                fog,
+            }
+            let bb = zcad.BBox3 {
+                min: zcad.Vec3 { x: -10.0, y: -8.0, z: -8.0 },
+                max: zcad.Vec3 { x: 10.0, y: 14.0, z: 10.0 },
+            }
+            let (yaw, pitch) = zcad.orbit_angles_for_preset(.Iso)
+            let (eye, target, up, fov) = zcad.orbit_camera(bb, yaw, pitch, 1.0, 0.0, 0.0)
+            let cfg = zcad.RenderConfig { mode: .Pathtrace, pt_samples: 8, pt_bounces: 4, pt_denoise: true }
+            let avail = gpu_vk_available()
+
+            let pt_wgsl = zstudio.gpu.build_scene_pt_wgsl(scene)
+            assert pt_wgsl.contains("gbuf_aov")
+            assert pt_wgsl.contains("denoise_buf")
+            assert pt_wgsl.contains("cs_denoise_p1")
+            assert pt_wgsl.contains("cs_denoise_p2")
+            assert pt_wgsl.contains("eval_scene_zsl")
+
+            let packed_pt = zstudio.gpu.pack_pt_scene_for_gpu(scene)
+            assert packed_pt.n_emissive > 0u32
+            assert packed_pt.n_std_lights > 0u32
+            let (env_bytes, env_w, env_h) = zstudio.gpu.pack_env_rgba16f(scene)
+            let out = try_pathtrace_vulkan_3d(
+                packed_pt,
+                env_bytes.view_of(),
+                env_w,
+                env_h,
+                scene,
+                eye,
+                target,
+                up,
+                fov,
+                cfg,
+                160,
+                120,
+                0u32,
+                8u32,
+            )
+
+            // Also verify StudioState dispatches VK-PT v2 with ZSL + volumetric fog (no CPU fallback)
+            let st = open_from_source("""
+                units("mm")
+                orb = box(10, 10, 10) | mat("steel", metallic=0.5, roughness=0.3)
+                """, .None, false)
+            assert !scene_needs_cpu_pt(scene, st)
+            let doc = empty_document()
+            doc.solids = scene
+            st.session = zstudio.ir.TxSession.new(doc)
+            st.cached_doc_rev = 999999u64
+            st.cached_eff_scene_key = 0u64
+            st.cached_vk_pt_key = 0u64
+            st.cached_vk_pt_packed = .None
+            st.cached_vk_pt_wgsl = ""
+            st.viewport_mode = .Iso
+            st.render_mode = .Pathtrace
+            st.pt_target_spp = 8u32
+            st.pt_denoise = true
+            st.proxy_half = true
+            st.headless_render_mode = true
+            ensure_doc_caches(mut st)
+            render_viewport_gpu_or_cpu(mut st, false)
+
+            if avail {
+                if out is .Some(img) {
+                    assert img.width == 160 && img.height == 120
+                    assert img.pixels.len() == 160 * 120 * 4
+                    let non_bg: u64 = 0
+                    let min_l: u32 = 255
+                    let max_l: u32 = 0
+                    for pi in 0..(160u64 * 120u64) {
+                        let off = pi * 4
+                        let r = img.pixels[off].to_u32()
+                        let g = img.pixels[off + 1].to_u32()
+                        let b = img.pixels[off + 2].to_u32()
+                        let luma = (r + g + b) / 3
+                        if luma < min_l { min_l = luma }
+                        if luma > max_l { max_l = luma }
+                        if r > 32 || g > 32 || b > 32 { non_bg += 1 }
+                    }
+                    assert non_bg > 200
+                    assert max_l > min_l + 40
+                } else {
+                    assert false
+                }
+                assert st.last_render_backend == .VkPathtrace
+                assert st.viewport_rgba.width > 0 && st.viewport_rgba.height > 0
+            } else {
+                assert out is .None
+            }
+            gpu_vk_shutdown()
+        }
+    }
+}
+
+test "cycle7 audio scrub grain extraction ramp and timeline scrub toggle state" {
+    let sr: u32 = 48000u32
+    let ch: u16 = 2u16
+    let n_pairs: u64 = 48000u64 // 1.0s stereo
+    let samples: Vec<f32> = Vec.with_capacity(n_pairs * 2u64)
+    for pi in 0..n_pairs {
+        samples.push(0.8f32)
+        samples.push(-0.6f32)
+    }
+    let abuf = zmedia.AudioBuffer {
+        sample_rate: sr,
+        channels: ch,
+        samples,
+    }
+    let fps = zmotion.FrameRate { num: 30, den: 1 }
+
+    // Clamped 70ms grain at frame 6 (0.2s) -> 3360 stereo pairs = 6720 samples
+    let g = extract_audio_scrub_grain(abuf, 6u64, fps, 70u32)
+    assert g.len() == 3360u64 * 2u64
+    // Smooth 4ms fade-in/out zeroes exact edges and hits full amplitude in the middle
+    assert std.f32.abs(g[0]) < 1e-5
+    assert std.f32.abs(g[1]) < 1e-5
+    assert std.f32.abs(g[g.len() - 2u64]) < 1e-5
+    assert std.f32.abs(g[g.len() - 1u64]) < 1e-5
+    let mid = (g.len() / 2u64) & ~1u64
+    assert std.f32.abs(g[mid] - 0.8f32) < 1e-3
+    assert std.f32.abs(g[mid + 1u64] + 0.6f32) < 1e-3
+    for i in 0..g.len() {
+        assert std.f32.is_finite(g[i])
+    }
+
+    // Clamp bounds: 5ms -> 20ms (960 pairs), 500ms -> 200ms (9600 pairs)
+    let g_lo = extract_audio_scrub_grain(abuf, 0u64, fps, 5u32)
+    assert g_lo.len() == 960u64 * 2u64
+    let g_hi = extract_audio_scrub_grain(abuf, 0u64, fps, 500u32)
+    assert g_hi.len() == 9600u64 * 2u64
+
+    // Timeline scrub toggle, queuing on ScrubStart/ScrubMove, clearing on ScrubEnd
+    let st = open_from_source(default_demo_source(), .None, false)
+    st.cached_audio_buf = .Some(abuf)
+    assert st.audio_scrub_enabled
+    assert st.pending_audio_scrub_frame.is_none()
+
+    apply_msg(mut st, .ScrubStart(0.25))
+    assert st.pending_audio_scrub_frame == .Some(st.current_frame)
+    let f0 = st.current_frame
+    apply_msg(mut st, .ScrubMove(0.65))
+    assert st.current_frame != f0
+    assert st.pending_audio_scrub_frame == .Some(st.current_frame)
+    apply_msg(mut st, .ScrubEnd)
+    assert st.pending_audio_scrub_frame.is_none()
+
+    apply_msg(mut st, .ToggleAudioScrub)
+    assert !st.audio_scrub_enabled
+    apply_msg(mut st, .ScrubStart(0.4))
+    assert st.pending_audio_scrub_frame.is_none()
+    apply_msg(mut st, .ScrubEnd)
+    apply_msg(mut st, .ToggleAudioScrub)
+    assert st.audio_scrub_enabled
+    apply_msg(mut st, .StepFrame(1))
+    assert st.pending_audio_scrub_frame == .Some(st.current_frame)
+}
+
+test "cycle7 materialcraft pbr inspector card sets preset scale blend and renders live on vulkan" {
+    provide { std.tasks.PoolTasks } {
+        provide { GpuShim } {
+            let src = """
+            units("mm")
+            chassis = box(22, 16, 10) | bevel(vertical, 0.8) | mat("steel", metallic=0.85, roughness=0.28)
+            """
+            let st = open_from_source(src, .None, false)
+            st.viewport_mode = .Iso
+            st.render_mode = .Shaded
+            st.proxy_half = true
+            st.outliner_kind = .Solids
+            st.selected_solid = 0
+            st.active_tab = .Inspector
+
+            assert active_solid_pbr_preset(st.session.doc_view(), "chassis").is_none()
+
+            apply_msg(mut st, .SetSolidPbrPreset("forged_carbon"))
+            assert active_solid_pbr_preset(st.session.doc_view(), "chassis") == .Some("forged_carbon")
+            assert solid_material_meta_line(st.session.doc_view(), 0) is .Some(ml) && ml.contains("forged_carbon")
+
+            apply_msg(mut st, .SetSolidPbrScale(6.0))
+            assert std.f32.abs(active_solid_pbr_scale(st.session.doc_view(), "chassis") - 6.0) < 0.01
+
+            apply_msg(mut st, .CycleSolidPbrSeed)
+            assert active_solid_pbr_seed(st.session.doc_view(), "chassis") == 2u64
+
+            apply_msg(mut st, .CycleSolidPbrBlend)
+            assert active_solid_pbr_blend(st.session.doc_view(), "chassis") == "brushed_titanium"
+
+            apply_msg(mut st, .SetSolidPbrContrast(1.25))
+            assert std.f32.abs(active_solid_pbr_contrast(st.session.doc_view(), "chassis") - 1.25) < 0.01
+
+            // Verify MaterialCraft PBR card lays out cleanly in the headless 3D Inspector
+            step_headless_studio(st)
+
+            // Verify live Vulkan v2 rasterizer handles the MaterialCraft PBR-textured solid
+            let avail = gpu_vk_available()
+            let rendered_vk = try_render_viewport_vulkan(mut st, false)
+            if avail {
+                assert rendered_vk
+                assert st.last_render_backend == .VkPbr
+                assert st.viewport_rgba.width > 0 && st.viewport_rgba.height > 0
+            } else {
+                assert !rendered_vk
+            }
+
+            // Clear removes all 7 pbr_* overrides cleanly
+            apply_msg(mut st, .ClearSolidPbrMat)
+            assert active_solid_pbr_preset(st.session.doc_view(), "chassis").is_none()
+            assert active_solid_pbr_blend(st.session.doc_view(), "chassis").is_empty()
+            assert std.f32.abs(active_solid_pbr_scale(st.session.doc_view(), "chassis") - 4.0) < 0.01
+            assert active_solid_pbr_seed(st.session.doc_view(), "chassis") == 1u64
+            gpu_vk_shutdown()
+        }
+    }
+}

@@ -910,6 +910,127 @@ pub fn tex_scratches(
     TexPlane { w, h, data }
 }
 
+priv fn render_scratch_range(
+    w: u32,
+    h: u32,
+    start_i: u32,
+    end_i: u32,
+    length: f32,
+    width: f32,
+    seed: u64,
+) -> Vec<f32> {
+    let n = w.to_u64() * h.to_u64()
+    let data: Vec<f32> = Vec.filled(n, 0.0)
+    let wf = w.to_f32()
+    let hf = h.to_f32()
+    let wu = w.to_u64()
+    let half_w = std.f32.max(width, 0.0005)
+    let len = std.f32.clamp(length, 0.005, 0.9)
+    let min_dim = std.f32.min(wf, hf)
+
+    for i in start_i..end_i {
+        let iu = i.to_u64()
+        let cx = pbr_rand1(iu * 4 + 0, seed)
+        let cy = pbr_rand1(iu * 4 + 1, seed)
+        let ang = pbr_rand1(iu * 4 + 2, seed) * std.f32.TAU
+        let depth = 0.35 + 0.65 * pbr_rand1(iu * 4 + 3, seed)
+        let dx = std.f32.cos(ang) * len * 0.5
+        let dy = std.f32.sin(ang) * len * 0.5
+        let x0 = cx - dx
+        let y0 = cy - dy
+        let x1 = cx + dx
+        let y1 = cy + dy
+        let seg_x = x1 - x0
+        let seg_y = y1 - y0
+        let seg_len_sq = std.f32.max(seg_x * seg_x + seg_y * seg_y, 1e-10)
+        let pad_px = (half_w * min_dim + 1.5).to_i64()
+        let steps = ((len * min_dim * 1.4) + 2.0).to_i64()
+        let step_cnt = if steps < 2 { 2i64 } else { steps }
+        for s in 0..=step_cnt {
+            let t = s.to_f32() / step_cnt.to_f32()
+            let sx = tex_wrap01(x0 + seg_x * t)
+            let sy = tex_wrap01(y0 + seg_y * t)
+            let px_c = std.f32.floor(sx * wf).to_i64()
+            let py_c = std.f32.floor(sy * hf).to_i64()
+            for oy in (-pad_px)..=pad_px {
+                let wy = wrap_idx(py_c + oy, h)
+                let vy = (py_c + oy).to_f32() / hf
+                for ox in (-pad_px)..=pad_px {
+                    let wx = wrap_idx(px_c + ox, w)
+                    let ux = (px_c + ox).to_f32() / wf
+                    let rx = wrap_delta01(ux, cx)
+                    let ry = wrap_delta01(vy, cy)
+                    let proj = std.f32.clamp((rx * seg_x + ry * seg_y) / seg_len_sq, -0.5, 0.5)
+                    let qx = seg_x * proj
+                    let qy = seg_y * proj
+                    let ddx = rx - qx
+                    let ddy = ry - qy
+                    let dist = std.f32.sqrt(ddx * ddx + ddy * ddy)
+                    if dist < half_w {
+                        let fade_end = 1.0 - smoothstep_f32(0.32, 0.5, std.f32.abs(proj))
+                        let prof = (1.0 - dist / half_w) * fade_end * depth
+                        let idx = wy * wu + wx
+                        if prof > data[idx] {
+                            data[idx] = prof
+                        }
+                    }
+                }
+            }
+        }
+    }
+    data
+}
+
+/// Multi-core parallel seamless wrapped scratches via worker shard rendering and deterministic max-reduce.
+pub fn tex_scratches_parallel(
+    w: u32,
+    h: u32,
+    count: u32,
+    length: f32,
+    width: f32,
+    seed: u64,
+) -> TexPlane needs { std.tasks.Tasks } {
+    let n = w.to_u64() * h.to_u64()
+    if w == 0 || h == 0 || count < 8 || n < 4096 || std.tasks.Tasks.width() <= 1 {
+        return tex_scratches(w, h, count, length, width, seed)
+    }
+    let workers = std.num.max(std.tasks.Tasks.width(), 1)
+    let n_shards = std.num.min(workers, count.to_u64())
+    let per_shard = (count.to_u64() + n_shards - 1) / n_shards
+    let ranges: Vec<(u32, u32)> = Vec.with_capacity(n_shards)
+    for si in 0..n_shards {
+        let s0 = std.num.min(si * per_shard, count.to_u64()).to_u32()
+        let s1 = std.num.min((si + 1) * per_shard, count.to_u64()).to_u32()
+        if s0 < s1 {
+            ranges.push((s0, s1))
+        }
+    }
+    if ranges.len() < 2 {
+        return tex_scratches(w, h, count, length, width, seed)
+    }
+    let planes = std.tasks.par_map(ranges.view_of(), { rng =>
+        render_scratch_range(w, h, rng.0, rng.1, length, width, seed)
+    })
+    let data: Vec<f32> = Vec.filled(n, 0.0)
+    let workers_r = std.num.max(std.tasks.Tasks.width(), 1)
+    let chunk_len = std.num.max((n + workers_r * 2 - 1) / (workers_r * 2), 1024)
+    let np = planes.len()
+    std.tasks.par_for_chunks_mut(mut data.items.slice_mut(0, n), chunk_len, { ci, mut chunk =>
+        let base = ci * chunk_len
+        let cl = chunk.len()
+        for pi in 0..np {
+            let src = planes[pi].view_of()
+            for k in 0..cl {
+                let v = src[base + k]
+                if v > chunk[k] {
+                    chunk[k] = v
+                }
+            }
+        }
+    })
+    TexPlane { w, h, data }
+}
+
 /// Seamless periodic wrapped splatter/pebble discs with random height/brightness.
 pub fn tex_tile_splatter(
     w: u32,
@@ -989,6 +1110,47 @@ pub fn tex_directional_warp(
     TexPlane { w, h, data }
 }
 
+/// Multi-core parallel seamless directional warp matching `tex_directional_warp` bit-for-bit.
+pub fn tex_directional_warp_parallel(
+    src: TexPlane,
+    dir_map: TexPlane,
+    angle_deg: f32,
+    intensity: f32,
+) -> TexPlane needs { std.tasks.Tasks } {
+    let w = src.w
+    let h = src.h
+    let wu = w.to_u64()
+    let n = wu * h.to_u64()
+    if n < 4096 || std.tasks.Tasks.width() <= 1 || h < 8 {
+        return tex_directional_warp(src, dir_map, angle_deg, intensity)
+    }
+    let data: Vec<f32> = Vec.filled(n, 0.0)
+    let rad = angle_deg * (std.f32.PI / 180.0)
+    let dx = std.f32.cos(rad) * intensity
+    let dy = std.f32.sin(rad) * intensity
+    let inv_w = if w > 0 { 1.0 / w.to_f32() } else { 0.0 }
+    let inv_h = if h > 0 { 1.0 / h.to_f32() } else { 0.0 }
+    let workers = std.num.max(std.tasks.Tasks.width(), 1)
+    let rows_per_chunk = std.num.max((h.to_u64() + workers * 2 - 1) / (workers * 2), 1)
+    let chunk_len = rows_per_chunk * wu
+
+    std.tasks.par_for_chunks_mut(mut data.items.slice_mut(0, n), chunk_len, { ci, mut chunk =>
+        let y0 = (ci * rows_per_chunk).to_u32()
+        let nrows = (chunk.len() / wu).to_u32()
+        for ly in 0..nrows {
+            let y = y0 + ly
+            let v = y.to_f32() * inv_h
+            let crow = ly.to_u64() * wu
+            for x in 0..w {
+                let u = x.to_f32() * inv_w
+                let m = tex_sample(dir_map, u, v) - 0.5
+                chunk[crow + x.to_u64()] = tex_sample(src, u + dx * m, v + dy * m)
+            }
+        }
+    })
+    TexPlane { w, h, data }
+}
+
 /// Seamless 2D vector warp displacing `(u, v)` by `(warp_x - 0.5, warp_y - 0.5) * intensity`.
 pub fn tex_warp(
     src: TexPlane,
@@ -1010,6 +1172,45 @@ pub fn tex_warp(
             data.push(tex_sample(src, u + ox, v + oy))
         }
     }
+    TexPlane { w, h, data }
+}
+
+/// Multi-core parallel seamless 2D vector warp matching `tex_warp` bit-for-bit.
+pub fn tex_warp_parallel(
+    src: TexPlane,
+    warp_x: TexPlane,
+    warp_y: TexPlane,
+    intensity: f32,
+) -> TexPlane needs { std.tasks.Tasks } {
+    let w = src.w
+    let h = src.h
+    let wu = w.to_u64()
+    let n = wu * h.to_u64()
+    if n < 4096 || std.tasks.Tasks.width() <= 1 || h < 8 {
+        return tex_warp(src, warp_x, warp_y, intensity)
+    }
+    let data: Vec<f32> = Vec.filled(n, 0.0)
+    let inv_w = if w > 0 { 1.0 / w.to_f32() } else { 0.0 }
+    let inv_h = if h > 0 { 1.0 / h.to_f32() } else { 0.0 }
+    let workers = std.num.max(std.tasks.Tasks.width(), 1)
+    let rows_per_chunk = std.num.max((h.to_u64() + workers * 2 - 1) / (workers * 2), 1)
+    let chunk_len = rows_per_chunk * wu
+
+    std.tasks.par_for_chunks_mut(mut data.items.slice_mut(0, n), chunk_len, { ci, mut chunk =>
+        let y0 = (ci * rows_per_chunk).to_u32()
+        let nrows = (chunk.len() / wu).to_u32()
+        for ly in 0..nrows {
+            let y = y0 + ly
+            let v = y.to_f32() * inv_h
+            let crow = ly.to_u64() * wu
+            for x in 0..w {
+                let u = x.to_f32() * inv_w
+                let ox = (tex_sample(warp_x, u, v) - 0.5) * intensity
+                let oy = (tex_sample(warp_y, u, v) - 0.5) * intensity
+                chunk[crow + x.to_u64()] = tex_sample(src, u + ox, v + oy)
+            }
+        }
+    })
     TexPlane { w, h, data }
 }
 
@@ -1061,6 +1262,71 @@ pub fn tex_slope_blur(
             data.push(std.f32.clamp(out_v, 0.0, 1.0))
         }
     }
+    TexPlane { w, h, data }
+}
+
+/// Multi-core parallel seamless slope blur matching `tex_slope_blur` bit-for-bit.
+pub fn tex_slope_blur_parallel(
+    src: TexPlane,
+    slope_map: TexPlane,
+    intensity: f32,
+    samples: u32,
+    mode: u32,
+) -> TexPlane needs { std.tasks.Tasks } {
+    let w = src.w
+    let h = src.h
+    let wu = w.to_u64()
+    let n = wu * h.to_u64()
+    if n < 4096 || std.tasks.Tasks.width() <= 1 || h < 8 {
+        return tex_slope_blur(src, slope_map, intensity, samples, mode)
+    }
+    let data: Vec<f32> = Vec.filled(n, 0.0)
+    let cnt = if samples < 1 { 1u32 } else { samples }
+    let inv_w = if w > 0 { 1.0 / w.to_f32() } else { 0.0 }
+    let inv_h = if h > 0 { 1.0 / h.to_f32() } else { 0.0 }
+    let step = intensity / cnt.to_f32()
+    let workers = std.num.max(std.tasks.Tasks.width(), 1)
+    let rows_per_chunk = std.num.max((h.to_u64() + workers * 2 - 1) / (workers * 2), 1)
+    let chunk_len = rows_per_chunk * wu
+
+    std.tasks.par_for_chunks_mut(mut data.items.slice_mut(0, n), chunk_len, { ci, mut chunk =>
+        let y0 = (ci * rows_per_chunk).to_u32()
+        let nrows = (chunk.len() / wu).to_u32()
+        for ly in 0..nrows {
+            let y = y0 + ly
+            let v = y.to_f32() * inv_h
+            let crow = ly.to_u64() * wu
+            for x in 0..w {
+                let u = x.to_f32() * inv_w
+                let cu = u
+                let cv = v
+                let acc = tex_sample(src, cu, cv)
+                let best = acc
+                for _s in 0..cnt {
+                    let gx = tex_sample(slope_map, cu + inv_w, cv) - tex_sample(slope_map, cu - inv_w, cv)
+                    let gy = tex_sample(slope_map, cu, cv + inv_h) - tex_sample(slope_map, cu, cv - inv_h)
+                    let glen = std.f32.sqrt(gx * gx + gy * gy)
+                    if glen > 1e-6 {
+                        cu = tex_wrap01(cu + (gx / glen) * step)
+                        cv = tex_wrap01(cv + (gy / glen) * step)
+                    }
+                    let val = tex_sample(src, cu, cv)
+                    acc += val
+                    if mode == 1 {
+                        if val < best { best = val }
+                    } else if mode == 2 {
+                        if val > best { best = val }
+                    }
+                }
+                let out_v = match mode {
+                    1 => best,
+                    2 => best,
+                    _ => acc / (cnt.to_f32() + 1.0),
+                }
+                chunk[crow + x.to_u64()] = std.f32.clamp(out_v, 0.0, 1.0)
+            }
+        }
+    })
     TexPlane { w, h, data }
 }
 
@@ -1243,6 +1509,76 @@ pub fn tex_gradient_map(src: TexPlane, stops: [(f32, [u8; 3])]) -> Vec<u8> {
     out
 }
 
+/// Multi-core parallel gradient map matching `tex_gradient_map` bit-for-bit.
+pub fn tex_gradient_map_parallel(
+    src: TexPlane,
+    stops: [(f32, [u8; 3])],
+) -> Vec<u8> needs { std.tasks.Tasks } {
+    let w = src.w
+    let h = src.h
+    let wu = w.to_u64()
+    let n = wu * h.to_u64()
+    if n < 4096 || std.tasks.Tasks.width() <= 1 || h < 8 {
+        return tex_gradient_map(src, stops)
+    }
+    let out: Vec<u8> = Vec.filled(n * 4, 0)
+    let workers = std.num.max(std.tasks.Tasks.width(), 1)
+    let rows_per_chunk = std.num.max((h.to_u64() + workers * 2 - 1) / (workers * 2), 1)
+    let chunk_len = rows_per_chunk * wu * 4
+    let sd_v = src.data.view_of()
+    let n_stops = stops.len()
+
+    std.tasks.par_for_chunks_mut(mut out.items.slice_mut(0, n * 4), chunk_len, { ci, mut chunk =>
+        let y0 = (ci * rows_per_chunk).to_u32()
+        let nrows = (chunk.len() / (wu * 4)).to_u32()
+        for ly in 0..nrows {
+            let y = y0 + ly
+            let grow = y.to_u64() * wu
+            let crow = ly.to_u64() * wu * 4
+            for x in 0..w {
+                let sv = sd_v[grow + x.to_u64()]
+                let oi = crow + x.to_u64() * 4
+                if n_stops == 0 {
+                    let g = pbr_f32_to_u8(sv)
+                    chunk[oi] = g; chunk[oi + 1] = g; chunk[oi + 2] = g; chunk[oi + 3] = 255
+                } else {
+                    let last = n_stops - 1
+                    let t = std.f32.clamp(sv, 0.0, 1.0)
+                    if t <= stops[0].0 || last == 0 {
+                        let c = stops[0].1
+                        chunk[oi] = c[0]; chunk[oi + 1] = c[1]; chunk[oi + 2] = c[2]; chunk[oi + 3] = 255
+                    } else if t >= stops[last].0 {
+                        let c = stops[last].1
+                        chunk[oi] = c[0]; chunk[oi + 1] = c[1]; chunk[oi + 2] = c[2]; chunk[oi + 3] = 255
+                    } else {
+                        let found = for s in 0..last {
+                            let p0 = stops[s].0
+                            let p1 = stops[s + 1].0
+                            if t >= p0 && t <= p1 {
+                                let f = if p1 > p0 + 1e-6 { (t - p0) / (p1 - p0) } else { 0.0 }
+                                let c0 = stops[s].1
+                                let c1 = stops[s + 1].1
+                                chunk[oi] = (c0[0].to_f32() + (c1[0].to_f32() - c0[0].to_f32()) * f + 0.5).to_u32().to_u8()
+                                chunk[oi + 1] = (c0[1].to_f32() + (c1[1].to_f32() - c0[1].to_f32()) * f + 0.5).to_u32().to_u8()
+                                chunk[oi + 2] = (c0[2].to_f32() + (c1[2].to_f32() - c0[2].to_f32()) * f + 0.5).to_u32().to_u8()
+                                chunk[oi + 3] = 255
+                                break true
+                            }
+                        } else {
+                            false
+                        }
+                        if !found {
+                            let c = stops[last].1
+                            chunk[oi] = c[0]; chunk[oi + 1] = c[1]; chunk[oi + 2] = c[2]; chunk[oi + 3] = 255
+                        }
+                    }
+                }
+            }
+        }
+    })
+    out
+}
+
 /// Convert a periodic height plane into an OpenGL (+Y up) tangent-space RGBA8 normal map
 /// using a 3x3 Scharr gradient filter.
 pub fn height_to_normal(height: TexPlane, strength: f32) -> Vec<u8> {
@@ -1286,6 +1622,66 @@ pub fn height_to_normal(height: TexPlane, strength: f32) -> Vec<u8> {
             out.push(255)
         }
     }
+    out
+}
+
+/// Multi-core parallel tangent-space normal map synthesis matching `height_to_normal` bit-for-bit.
+pub fn height_to_normal_parallel(
+    height: TexPlane,
+    strength: f32,
+) -> Vec<u8> needs { std.tasks.Tasks } {
+    let w = height.w
+    let h = height.h
+    let wu = w.to_u64()
+    let n = wu * h.to_u64()
+    if n < 4096 || std.tasks.Tasks.width() <= 1 || h < 8 {
+        return height_to_normal(height, strength)
+    }
+    let out: Vec<u8> = Vec.filled(n * 4, 0)
+    let workers = std.num.max(std.tasks.Tasks.width(), 1)
+    let rows_per_chunk = std.num.max((h.to_u64() + workers * 2 - 1) / (workers * 2), 1)
+    let chunk_len = rows_per_chunk * wu * 4
+    let hd_v = height.data.view_of()
+
+    std.tasks.par_for_chunks_mut(mut out.items.slice_mut(0, n * 4), chunk_len, { ci, mut chunk =>
+        let y0 = (ci * rows_per_chunk).to_u32()
+        let nrows = (chunk.len() / (wu * 4)).to_u32()
+        for ly in 0..nrows {
+            let y = y0 + ly
+            let yi = y.to_i64()
+            let ym = wrap_idx(yi - 1, h) * wu
+            let y_row = y.to_u64() * wu
+            let yp = wrap_idx(yi + 1, h) * wu
+            let crow = ly.to_u64() * wu * 4
+            for x in 0..w {
+                let xi = x.to_i64()
+                let xm = wrap_idx(xi - 1, w)
+                let x0 = x.to_u64()
+                let xp = wrap_idx(xi + 1, w)
+
+                let tl = hd_v[ym + xm]
+                let tc = hd_v[ym + x0]
+                let tr = hd_v[ym + xp]
+                let ml = hd_v[y_row + xm]
+                let mr = hd_v[y_row + xp]
+                let bl = hd_v[yp + xm]
+                let bc = hd_v[yp + x0]
+                let br = hd_v[yp + xp]
+
+                let gx = ((3.0 * tr + 10.0 * mr + 3.0 * br) - (3.0 * tl + 10.0 * ml + 3.0 * bl)) * (1.0 / 32.0)
+                let gy = ((3.0 * tl + 10.0 * tc + 3.0 * tr) - (3.0 * bl + 10.0 * bc + 3.0 * br)) * (1.0 / 32.0)
+                let nx = -gx * strength
+                let ny = -gy * strength
+                let nz: f32 = 1.0
+                let inv_l = 1.0 / std.f32.sqrt(nx * nx + ny * ny + nz * nz)
+                let oi = crow + x0 * 4
+                chunk[oi] = pbr_f32_to_u8(nx * inv_l * 0.5 + 0.5)
+                chunk[oi + 1] = pbr_f32_to_u8(ny * inv_l * 0.5 + 0.5)
+                chunk[oi + 2] = pbr_f32_to_u8(nz * inv_l * 0.5 + 0.5)
+                chunk[oi + 3] = 255
+            }
+        }
+    })
     out
 }
 
@@ -1930,8 +2326,8 @@ priv fn synth_from_height_maps_parallel(
     ao_radius: u32,
     ao_strength: f32,
 ) -> PbrTextureSet needs { std.tasks.Tasks } {
-    let albedo = tex_gradient_map(h_plane, alb_stops)
-    let normal = height_to_normal(h_plane, normal_strength)
+    let albedo = tex_gradient_map_parallel(h_plane, alb_stops)
+    let normal = height_to_normal_parallel(h_plane, normal_strength)
     let ao = height_to_ao_parallel(h_plane, ao_radius, ao_strength)
     PbrTextureSet {
         width: h_plane.w,
@@ -1967,8 +2363,8 @@ pub fn synth_pbr_material_parallel(
     match preset {
         "brushed_titanium" => {
             let base = tex_perlin_parallel(w, h, sc * 2, 3, 0.5, seed)
-            let streak = tex_directional_warp(base, tex_perlin_parallel(w, h, sc * 4, 2, 0.5, seed + 17), 0.0, 0.22)
-            let scratches = tex_scratches(w, h, sc * 18, 0.28, 0.004, seed + 91)
+            let streak = tex_directional_warp_parallel(base, tex_perlin_parallel(w, h, sc * 4, 2, 0.5, seed + 17), 0.0, 0.22)
+            let scratches = tex_scratches_parallel(w, h, sc * 18, 0.28, 0.004, seed + 91)
             let h_map = tex_blend(streak, scratches, 0.35, 1)
             let rgh = tex_levels(h_map, 0.0, 1.0, 1.0, 0.18, 0.42)
             let met = TexPlane { w, h, data: Vec.filled(w.to_u64() * h.to_u64(), 0.96) }
@@ -1997,7 +2393,7 @@ pub fn synth_pbr_material_parallel(
         "weathered_brick" => {
             let raw = tex_brick(w, h, sc * 2, sc * 4, 0.07, 0.06, 0.5, seed)
             let noise = tex_perlin_parallel(w, h, sc * 3, 4, 0.55, seed + 41)
-            let chipped = tex_slope_blur(raw, noise, 0.018, 4, 1)
+            let chipped = tex_slope_blur_parallel(raw, noise, 0.018, 4, 1)
             let mask = tex_levels(chipped, 0.25, 1.0, 0.35, 0.0, 1.0)
             let island = tex_flood_fill_random(mask, 0.5, seed + 77)
             let h_map = tex_blend(chipped, island, 0.22, 1)
@@ -2029,7 +2425,7 @@ pub fn synth_pbr_material_parallel(
             let wor = tex_worley_parallel(w, h, sc * 3, 0.85, 1, seed)
             let n_stone = tex_perlin_parallel(w, h, sc * 4, 4, 0.55, seed + 5)
             let stone_raw = tex_blend(wor, n_stone, 0.35, 5)
-            let stone_h = tex_slope_blur(stone_raw, n_stone, 0.015, 3, 1)
+            let stone_h = tex_slope_blur_parallel(stone_raw, n_stone, 0.015, 3, 1)
             let stone_r = tex_levels(tex_invert(stone_h), 0.0, 1.0, 1.0, 0.58, 0.92)
             let zero_m = TexPlane { w, h, data: Vec.filled(w.to_u64() * h.to_u64(), 0.0) }
             let stone_stops: [(f32, [u8; 3]); 3] = [
@@ -2066,7 +2462,7 @@ pub fn synth_pbr_material_parallel(
         "hammered_copper" => {
             let dimples = tex_worley_parallel(w, h, sc * 4, 0.85, 0, seed)
             let warp = tex_perlin_parallel(w, h, sc * 2, 3, 0.5, seed + 53)
-            let warped = tex_warp(dimples, warp, tex_perlin_parallel(w, h, sc * 2, 3, 0.5, seed + 61), 0.03)
+            let warped = tex_warp_parallel(dimples, warp, tex_perlin_parallel(w, h, sc * 2, 3, 0.5, seed + 61), 0.03)
             let h_map = tex_invert(warped)
             let rgh = tex_levels(warped, 0.0, 1.0, 1.0, 0.16, 0.44)
             let met = TexPlane { w, h, data: Vec.filled(w.to_u64() * h.to_u64(), 0.98) }
@@ -2079,7 +2475,7 @@ pub fn synth_pbr_material_parallel(
         }
         "scratched_paint" => {
             let paint_mask_n = tex_perlin_parallel(w, h, sc * 3, 4, 0.58, seed + 7)
-            let scratches = tex_scratches(w, h, sc * 14, 0.25, 0.008, seed + 88)
+            let scratches = tex_scratches_parallel(w, h, sc * 14, 0.25, 0.008, seed + 88)
             let worn = tex_blend(paint_mask_n, scratches, 0.7, 3)
             let chip = tex_levels(worn, 0.56, 1.0, 0.68, 0.0, 1.0)
             let h_map = tex_invert(chip)

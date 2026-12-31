@@ -6,6 +6,46 @@ The format follows user-facing release notes organized by capability, highlighti
 
 ---
 
+## [0.7.0] — 2026-12-31
+
+**`VK-PT` v2 (3-Pass AOV SVGF, Emissive Triangle CDF NEE, Equi-Angular Volumetric God Rays & Compute ZSL-to-WGSL), CLI `--gpu` Vulkan Acceleration, Parallel DSL/Synth/PBR/Bake/World Evaluation, MaterialCraft PBR Inspector & Low-Latency Audio Scrubbing** — Cycle 7 studio milestone (`439/439` passing tests, `0` warnings, `0` new lint advice, `0` external runtime binaries, `caps: []` across all 9 `pkg/` libraries).
+
+### ✨ New Features
+
+- **`VK-PT` v2 Hardware Vulkan Compute Path Tracer (`pkg/zstudio/gpu/src/{pt_wgsl,zsl_wgsl}.blood`, `apps/zstudio-ui/src/{gpu_shim.c,gpu_vk.blood,controller.blood}`):**
+  - **3-Pass AOV-Guided GPU À-Trous SVGF Denoiser (`cs_denoise` -> `cs_denoise_p1` -> `cs_denoise_p2`):** Packed G-buffer AOVs (`b8: gbuf_aov` normal/depth/albedo/luma² + `b9: denoise_buf`) within WebGPU's 8-storage-buffer-per-stage limit, with chain-rule log-domain variance scaling (`sqrt(var) / (1 + lum)`) and through-glass primary-opaque AOV capture so refracted mechanical watch gears and hands stay razor-sharp behind sapphire crystal.
+  - **Zero-Extra-Buffer GPU Emissive Triangle CDF NEE + `O(1)` Bidirectional MIS:** Packed power-weighted emissive mesh triangles (`kind == 4u`) into the existing `lights` buffer with reverse lookup stamped into `tri.e2_flags.w >> 1u`, eliminating neon/area emitter fireflies with zero additional storage bindings.
+  - **Kulla–Fajardo Equi-Angular Volumetric God Rays & CPU-Parity Lighting:** Extended `192B` `PtUniforms` (`build_pt_uniform_bytes_ext`) with volumetric/distance fog parameters, analytical ray-cone spotlight interval clamping (`pt_spot_cone_interval`), smoothstep spotlight penumbra, and `light_distance_atten_pt` matching CPU `zcad` — streaming twin cyan + golden-amber god rays live on Vulkan (`2.58×` faster than 16-core CPU) with adaptive per-submit batch caps preventing AMDGPU 2.0s TDR timeouts.
+  - **Compute-Safe Live ZSL-to-WGSL (`build_scene_pt_wgsl`):** Shared `push_scene_zsl_wgsl` compiles all 19 procedural `ZslNodeKind` variants directly into `PATHTRACE_COMPUTE_WGSL` so procedural ZSL shaders (e.g. `cyber.zs`) path-trace natively on Vulkan (`1.54×` faster than 16-core CPU).
+- **CLI `--gpu` Hardware Vulkan Acceleration & MCP Parallel DSL (`apps/zstudio-cli`, `apps/zstudio-mcp`):**
+  - Added `--gpu` flag to `zstudio render`, `zstudio eval`, and `zstudio bench [--view] [--part] [--json]` via CI-safe `__has_include(<webgpu/webgpu.h>)` Vulkan FFI (`gpu_shim_wrap.c` + `CliGpu.Vulkan` / `CliGpu.CpuOnly`) with automatic 16-core CPU fallback on headless CI hosts.
+  - Wired `TexOps.Parallel` into `zstudio-mcp` so AI agent tool calls run multi-core PBR, UV unwrapping, baking, and terrain evaluation.
+- **Studio UI: MaterialCraft PBR Inspector & Low-Latency PulseAudio Timeline Scrubbing (`pkg/zstudio/ir/src/overrides.blood`, `apps/zstudio-ui`):**
+  - Added 7 non-destructive `solid(<name>).pbr_*` MaterialCraft IR overrides with auto UV atlas unwrapping and `height_blend_pbr`, surfaced as a 2×4 `MaterialCraft PBR` preset card (`Brushed Metal`, `Carbon`, `Wood`, `Marble`, `Brick`, `Concrete`, `Fabric`, `Scratched`) with live Scale, Seed, Blend, Contrast, and Clear controls.
+  - Added low-latency PulseAudio timeline grain scrubbing (`pa_buffer_attr` + `pa_simple_flush` in `audio_shim.c`, `extract_audio_scrub_grain` in `audio_out.blood`) with a clickable cyan `"Scrub"` pill and single-line `f 1/72 · 0.00s` transport dock layout.
+
+### 🔧 Measured Performance Improvements (`v0.6.0` → `v0.7.0`)
+
+- **Multi-Core Parallel DSL, Polyphonic Synth & Geometry (`pkg/zmedia/src/music.blood`, `pkg/zcad/src/{pbr_graph,smart_mat,bake,atlas,world}.blood`, `pkg/zstudio/dsl/src/eval_dsl.blood`):**
+  - Bit-exact `render_poly_notes_parallel` + batched multi-track `render_poly_tracks_parallel`, 6 parallel PBR texture generators (`pbr_graph`/`smart_mat`), single-pass smooth-normal sharing + finer row chunking in `bake_mesh_maps_parallel`, `unwrap_atlas_parallel`, `terrain_parallel`, `TexOps.shatter_voronoi`, and double deep-clone elimination in `paint3d` via `std.mem.replace`.
+
+| Benchmark (`zstudio bench --json`) | `16-Core CPU` | `Vulkan GPU (--gpu / VK-PT)` | Speedup / Improvement |
+|---|---:|---:|---:|
+| **`world.zs` (Volumetric God Rays + Shatter + Terrain, 16 spp)** | `7,507.5 ms` | **`2,909.4 ms`** | **`2.58×` faster** (`5.77 s` @ 32 spp 1280×720, 0 TDR) |
+| **`watch.zs` (Sapphire Crystal + 16T/10T Gears, 16 spp)** | `4,380.3 ms` | **`1,703.0 ms`** | **`2.57×` faster** (`3.32 s` @ 32 spp 1280×720) |
+| **`cyber.zs` (22-Node Voronoi ZSL + Glass Torus, 16 spp)** | `3,827.0 ms` | **`2,493.1 ms`** | **`1.54×` faster** (live ZSL in Vulkan compute PT) |
+| **`restir16.zs` (16 Colored Lights + Emissive Bar, 32 spp)** | — | **`2.30 s`** | Clean SVGF + Emissive CDF NEE + MIS |
+| **`master_studio.zs` (Full DSL + 1080p Shaded Render)** | **`594.7 ms`** (`229.6 ms` DSL / `356.6 ms` render) | — | **`1.71×` faster DSL** vs `v0.6.0` (`392.1 ms`), **`2.89×`** vs `v0.3.1` |
+
+### 🐛 Bug Fixes
+
+- Fixed AMDGPU Linux 2.0s kernel TDR watchdog cancellation on heavy volumetric compute submissions via stochastic single-light equi-angular marching (`steps = 4..6`), analytical spotlight cone interval clamping, and adaptive `max_batch` caps (`1` / `2` / `8` / `16` spp) in both CLI and Studio UI.
+- Fixed Vulkan path-tracer spotlight/point/rect-area distance attenuation (`1 / (1 + (d / ref_d)^2)`) and smoothstep cone penumbra to match CPU `zcad` physical intensities across scenes of any scale.
+- Skipped intermediate 3-pass SVGF denoises during headless multi-batch GPU accumulation in `zstudio-ui` (`controller.blood`) and reserved dynamic audio/shuttle width in `draw_transport_dock` so `f 1/72 · 0.00s` never wraps next to the `"Scrub"` pill.
+- Expanded the pure-Blood automated test suite from `427` to **`439 / 439` passing tests** (`+12` tests covering `VK-PT` v2 192B uniforms/emissive CDF/SVGF/ZSL compute, parallel polyphonic synth & PBR/bake/atlas/terrain bit-parity, MaterialCraft IR overrides, audio scrub grain extraction, and CLI `--gpu` dispatch).
+
+---
+
 ## [0.6.0] — 2026-12-31
 
 **Hardware Vulkan Compute SAH-BVH Path Tracer + GPU HDR Denoiser, Live ZSL-to-WGSL Compiler, Vulkan Shadow Maps & UV PBR Texture Arrays, Interactive Piano-Roll Drag/Resize & Node-Graph Live Wiring, and 10× Studio Speedups** — Cycle 6 studio milestone (`427/427` passing tests, `0` lint warnings, `0` external runtime binaries, `caps: []` across all 9 `pkg/` libraries).

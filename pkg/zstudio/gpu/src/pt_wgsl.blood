@@ -12,6 +12,21 @@ pub struct PackedPtGpuScene {
     pub n_mats: u32,
     pub n_lights: u32,
     pub scene_hash: u64,
+    pub n_emissive: u32 = 0u32,
+    pub n_std_lights: u32 = 0u32,
+}
+
+@derive(Copy)
+priv struct PtEmissiveTri {
+    ti: u32,
+    gnx: f32,
+    gny: f32,
+    gnz: f32,
+    em_r: f32,
+    em_g: f32,
+    em_b: f32,
+    area: f32,
+    power: f64,
 }
 
 priv struct PtSrcTri {
@@ -58,9 +73,9 @@ priv fn pack_pt_material_entry(mut dst: Vec<u8>, m: zcad.Material) {
     push_f32_le(mut dst, m.dispersion)
     push_f32_le(mut dst, std.f32.max(m.thickness, 0.0f32))
 
-    push_f32_le(mut dst, m.emissive[0] * m.emissive_strength)
-    push_f32_le(mut dst, m.emissive[1] * m.emissive_strength)
-    push_f32_le(mut dst, m.emissive[2] * m.emissive_strength)
+    push_f32_le(mut dst, srgb_to_linear_f32(m.emissive[0]) * m.emissive_strength)
+    push_f32_le(mut dst, srgb_to_linear_f32(m.emissive[1]) * m.emissive_strength)
+    push_f32_le(mut dst, srgb_to_linear_f32(m.emissive[2]) * m.emissive_strength)
     push_f32_le(mut dst, m.emissive_strength)
 
     push_f32_le(mut dst, srgb_to_linear_f32(m.attenuation_color[0]))
@@ -225,6 +240,8 @@ pub fn pack_pt_scene_for_gpu(scene: zcad.Scene3D) -> PackedPtGpuScene {
     let bvh_bytes: Vec<u8> = []
     let tri_bytes: Vec<u8> = []
     let n_nodes: u32 = 0u32
+    let em_tris: Vec<PtEmissiveTri> = []
+    let total_em_power: f64 = 0.0
 
     if n_tris == 0u32 {
         // Guarantee non-empty storage buffers for WebGPU while keeping n_nodes == 0 and n_tris == 0.
@@ -255,9 +272,55 @@ pub fn pack_pt_scene_for_gpu(scene: zcad.Scene3D) -> PackedPtGpuScene {
             push_f32_le(mut bvh_bytes, nd.max_z)
             push_u32_le(mut bvh_bytes, nd.count)
         }
-        tri_bytes = Vec.with_capacity(order.len() * 96u64)
+
+        // Reorder triangles by BVH leaf order first so emissive CDF indices match GPU buffer indices.
+        let ordered_tris: Vec<PtSrcTri> = Vec.with_capacity(order.len())
         for oi in 0..order.len() {
-            pack_pt_tri_96(mut tri_bytes, src_tris[order[oi].to_u64()])
+            ordered_tris.push(src_tris[order[oi].to_u64()].clone())
+        }
+
+        // Scan ordered triangles for emissive mesh emitters and stamp reverse slot (em_idx + 1) << 1.
+        for ti in 0..ordered_tris.len() {
+            let t = ordered_tris[ti]
+            let mi = t.mat_idx.to_u64()
+            if mi < n_scene_mats {
+                let m = scene.materials[mi]
+                let raw_em_max = std.f32.max(m.emissive[0], std.f32.max(m.emissive[1], m.emissive[2]))
+                if m.emissive_strength > 0.01f32 && raw_em_max > 0.001f32 {
+                    let gnx = t.e1y * t.e2z - t.e1z * t.e2y
+                    let gny = t.e1z * t.e2x - t.e1x * t.e2z
+                    let gnz = t.e1x * t.e2y - t.e1y * t.e2x
+                    let gn_len = std.f32.sqrt(gnx * gnx + gny * gny + gnz * gnz)
+                    let area = 0.5f32 * gn_len
+                    if area > 1e-8f32 && gn_len > 1e-8f32 {
+                        let inv_gn = 1.0f32 / gn_len
+                        let em_r = srgb_to_linear_f32(m.emissive[0]) * m.emissive_strength
+                        let em_g = srgb_to_linear_f32(m.emissive[1]) * m.emissive_strength
+                        let em_b = srgb_to_linear_f32(m.emissive[2]) * m.emissive_strength
+                        let luma = std.f32.max(0.2126f32 * em_r + 0.7152f32 * em_g + 0.0722f32 * em_b, 1e-6f32)
+                        let power = area.to_f64() * luma.to_f64()
+                        let em_idx = em_tris.len().to_u32()
+                        em_tris.push(PtEmissiveTri {
+                            ti: ti.to_u32(),
+                            gnx: gnx * inv_gn,
+                            gny: gny * inv_gn,
+                            gnz: gnz * inv_gn,
+                            em_r,
+                            em_g,
+                            em_b,
+                            area,
+                            power,
+                        })
+                        total_em_power += power
+                        ordered_tris[ti].flags = ordered_tris[ti].flags | ((em_idx + 1u32) << 1u32)
+                    }
+                }
+            }
+        }
+
+        tri_bytes = Vec.with_capacity(ordered_tris.len() * 96u64)
+        for oi in 0..ordered_tris.len() {
+            pack_pt_tri_96(mut tri_bytes, ordered_tris[oi])
         }
     }
 
@@ -274,7 +337,7 @@ pub fn pack_pt_scene_for_gpu(scene: zcad.Scene3D) -> PackedPtGpuScene {
     }
 
     let light_bytes: Vec<u8> = []
-    let n_lights: u32 = 0u32
+    let n_std_lights: u32 = 0u32
     if scene.lights.is_empty() {
         pack_light_entry(mut light_bytes, zcad.SceneLight {
             kind: .Directional,
@@ -295,13 +358,53 @@ pub fn pack_pt_scene_for_gpu(scene: zcad.Scene3D) -> PackedPtGpuScene {
             color: [0.81, 0.86, 1.0],
             intensity: 1.05,
         })
-        n_lights = 3u32
+        n_std_lights = 3u32
     } else {
         for li in 0..scene.lights.len() {
             pack_light_entry(mut light_bytes, scene.lights[li])
         }
-        n_lights = scene.lights.len().to_u32()
+        n_std_lights = scene.lights.len().to_u32()
     }
+
+    let n_emissive = em_tris.len().to_u32()
+    if n_emissive > 0u32 {
+        let safe_total = std.f64.max(total_em_power, 1e-12)
+        let running: f64 = 0.0
+        let prev_cdf: f32 = 0.0f32
+        let em_n = em_tris.len()
+        for ei in 0..em_n {
+            let em = em_tris[ei]
+            running += em.power
+            let p_sel = (em.power / safe_total).to_f32()
+            let raw_cdf = if ei + 1 == em_n {
+                1.0f32
+            } else {
+                std.f32.clamp((running / safe_total).to_f32(), prev_cdf, 1.0f32)
+            }
+            prev_cdf = raw_cdf
+            // pos_kind: (gn.x, gn.y, gn.z, 4.0)
+            push_f32_le(mut light_bytes, em.gnx)
+            push_f32_le(mut light_bytes, em.gny)
+            push_f32_le(mut light_bytes, em.gnz)
+            push_f32_le(mut light_bytes, 4.0f32)
+            // dir_intensity: (em_lin_r, em_lin_g, em_lin_b, area)
+            push_f32_le(mut light_bytes, em.em_r)
+            push_f32_le(mut light_bytes, em.em_g)
+            push_f32_le(mut light_bytes, em.em_b)
+            push_f32_le(mut light_bytes, em.area)
+            // color_range: (f32::from_bits(ti), p_sel, cdf_val, total_power)
+            push_u32_le(mut light_bytes, em.ti)
+            push_f32_le(mut light_bytes, p_sel)
+            push_f32_le(mut light_bytes, raw_cdf)
+            push_f32_le(mut light_bytes, safe_total.to_f32())
+            // spot_area: (0, 0, 0, 0)
+            push_f32_le(mut light_bytes, 0.0f32)
+            push_f32_le(mut light_bytes, 0.0f32)
+            push_f32_le(mut light_bytes, 0.0f32)
+            push_f32_le(mut light_bytes, 0.0f32)
+        }
+    }
+    let n_lights = n_std_lights + n_emissive
 
     let h: u64 = 14695981039346656037u64
     h = fnv1a_update(h, bvh_bytes.view_of())
@@ -319,6 +422,8 @@ pub fn pack_pt_scene_for_gpu(scene: zcad.Scene3D) -> PackedPtGpuScene {
         n_mats,
         n_lights,
         scene_hash: h,
+        n_emissive,
+        n_std_lights,
     }
 }
 
@@ -422,6 +527,87 @@ pub fn build_pt_uniform_bytes(
     out
 }
 
+/// Packs the extended 192-byte (`12 x vec4`) `PtUniforms` buffer for `PATHTRACE_COMPUTE_WGSL` v2.
+/// Bytes `0..144` are identical to `build_pt_uniform_bytes`; bytes `144..192` add volumetric/distance
+/// fog parameters and emissive light table counts.
+pub fn build_pt_uniform_bytes_ext(
+    eye: zcad.Vec3,
+    target: zcad.Vec3,
+    up: zcad.Vec3,
+    fov_deg: f64,
+    scene: zcad.Scene3D,
+    config: zcad.RenderConfig,
+    width: u32,
+    height: u32,
+    sample_idx: u32,
+    spp_batch: u32,
+    n_nodes: u32,
+    n_tris: u32,
+    n_mats: u32,
+    n_std_lights: u32,
+    n_emissive: u32,
+) -> Vec<u8> {
+    let out = build_pt_uniform_bytes(
+        eye, target, up, fov_deg, scene, config,
+        width, height, sample_idx, spp_batch,
+        n_nodes, n_tris, n_mats, n_std_lights + n_emissive,
+    )
+    let (bb, _has_solids) = scene_bounds_and_has_solids(scene)
+    let scene_rad = std.f32.max(0.5f32, (bb.diagonal() * 0.5).to_f32())
+    let fog_mode: u32 = if !scene.fog.enabled {
+        0u32
+    } else if scene.fog.volumetric {
+        2u32
+    } else {
+        1u32
+    }
+    let vol_steps = std.num.clamp(scene.fog.vol_steps, 4u32, 24u32)
+
+    // 144..160: fog_col_dens
+    push_f32_le(mut out, srgb_to_linear_f32(scene.fog.color[0]))
+    push_f32_le(mut out, srgb_to_linear_f32(scene.fog.color[1]))
+    push_f32_le(mut out, srgb_to_linear_f32(scene.fog.color[2]))
+    push_f32_le(mut out, std.f32.max(scene.fog.density, 0.0f32))
+    // 160..176: fog_params
+    push_f32_le(mut out, scene.fog.near)
+    push_f32_le(mut out, scene.fog.far)
+    push_f32_le(mut out, std.f32.clamp(scene.fog.anisotropy, -0.9f32, 0.9f32))
+    push_f32_le(mut out, scene_rad)
+    // 176..192: ext_counts (vec4<u32>)
+    push_u32_le(mut out, fog_mode)
+    push_u32_le(mut out, vol_steps)
+    push_u32_le(mut out, n_emissive)
+    push_u32_le(mut out, n_std_lights)
+    out
+}
+
+/// Returns `PATHTRACE_COMPUTE_WGSL` when no material has a ZSL shader graph, or splices the
+/// scene's compiled compute-safe `eval_scene_zsl` evaluator in place of the default stub.
+pub fn build_scene_pt_wgsl(scene: zcad.Scene3D) -> str {
+    let has_zsl = false
+    for mi in 0..scene.materials.len() {
+        if scene.materials[mi].shader.is_some() {
+            has_zsl = true
+        }
+    }
+    if !has_zsl {
+        return PATHTRACE_COMPUTE_WGSL
+    }
+    let start_tag = "//__ZSL_BEGIN__"
+    let end_tag = "//__ZSL_END__"
+    let b_idx = PATHTRACE_COMPUTE_WGSL.find(start_tag) catch {
+        NotFound => return PATHTRACE_COMPUTE_WGSL
+    }
+    let e_idx = PATHTRACE_COMPUTE_WGSL.find_from(end_tag, b_idx) catch {
+        NotFound => return PATHTRACE_COMPUTE_WGSL
+    }
+    let out = ""
+    out.push(PATHTRACE_COMPUTE_WGSL[0..b_idx])
+    push_scene_zsl_wgsl(mut out, scene)
+    out.push(PATHTRACE_COMPUTE_WGSL[e_idx + end_tag.len()..PATHTRACE_COMPUTE_WGSL.len()])
+    out
+}
+
 /// WebGPU compute SAH-BVH progressive path tracer with Tokuyoshi-Eto Bounded VNDF GGX,
 /// Kulla-Conty multi-scattering compensation, stochastic refractive glass (Snell + Beer-Lambert),
 /// O(1) RIS multi-light direct lighting, Owen-hash QMC sampling, PMREM HDRI sky, AgX/ACES, and
@@ -441,6 +627,9 @@ struct PtUniforms {
     floor_p: vec4<f32>,
     dof_p: vec4<f32>,
     counts: vec4<u32>,
+    fog_col_dens: vec4<f32>,
+    fog_params: vec4<f32>,
+    ext_counts: vec4<u32>,
 }
 
 struct BvhNode {
@@ -481,6 +670,8 @@ struct LightEntry {
 @group(0) @binding(5) var pmrem_tex: texture_2d<f32>;
 @group(0) @binding(6) var<storage, read_write> accum_buf: array<vec4<f32>>;
 @group(0) @binding(7) var<storage, read_write> out_rgba: array<u32>;
+@group(0) @binding(8) var<storage, read_write> gbuf_aov: array<vec4<f32>>;
+@group(0) @binding(9) var<storage, read_write> denoise_buf: array<vec4<f32>>;
 
 struct HitInfo {
     hit: bool,
@@ -490,8 +681,38 @@ struct HitInfo {
     geom_normal: vec3<f32>,
     front_face: bool,
     mat_idx: u32,
+    tri_idx: u32,
     is_floor: bool,
 }
+
+fn srgb_to_linear_vec3(c: vec3<f32>) -> vec3<f32> {
+    let x = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+    let lo = x / 12.92;
+    let hi = pow((x + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4));
+    return select(hi, lo, x <= vec3<f32>(0.04045));
+}
+
+//__ZSL_BEGIN__
+struct ZslEval {
+    color: vec3<f32>,
+    roughness: f32,
+    metallic: f32,
+    emissive: vec3<f32>,
+    normal: vec3<f32>,
+    mask: u32,
+}
+
+fn eval_scene_zsl(mat_idx: u32, wp: vec3<f32>, n: vec3<f32>, v: vec3<f32>, time: f32) -> ZslEval {
+    var out: ZslEval;
+    out.color = vec3<f32>(0.8);
+    out.roughness = 0.5;
+    out.metallic = 0.0;
+    out.emissive = vec3<f32>(0.0);
+    out.normal = n;
+    out.mask = 0u;
+    return out;
+}
+//__ZSL_END__
 
 fn owen_hash(x_in: u32) -> u32 {
     var x = x_in;
@@ -545,6 +766,7 @@ fn intersect_scene(ro: vec3<f32>, rd: vec3<f32>, t_min: f32, t_max: f32) -> HitI
     best.geom_normal = vec3<f32>(0.0, 0.0, 1.0);
     best.front_face = true;
     best.mat_idx = 0u;
+    best.tri_idx = 0u;
     best.is_floor = false;
 
     let n_nodes = u_pt.counts.x;
@@ -610,6 +832,7 @@ fn intersect_scene(ro: vec3<f32>, rd: vec3<f32>, t_min: f32, t_max: f32) -> HitI
                             best.geom_normal = select(-gn, gn, ff);
                             best.normal = select(-sn, sn, dot(sn, best.geom_normal) >= 0.0);
                             best.mat_idx = min(bitcast<u32>(tri.v0_mat.w), max(u_pt.counts.z, 1u) - 1u);
+                            best.tri_idx = ti;
                             best.is_floor = false;
                         }
                     }
@@ -654,6 +877,7 @@ fn intersect_scene(ro: vec3<f32>, rd: vec3<f32>, t_min: f32, t_max: f32) -> HitI
             best.geom_normal = vec3<f32>(0.0, 0.0, 1.0);
             best.front_face = rd.z < 0.0;
             best.mat_idx = 0u;
+            best.tri_idx = 0u;
             best.is_floor = true;
         }
     }
@@ -835,6 +1059,127 @@ struct LightSample {
     dist: f32,
 }
 
+fn light_distance_atten_pt(dist: f32, range: f32, ref_d: f32) -> f32 {
+    let r_ref = max(ref_d, 1.0);
+    let d_norm = dist / r_ref;
+    let inv_sq = 1.0 / (1.0 + d_norm * d_norm);
+    if (range <= 0.001) {
+        return inv_sq;
+    }
+    if (dist >= range) {
+        return 0.0;
+    }
+    let t = dist / range;
+    let t4 = t * t * t * t;
+    let win = clamp(1.0 - t4, 0.0, 1.0);
+    return inv_sq * win * win;
+}
+
+fn spot_cone_atten_pt(theta: f32, angle_deg: f32, penumbra: f32) -> f32 {
+    let outer_r = radians(clamp(angle_deg, 1.0, 89.0));
+    let pen = clamp(penumbra, 0.01, 1.0);
+    let inner_r = outer_r * (1.0 - pen * 0.9);
+    let cos_outer = cos(outer_r);
+    let cos_inner = max(cos(inner_r), cos_outer + 0.0001);
+    let ct = clamp((theta - cos_outer) / (cos_inner - cos_outer), 0.0, 1.0);
+    return ct * ct * (3.0 - 2.0 * ct);
+}
+
+struct SpotInterval {
+    hit: bool,
+    t_lo: f32,
+    t_hi: f32,
+}
+
+fn pt_spot_cone_interval(
+    ro: vec3<f32>,
+    rd: vec3<f32>,
+    t_max: f32,
+    lp: vec3<f32>,
+    ax: vec3<f32>,
+    cos_out_pad: f32,
+) -> SpotInterval {
+    var none_iv: SpotInterval;
+    none_iv.hit = false;
+    none_iv.t_lo = 0.0;
+    none_iv.t_hi = 0.0;
+    let v = ro - lp;
+    let va = dot(v, ax);
+    let da = dot(rd, ax);
+    let q0 = va;
+    let q1 = va + t_max * da;
+    if (q0 < 0.0 && q1 < 0.0) {
+        return none_iv;
+    }
+    var t0: f32 = 0.0;
+    var t1: f32 = t_max;
+    if (q0 < 0.0) {
+        t0 = clamp(-va / max(da, 0.000001), 0.0, t_max);
+    }
+    if (q1 < 0.0) {
+        t1 = clamp(-va / min(da, -0.000001), 0.0, t_max);
+    }
+    if (t1 <= t0 + 0.0001) {
+        return none_iv;
+    }
+    let c2 = cos_out_pad * cos_out_pad;
+    let v2 = dot(v, v);
+    let vd = dot(v, rd);
+    let qa = da * da - c2;
+    let qb = va * da - c2 * vd;
+    let qc = va * va - c2 * v2;
+    let f0 = (qa * t0 + 2.0 * qb) * t0 + qc;
+    let f1 = (qa * t1 + 2.0 * qb) * t1 + qc;
+    var lo: f32 = t0;
+    var hi: f32 = t1;
+    if (qa < -0.000001) {
+        let disc = qb * qb - qa * qc;
+        if (disc <= 0.0) {
+            return none_iv;
+        }
+        let sq = sqrt(disc);
+        lo = max(t0, (-qb + sq) / qa);
+        hi = min(t1, (-qb - sq) / qa);
+    } else if (qa > 0.000001) {
+        if (f0 < 0.0 && f1 < 0.0) {
+            return none_iv;
+        }
+        let disc = qb * qb - qa * qc;
+        if (disc > 0.0) {
+            let sq = sqrt(disc);
+            let r1 = (-qb - sq) / qa;
+            let r2 = (-qb + sq) / qa;
+            if (f0 < 0.0) {
+                lo = max(t0, r2);
+            }
+            if (f1 < 0.0) {
+                hi = min(t1, r1);
+            }
+        }
+    } else {
+        if (f0 < 0.0 && f1 < 0.0) {
+            return none_iv;
+        }
+        if (abs(qb) > 0.000001) {
+            let root = -qc / (2.0 * qb);
+            if (f0 < 0.0) {
+                lo = max(t0, root);
+            }
+            if (f1 < 0.0) {
+                hi = min(t1, root);
+            }
+        }
+    }
+    if (hi <= lo + 0.0001) {
+        return none_iv;
+    }
+    var out_iv: SpotInterval;
+    out_iv.hit = true;
+    out_iv.t_lo = lo;
+    out_iv.t_hi = hi;
+    return out_iv;
+}
+
 fn eval_single_light_sample(
     li: u32,
     pos: vec3<f32>,
@@ -848,6 +1193,8 @@ fn eval_single_light_sample(
 ) -> LightSample {
     let light = lights[li];
     let kind = u32(light.pos_kind.w);
+    let ref_d = max(u_pt.fog_params.w, 1.0) * 1.4;
+    let l_range = light.color_range.w;
     var l_dir = vec3<f32>(0.0, 0.0, 1.0);
     var l_dist: f32 = 1e6;
     var rad = vec3<f32>(0.0);
@@ -858,16 +1205,15 @@ fn eval_single_light_sample(
         let to_l = light.pos_kind.xyz - pos;
         l_dist = max(length(to_l), 0.05);
         l_dir = to_l / l_dist;
-        let atten = 1.0 / max(l_dist * l_dist * 0.01, 0.25);
+        let atten = light_distance_atten_pt(l_dist, l_range, ref_d);
         rad = light.color_range.rgb * (light.dir_intensity.w * atten);
     } else if (kind == 2u) {
         let to_l = light.pos_kind.xyz - pos;
         l_dist = max(length(to_l), 0.05);
         l_dir = to_l / l_dist;
         let theta = dot(normalize(light.dir_intensity.xyz), -l_dir);
-        let cos_cone = cos(radians(light.spot_area.x));
-        let cone = clamp((theta - cos_cone) / max(light.spot_area.y, 0.01), 0.0, 1.0);
-        let atten = cone / max(l_dist * l_dist * 0.01, 0.25);
+        let cone = spot_cone_atten_pt(theta, light.spot_area.x, light.spot_area.y);
+        let atten = cone * light_distance_atten_pt(l_dist, l_range, ref_d);
         rad = light.color_range.rgb * (light.dir_intensity.w * atten);
     } else {
         let ld = normalize(light.dir_intensity.xyz);
@@ -876,10 +1222,11 @@ fn eval_single_light_sample(
         let to_l = lp - pos;
         l_dist = max(length(to_l), 0.05);
         l_dir = to_l / l_dist;
-        let area = max(light.spot_area.z * light.spot_area.w, 0.01);
         let facing = max(dot(ld, -l_dir), 0.0);
-        let sa = clamp(area * facing / max(l_dist * l_dist, 0.25), 0.0, TAU);
-        rad = light.color_range.rgb * (light.dir_intensity.w * sa);
+        if (facing > 0.0) {
+            let att = light_distance_atten_pt(l_dist, l_range, ref_d) * (0.30 + 0.70 * facing) * 1.35;
+            rad = light.color_range.rgb * (light.dir_intensity.w * att);
+        }
     }
     var out: LightSample;
     out.contrib = eval_brdf_direct(n, v, l_dir, albedo, metallic, roughness) * rad;
@@ -897,7 +1244,7 @@ fn eval_direct_lights_ris(
     roughness: f32,
     rng: ptr<function, u32>,
 ) -> vec3<f32> {
-    let n_lights = u_pt.params0.w;
+    let n_lights = u_pt.ext_counts.w;
     if (n_lights == 0u) {
         return vec3<f32>(0.0);
     }
@@ -944,6 +1291,228 @@ fn eval_direct_lights_ris(
     }
     let ris_w = w_sum / max(f32(m_cands) * sel_p, 0.00001);
     return sel_c * ris_w;
+}
+
+fn eval_emissive_nee(
+    pos: vec3<f32>,
+    n: vec3<f32>,
+    v: vec3<f32>,
+    albedo: vec3<f32>,
+    metallic: f32,
+    roughness: f32,
+    hit_tri_idx: u32,
+    is_floor: bool,
+    rng: ptr<function, u32>,
+) -> vec3<f32> {
+    let n_em = u_pt.ext_counts.z;
+    let em_off = u_pt.ext_counts.w;
+    if (n_em == 0u) {
+        return vec3<f32>(0.0);
+    }
+    let u_pick = rng_f32(rng);
+    var lo: u32 = 0u;
+    var hi: u32 = n_em - 1u;
+    while (lo < hi) {
+        let mid = (lo + hi) >> 1u;
+        if (lights[em_off + mid].color_range.z < u_pick) {
+            lo = mid + 1u;
+        } else {
+            hi = mid;
+        }
+    }
+    let le = lights[em_off + lo];
+    let ti = bitcast<u32>(le.color_range.x);
+    if ((!is_floor && ti == hit_tri_idx) || ti >= u_pt.counts.y) {
+        return vec3<f32>(0.0);
+    }
+    let r1 = sqrt(rng_f32(rng));
+    let r2 = rng_f32(rng);
+    let b2 = r1 * (1.0 - r2);
+    let b3 = r1 * r2;
+    let tri = tris[ti];
+    let lp = tri.v0_mat.xyz + tri.e1_obj.xyz * b2 + tri.e2_flags.xyz * b3;
+    let to_l = lp - pos;
+    let d2 = dot(to_l, to_l);
+    if (d2 <= 0.00000001) {
+        return vec3<f32>(0.0);
+    }
+    let l_dist = sqrt(d2);
+    let l_dir = to_l / l_dist;
+    let ndotl = dot(n, l_dir);
+    if (ndotl <= 0.0) {
+        return vec3<f32>(0.0);
+    }
+    let cos_e = abs(dot(le.pos_kind.xyz, -l_dir));
+    if (cos_e <= 0.00001) {
+        return vec3<f32>(0.0);
+    }
+    let area = max(le.dir_intensity.w, 0.00000001);
+    let p_sel = max(le.color_range.y, 0.00000001);
+    let pdf_emit = p_sel * d2 / max(area * cos_e, 0.000001);
+    let eps = 0.002;
+    let origin = pos + n * eps;
+    if (occluded_scene(origin, l_dir, eps, l_dist - eps * 4.0)) {
+        return vec3<f32>(0.0);
+    }
+    let ndotv = max(dot(n, v), 0.0001);
+    let f0 = mix(vec3<f32>(0.04), albedo, metallic);
+    let f = fresnel_schlick(ndotv, f0);
+    let spec_prob = clamp(mix(max(f.r, max(f.g, f.b)), 1.0, metallic), 0.08, 0.96);
+    let h = normalize(v + l_dir);
+    let ndoth = max(dot(n, h), 0.0);
+    let r = clamp(roughness, 0.04, 1.0);
+    let a = r * r;
+    let a2 = a * a;
+    let d_den = ndoth * ndoth * (a2 - 1.0) + 1.0;
+    let ndf = a2 / max(PI * d_den * d_den, 0.000001);
+    let pdf_spec = ndf * ndoth / max(4.0 * max(dot(v, h), 0.0001), 0.0001);
+    let pdf_diff = ndotl * INV_PI;
+    let bsdf_pdf = spec_prob * pdf_spec + (1.0 - spec_prob) * pdf_diff;
+    let mis_w = (pdf_emit * pdf_emit) / max(pdf_emit * pdf_emit + bsdf_pdf * bsdf_pdf, 1e-12);
+    let brdf = eval_brdf_direct(n, v, l_dir, albedo, metallic, roughness);
+    return brdf * (le.dir_intensity.rgb * (mis_w / max(pdf_emit, 0.000001)));
+}
+
+fn pt_phase_hg(cos_theta: f32, g: f32) -> f32 {
+    let g2 = g * g;
+    let denom = max(1.0 + g2 - 2.0 * g * cos_theta, 0.0001);
+    return (1.0 - g2) / (4.0 * PI * denom * sqrt(denom));
+}
+
+fn eval_equiangular_volumetric(
+    ro: vec3<f32>,
+    rd: vec3<f32>,
+    march_dist: f32,
+    rng: ptr<function, u32>,
+) -> vec3<f32> {
+    let sigma_t = max(u_pt.fog_col_dens.w, 0.0);
+    let n_std = u_pt.ext_counts.w;
+    if (sigma_t <= 0.000001 || n_std == 0u || march_dist <= 0.0001) {
+        return vec3<f32>(0.0);
+    }
+    let scene_rad = max(u_pt.fog_params.w, 1.0);
+    let t_max = min(march_dist, max(scene_rad * 4.0, 60.0));
+    if (t_max <= 0.0001) {
+        return vec3<f32>(0.0);
+    }
+    let total_steps = clamp(u_pt.ext_counts.y, 4u, 24u);
+    let g = clamp(u_pt.fog_params.z, -0.9, 0.9);
+    let fog_rgb = max(u_pt.fog_col_dens.rgb, vec3<f32>(0.0));
+    let fog_peak = max(fog_rgb.r, max(fog_rgb.g, fog_rgb.b));
+    var tint = vec3<f32>(1.0);
+    if (fog_peak > 0.0001) {
+        tint = vec3<f32>(0.55) + fog_rgb * (0.45 / fog_peak);
+    }
+    let stoch_pick = n_std >= 2u;
+    var li_start: u32 = 0u;
+    var li_end: u32 = n_std;
+    var light_w: f32 = 1.0;
+    let steps: u32 = clamp(total_steps, 4u, 6u);
+    if (stoch_pick) {
+        li_start = min(u32(rng_f32(rng) * f32(n_std)), n_std - 1u);
+        li_end = li_start + 1u;
+        light_w = f32(n_std);
+    }
+    let steps_f = f32(steps);
+    let eps = 0.002;
+    var acc = vec3<f32>(0.0);
+
+    for (var li: u32 = li_start; li < li_end; li = li + 1u) {
+        let light = lights[li];
+        let l_int = light.dir_intensity.w;
+        if (l_int <= 0.0001) {
+            continue;
+        }
+        let kind = u32(light.pos_kind.w);
+        let l_col = light.color_range.rgb * l_int;
+        let l_range = light.color_range.w;
+        if (kind == 0u) {
+            let l_dir = normalize(-light.dir_intensity.xyz);
+            let ph_base = pt_phase_hg(dot(l_dir, rd), g) * light_w;
+            let dt = t_max / steps_f;
+            for (var si: u32 = 0u; si < steps; si = si + 1u) {
+                let t_i = (f32(si) + rng_f32(rng)) * dt;
+                let p = ro + rd * t_i;
+                if (!occluded_scene(p, l_dir, eps, 1e20)) {
+                    let w = exp(-sigma_t * t_i) * sigma_t * dt * ph_base;
+                    acc = acc + l_col * w;
+                }
+            }
+        } else {
+            let lp = light.pos_kind.xyz;
+            let ref_d = scene_rad * 1.4;
+            let spot_axis = normalize(light.dir_intensity.xyz);
+            var t_lo: f32 = 0.0;
+            var t_hi: f32 = t_max;
+            if (kind == 2u) {
+                let outer_r = radians(clamp(light.spot_area.x, 1.0, 89.0));
+                let cos_out_pad = max(cos(outer_r) - 0.002, 0.0);
+                let iv = pt_spot_cone_interval(ro, rd, t_max, lp, spot_axis, cos_out_pad);
+                if (!iv.hit) {
+                    continue;
+                }
+                t_lo = iv.t_lo;
+                t_hi = iv.t_hi;
+            }
+            let ol = lp - ro;
+            let delta = dot(ol, rd);
+            let cp = ol - rd * delta;
+            let d_perp_sq = max(dot(cp, cp), 0.000001);
+            let d_perp = sqrt(d_perp_sq);
+            if (l_range > 0.001) {
+                let r2 = l_range * l_range;
+                if (d_perp_sq >= r2) {
+                    continue;
+                }
+                let half_c = sqrt(r2 - d_perp_sq);
+                t_lo = max(t_lo, delta - half_c);
+                t_hi = min(t_hi, delta + half_c);
+                if (t_hi <= t_lo + 0.0001) {
+                    continue;
+                }
+            }
+            let theta_a = atan((t_lo - delta) / d_perp);
+            let theta_b = atan((t_hi - delta) / d_perp);
+            let d_theta = theta_b - theta_a;
+            if (d_theta <= 0.000001) {
+                continue;
+            }
+            let inv_d_perp_n = (d_theta / d_perp) * (light_w / steps_f);
+            for (var si: u32 = 0u; si < steps; si = si + 1u) {
+                let u_step = (f32(si) + rng_f32(rng)) / steps_f;
+                let t_i = clamp(delta + d_perp * tan(theta_a + u_step * d_theta), t_lo, t_hi);
+                let p = ro + rd * t_i;
+                let to_l = lp - p;
+                let dist = length(to_l);
+                if (dist <= 0.0001) {
+                    continue;
+                }
+                let l_dir = to_l / dist;
+                var att = light_distance_atten_pt(dist, l_range, ref_d);
+                if (kind == 2u) {
+                    let theta = dot(spot_axis, -l_dir);
+                    att = att * spot_cone_atten_pt(theta, light.spot_area.x, light.spot_area.y);
+                } else if (kind == 3u) {
+                    let facing = max(dot(spot_axis, -l_dir), 0.0);
+                    if (facing <= 0.0) {
+                        att = 0.0;
+                    } else {
+                        att = att * (0.30 + 0.70 * facing) * 1.35;
+                    }
+                }
+                if (att <= 0.0001) {
+                    continue;
+                }
+                if (!occluded_scene(p, l_dir, eps, dist - eps * 2.0)) {
+                    let off = t_i - delta;
+                    let step_w = exp(-sigma_t * t_i) * sigma_t * (d_perp_sq + off * off) * inv_d_perp_n;
+                    let ph = pt_phase_hg(dot(l_dir, rd), g) * step_w * att;
+                    acc = acc + l_col * ph;
+                }
+            }
+        }
+    }
+    return acc * tint;
 }
 
 fn agx_default_contrast(x: vec3<f32>) -> vec3<f32> {
@@ -1020,6 +1589,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     let pix_idx = py * w + px;
+    let n_pix = w * h;
     let sample_idx = u_pt.params0.x;
     let spp_batch = max(u_pt.params0.y, 1u);
     let max_bounces = max(u_pt.params0.z, 1u);
@@ -1027,6 +1597,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let transparent_bg = (u_pt.counts.w & 1u) != 0u;
     var rad_sum = vec3<f32>(0.0);
     var alpha_sum: f32 = 0.0;
+    var luma_sq_sum: f32 = 0.0;
 
     for (var si: u32 = 0u; si < spp_batch; si = si + 1u) {
         var rng = owen_hash(px * 1973u ^ py * 9277u ^ (sample_idx + si) * 26699u ^ 0x9E3779B9u);
@@ -1049,11 +1620,18 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
             rd = normalize(focus_pt - ro);
         }
 
+        let cam_ro = ro;
+        let cam_rd = rd;
+        var primary_hit = false;
+        var primary_hit_t: f32 = 1e6;
         var throughput = vec3<f32>(1.0);
         var radiance = vec3<f32>(0.0);
         var hit_any = false;
+        var aov_recorded = false;
         var inside_att = vec3<f32>(1.0);
         var opaque_bounces: u32 = 0u;
+        var prev_was_delta = true;
+        var prev_bsdf_pdf: f32 = 1.0;
 
         for (var bi: u32 = 0u; bi < max_steps; bi = bi + 1u) {
             if (opaque_bounces >= max_bounces) {
@@ -1061,6 +1639,11 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
             let hit = intersect_scene(ro, rd, 0.001, 1e20);
             if (!hit.hit) {
+                if (si == 0u && !aov_recorded && sample_idx == 0u) {
+                    gbuf_aov[pix_idx] = vec4<f32>(0.0, 0.0, 0.0, 1e6);
+                    gbuf_aov[n_pix + pix_idx] = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+                    aov_recorded = true;
+                }
                 let sky = sample_pmrem(rd);
                 if (bi == 0u && u_pt.params1.z < 0.5 && transparent_bg) {
                     radiance = radiance + vec3<f32>(0.0);
@@ -1070,6 +1653,10 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 break;
             }
             hit_any = true;
+            if (bi == 0u) {
+                primary_hit = true;
+                primary_hit_t = hit.t;
+            }
             if (!hit.front_face) {
                 throughput = throughput * pow(max(inside_att, vec3<f32>(0.0001)), vec3<f32>(hit.t));
             }
@@ -1081,6 +1668,8 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
             var ior: f32 = 1.5;
             var emissive = vec3<f32>(0.0);
             var att_col = vec3<f32>(1.0);
+            let v = -rd;
+            var n = hit.normal;
             if (hit.is_floor) {
                 rough = mix(0.68, 0.18, clamp(u_pt.floor_p.z, 0.0, 1.0));
                 metallic = 0.0;
@@ -1096,11 +1685,44 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 ior = max(mat.glass_ior.y, 1.01);
                 emissive = max(mat.emissive_str.rgb, vec3<f32>(0.0));
                 att_col = clamp(mat.attenuation_dbl.rgb, vec3<f32>(0.01), vec3<f32>(1.0));
+
+                let zsl = eval_scene_zsl(hit.mat_idx, hit.pos, n, v, u_pt.dof_p.w);
+                if ((zsl.mask & 1u) != 0u) {
+                    albedo = srgb_to_linear_vec3(zsl.color);
+                }
+                if ((zsl.mask & 2u) != 0u) {
+                    rough = zsl.roughness;
+                }
+                if ((zsl.mask & 4u) != 0u) {
+                    metallic = zsl.metallic;
+                }
+                if ((zsl.mask & 8u) != 0u) {
+                    emissive = emissive + zsl.emissive;
+                }
+                if ((zsl.mask & 16u) != 0u) {
+                    n = zsl.normal;
+                }
             }
 
-            radiance = radiance + throughput * emissive;
-            let v = -rd;
-            let n = hit.normal;
+            if (si == 0u && !aov_recorded && sample_idx == 0u && (transmission <= 0.25 || bi + 1u == max_steps)) {
+                gbuf_aov[pix_idx] = vec4<f32>(n, hit.t);
+                gbuf_aov[n_pix + pix_idx] = vec4<f32>(albedo, 0.0);
+                aov_recorded = true;
+            }
+
+            var emit_w: f32 = 1.0;
+            if (bi >= 1u && !prev_was_delta && !hit.is_floor && u_pt.ext_counts.z > 0u) {
+                let em_slot = bitcast<u32>(tris[hit.tri_idx].e2_flags.w) >> 1u;
+                if (em_slot > 0u && (em_slot - 1u) < u_pt.ext_counts.z) {
+                    let le = lights[u_pt.ext_counts.w + em_slot - 1u];
+                    let cos_e = abs(dot(le.pos_kind.xyz, -rd));
+                    let area = max(le.dir_intensity.w, 0.00000001);
+                    let p_sel = max(le.color_range.y, 0.00000001);
+                    let pdf_emit = p_sel * (hit.t * hit.t) / max(area * cos_e, 0.000001);
+                    emit_w = (prev_bsdf_pdf * prev_bsdf_pdf) / max(prev_bsdf_pdf * prev_bsdf_pdf + pdf_emit * pdf_emit, 1e-12);
+                }
+            }
+            radiance = radiance + throughput * emissive * emit_w;
 
             // Stochastic refractive glass (Snell + Schlick Fresnel + Beer-Lambert)
             if (transmission > 0.01 && rng_f32(&rng) < transmission) {
@@ -1120,19 +1742,23 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     throughput = throughput * mix(vec3<f32>(1.0), albedo, 0.25);
                     inside_att = select(vec3<f32>(1.0), att_col, hit.front_face);
                 }
+                prev_was_delta = true;
+                prev_bsdf_pdf = 1.0;
                 continue;
             }
 
             opaque_bounces = opaque_bounces + 1u;
 
-            // Direct multi-light RIS lighting
+            // Direct multi-light RIS lighting + power-weighted emissive triangle NEE
             radiance = radiance + throughput * eval_direct_lights_ris(hit.pos, n, v, albedo, metallic, rough, &rng);
+            radiance = radiance + throughput * eval_emissive_nee(hit.pos, n, v, albedo, metallic, rough, hit.tri_idx, hit.is_floor, &rng);
 
             // Indirect bounce: Tokuyoshi-Eto Bounded VNDF GGX specular vs cosine diffuse
             let ndotv = max(dot(n, v), 0.0001);
             let f0 = mix(vec3<f32>(0.04), albedo, metallic);
             let f = fresnel_schlick(ndotv, f0);
             let spec_prob = clamp(mix(max(f.r, max(f.g, f.b)), 1.0, metallic), 0.08, 0.96);
+            var next_l = vec3<f32>(0.0, 0.0, 1.0);
             if (rng_f32(&rng) < spec_prob) {
                 let h = sample_ggx_vndf_bounded(n, v, rough * rough, rng_f32(&rng), rng_f32(&rng));
                 let l = reflect(-v, h);
@@ -1144,14 +1770,26 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let ms = vec3<f32>(1.0) + f0 * (1.0 / e_o - 1.0);
                 throughput = throughput * (f * ms / spec_prob);
                 ro = hit.pos + hit.geom_normal * 0.002;
-                rd = normalize(l);
+                next_l = normalize(l);
+                rd = next_l;
             } else {
                 let l = sample_cosine_hemi(n, rng_f32(&rng), rng_f32(&rng));
                 let kd = (vec3<f32>(1.0) - f) * (1.0 - metallic);
                 throughput = throughput * (kd * albedo / max(1.0 - spec_prob, 0.05));
                 ro = hit.pos + hit.geom_normal * 0.002;
+                next_l = l;
                 rd = l;
             }
+            let h_m = normalize(v + next_l);
+            let ndoth_m = max(dot(n, h_m), 0.0);
+            let a_m = rough * rough;
+            let a2_m = a_m * a_m;
+            let d_m = ndoth_m * ndoth_m * (a2_m - 1.0) + 1.0;
+            let ndf_m = a2_m / max(PI * d_m * d_m, 0.000001);
+            let pdf_spec_m = ndf_m * ndoth_m / max(4.0 * max(dot(v, h_m), 0.0001), 0.0001);
+            let pdf_diff_m = max(dot(n, next_l), 0.0) * INV_PI;
+            prev_bsdf_pdf = max(spec_prob * pdf_spec_m + (1.0 - spec_prob) * pdf_diff_m, 0.000001);
+            prev_was_delta = false;
 
             if (bi >= 2u) {
                 let p_rr = clamp(max(throughput.r, max(throughput.g, throughput.b)), 0.05, 0.95);
@@ -1162,11 +1800,35 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
         }
 
+        // Participating-media equi-angular volumetric scattering or distance fog
+        let fog_mode = u_pt.ext_counts.x;
+        let sigma_t = u_pt.fog_col_dens.w;
+        if (fog_mode == 2u && sigma_t > 0.000001) {
+            let march_d = select(max(u_pt.fog_params.w * 4.0, 60.0), primary_hit_t, primary_hit);
+            if (primary_hit) {
+                radiance = radiance * exp(-sigma_t * primary_hit_t);
+            }
+            radiance = radiance + eval_equiangular_volumetric(cam_ro, cam_rd, march_d, &rng);
+        } else if (fog_mode == 1u && primary_hit) {
+            let fog_near = u_pt.fog_params.x;
+            let fog_far = u_pt.fog_params.y;
+            var fog_f: f32 = 0.0;
+            if (fog_far > fog_near + 0.001) {
+                fog_f = clamp((primary_hit_t - fog_near) / (fog_far - fog_near), 0.0, 1.0);
+            } else if (sigma_t > 0.000001) {
+                let d_eff = max(primary_hit_t - max(fog_near, 0.0), 0.0);
+                fog_f = clamp(1.0 - exp(-(d_eff * sigma_t) * (d_eff * sigma_t)), 0.0, 1.0);
+            }
+            radiance = mix(radiance, max(u_pt.fog_col_dens.rgb, vec3<f32>(0.0)), fog_f);
+        }
+
         // Firefly clamp on sample radiance
         let max_c = max(radiance.r, max(radiance.g, radiance.b));
         if (max_c > 24.0) {
             radiance = radiance * (24.0 / max_c);
         }
+        let l_s = dot(radiance, vec3<f32>(0.2126, 0.7152, 0.0722));
+        luma_sq_sum = luma_sq_sum + l_s * l_s;
         rad_sum = rad_sum + radiance;
         alpha_sum = alpha_sum + select(1.0, 0.0, transparent_bg && !hit_any);
     }
@@ -1175,8 +1837,10 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var acc: vec4<f32>;
     if (sample_idx == 0u) {
         acc = sample_batch;
+        gbuf_aov[n_pix + pix_idx].w = luma_sq_sum;
     } else {
         acc = accum_buf[pix_idx] + sample_batch;
+        gbuf_aov[n_pix + pix_idx].w = gbuf_aov[n_pix + pix_idx].w + luma_sq_sum;
     }
     accum_buf[pix_idx] = acc;
 
@@ -1192,6 +1856,90 @@ fn hdr_log_compress(c: vec3<f32>) -> vec3<f32> {
     return log2(vec3<f32>(1.0) + max(c, vec3<f32>(0.0)));
 }
 
+fn read_svgf_hdr(idx: u32, n_pix: u32, inv_spp: f32, src_mode: u32) -> vec4<f32> {
+    if (src_mode == 0u) {
+        return accum_buf[idx] * inv_spp;
+    } else if (src_mode == 1u) {
+        return denoise_buf[idx];
+    }
+    return denoise_buf[n_pix + idx];
+}
+
+fn atrous_svgf_tap(px: i32, py: i32, w: i32, h: i32, step_sz: i32, src_mode: u32) -> vec4<f32> {
+    let n_pix = u32(w * h);
+    let total_spp = max(f32(u_pt.params0.x + max(u_pt.params0.y, 1u)), 1.0);
+    let inv_spp = 1.0 / total_spp;
+    let ci = u32(py * w + px);
+    let c0 = read_svgf_hdr(ci, n_pix, inv_spp, src_mode);
+    let gn0 = gbuf_aov[ci];
+    let ga0 = gbuf_aov[n_pix + ci];
+    let n0 = gn0.xyz;
+    let z0 = gn0.w;
+    if (dot(n0, n0) <= 0.1) {
+        return c0;
+    }
+    let a0 = ga0.rgb;
+    let lum_avg = dot(accum_buf[ci].rgb * inv_spp, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let mean_l2 = max(ga0.w * inv_spp, 0.0);
+    let variance = max(mean_l2 - lum_avg * lum_avg, 0.0);
+    let log_std = sqrt(variance) / (1.0 + max(lum_avg, 0.0));
+    let c_scale = clamp(1.15 * log_std, 0.0, 0.35) + 0.025;
+    let inv_c = 1.0 / c_scale;
+    let c0_log = hdr_log_compress(c0.rgb);
+    let z_denom = max(z0, 0.01) * 0.08 + 0.01;
+    let inv_z = 1.0 / z_denom;
+    var h_wt = array<f32, 5>(0.0625, 0.25, 0.375, 0.25, 0.0625);
+
+    var sum_c = vec3<f32>(0.0);
+    var sum_a: f32 = 0.0;
+    var sum_w: f32 = 0.0;
+    for (var ky: i32 = 0; ky < 5; ky = ky + 1) {
+        let qy = py + (ky - 2) * step_sz;
+        if (qy < 0 || qy >= h) {
+            continue;
+        }
+        let hy = h_wt[ky];
+        let qrow = qy * w;
+        for (var kx: i32 = 0; kx < 5; kx = kx + 1) {
+            let qx = px + (kx - 2) * step_sz;
+            if (qx < 0 || qx >= w) {
+                continue;
+            }
+            let qi = u32(qrow + qx);
+            let gnq = gbuf_aov[qi];
+            let nq = gnq.xyz;
+            if (dot(nq, nq) <= 0.1) {
+                continue;
+            }
+            let ndot = max(dot(n0, nq), 0.0);
+            let x2 = ndot * ndot;
+            let x4 = x2 * x2;
+            let x8 = x4 * x4;
+            let x16 = x8 * x8;
+            let w_n = x16 * x8 * x4;
+            if (w_n < 0.0001) {
+                continue;
+            }
+            let w_z = exp(-abs(z0 - gnq.w) * inv_z);
+            let gaq = gbuf_aov[n_pix + qi];
+            let da = a0 - gaq.rgb;
+            let w_a = exp(-dot(da, da) / 0.08);
+            let cq = read_svgf_hdr(qi, n_pix, inv_spp, src_mode);
+            let dc = hdr_log_compress(cq.rgb) - c0_log;
+            let w_c = exp(-length(dc) * inv_c);
+            let wt = h_wt[kx] * hy * w_n * w_z * w_a * w_c;
+            sum_c = sum_c + cq.rgb * wt;
+            sum_a = sum_a + cq.a * wt;
+            sum_w = sum_w + wt;
+        }
+    }
+    if (sum_w > 0.000001) {
+        let inv = 1.0 / sum_w;
+        return vec4<f32>(sum_c * inv, sum_a * inv);
+    }
+    return c0;
+}
+
 @compute @workgroup_size(8, 8, 1)
 fn cs_denoise(@builtin(global_invocation_id) gid: vec3<u32>) {
     if ((u_pt.counts.w & 2u) == 0u) {
@@ -1204,41 +1952,42 @@ fn cs_denoise(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (px >= w || py >= h) {
         return;
     }
-    let total_spp = max(f32(u_pt.params0.x + max(u_pt.params0.y, 1u)), 1.0);
-    let inv_spp = 1.0 / total_spp;
-    let center_acc = accum_buf[u32(py * w + px)];
-    let center_c = center_acc.rgb * inv_spp;
-    let center_log = hdr_log_compress(center_c);
-    // Adaptive bilateral sigma: smooths low-spp noise while keeping crisp high-spp edges
-    let sigma2 = clamp(0.45 / sqrt(total_spp), 0.04, 0.24);
-    let inv_sigma2 = 1.0 / sigma2;
+    let pix_idx = u32(py * w + px);
+    denoise_buf[pix_idx] = atrous_svgf_tap(px, py, w, h, 1, 0u);
+}
 
-    var sum_c = vec3<f32>(0.0);
-    var sum_a: f32 = 0.0;
-    var sum_w: f32 = 0.0;
-
-    // 7x7 Gaussian-weighted edge-preserving HDR bilateral filter
-    for (var dy: i32 = -3; dy <= 3; dy = dy + 1) {
-        let sy = clamp(py + dy, 0, h - 1);
-        let wy = exp(-f32(dy * dy) * 0.16);
-        let row_off = sy * w;
-        for (var dx: i32 = -3; dx <= 3; dx = dx + 1) {
-            let sx = clamp(px + dx, 0, w - 1);
-            let wx = exp(-f32(dx * dx) * 0.16);
-            let n_acc = accum_buf[u32(row_off + sx)];
-            let nc = n_acc.rgb * inv_spp;
-            let diff = hdr_log_compress(nc) - center_log;
-            let d2 = dot(diff, diff);
-            let wc = exp(-d2 * inv_sigma2);
-            let wt = wx * wy * wc;
-            sum_c = sum_c + nc * wt;
-            sum_a = sum_a + (n_acc.a * inv_spp) * wt;
-            sum_w = sum_w + wt;
-        }
+@compute @workgroup_size(8, 8, 1)
+fn cs_denoise_p1(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if ((u_pt.counts.w & 2u) == 0u) {
+        return;
     }
+    let px = i32(gid.x);
+    let py = i32(gid.y);
+    let w = i32(u_pt.eye_w.w);
+    let h = i32(u_pt.fwd_h.w);
+    if (px >= w || py >= h) {
+        return;
+    }
+    let n_pix = u32(w * h);
+    let pix_idx = u32(py * w + px);
+    denoise_buf[n_pix + pix_idx] = atrous_svgf_tap(px, py, w, h, 2, 1u);
+}
 
-    let filt_lin = (sum_c / max(sum_w, 0.0001)) * max(u_pt.params1.w, 0.001);
-    let filt_a = clamp(sum_a / max(sum_w, 0.0001), 0.0, 1.0);
+@compute @workgroup_size(8, 8, 1)
+fn cs_denoise_p2(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if ((u_pt.counts.w & 2u) == 0u) {
+        return;
+    }
+    let px = i32(gid.x);
+    let py = i32(gid.y);
+    let w = i32(u_pt.eye_w.w);
+    let h = i32(u_pt.fwd_h.w);
+    if (px >= w || py >= h) {
+        return;
+    }
+    let filt = atrous_svgf_tap(px, py, w, h, 4, 2u);
+    let filt_lin = filt.rgb * max(u_pt.params1.w, 0.001);
+    let filt_a = clamp(filt.a, 0.0, 1.0);
     let mapped = select(agx_tonemap(filt_lin), aces_tonemap(filt_lin), u_pt.floor_p.w > 0.5);
     let srgb = linear_to_srgb_exact(mapped);
     out_rgba[u32(py * w + px)] = pack_rgba8(vec4<f32>(srgb, filt_a));

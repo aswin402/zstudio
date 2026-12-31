@@ -213,10 +213,7 @@ fn zsl_voronoi3d(p: vec3<f32>, edges: bool) -> f32 {
     }
 }
 
-/// Generates a complete WGSL mesh shader matching `@group(0)` bindings `0..3` of
-/// `MESH_PHYSICAL_PMREM_WGSL`, adding `@group(1)` bindings `0..6` for orthographic PCF-9
-/// shadows, UV `texture_2d_array<f32>` PBR maps, and a compiled multi-material `eval_scene_zsl`.
-pub fn build_scene_mesh_wgsl(scene: zcad.Scene3D) -> str {
+priv fn push_scene_zsl_wgsl(mut out: str, scene: zcad.Scene3D) {
     let uses_noise = false
     let uses_voronoi = false
     for mi in 0..scene.materials.len() {
@@ -232,6 +229,93 @@ pub fn build_scene_mesh_wgsl(scene: zcad.Scene3D) -> str {
         }
     }
 
+    out.push("""
+struct ZslEval {
+    color: vec3<f32>,
+    roughness: f32,
+    metallic: f32,
+    emissive: vec3<f32>,
+    normal: vec3<f32>,
+    mask: u32,
+}
+
+""")
+
+    push_zsl_noise_helpers_wgsl(mut out, uses_noise, uses_voronoi)
+
+    // Emit per-material bump helpers if any material uses ZSL bump.
+    for mi in 0..scene.materials.len() {
+        if scene.materials[mi].shader is .Some(g) {
+            if g.bump_out is .Some(bid) && bid.to_u64() < g.nodes.len() && g.bump_strength > 1e-4f32 {
+                out.push("fn zsl_eval_bump_$mi(wp: vec3<f32>, n: vec3<f32>, v: vec3<f32>, time: f32) -> f32 {\n")
+                push_zsl_nodes_wgsl(mut out, g.nodes.view_of(), bid.to_u64() + 1u64, "    ")
+                out.push("    return n$bid.x;\n}\n\n")
+            }
+        }
+    }
+
+    // Emit multi-material ZSL evaluator (zero dpdx/dpdy for fragment + compute parity).
+    out.push("fn eval_scene_zsl(mat_idx: u32, wp: vec3<f32>, n: vec3<f32>, v: vec3<f32>, time: f32) -> ZslEval {\n")
+    out.push("    var out: ZslEval;\n")
+    out.push("    out.color = vec3<f32>(0.8);\n")
+    out.push("    out.roughness = 0.5;\n")
+    out.push("    out.metallic = 0.0;\n")
+    out.push("    out.emissive = vec3<f32>(0.0);\n")
+    out.push("    out.normal = n;\n")
+    out.push("    out.mask = 0u;\n")
+    out.push("    switch (mat_idx) {\n")
+    for mi in 0..scene.materials.len() {
+        if scene.materials[mi].shader is .Some(g) {
+            let nlen = g.nodes.len()
+            if nlen == 0u64 {
+                continue
+            }
+            out.push("        case ${mi}u: {\n")
+            push_zsl_nodes_wgsl(mut out, g.nodes.view_of(), nlen, "            ")
+            let mask_val: u32 = 0u32
+            if g.color_out is .Some(cid) && cid.to_u64() < nlen {
+                out.push("            out.color = clamp(n$cid, vec3<f32>(0.0), vec3<f32>(1.0));\n")
+                mask_val = mask_val | 1u32
+            }
+            if g.roughness_out is .Some(rid) && rid.to_u64() < nlen {
+                out.push("            out.roughness = clamp(n$rid.x, 0.04, 1.0);\n")
+                mask_val = mask_val | 2u32
+            }
+            if g.metallic_out is .Some(mid) && mid.to_u64() < nlen {
+                out.push("            out.metallic = clamp(n$mid.x, 0.0, 1.0);\n")
+                mask_val = mask_val | 4u32
+            }
+            if g.emissive_out is .Some(eid) && eid.to_u64() < nlen {
+                let es = wgsl_fmt_f32(std.f32.max(g.emissive_strength, 0.0f32))
+                out.push("            out.emissive = max(n$eid, vec3<f32>(0.0)) * $es;\n")
+                mask_val = mask_val | 8u32
+            }
+            if g.bump_out is .Some(bid) && bid.to_u64() < nlen && g.bump_strength > 1e-4f32 {
+                let bs = wgsl_fmt_f32(g.bump_strength)
+                out.push("            let b0 = n$bid.x;\n")
+                out.push("            let bx = zsl_eval_bump_$mi(wp + vec3<f32>(0.05, 0.0, 0.0), n, v, time);\n")
+                out.push("            let by = zsl_eval_bump_$mi(wp + vec3<f32>(0.0, 0.05, 0.0), n, v, time);\n")
+                out.push("            let bz = zsl_eval_bump_$mi(wp + vec3<f32>(0.0, 0.0, 0.05), n, v, time);\n")
+                out.push("            let grad = (vec3<f32>(bx, by, bz) - vec3<f32>(b0)) * 20.0;\n")
+                out.push("            let gt = grad - n * dot(grad, n);\n")
+                out.push("            let bv = n - gt * $bs;\n")
+                out.push("            let blen = length(bv);\n")
+                out.push("            out.normal = select(n, bv / max(blen, 0.000001), blen > 0.000001);\n")
+                mask_val = mask_val | 16u32
+            }
+            out.push("            out.mask = ${mask_val}u;\n")
+            out.push("        }\n")
+        }
+    }
+    out.push("        default: {}\n")
+    out.push("    }\n")
+    out.push("    return out;\n}\n\n")
+}
+
+/// Generates a complete WGSL mesh shader matching `@group(0)` bindings `0..3` of
+/// `MESH_PHYSICAL_PMREM_WGSL`, adding `@group(1)` bindings `0..6` for orthographic PCF-9
+/// shadows, UV `texture_2d_array<f32>` PBR maps, and a compiled multi-material `eval_scene_zsl`.
+pub fn build_scene_mesh_wgsl(scene: zcad.Scene3D) -> str {
     let out = ""
     out.push("""
 const PI: f32 = 3.14159265359;
@@ -267,15 +351,6 @@ struct StudioExtUniforms {
     light_vp: mat4x4<f32>,
     shadow_params: vec4<f32>,
     floor_params: vec4<f32>,
-}
-
-struct ZslEval {
-    color: vec3<f32>,
-    roughness: f32,
-    metallic: f32,
-    emissive: vec3<f32>,
-    normal: vec3<f32>,
-    mask: u32,
 }
 
 @group(0) @binding(0) var<uniform> u_cam: StudioCameraUniforms;
@@ -828,75 +903,7 @@ fn eval_rect_area_karis(
 
 """)
 
-    push_zsl_noise_helpers_wgsl(mut out, uses_noise, uses_voronoi)
-
-    // Emit per-material bump helpers if any material uses ZSL bump.
-    for mi in 0..scene.materials.len() {
-        if scene.materials[mi].shader is .Some(g) {
-            if g.bump_out is .Some(bid) && bid.to_u64() < g.nodes.len() && g.bump_strength > 1e-4f32 {
-                out.push("fn zsl_eval_bump_$mi(wp: vec3<f32>, n: vec3<f32>, v: vec3<f32>, time: f32) -> f32 {\n")
-                push_zsl_nodes_wgsl(mut out, g.nodes.view_of(), bid.to_u64() + 1u64, "    ")
-                out.push("    return n$bid.x;\n}\n\n")
-            }
-        }
-    }
-
-    // Emit multi-material ZSL evaluator.
-    out.push("fn eval_scene_zsl(mat_idx: u32, wp: vec3<f32>, n: vec3<f32>, v: vec3<f32>, time: f32) -> ZslEval {\n")
-    out.push("    var out: ZslEval;\n")
-    out.push("    out.color = vec3<f32>(0.8);\n")
-    out.push("    out.roughness = 0.5;\n")
-    out.push("    out.metallic = 0.0;\n")
-    out.push("    out.emissive = vec3<f32>(0.0);\n")
-    out.push("    out.normal = n;\n")
-    out.push("    out.mask = 0u;\n")
-    out.push("    switch (mat_idx) {\n")
-    for mi in 0..scene.materials.len() {
-        if scene.materials[mi].shader is .Some(g) {
-            let nlen = g.nodes.len()
-            if nlen == 0u64 {
-                continue
-            }
-            out.push("        case ${mi}u: {\n")
-            push_zsl_nodes_wgsl(mut out, g.nodes.view_of(), nlen, "            ")
-            let mask_val: u32 = 0u32
-            if g.color_out is .Some(cid) && cid.to_u64() < nlen {
-                out.push("            out.color = clamp(n$cid, vec3<f32>(0.0), vec3<f32>(1.0));\n")
-                mask_val = mask_val | 1u32
-            }
-            if g.roughness_out is .Some(rid) && rid.to_u64() < nlen {
-                out.push("            out.roughness = clamp(n$rid.x, 0.04, 1.0);\n")
-                mask_val = mask_val | 2u32
-            }
-            if g.metallic_out is .Some(mid) && mid.to_u64() < nlen {
-                out.push("            out.metallic = clamp(n$mid.x, 0.0, 1.0);\n")
-                mask_val = mask_val | 4u32
-            }
-            if g.emissive_out is .Some(eid) && eid.to_u64() < nlen {
-                let es = wgsl_fmt_f32(std.f32.max(g.emissive_strength, 0.0f32))
-                out.push("            out.emissive = max(n$eid, vec3<f32>(0.0)) * $es;\n")
-                mask_val = mask_val | 8u32
-            }
-            if g.bump_out is .Some(bid) && bid.to_u64() < nlen && g.bump_strength > 1e-4f32 {
-                let bs = wgsl_fmt_f32(g.bump_strength)
-                out.push("            let b0 = n$bid.x;\n")
-                out.push("            let bx = zsl_eval_bump_$mi(wp + vec3<f32>(0.05, 0.0, 0.0), n, v, time);\n")
-                out.push("            let by = zsl_eval_bump_$mi(wp + vec3<f32>(0.0, 0.05, 0.0), n, v, time);\n")
-                out.push("            let bz = zsl_eval_bump_$mi(wp + vec3<f32>(0.0, 0.0, 0.05), n, v, time);\n")
-                out.push("            let grad = (vec3<f32>(bx, by, bz) - vec3<f32>(b0)) * 20.0;\n")
-                out.push("            let gt = grad - n * dot(grad, n);\n")
-                out.push("            let bv = n - gt * $bs;\n")
-                out.push("            let blen = length(bv);\n")
-                out.push("            out.normal = select(n, bv / max(blen, 0.000001), blen > 0.000001);\n")
-                mask_val = mask_val | 16u32
-            }
-            out.push("            out.mask = ${mask_val}u;\n")
-            out.push("        }\n")
-        }
-    }
-    out.push("        default: {}\n")
-    out.push("    }\n")
-    out.push("    return out;\n}\n\n")
+    push_scene_zsl_wgsl(mut out, scene)
 
     // Emit fragment shader with all derivatives computed unconditionally at top in uniform control flow.
     out.push("""

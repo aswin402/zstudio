@@ -5,7 +5,7 @@ Pure-Blood, zero-FFI (`caps: []`) watertight 3D/CAD modeling kernel, procedural 
 ## Install
 
 ```sh
-blood pkg add github:aswin402/zstudio@v0.6.0 --path pkg/zcad
+blood pkg add github:aswin402/zstudio@v0.7.0 --path pkg/zcad
 ```
 
 Zero runtime capabilities (`caps: []`), zero C/C++ FFI, deterministic cross-platform geometry.

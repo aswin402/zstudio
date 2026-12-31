@@ -17,6 +17,14 @@ typedef struct {
     uint8_t channels;
 } pa_sample_spec;
 
+typedef struct {
+    uint32_t maxlength;
+    uint32_t tlength;
+    uint32_t prebuf;
+    uint32_t minreq;
+    uint32_t fragsize;
+} pa_buffer_attr;
+
 enum {
     PA_STREAM_PLAYBACK_VAL = 1,
     PA_SAMPLE_FLOAT32LE_VAL = 5,
@@ -30,10 +38,11 @@ typedef pa_simple *(*fn_pa_simple_new)(
     const char *stream_name,
     const pa_sample_spec *ss,
     const void *map,
-    const void *attr,
+    const pa_buffer_attr *attr,
     int *error
 );
 typedef int (*fn_pa_simple_write)(pa_simple *s, const void *data, size_t bytes, int *error);
+typedef int (*fn_pa_simple_flush)(pa_simple *s, int *error);
 typedef void (*fn_pa_simple_free)(pa_simple *s);
 
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -46,6 +55,7 @@ static int g_available = 0;
 static void *g_lib = NULL;
 static fn_pa_simple_new g_pa_new = NULL;
 static fn_pa_simple_write g_pa_write = NULL;
+static fn_pa_simple_flush g_pa_flush = NULL;
 static fn_pa_simple_free g_pa_free = NULL;
 
 static int ensure_loaded_locked(void) {
@@ -60,12 +70,14 @@ static int ensure_loaded_locked(void) {
     }
     g_pa_new = (fn_pa_simple_new)dlsym(g_lib, "pa_simple_new");
     g_pa_write = (fn_pa_simple_write)dlsym(g_lib, "pa_simple_write");
+    g_pa_flush = (fn_pa_simple_flush)dlsym(g_lib, "pa_simple_flush");
     g_pa_free = (fn_pa_simple_free)dlsym(g_lib, "pa_simple_free");
     if (!g_pa_new || !g_pa_write || !g_pa_free) {
         dlclose(g_lib);
         g_lib = NULL;
         g_pa_new = NULL;
         g_pa_write = NULL;
+        g_pa_flush = NULL;
         g_pa_free = NULL;
         g_available = 0;
         return 0;
@@ -113,26 +125,42 @@ static void *audio_worker(void *arg) {
         ss.rate = job->sample_rate;
         ss.channels = (uint8_t)job->channels;
 
+        int is_scrub = (job->total_samples <= (uint64_t)job->sample_rate * (uint64_t)job->channels / 4u);
+        pa_buffer_attr attr;
+        const pa_buffer_attr *attr_ptr = NULL;
+        if (is_scrub) {
+            attr.maxlength = (uint32_t)-1;
+            attr.tlength = (uint32_t)((uint64_t)job->sample_rate * (uint64_t)job->channels * sizeof(float) / 25u);
+            attr.prebuf = (uint32_t)-1;
+            attr.minreq = (uint32_t)-1;
+            attr.fragsize = (uint32_t)-1;
+            attr_ptr = &attr;
+        }
+
         int err = 0;
         pa_simple *pa = g_pa_new(
             NULL,
             "zstudio-ui",
             PA_STREAM_PLAYBACK_VAL,
             NULL,
-            "ZStudio Preview",
+            is_scrub ? "ZStudio Scrub" : "ZStudio Preview",
             &ss,
             NULL,
-            NULL,
+            attr_ptr,
             &err
         );
         if (pa) {
-            const uint64_t chunk_samples = (uint64_t)job->channels * 1024u;
+            const uint64_t chunk_samples = is_scrub
+                ? (uint64_t)job->channels * 256u
+                : (uint64_t)job->channels * 1024u;
             uint64_t off = 0;
+            int preempted = 0;
             while (off < job->total_samples) {
                 pthread_mutex_lock(&g_mu);
                 uint64_t check_gen = g_gen;
                 pthread_mutex_unlock(&g_mu);
                 if (check_gen != job->gen) {
+                    preempted = 1;
                     break;
                 }
                 uint64_t rem = job->total_samples - off;
@@ -141,6 +169,10 @@ static void *audio_worker(void *arg) {
                     break;
                 }
                 off += n;
+            }
+            if (preempted && g_pa_flush) {
+                int ferr = 0;
+                (void)g_pa_flush(pa, &ferr);
             }
             g_pa_free(pa);
         }

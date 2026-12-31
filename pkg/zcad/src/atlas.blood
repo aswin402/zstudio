@@ -462,26 +462,16 @@ priv fn try_pack_charts(
     true
 }
 
-/// Non-overlapping smart UV atlas unwrapper preserving 100% watertight vertex topology.
-/// Writes per-face-corner UVs into `fuv_a`, `fuv_b`, `fuv_c` without splitting vertices.
-pub fn unwrap_atlas(
-    s: PolySolid,
-    angle_limit_deg: f64 = 52.0,
-    margin_px: u32 = 4,
-    tex_size: u32 = 512,
-) -> PolySolid fails { Error } {
-    if tex_size < 8 {
-        fail make_error(.InvalidParameter, "unwrap_atlas tex_size must be >= 8")
-    }
-    if margin_px * 2 >= tex_size {
-        fail make_error(.InvalidParameter, "unwrap_atlas margin_px too large for tex_size")
-    }
-    let out = s.clone()
-    let nf = out.fa.len()
-    if nf == 0 {
-        return out
-    }
+/// Internal chart candidate before optional LSCM flattening.
+priv struct RawUvChart {
+    faces: Vec<u64>,
+    u_axis: Vec3,
+    v_axis: Vec3,
+    do_lscm: bool,
+}
 
+priv fn segment_uv_charts(out: PolySolid, angle_limit_deg: f64) -> Vec<RawUvChart> {
+    let nf = out.fa.len()
     let normals: Vec<Vec3> = Vec.with_capacity(nf)
     let areas: Vec<f64> = Vec.with_capacity(nf)
     for fi in 0..nf {
@@ -499,9 +489,8 @@ pub fn unwrap_atlas(
     let clamped_deg = std.f64.clamp(angle_limit_deg, 1.0, 89.0)
     let cos_lim = std.f64.cos(deg_to_rad(clamped_deg))
 
-    // Region-growing BFS segmentation into UV charts.
     let visited: Vec<bool> = Vec.filled(nf, false)
-    let charts: Vec<UvChart> = []
+    let raw_charts: Vec<RawUvChart> = []
     let queue: Vec<u64> = []
     for seed in 0..nf {
         if visited[seed] {
@@ -544,64 +533,74 @@ pub fn unwrap_atlas(
             let nd = v3_dot(normals[faces[i]], mean_n)
             if nd < min_dot { min_dot = nd }
         }
-        let use_lscm = false
-        let lscm_uvs: Vec<[(f64, f64); 3]> = []
-        if faces.len() >= 3 && min_dot < 0.96 {
-            let (cand_uvs, e_plan, e_lscm, flips) = lscm_flatten_chart(out, faces.view_of(), u_axis, v_axis, 36)
-            if cand_uvs.len() == faces.len() && flips == 0 && e_lscm < e_plan - 1e-6 {
-                use_lscm = true
-                lscm_uvs = cand_uvs
-            }
-        }
-        let min_u = std.f64.INFINITY
-        let min_v = std.f64.INFINITY
-        let max_u = std.f64.NEG_INFINITY
-        let max_v = std.f64.NEG_INFINITY
-        if use_lscm {
-            for i in 0..lscm_uvs.len() {
-                let tri_uv = lscm_uvs[i]
-                for k in 0..3u64 {
-                    let pu = tri_uv[k].0
-                    let pv = tri_uv[k].1
-                    if pu < min_u { min_u = pu }
-                    if pu > max_u { max_u = pu }
-                    if pv < min_v { min_v = pv }
-                    if pv > max_v { max_v = pv }
-                }
-            }
-        } else {
-            for i in 0..faces.len() {
-                let fi = faces[i]
-                let vs: [u32; 3] = [out.fa[fi], out.fb[fi], out.fc[fi]]
-                for k in 0..3u64 {
-                    let p = solid_v(out, vs[k])
-                    let pu = v3_dot(p, u_axis)
-                    let pv = v3_dot(p, v_axis)
-                    if pu < min_u { min_u = pu }
-                    if pu > max_u { max_u = pu }
-                    if pv < min_v { min_v = pv }
-                    if pv > max_v { max_v = pv }
-                }
-            }
-        }
-        let raw_w = std.f64.max(max_u - min_u, 1e-5)
-        let raw_h = std.f64.max(max_v - min_v, 1e-5)
-        charts.push(UvChart {
-            faces,
-            u_axis,
-            v_axis,
-            min_u,
-            min_v,
-            raw_w,
-            raw_h,
-            place_x: 0.0,
-            place_y: 0.0,
-            rotated: false,
-            has_custom_uv: use_lscm,
-            face_uvs: lscm_uvs,
-        })
+        let do_lscm = faces.len() >= 3 && min_dot < 0.96
+        raw_charts.push(RawUvChart { faces, u_axis, v_axis, do_lscm })
     }
+    raw_charts
+}
 
+priv fn finalize_uv_chart(
+    out: PolySolid,
+    move raw: RawUvChart,
+    use_lscm: bool,
+    move lscm_uvs: Vec<[(f64, f64); 3]>,
+) -> UvChart {
+    let min_u = std.f64.INFINITY
+    let min_v = std.f64.INFINITY
+    let max_u = std.f64.NEG_INFINITY
+    let max_v = std.f64.NEG_INFINITY
+    if use_lscm {
+        for i in 0..lscm_uvs.len() {
+            let tri_uv = lscm_uvs[i]
+            for k in 0..3u64 {
+                let pu = tri_uv[k].0
+                let pv = tri_uv[k].1
+                if pu < min_u { min_u = pu }
+                if pu > max_u { max_u = pu }
+                if pv < min_v { min_v = pv }
+                if pv > max_v { max_v = pv }
+            }
+        }
+    } else {
+        for i in 0..raw.faces.len() {
+            let fi = raw.faces[i]
+            let vs: [u32; 3] = [out.fa[fi], out.fb[fi], out.fc[fi]]
+            for k in 0..3u64 {
+                let p = solid_v(out, vs[k])
+                let pu = v3_dot(p, raw.u_axis)
+                let pv = v3_dot(p, raw.v_axis)
+                if pu < min_u { min_u = pu }
+                if pu > max_u { max_u = pu }
+                if pv < min_v { min_v = pv }
+                if pv > max_v { max_v = pv }
+            }
+        }
+    }
+    let raw_w = std.f64.max(max_u - min_u, 1e-5)
+    let raw_h = std.f64.max(max_v - min_v, 1e-5)
+    UvChart {
+        faces: raw.faces,
+        u_axis: raw.u_axis,
+        v_axis: raw.v_axis,
+        min_u,
+        min_v,
+        raw_w,
+        raw_h,
+        place_x: 0.0,
+        place_y: 0.0,
+        rotated: false,
+        has_custom_uv: use_lscm,
+        face_uvs: lscm_uvs,
+    }
+}
+
+priv fn pack_and_write_charts(
+    mut out: PolySolid,
+    mut charts: Vec<UvChart>,
+    margin_px: u32,
+    tex_size: u32,
+) fails { Error } {
+    let nf = out.fa.len()
     // Sort charts by descending max dimension (tie-break descending min dimension) for rotation packing.
     let order: Vec<u64> = Vec.with_capacity(charts.len())
     for i in 0..charts.len() {
@@ -692,6 +691,120 @@ pub fn unwrap_atlas(
     out.fuv_a = fuv_a
     out.fuv_b = fuv_b
     out.fuv_c = fuv_c
+}
+
+/// Non-overlapping smart UV atlas unwrapper preserving 100% watertight vertex topology.
+/// Writes per-face-corner UVs into `fuv_a`, `fuv_b`, `fuv_c` without splitting vertices.
+pub fn unwrap_atlas(
+    s: PolySolid,
+    angle_limit_deg: f64 = 52.0,
+    margin_px: u32 = 4,
+    tex_size: u32 = 512,
+) -> PolySolid fails { Error } {
+    if tex_size < 8 {
+        fail make_error(.InvalidParameter, "unwrap_atlas tex_size must be >= 8")
+    }
+    if margin_px * 2 >= tex_size {
+        fail make_error(.InvalidParameter, "unwrap_atlas margin_px too large for tex_size")
+    }
+    let out = s.clone()
+    if out.fa.len() == 0 {
+        return out
+    }
+    let raw_charts = segment_uv_charts(out, angle_limit_deg)
+    let charts: Vec<UvChart> = Vec.with_capacity(raw_charts.len())
+    for ci in 0..raw_charts.len() {
+        let rc = std.mem.replace(
+            mut raw_charts[ci],
+            RawUvChart { faces: [], u_axis: Vec3.zero(), v_axis: Vec3.zero(), do_lscm: false },
+        )
+        let use_lscm = false
+        let lscm_uvs: Vec<[(f64, f64); 3]> = []
+        if rc.do_lscm {
+            let (cand_uvs, e_plan, e_lscm, flips) = lscm_flatten_chart(out, rc.faces.view_of(), rc.u_axis, rc.v_axis, 36)
+            if cand_uvs.len() == rc.faces.len() && flips == 0 && e_lscm < e_plan - 1e-6 {
+                use_lscm = true
+                lscm_uvs = cand_uvs
+            }
+        }
+        charts.push(finalize_uv_chart(out, move rc, use_lscm, move lscm_uvs))
+    }
+    pack_and_write_charts(mut out, mut charts, margin_px, tex_size)?
+    out
+}
+
+/// Multi-core parallel smart UV atlas unwrapper running `lscm_flatten_chart` across curved charts
+/// via `std.tasks.par_map` while preserving exact deterministic chart order and bit-parity with `unwrap_atlas`.
+pub fn unwrap_atlas_parallel(
+    s: PolySolid,
+    angle_limit_deg: f64 = 52.0,
+    margin_px: u32 = 4,
+    tex_size: u32 = 512,
+) -> PolySolid needs { std.tasks.Tasks } fails { Error } {
+    if tex_size < 8 {
+        fail make_error(.InvalidParameter, "unwrap_atlas tex_size must be >= 8")
+    }
+    if margin_px * 2 >= tex_size {
+        fail make_error(.InvalidParameter, "unwrap_atlas margin_px too large for tex_size")
+    }
+    let out = s.clone()
+    if out.fa.len() == 0 {
+        return out
+    }
+    let raw_charts = segment_uv_charts(out, angle_limit_deg)
+    let curved_idxs: Vec<u64> = []
+    for ci in 0..raw_charts.len() {
+        if raw_charts[ci].do_lscm {
+            curved_idxs.push(ci)
+        }
+    }
+    if curved_idxs.len() < 2 || std.tasks.Tasks.width() <= 1 {
+        let charts: Vec<UvChart> = Vec.with_capacity(raw_charts.len())
+        for ci in 0..raw_charts.len() {
+            let rc = std.mem.replace(
+                mut raw_charts[ci],
+                RawUvChart { faces: [], u_axis: Vec3.zero(), v_axis: Vec3.zero(), do_lscm: false },
+            )
+            let use_lscm = false
+            let lscm_uvs: Vec<[(f64, f64); 3]> = []
+            if rc.do_lscm {
+                let (cand_uvs, e_plan, e_lscm, flips) = lscm_flatten_chart(out, rc.faces.view_of(), rc.u_axis, rc.v_axis, 36)
+                if cand_uvs.len() == rc.faces.len() && flips == 0 && e_lscm < e_plan - 1e-6 {
+                    use_lscm = true
+                    lscm_uvs = cand_uvs
+                }
+            }
+            charts.push(finalize_uv_chart(out, move rc, use_lscm, move lscm_uvs))
+        }
+        pack_and_write_charts(mut out, mut charts, margin_px, tex_size)?
+        return out
+    }
+
+    let lscm_results = std.tasks.par_map(curved_idxs.view_of(), { ci =>
+        let rc = raw_charts[ci]
+        lscm_flatten_chart(out, rc.faces.view_of(), rc.u_axis, rc.v_axis, 36)
+    })
+
+    let charts: Vec<UvChart> = Vec.with_capacity(raw_charts.len())
+    let cur_k: u64 = 0
+    for ci in 0..raw_charts.len() {
+        let rc = std.mem.replace(
+            mut raw_charts[ci],
+            RawUvChart { faces: [], u_axis: Vec3.zero(), v_axis: Vec3.zero(), do_lscm: false },
+        )
+        let use_lscm = false
+        let lscm_uvs: Vec<[(f64, f64); 3]> = []
+        if rc.do_lscm {
+            let (cand_uvs, e_plan, e_lscm, flips) = std.mem.replace(mut lscm_results[cur_k], ([], 0.0, 0.0, 0))
+            cur_k += 1
+            if cand_uvs.len() == rc.faces.len() && flips == 0 && e_lscm < e_plan - 1e-6 {
+                use_lscm = true
+                lscm_uvs = cand_uvs
+            }
+        }
+        charts.push(finalize_uv_chart(out, move rc, use_lscm, move lscm_uvs))
+    }
+    pack_and_write_charts(mut out, mut charts, margin_px, tex_size)?
     out
 }
 
@@ -704,6 +817,22 @@ pub fn unwrap_atlas(
 pub fn compute_mikktspace_tangents(s: PolySolid) -> CornerTangents {
     let nf = s.fa.len()
     let nv = s.vx.len()
+    if nf == 0 {
+        return CornerTangents { ta: [], tb: [], tc: [] }
+    }
+    let (v_faces, face_n, face_raw, cos_crease) = build_smooth_corner_data(s, nv, nf)
+    compute_mikktspace_tangents_with_smooth(s, v_faces.view_of(), face_n.view_of(), face_raw.view_of(), cos_crease)
+}
+
+priv fn compute_mikktspace_tangents_with_smooth(
+    s: PolySolid,
+    v_faces: [Vec<u64>],
+    face_n: [Vec3],
+    face_raw: [Vec3],
+    cos_crease: f64,
+) -> CornerTangents {
+    let nf = s.fa.len()
+    let nv = s.vx.len()
     let ta: Vec<[f32; 4]> = Vec.filled(nf, [1.0, 0.0, 0.0, 1.0])
     let tb: Vec<[f32; 4]> = Vec.filled(nf, [1.0, 0.0, 0.0, 1.0])
     let tc: Vec<[f32; 4]> = Vec.filled(nf, [1.0, 0.0, 0.0, 1.0])
@@ -713,7 +842,6 @@ pub fn compute_mikktspace_tangents(s: PolySolid) -> CornerTangents {
 
     let has_fuv = s.fuv_a.len() == nf && s.fuv_b.len() == nf && s.fuv_c.len() == nf
     let has_uv = s.uvs.len() == nv && nv > 0
-    let (v_faces, face_n, face_raw, cos_crease) = build_smooth_corner_data(s, nv, nf)
 
     let wt_t: Vec<Vec3> = Vec.with_capacity(nf)
     let wt_b: Vec<Vec3> = Vec.with_capacity(nf)
@@ -794,7 +922,7 @@ pub fn compute_mikktspace_tangents(s: PolySolid) -> CornerTangents {
             let vi = vs[k]
             let uv_k = uvs_f[k]
             let n_acc = if use_smooth {
-                smooth_corner_normal(vi, nf_i, cos_crease, v_faces.view_of(), face_n.view_of(), face_raw.view_of())
+                smooth_corner_normal(vi, nf_i, cos_crease, v_faces, face_n, face_raw)
             } else {
                 nf_i
             }

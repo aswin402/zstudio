@@ -952,6 +952,339 @@ priv fn peak_polyphony(notes: [NoteEvent], release_sec: f64) -> u64 {
     peak.to_u64()
 }
 
+priv fn render_single_note_into(
+    note: NoteEvent,
+    ni: u64,
+    patch: SynthPatch,
+    sr: f64,
+    inv_sr: f64,
+    max_freq: f64,
+    start_f: u64,
+    n_len: u64,
+    spec: AdsrSpec,
+    master_gain: f64,
+    mut mix_l: [f64],
+    mut mix_r: [f64],
+    base_offset: u64,
+) {
+    let freq = std.f64.clamp(midi_note_to_hz(note.midi_note), 16.0, max_freq)
+    let vel = std.f64.clamp(note.velocity.to_f64(), 0.0, 1.0)
+    let voice_amp = vel * master_gain
+    let seed_phase = (ni.to_f64() * 0.173) - std.f64.floor(ni.to_f64() * 0.173)
+
+    match patch {
+        .SubBass => {
+            let ph: f64 = seed_phase
+            let dph = freq * inv_sr
+            let fc = std.f64.clamp(freq * 4.5, 160.0, 900.0)
+            let svf = zdf_svf_new()
+            let svf_c = zdf_svf_coeffs(fc, 0.75, sr)
+            let amp_base = voice_amp * 0.9
+            for k in 0..n_len {
+                let t = k.to_f64() * inv_sr
+                ph += dph
+                let ph_rad = std.f64.TAU * ph
+                let raw = std.f64.sin(ph_rad) * 0.85
+                    + std.f64.sin(ph_rad * 2.0) * 0.22
+                let (filt, _, _) = zdf_svf_tick_coeffs(mut svf, raw, svf_c)
+                let sat = tanh_f64(filt * 1.45)
+                let env = adsr_value(t, note.dur_sec, spec)
+                let v = sat * env * amp_base
+                let idx = (start_f - base_offset) + k
+                mix_l[idx] += v
+                mix_r[idx] += v
+            }
+        }
+        .SuperSaw => {
+            // 5-voice detuned PolyBLEP stereo sawtooth unison + block-rate ZDF 12dB/oct SVF sweep.
+            let detunes: [f64; 5] = [0.98966, 0.99482, 1.0, 1.00521, 1.01045]
+            let pan_l: [f64; 5] = [0.95, 0.84, 0.707, 0.54, 0.30]
+            let pan_r: [f64; 5] = [0.30, 0.54, 0.707, 0.84, 0.95]
+            let dts: [f64; 5] = [
+                (freq * detunes[0]) * inv_sr,
+                (freq * detunes[1]) * inv_sr,
+                (freq * detunes[2]) * inv_sr,
+                (freq * detunes[3]) * inv_sr,
+                (freq * detunes[4]) * inv_sr,
+            ]
+            let phases: [f64; 5] = [
+                seed_phase,
+                frac_phase(seed_phase + 0.19),
+                frac_phase(seed_phase + 0.37),
+                frac_phase(seed_phase + 0.59),
+                frac_phase(seed_phase + 0.81),
+            ]
+            let c_hi = std.f64.clamp(freq * 9.0, 600.0, max_freq)
+            let c_lo = std.f64.clamp(freq * 3.0, 320.0, sr * 0.35)
+            let c_span = c_hi - c_lo
+            let fc_env: f64 = 1.0
+            let fc_mul = std.f64.exp(-4.2 * inv_sr)
+            let prev_fc: f64 = -1.0
+            let svf_c = zdf_svf_coeffs(c_hi, 1.1, sr)
+            let svf_l = zdf_svf_new()
+            let svf_r = zdf_svf_new()
+            let amp_base = voice_amp * 0.85
+            for k in 0..n_len {
+                let t = k.to_f64() * inv_sr
+                let fc = c_lo + c_span * fc_env
+                fc_env *= fc_mul
+                if (k & 15) == 0 && (prev_fc < 0.0 || std.f64.abs(fc - prev_fc) > 0.5) {
+                    svf_c = zdf_svf_coeffs(fc, 1.1, sr)
+                    prev_fc = fc
+                }
+                let sum_l: f64 = 0.0
+                let sum_r: f64 = 0.0
+                for vi in 0..5u64 {
+                    let dt = dts[vi]
+                    phases[vi] += dt
+                    let sv = saw_osc(phases[vi], dt) * 0.24
+                    sum_l += sv * pan_l[vi]
+                    sum_r += sv * pan_r[vi]
+                }
+                let (fl, _, _) = zdf_svf_tick_coeffs(mut svf_l, sum_l, svf_c)
+                let (fr, _, _) = zdf_svf_tick_coeffs(mut svf_r, sum_r, svf_c)
+                let env_g = adsr_value(t, note.dur_sec, spec) * amp_base
+                let idx = (start_f - base_offset) + k
+                mix_l[idx] += fl * env_g
+                mix_r[idx] += fr * env_g
+            }
+        }
+        .ElectricPiano => {
+            // Rhodes-style FM bell tine attack + warm fundamental body + stereo tremolo.
+            let ph: f64 = seed_phase
+            let dph = freq * inv_sr
+            let trem_ph: f64 = seed_phase * std.f64.TAU
+            let dtrem = std.f64.TAU * 4.4 * inv_sr
+            let tine_base = (1.6 + vel * 1.4) * 0.35
+            let tine_env: f64 = 1.0
+            let body_env: f64 = 1.0
+            let h2_env: f64 = 1.0
+            let tine_mul = std.f64.exp(-14.0 * inv_sr)
+            let body_mul = std.f64.exp(-3.8 * inv_sr)
+            let h2_mul = std.f64.exp(-2.8 * inv_sr)
+            let amp_base = voice_amp * 0.95
+            for k in 0..n_len {
+                let t = k.to_f64() * inv_sr
+                ph += dph
+                trem_ph += dtrem
+                let ph_rad = std.f64.TAU * ph
+                let tine_mod = std.f64.sin(ph_rad * 14.0) * (tine_base * tine_env)
+                let body_mod = std.f64.sin(ph_rad * 2.0) * (0.45 * body_env)
+                let sig = std.f64.sin(ph_rad + tine_mod + body_mod) * 0.78
+                    + std.f64.sin(ph_rad * 2.0) * (0.16 * h2_env)
+                tine_env *= tine_mul
+                body_env *= body_mul
+                h2_env *= h2_mul
+                let env_g = adsr_value(t, note.dur_sec, spec) * amp_base
+                let tr_l = 0.86 + 0.14 * std.f64.sin(trem_ph)
+                let tr_r = 0.86 + 0.14 * std.f64.sin(trem_ph + 1.2)
+                let idx = (start_f - base_offset) + k
+                mix_l[idx] += sig * env_g * tr_l
+                mix_r[idx] += sig * env_g * tr_r
+            }
+        }
+        .WarmPad => {
+            let p_l1: f64 = seed_phase
+            let p_l2: f64 = frac_phase(seed_phase + 0.31)
+            let p_r1: f64 = frac_phase(seed_phase + 0.53)
+            let p_r2: f64 = frac_phase(seed_phase + 0.79)
+            let dt_l1 = (freq * 0.9965) * inv_sr
+            let dt_l2 = (freq * 1.0028) * inv_sr
+            let dt_r1 = (freq * 1.0035) * inv_sr
+            let dt_r2 = (freq * 0.9972) * inv_sr
+            let fc = std.f64.clamp(freq * 3.4, 380.0, 2400.0)
+            let svf_cl = zdf_svf_coeffs(fc, 0.75, sr)
+            let svf_cr = zdf_svf_coeffs(fc * 1.03, 0.75, sr)
+            let svf_l = zdf_svf_new()
+            let svf_r = zdf_svf_new()
+            let amp_base = voice_amp * 0.8
+            for k in 0..n_len {
+                let t = k.to_f64() * inv_sr
+                p_l1 += dt_l1
+                p_l2 += dt_l2
+                p_r1 += dt_r1
+                p_r2 += dt_r2
+                let raw_l = saw_osc(p_l1, dt_l1) * 0.30 + tri_osc(p_l2) * 0.42
+                let raw_r = saw_osc(p_r1, dt_r1) * 0.30 + tri_osc(p_r2) * 0.42
+                let (fl, _, _) = zdf_svf_tick_coeffs(mut svf_l, raw_l, svf_cl)
+                let (fr, _, _) = zdf_svf_tick_coeffs(mut svf_r, raw_r, svf_cr)
+                let env_g = adsr_value(t, note.dur_sec, spec) * amp_base
+                let idx = (start_f - base_offset) + k
+                mix_l[idx] += fl * env_g
+                mix_r[idx] += fr * env_g
+            }
+        }
+        .Pluck => {
+            let p_l: f64 = seed_phase
+            let p_r: f64 = frac_phase(seed_phase + 0.25)
+            let dt_l = (freq * 0.999) * inv_sr
+            let dt_r = (freq * 1.001) * inv_sr
+            let c_hi = std.f64.clamp(freq * 10.0, 800.0, max_freq)
+            let c_lo = std.f64.clamp(freq * 1.2, 180.0, sr * 0.25)
+            let c_span = c_hi - c_lo
+            let fc_env: f64 = 1.0
+            let fc_mul = std.f64.exp(-11.5 * inv_sr)
+            let prev_fc: f64 = -1.0
+            let svf_cl = zdf_svf_coeffs(c_hi, 1.4, sr)
+            let svf_cr = zdf_svf_coeffs(c_hi * 1.02, 1.4, sr)
+            let svf_l = zdf_svf_new()
+            let svf_r = zdf_svf_new()
+            let amp_base = voice_amp * 0.72
+            for k in 0..n_len {
+                let t = k.to_f64() * inv_sr
+                let fc = c_lo + c_span * fc_env
+                fc_env *= fc_mul
+                if (k & 15) == 0 && (prev_fc < 0.0 || std.f64.abs(fc - prev_fc) > 0.5) {
+                    svf_cl = zdf_svf_coeffs(fc, 1.4, sr)
+                    svf_cr = zdf_svf_coeffs(fc * 1.02, 1.4, sr)
+                    prev_fc = fc
+                }
+                p_l += dt_l
+                p_r += dt_r
+                let raw_l = saw_osc(p_l, dt_l) * 0.55 + square_osc(p_l, dt_l) * 0.30
+                let raw_r = saw_osc(p_r, dt_r) * 0.55 + square_osc(p_r, dt_r) * 0.30
+                let (fl, _, _) = zdf_svf_tick_coeffs(mut svf_l, raw_l, svf_cl)
+                let (fr, _, _) = zdf_svf_tick_coeffs(mut svf_r, raw_r, svf_cr)
+                let env_g = adsr_value(t, note.dur_sec, spec) * amp_base
+                let idx = (start_f - base_offset) + k
+                mix_l[idx] += fl * env_g
+                mix_r[idx] += fr * env_g
+            }
+        }
+        .BellFm => {
+            // Crisp 2-operator inharmonic FM chime (mod_ratio = 3.5).
+            let ph_l: f64 = seed_phase
+            let ph_r: f64 = seed_phase
+            let dph_l = freq * inv_sr
+            let dph_r = (freq * 1.0016) * inv_sr
+            let mod_base = 3.0 + vel * 1.8
+            let mod_env: f64 = 1.0
+            let h_env: f64 = 1.0
+            let mod_mul = std.f64.exp(-3.8 * inv_sr)
+            let h_mul = std.f64.exp(-5.2 * inv_sr)
+            let amp_base = voice_amp * 0.85
+            for k in 0..n_len {
+                let t = k.to_f64() * inv_sr
+                ph_l += dph_l
+                ph_r += dph_r
+                let pl_rad = std.f64.TAU * ph_l
+                let pr_rad = std.f64.TAU * ph_r
+                let mod_idx = mod_base * mod_env
+                let mod_l = std.f64.sin(pl_rad * 3.5) * mod_idx
+                let mod_r = std.f64.sin(pr_rad * 3.5 + 0.18) * mod_idx
+                let h_gain = 0.14 * h_env
+                let sig_l = std.f64.sin(pl_rad + mod_l) * 0.72
+                    + std.f64.sin(pl_rad * 3.5) * h_gain
+                let sig_r = std.f64.sin(pr_rad + mod_r) * 0.72
+                    + std.f64.sin(pr_rad * 3.5 + 0.25) * h_gain
+                mod_env *= mod_mul
+                h_env *= h_mul
+                let env_g = adsr_value(t, note.dur_sec, spec) * amp_base
+                let idx = (start_f - base_offset) + k
+                mix_l[idx] += sig_l * env_g
+                mix_r[idx] += sig_r * env_g
+            }
+        }
+        .Bass808 => {
+            // Punchy downward pitch-envelope sine + soft harmonic overdrive saturation.
+            let ph: f64 = 0.0
+            let pitch_env: f64 = 1.0
+            let h2_env: f64 = 1.0
+            let pitch_mul = std.f64.exp(-34.0 * inv_sr)
+            let h2_mul = std.f64.exp(-8.0 * inv_sr)
+            let amp_base = voice_amp * 0.92
+            for k in 0..n_len {
+                let t = k.to_f64() * inv_sr
+                let pitch_f = freq * (1.0 + 2.4 * pitch_env)
+                ph += std.f64.clamp(pitch_f, 16.0, max_freq) * inv_sr
+                let ph_rad = std.f64.TAU * ph
+                let raw = std.f64.sin(ph_rad) * 0.92
+                    + std.f64.sin(ph_rad * 2.0) * (0.18 * h2_env)
+                pitch_env *= pitch_mul
+                h2_env *= h2_mul
+                let sat = tanh_f64(raw * 1.95)
+                let env = adsr_value(t, note.dur_sec, spec)
+                let v = sat * env * amp_base
+                let idx = (start_f - base_offset) + k
+                mix_l[idx] += v
+                mix_r[idx] += v
+            }
+        }
+    }
+}
+
+priv struct RenderedVoice {
+    start_f: u64,
+    n_len: u64,
+    left: Vec<f64>,
+    right: Vec<f64>,
+}
+
+priv struct PolyNoteJob {
+    note: NoteEvent,
+    ni: u64,
+    patch: SynthPatch,
+    sr: f64,
+    inv_sr: f64,
+    max_freq: f64,
+    start_f: u64,
+    n_len: u64,
+    spec: AdsrSpec,
+    master_gain: f64,
+}
+
+priv fn finalize_poly_mix(mix_l: [f64], mix_r: [f64], sample_rate: u32) -> AudioBuffer {
+    let frames = mix_l.len()
+    let samples: Vec<f32> = Vec.with_capacity(frames * 2)
+    for i in 0..frames {
+        let sl = sanitize_f64(tanh_f64(mix_l[i] * 0.95) * 0.96)
+        let sr_v = sanitize_f64(tanh_f64(mix_r[i] * 0.95) * 0.96)
+        samples.push(sl.to_f32())
+        samples.push(sr_v.to_f32())
+    }
+    AudioBuffer { sample_rate, channels: 2, samples }
+}
+
+priv fn finalize_poly_mix_parallel(mix_l: [f64], mix_r: [f64], sample_rate: u32) -> AudioBuffer needs { std.tasks.Tasks } {
+    let frames = mix_l.len()
+    if frames < 2048 || std.tasks.Tasks.width() <= 1 {
+        return finalize_poly_mix(mix_l, mix_r, sample_rate)
+    }
+    let samples: Vec<f32> = Vec.filled(frames * 2, 0.0)
+    let workers = std.num.max(std.tasks.Tasks.width(), 1)
+    let frames_per_chunk = std.num.max((frames + workers * 2 - 1) / (workers * 2), 256)
+    let chunk_len = frames_per_chunk * 2
+    std.tasks.par_for_chunks_mut(mut samples.items.slice_mut(0, frames * 2), chunk_len, { ci, mut chunk =>
+        let f0 = ci * frames_per_chunk
+        let nf = chunk.len() / 2
+        for k in 0..nf {
+            let fi = f0 + k
+            let sl = sanitize_f64(tanh_f64(mix_l[fi] * 0.95) * 0.96)
+            let sr_v = sanitize_f64(tanh_f64(mix_r[fi] * 0.95) * 0.96)
+            chunk[k * 2] = sl.to_f32()
+            chunk[k * 2 + 1] = sr_v.to_f32()
+        }
+    })
+    AudioBuffer { sample_rate, channels: 2, samples }
+}
+
+priv fn note_window(note: NoteEvent, sr: f64, frames: u64, release: f64) -> Option<(u64, u64)> {
+    if !(note.start_sec == note.start_sec) || !(note.dur_sec == note.dur_sec) || note.dur_sec <= 0.0 {
+        return .None
+    }
+    let start_s = std.f64.max(0.0, note.start_sec)
+    let end_s = start_s + note.dur_sec + release
+    let start_f = std.f64.floor(start_s * sr).to_u64()
+    if start_f >= frames {
+        return .None
+    }
+    let end_f = std.num.min(std.f64.ceil(end_s * sr).to_u64(), frames)
+    if end_f <= start_f {
+        return .None
+    }
+    .Some((start_f, end_f - start_f))
+}
+
 /// Synthesize timed `NoteEvent`s into a stereo (`channels = 2`) `AudioBuffer`
 /// using the selected `SynthPatch`, smooth ADSR envelopes, and soft polyphonic scaling.
 pub fn render_poly_notes(
@@ -982,273 +1315,193 @@ pub fn render_poly_notes(
 
     for ni in 0..notes.len() {
         let note = notes[ni]
-        if !(note.start_sec == note.start_sec) || !(note.dur_sec == note.dur_sec) || note.dur_sec <= 0.0 {
+        let .Some((start_f, n_len)) = note_window(note, sr, frames, spec.release) else {
             continue
         }
-        let start_s = std.f64.max(0.0, note.start_sec)
-        let end_s = start_s + note.dur_sec + spec.release
-        let start_f = std.f64.floor(start_s * sr).to_u64()
-        if start_f >= frames {
-            continue
-        }
-        let end_f = std.num.min(std.f64.ceil(end_s * sr).to_u64(), frames)
-        if end_f <= start_f {
-            continue
-        }
+        render_single_note_into(
+            note, ni, patch, sr, inv_sr, max_freq, start_f, n_len, spec, master_gain,
+            mut mix_l.items.slice_mut(0, frames),
+            mut mix_r.items.slice_mut(0, frames),
+            0,
+        )
+    }
 
-        let freq = std.f64.clamp(midi_note_to_hz(note.midi_note), 16.0, max_freq)
-        let vel = std.f64.clamp(note.velocity.to_f64(), 0.0, 1.0)
-        let voice_amp = vel * master_gain
-        let seed_phase = (ni.to_f64() * 0.173) - std.f64.floor(ni.to_f64() * 0.173)
-        let n_len = end_f - start_f
+    finalize_poly_mix(mix_l.view_of(), mix_r.view_of(), sample_rate)
+}
 
-        match patch {
-            .SubBass => {
-                let ph: f64 = seed_phase
-                let dph = freq * inv_sr
-                let fc = std.f64.clamp(freq * 4.5, 160.0, 900.0)
-                let svf = zdf_svf_new()
-                let svf_c = zdf_svf_coeffs(fc, 0.75, sr)
-                let amp_base = voice_amp * 0.9
-                for k in 0..n_len {
-                    let t = k.to_f64() * inv_sr
-                    ph += dph
-                    let ph_rad = std.f64.TAU * ph
-                    let raw = std.f64.sin(ph_rad) * 0.85
-                        + std.f64.sin(ph_rad * 2.0) * 0.22
-                    let (filt, _, _) = zdf_svf_tick_coeffs(mut svf, raw, svf_c)
-                    let sat = tanh_f64(filt * 1.45)
-                    let env = adsr_value(t, note.dur_sec, spec)
-                    let v = sat * env * amp_base
-                    let idx = start_f + k
-                    mix_l[idx] += v
-                    mix_r[idx] += v
-                }
-            }
-            .SuperSaw => {
-                // 5-voice detuned PolyBLEP stereo sawtooth unison + block-rate ZDF 12dB/oct SVF sweep.
-                let detunes: [f64; 5] = [0.98966, 0.99482, 1.0, 1.00521, 1.01045]
-                let pan_l: [f64; 5] = [0.95, 0.84, 0.707, 0.54, 0.30]
-                let pan_r: [f64; 5] = [0.30, 0.54, 0.707, 0.84, 0.95]
-                let dts: [f64; 5] = [
-                    (freq * detunes[0]) * inv_sr,
-                    (freq * detunes[1]) * inv_sr,
-                    (freq * detunes[2]) * inv_sr,
-                    (freq * detunes[3]) * inv_sr,
-                    (freq * detunes[4]) * inv_sr,
-                ]
-                let phases: [f64; 5] = [
-                    seed_phase,
-                    frac_phase(seed_phase + 0.19),
-                    frac_phase(seed_phase + 0.37),
-                    frac_phase(seed_phase + 0.59),
-                    frac_phase(seed_phase + 0.81),
-                ]
-                let c_hi = std.f64.clamp(freq * 9.0, 600.0, max_freq)
-                let c_lo = std.f64.clamp(freq * 3.0, 320.0, sr * 0.35)
-                let c_span = c_hi - c_lo
-                let fc_env: f64 = 1.0
-                let fc_mul = std.f64.exp(-4.2 * inv_sr)
-                let prev_fc: f64 = -1.0
-                let svf_c = zdf_svf_coeffs(c_hi, 1.1, sr)
-                let svf_l = zdf_svf_new()
-                let svf_r = zdf_svf_new()
-                let amp_base = voice_amp * 0.85
-                for k in 0..n_len {
-                    let t = k.to_f64() * inv_sr
-                    let fc = c_lo + c_span * fc_env
-                    fc_env *= fc_mul
-                    if (k & 15) == 0 && (prev_fc < 0.0 || std.f64.abs(fc - prev_fc) > 0.5) {
-                        svf_c = zdf_svf_coeffs(fc, 1.1, sr)
-                        prev_fc = fc
-                    }
-                    let sum_l: f64 = 0.0
-                    let sum_r: f64 = 0.0
-                    for vi in 0..5u64 {
-                        let dt = dts[vi]
-                        phases[vi] += dt
-                        let sv = saw_osc(phases[vi], dt) * 0.24
-                        sum_l += sv * pan_l[vi]
-                        sum_r += sv * pan_r[vi]
-                    }
-                    let (fl, _, _) = zdf_svf_tick_coeffs(mut svf_l, sum_l, svf_c)
-                    let (fr, _, _) = zdf_svf_tick_coeffs(mut svf_r, sum_r, svf_c)
-                    let env_g = adsr_value(t, note.dur_sec, spec) * amp_base
-                    let idx = start_f + k
-                    mix_l[idx] += fl * env_g
-                    mix_r[idx] += fr * env_g
-                }
-            }
-            .ElectricPiano => {
-                // Rhodes-style FM bell tine attack + warm fundamental body + stereo tremolo.
-                let ph: f64 = seed_phase
-                let dph = freq * inv_sr
-                let trem_ph: f64 = seed_phase * std.f64.TAU
-                let dtrem = std.f64.TAU * 4.4 * inv_sr
-                let tine_base = (1.6 + vel * 1.4) * 0.35
-                let tine_env: f64 = 1.0
-                let body_env: f64 = 1.0
-                let h2_env: f64 = 1.0
-                let tine_mul = std.f64.exp(-14.0 * inv_sr)
-                let body_mul = std.f64.exp(-3.8 * inv_sr)
-                let h2_mul = std.f64.exp(-2.8 * inv_sr)
-                let amp_base = voice_amp * 0.95
-                for k in 0..n_len {
-                    let t = k.to_f64() * inv_sr
-                    ph += dph
-                    trem_ph += dtrem
-                    let ph_rad = std.f64.TAU * ph
-                    let tine_mod = std.f64.sin(ph_rad * 14.0) * (tine_base * tine_env)
-                    let body_mod = std.f64.sin(ph_rad * 2.0) * (0.45 * body_env)
-                    let sig = std.f64.sin(ph_rad + tine_mod + body_mod) * 0.78
-                        + std.f64.sin(ph_rad * 2.0) * (0.16 * h2_env)
-                    tine_env *= tine_mul
-                    body_env *= body_mul
-                    h2_env *= h2_mul
-                    let env_g = adsr_value(t, note.dur_sec, spec) * amp_base
-                    let tr_l = 0.86 + 0.14 * std.f64.sin(trem_ph)
-                    let tr_r = 0.86 + 0.14 * std.f64.sin(trem_ph + 1.2)
-                    let idx = start_f + k
-                    mix_l[idx] += sig * env_g * tr_l
-                    mix_r[idx] += sig * env_g * tr_r
-                }
-            }
-            .WarmPad => {
-                let p_l1: f64 = seed_phase
-                let p_l2: f64 = frac_phase(seed_phase + 0.31)
-                let p_r1: f64 = frac_phase(seed_phase + 0.53)
-                let p_r2: f64 = frac_phase(seed_phase + 0.79)
-                let dt_l1 = (freq * 0.9965) * inv_sr
-                let dt_l2 = (freq * 1.0028) * inv_sr
-                let dt_r1 = (freq * 1.0035) * inv_sr
-                let dt_r2 = (freq * 0.9972) * inv_sr
-                let fc = std.f64.clamp(freq * 3.4, 380.0, 2400.0)
-                let svf_cl = zdf_svf_coeffs(fc, 0.75, sr)
-                let svf_cr = zdf_svf_coeffs(fc * 1.03, 0.75, sr)
-                let svf_l = zdf_svf_new()
-                let svf_r = zdf_svf_new()
-                let amp_base = voice_amp * 0.8
-                for k in 0..n_len {
-                    let t = k.to_f64() * inv_sr
-                    p_l1 += dt_l1
-                    p_l2 += dt_l2
-                    p_r1 += dt_r1
-                    p_r2 += dt_r2
-                    let raw_l = saw_osc(p_l1, dt_l1) * 0.30 + tri_osc(p_l2) * 0.42
-                    let raw_r = saw_osc(p_r1, dt_r1) * 0.30 + tri_osc(p_r2) * 0.42
-                    let (fl, _, _) = zdf_svf_tick_coeffs(mut svf_l, raw_l, svf_cl)
-                    let (fr, _, _) = zdf_svf_tick_coeffs(mut svf_r, raw_r, svf_cr)
-                    let env_g = adsr_value(t, note.dur_sec, spec) * amp_base
-                    let idx = start_f + k
-                    mix_l[idx] += fl * env_g
-                    mix_r[idx] += fr * env_g
-                }
-            }
-            .Pluck => {
-                let p_l: f64 = seed_phase
-                let p_r: f64 = frac_phase(seed_phase + 0.25)
-                let dt_l = (freq * 0.999) * inv_sr
-                let dt_r = (freq * 1.001) * inv_sr
-                let c_hi = std.f64.clamp(freq * 10.0, 800.0, max_freq)
-                let c_lo = std.f64.clamp(freq * 1.2, 180.0, sr * 0.25)
-                let c_span = c_hi - c_lo
-                let fc_env: f64 = 1.0
-                let fc_mul = std.f64.exp(-11.5 * inv_sr)
-                let prev_fc: f64 = -1.0
-                let svf_cl = zdf_svf_coeffs(c_hi, 1.4, sr)
-                let svf_cr = zdf_svf_coeffs(c_hi * 1.02, 1.4, sr)
-                let svf_l = zdf_svf_new()
-                let svf_r = zdf_svf_new()
-                let amp_base = voice_amp * 0.72
-                for k in 0..n_len {
-                    let t = k.to_f64() * inv_sr
-                    let fc = c_lo + c_span * fc_env
-                    fc_env *= fc_mul
-                    if (k & 15) == 0 && (prev_fc < 0.0 || std.f64.abs(fc - prev_fc) > 0.5) {
-                        svf_cl = zdf_svf_coeffs(fc, 1.4, sr)
-                        svf_cr = zdf_svf_coeffs(fc * 1.02, 1.4, sr)
-                        prev_fc = fc
-                    }
-                    p_l += dt_l
-                    p_r += dt_r
-                    let raw_l = saw_osc(p_l, dt_l) * 0.55 + square_osc(p_l, dt_l) * 0.30
-                    let raw_r = saw_osc(p_r, dt_r) * 0.55 + square_osc(p_r, dt_r) * 0.30
-                    let (fl, _, _) = zdf_svf_tick_coeffs(mut svf_l, raw_l, svf_cl)
-                    let (fr, _, _) = zdf_svf_tick_coeffs(mut svf_r, raw_r, svf_cr)
-                    let env_g = adsr_value(t, note.dur_sec, spec) * amp_base
-                    let idx = start_f + k
-                    mix_l[idx] += fl * env_g
-                    mix_r[idx] += fr * env_g
-                }
-            }
-            .BellFm => {
-                // Crisp 2-operator inharmonic FM chime (mod_ratio = 3.5).
-                let ph_l: f64 = seed_phase
-                let ph_r: f64 = seed_phase
-                let dph_l = freq * inv_sr
-                let dph_r = (freq * 1.0016) * inv_sr
-                let mod_base = 3.0 + vel * 1.8
-                let mod_env: f64 = 1.0
-                let h_env: f64 = 1.0
-                let mod_mul = std.f64.exp(-3.8 * inv_sr)
-                let h_mul = std.f64.exp(-5.2 * inv_sr)
-                let amp_base = voice_amp * 0.85
-                for k in 0..n_len {
-                    let t = k.to_f64() * inv_sr
-                    ph_l += dph_l
-                    ph_r += dph_r
-                    let pl_rad = std.f64.TAU * ph_l
-                    let pr_rad = std.f64.TAU * ph_r
-                    let mod_idx = mod_base * mod_env
-                    let mod_l = std.f64.sin(pl_rad * 3.5) * mod_idx
-                    let mod_r = std.f64.sin(pr_rad * 3.5 + 0.18) * mod_idx
-                    let h_gain = 0.14 * h_env
-                    let sig_l = std.f64.sin(pl_rad + mod_l) * 0.72
-                        + std.f64.sin(pl_rad * 3.5) * h_gain
-                    let sig_r = std.f64.sin(pr_rad + mod_r) * 0.72
-                        + std.f64.sin(pr_rad * 3.5 + 0.25) * h_gain
-                    mod_env *= mod_mul
-                    h_env *= h_mul
-                    let env_g = adsr_value(t, note.dur_sec, spec) * amp_base
-                    let idx = start_f + k
-                    mix_l[idx] += sig_l * env_g
-                    mix_r[idx] += sig_r * env_g
-                }
-            }
-            .Bass808 => {
-                // Punchy downward pitch-envelope sine + soft harmonic overdrive saturation.
-                let ph: f64 = 0.0
-                let pitch_env: f64 = 1.0
-                let h2_env: f64 = 1.0
-                let pitch_mul = std.f64.exp(-34.0 * inv_sr)
-                let h2_mul = std.f64.exp(-8.0 * inv_sr)
-                let amp_base = voice_amp * 0.92
-                for k in 0..n_len {
-                    let t = k.to_f64() * inv_sr
-                    let pitch_f = freq * (1.0 + 2.4 * pitch_env)
-                    ph += std.f64.clamp(pitch_f, 16.0, max_freq) * inv_sr
-                    let ph_rad = std.f64.TAU * ph
-                    let raw = std.f64.sin(ph_rad) * 0.92
-                        + std.f64.sin(ph_rad * 2.0) * (0.18 * h2_env)
-                    pitch_env *= pitch_mul
-                    h2_env *= h2_mul
-                    let sat = tanh_f64(raw * 1.95)
-                    let env = adsr_value(t, note.dur_sec, spec)
-                    let v = sat * env * amp_base
-                    let idx = start_f + k
-                    mix_l[idx] += v
-                    mix_r[idx] += v
-                }
-            }
+/// Multi-core parallel polyphonic synthesizer matching `render_poly_notes` bit-for-bit.
+/// Renders individual voices via `std.tasks.par_map`, accumulates in exact `ni = 0..notes.len()` order,
+/// and applies final soft-clip `tanh_f64` via `par_for_chunks_mut`.
+pub fn render_poly_notes_parallel(
+    notes: [NoteEvent],
+    patch: SynthPatch,
+    sample_rate: u32,
+    total_sec: f64,
+    gain: f32,
+) -> AudioBuffer needs { std.tasks.Tasks } fails { Error } {
+    if sample_rate == 0 {
+        fail make_error(.InvalidParameter, "sample_rate must be > 0")
+    }
+    if !(total_sec > 0.0) || !(total_sec == total_sec) || total_sec > 600.0 {
+        fail make_error(.InvalidParameter, "total_sec must be finite and in (0, 600]")
+    }
+    if notes.len() < 2 || std.tasks.Tasks.width() <= 1 {
+        return render_poly_notes(notes, patch, sample_rate, total_sec, gain)?
+    }
+
+    let sr = sample_rate.to_f64()
+    let inv_sr = 1.0 / sr
+    let max_freq = sr * 0.42
+    let frames = std.num.max(std.f64.round(total_sec * sr).to_u64(), 1)
+    let spec = patch_adsr(patch)
+    let max_poly = peak_polyphony(notes, spec.release)
+    let poly_scale = 1.0 / std.f64.sqrt(std.f64.clamp(max_poly.to_f64(), 1.0, 12.0))
+    let master_gain = std.f64.clamp(gain.to_f64(), 0.0, 4.0) * poly_scale
+
+    let jobs: Vec<PolyNoteJob> = []
+    for ni in 0..notes.len() {
+        let note = notes[ni]
+        let .Some((start_f, n_len)) = note_window(note, sr, frames, spec.release) else {
+            continue
+        }
+        jobs.push(PolyNoteJob { note, ni, patch, sr, inv_sr, max_freq, start_f, n_len, spec, master_gain })
+    }
+    if jobs.len() < 2 {
+        return render_poly_notes(notes, patch, sample_rate, total_sec, gain)?
+    }
+
+    let voices = std.tasks.par_map(jobs.view_of(), { job =>
+        let vl: Vec<f64> = Vec.filled(job.n_len, 0.0)
+        let vr: Vec<f64> = Vec.filled(job.n_len, 0.0)
+        render_single_note_into(
+            job.note, job.ni, job.patch, job.sr, job.inv_sr, job.max_freq,
+            job.start_f, job.n_len, job.spec, job.master_gain,
+            mut vl.items.slice_mut(0, job.n_len),
+            mut vr.items.slice_mut(0, job.n_len),
+            job.start_f,
+        )
+        RenderedVoice { start_f: job.start_f, n_len: job.n_len, left: vl, right: vr }
+    })
+
+    let mix_l: Vec<f64> = Vec.filled(frames, 0.0)
+    let mix_r: Vec<f64> = Vec.filled(frames, 0.0)
+    for vi in 0..voices.len() {
+        let sf = voices[vi].start_f
+        let nl = voices[vi].n_len
+        for k in 0..nl {
+            let idx = sf + k
+            mix_l[idx] += voices[vi].left[k]
+            mix_r[idx] += voices[vi].right[k]
         }
     }
 
-    let samples: Vec<f32> = Vec.with_capacity(frames * 2)
-    for i in 0..frames {
-        let sl = sanitize_f64(tanh_f64(mix_l[i] * 0.95) * 0.96)
-        let sr_v = sanitize_f64(tanh_f64(mix_r[i] * 0.95) * 0.96)
-        samples.push(sl.to_f32())
-        samples.push(sr_v.to_f32())
+    finalize_poly_mix_parallel(mix_l.view_of(), mix_r.view_of(), sample_rate)
+}
+
+/// Synthesize a batch of polyphonic tracks in a single flattened `std.tasks.par_map` pass
+/// across all `(track_idx, note_idx)` voices so multi-track scores saturate all CPU cores.
+/// Bit-exact with calling `render_poly_notes` on each track sequentially.
+pub fn render_poly_tracks_parallel(
+    tracks: [(Vec<NoteEvent>, SynthPatch, u32, f64, f32)],
+) -> Vec<AudioBuffer> needs { std.tasks.Tasks } fails { Error } {
+    let nt = tracks.len()
+    if nt == 0 {
+        return []
     }
-    AudioBuffer { sample_rate, channels: 2, samples }
+    if std.tasks.Tasks.width() <= 1 {
+        let out: Vec<AudioBuffer> = Vec.with_capacity(nt)
+        for ti in 0..nt {
+            let buf = render_poly_notes(
+                tracks[ti].0.view_of(), tracks[ti].1, tracks[ti].2, tracks[ti].3, tracks[ti].4,
+            )?
+            out.push(buf)
+        }
+        return out
+    }
+
+    let jobs: Vec<PolyNoteJob> = []
+    let track_frames: Vec<u64> = Vec.with_capacity(nt)
+    let track_sr: Vec<u32> = Vec.with_capacity(nt)
+    let track_voice_start: Vec<u64> = Vec.with_capacity(nt)
+    let track_voice_count: Vec<u64> = Vec.with_capacity(nt)
+
+    for ti in 0..nt {
+        let sr_u32 = tracks[ti].2
+        let total_sec = tracks[ti].3
+        if sr_u32 == 0 {
+            fail make_error(.InvalidParameter, "sample_rate must be > 0")
+        }
+        if !(total_sec > 0.0) || !(total_sec == total_sec) || total_sec > 600.0 {
+            fail make_error(.InvalidParameter, "total_sec must be finite and in (0, 600]")
+        }
+        let notes_v = tracks[ti].0.view_of()
+        let patch = tracks[ti].1
+        let gain = tracks[ti].4
+        let sr = sr_u32.to_f64()
+        let inv_sr = 1.0 / sr
+        let max_freq = sr * 0.42
+        let frames = std.num.max(std.f64.round(total_sec * sr).to_u64(), 1)
+        let spec = patch_adsr(patch)
+        let max_poly = peak_polyphony(notes_v, spec.release)
+        let poly_scale = 1.0 / std.f64.sqrt(std.f64.clamp(max_poly.to_f64(), 1.0, 12.0))
+        let master_gain = std.f64.clamp(gain.to_f64(), 0.0, 4.0) * poly_scale
+
+        let start_j = jobs.len()
+        for ni in 0..notes_v.len() {
+            let note = notes_v[ni]
+            let .Some((start_f, n_len)) = note_window(note, sr, frames, spec.release) else {
+                continue
+            }
+            jobs.push(PolyNoteJob { note, ni, patch, sr, inv_sr, max_freq, start_f, n_len, spec, master_gain })
+        }
+        track_frames.push(frames)
+        track_sr.push(sr_u32)
+        track_voice_start.push(start_j)
+        track_voice_count.push(jobs.len() - start_j)
+    }
+
+    if jobs.len() < 2 {
+        let out: Vec<AudioBuffer> = Vec.with_capacity(nt)
+        for ti in 0..nt {
+            let buf = render_poly_notes(
+                tracks[ti].0.view_of(), tracks[ti].1, tracks[ti].2, tracks[ti].3, tracks[ti].4,
+            )?
+            out.push(buf)
+        }
+        return out
+    }
+
+    let voices = std.tasks.par_map(jobs.view_of(), { job =>
+        let vl: Vec<f64> = Vec.filled(job.n_len, 0.0)
+        let vr: Vec<f64> = Vec.filled(job.n_len, 0.0)
+        render_single_note_into(
+            job.note, job.ni, job.patch, job.sr, job.inv_sr, job.max_freq,
+            job.start_f, job.n_len, job.spec, job.master_gain,
+            mut vl.items.slice_mut(0, job.n_len),
+            mut vr.items.slice_mut(0, job.n_len),
+            job.start_f,
+        )
+        RenderedVoice { start_f: job.start_f, n_len: job.n_len, left: vl, right: vr }
+    })
+
+    let out: Vec<AudioBuffer> = Vec.with_capacity(nt)
+    for ti in 0..nt {
+        let frames = track_frames[ti]
+        let mix_l: Vec<f64> = Vec.filled(frames, 0.0)
+        let mix_r: Vec<f64> = Vec.filled(frames, 0.0)
+        let vs = track_voice_start[ti]
+        let vc = track_voice_count[ti]
+        for j in 0..vc {
+            let vi = vs + j
+            let sf = voices[vi].start_f
+            let nl = voices[vi].n_len
+            for k in 0..nl {
+                let idx = sf + k
+                mix_l[idx] += voices[vi].left[k]
+                mix_r[idx] += voices[vi].right[k]
+            }
+        }
+        out.push(finalize_poly_mix_parallel(mix_l.view_of(), mix_r.view_of(), track_sr[ti]))
+    }
+    out
 }
