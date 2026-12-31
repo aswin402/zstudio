@@ -845,3 +845,478 @@ pub fn apply_gain_pan_automation(
 
     AudioBuffer { sample_rate: buf.sample_rate, channels: out_ch, samples: out }
 }
+
+// ============================================================================
+// Multi-core parallel mastering DSP (`std.tasks.Tasks`, zero extra caps)
+// ============================================================================
+
+priv fn eq3_channel(
+    samples: [f32],
+    ch: u64,
+    frames: u64,
+    c: u64,
+    sr: f64,
+    l_gain: f64,
+    m_gain: f64,
+    h_gain: f64,
+) -> Vec<f32> {
+    let low_bq = make_low_shelf(120.0, l_gain, sr)
+    let mid_bq = make_peaking_eq(1200.0, 0.9, m_gain, sr)
+    let high_bq = make_high_shelf(8000.0, h_gain, sr)
+    let ch_out: Vec<f32> = Vec.with_capacity(frames)
+    for i in 0..frames {
+        let x = sanitize_f64(samples[i * ch + c].to_f64())
+        let y1 = biquad_step(mut low_bq, x)
+        let y2 = biquad_step(mut mid_bq, y1)
+        let y3 = biquad_step(mut high_bq, y2)
+        ch_out.push(sanitize_f64(y3).to_f32())
+    }
+    ch_out
+}
+
+priv fn eq3_channels_parallel(
+    samples: [f32],
+    ch: u64,
+    frames: u64,
+    sr: f64,
+    l_gain: f64,
+    m_gain: f64,
+    h_gain: f64,
+) -> Vec<Vec<f32>> needs { std.tasks.Tasks } {
+    let idxs: Vec<u64> = Vec.with_capacity(ch)
+    for c in 0..ch {
+        idxs.push(c)
+    }
+    std.tasks.par_map(idxs, { c => eq3_channel(samples, ch, frames, c, sr, l_gain, m_gain, h_gain) })
+}
+
+/// Multi-core parallel 3-band Audio EQ Cookbook biquad equalizer (bit-exact with `apply_eq3`).
+pub fn apply_eq3_parallel(
+    buf: AudioBuffer,
+    low_db: f64,
+    mid_db: f64,
+    high_db: f64,
+) -> AudioBuffer needs { std.tasks.Tasks } {
+    if buf.sample_rate == 0 || buf.channels == 0 || buf.samples.is_empty() {
+        return AudioBuffer {
+            sample_rate: buf.sample_rate,
+            channels: buf.channels,
+            samples: buf.samples.clone(),
+        }
+    }
+    let ch = buf.channels.to_u64()
+    if buf.samples.len() % ch != 0 {
+        return AudioBuffer {
+            sample_rate: buf.sample_rate,
+            channels: buf.channels,
+            samples: buf.samples.clone(),
+        }
+    }
+    let frames = buf.samples.len() / ch
+    let sr = buf.sample_rate.to_f64()
+    let l_gain = std.f64.clamp(if low_db == low_db { low_db } else { 0.0 }, -24.0, 24.0)
+    let m_gain = std.f64.clamp(if mid_db == mid_db { mid_db } else { 0.0 }, -24.0, 24.0)
+    let h_gain = std.f64.clamp(if high_db == high_db { high_db } else { 0.0 }, -24.0, 24.0)
+
+    if ch <= 1 || frames < 256 || std.tasks.Tasks.width() <= 1 {
+        return apply_eq3(buf, low_db, mid_db, high_db) catch {
+            Error { .. } => AudioBuffer {
+                sample_rate: buf.sample_rate,
+                channels: buf.channels,
+                samples: buf.samples.clone(),
+            },
+        }
+    }
+
+    let per_ch = eq3_channels_parallel(buf.samples.view_of(), ch, frames, sr, l_gain, m_gain, h_gain)
+    let out: Vec<f32> = Vec.filled(buf.samples.len(), 0.0)
+    for c in 0..ch {
+        for i in 0..frames {
+            out[i * ch + c] = per_ch[c][i]
+        }
+    }
+    AudioBuffer { sample_rate: buf.sample_rate, channels: buf.channels, samples: out }
+}
+
+priv struct DeesserBands {
+    body: Vec<f64>,
+    sib: Vec<f64>,
+}
+
+priv fn deesser_split_channel(
+    samples: [f32],
+    ch: u64,
+    frames: u64,
+    c: u64,
+    fc: f64,
+    sr: f64,
+) -> DeesserBands {
+    let bw_q = 0.7071067811865476
+    let hp1 = make_highpass(fc, bw_q, sr)
+    let hp2 = make_highpass(fc, bw_q, sr)
+    let lp1 = make_lowpass(fc, bw_q, sr)
+    let lp2 = make_lowpass(fc, bw_q, sr)
+    let body: Vec<f64> = Vec.with_capacity(frames)
+    let sib: Vec<f64> = Vec.with_capacity(frames)
+    for i in 0..frames {
+        let x = sanitize_f64(samples[i * ch + c].to_f64())
+        sib.push(biquad_step(mut hp2, biquad_step(mut hp1, x)))
+        body.push(biquad_step(mut lp2, biquad_step(mut lp1, x)))
+    }
+    DeesserBands { body, sib }
+}
+
+priv fn deesser_split_parallel(
+    samples: [f32],
+    ch: u64,
+    frames: u64,
+    fc: f64,
+    sr: f64,
+) -> Vec<DeesserBands> needs { std.tasks.Tasks } {
+    let idxs: Vec<u64> = Vec.with_capacity(ch)
+    for c in 0..ch {
+        idxs.push(c)
+    }
+    std.tasks.par_map(idxs, { c => deesser_split_channel(samples, ch, frames, c, fc, sr) })
+}
+
+/// Multi-core parallel split-band LR4 de-esser:
+/// Pass 1 runs the 4-biquad LR4 crossover per channel in parallel;
+/// Pass 2 runs the exact sequential stereo-linked envelope detector and mix.
+/// Bit-exact with `apply_deesser(buf, center_hz, -18.0, 1.0 + strength * 7.0)`.
+pub fn apply_deesser_parallel(
+    buf: AudioBuffer,
+    strength: f64,
+    center_hz: f64,
+) -> AudioBuffer needs { std.tasks.Tasks } {
+    if buf.sample_rate == 0 || buf.channels == 0 || buf.samples.is_empty() {
+        return AudioBuffer {
+            sample_rate: buf.sample_rate,
+            channels: buf.channels,
+            samples: buf.samples.clone(),
+        }
+    }
+    let ch = buf.channels.to_u64()
+    if buf.samples.len() % ch != 0 {
+        return AudioBuffer {
+            sample_rate: buf.sample_rate,
+            channels: buf.channels,
+            samples: buf.samples.clone(),
+        }
+    }
+    let frames = buf.samples.len() / ch
+    let sr = buf.sample_rate.to_f64()
+    let fc = if center_hz == center_hz { center_hz } else { 6500.0 }
+    let eff_s = if strength == strength { strength } else { 0.0 }
+    let ratio = 1.0 + eff_s * 7.0
+    if ch <= 1 || frames < 256 || std.tasks.Tasks.width() <= 1 {
+        return apply_deesser(buf, fc, -18.0, ratio)
+    }
+
+    let eff_ratio = std.f64.clamp(ratio, 1.0, 40.0)
+    let slope = 1.0 - (1.0 / eff_ratio)
+    let thresh: f64 = -18.0
+
+    let bands = deesser_split_parallel(buf.samples.view_of(), ch, frames, fc, sr)
+
+    let att_c = env_coeff(0.001, sr)
+    let rel_c = env_coeff(0.035, sr)
+    let sib_env: f64 = 0.0
+    let sib_gain: f64 = 1.0
+    let out: Vec<f32> = Vec.with_capacity(buf.samples.len())
+
+    for i in 0..frames {
+        let sib_peak: f64 = 0.0
+        for c in 0..ch {
+            let av = std.f64.abs(bands[c].sib[i])
+            if av > sib_peak {
+                sib_peak = av
+            }
+        }
+        if sib_peak > sib_env {
+            sib_env = att_c * sib_env + (1.0 - att_c) * sib_peak
+        } else {
+            sib_env = rel_c * sib_env + (1.0 - rel_c) * sib_peak
+        }
+        let sib_db = lin_to_db(sib_env)
+        let target_gain = if sib_db > thresh {
+            let gr_db = (sib_db - thresh) * slope
+            db_to_lin(-gr_db)
+        } else {
+            1.0
+        }
+        if target_gain < sib_gain {
+            sib_gain = att_c * sib_gain + (1.0 - att_c) * target_gain
+        } else {
+            sib_gain = rel_c * sib_gain + (1.0 - rel_c) * target_gain
+        }
+        for c in 0..ch {
+            let y = bands[c].body[i] + bands[c].sib[i] * sib_gain
+            out.push(sanitize_f64(y).to_f32())
+        }
+    }
+
+    AudioBuffer { sample_rate: buf.sample_rate, channels: buf.channels, samples: out }
+}
+
+priv struct StftFrame {
+    re: Vec<f64>,
+    im: Vec<f64>,
+    energy: f64,
+    is_interior: bool,
+}
+
+priv fn stft_analyze_frame(
+    samples: [f32],
+    ch: u64,
+    frames: u64,
+    c: u64,
+    fi: u64,
+    win: [f64],
+    fft_size: u64,
+    hop: u64,
+    bins: u64,
+) -> StftFrame {
+    let start_i64 = fi.to_i64() * hop.to_i64() - hop.to_i64()
+    let re: Vec<f64> = Vec.filled(fft_size, 0.0)
+    let im: Vec<f64> = Vec.filled(fft_size, 0.0)
+    for k in 0..fft_size {
+        let s_idx = start_i64 + k.to_i64()
+        if s_idx >= 0 && s_idx < frames.to_i64() {
+            let s = sanitize_f64(samples[s_idx.to_u64() * ch + c].to_f64())
+            re[k] = s * win[k]
+        }
+    }
+    fft_radix2(mut re, mut im)
+    let e_sum: f64 = 0.0
+    for b in 0..bins {
+        e_sum += re[b] * re[b] + im[b] * im[b]
+    }
+    let is_interior = start_i64 >= 0 && start_i64 + fft_size.to_i64() <= frames.to_i64()
+    StftFrame { re, im, energy: e_sum, is_interior }
+}
+
+priv fn stft_analyze_parallel(
+    samples: [f32],
+    ch: u64,
+    frames: u64,
+    c: u64,
+    win: [f64],
+    total_frames: u64,
+    fft_size: u64,
+    hop: u64,
+    bins: u64,
+) -> Vec<StftFrame> needs { std.tasks.Tasks } {
+    let idxs: Vec<u64> = Vec.with_capacity(total_frames)
+    for fi in 0..total_frames {
+        idxs.push(fi)
+    }
+    std.tasks.par_map(idxs, { fi => stft_analyze_frame(samples, ch, frames, c, fi, win, fft_size, hop, bins) })
+}
+
+priv fn stft_synth_frame(
+    src_re: [f64],
+    src_im: [f64],
+    gains: [f64],
+    fft_size: u64,
+    bins: u64,
+) -> Vec<f64> {
+    let re: Vec<f64> = Vec.with_capacity(fft_size)
+    let im: Vec<f64> = Vec.with_capacity(fft_size)
+    for k in 0..fft_size {
+        re.push(src_re[k])
+        im.push(src_im[k])
+    }
+    for b in 0..bins {
+        let g = gains[b]
+        re[b] = re[b] * g
+        im[b] = im[b] * g
+        if b > 0 && b < fft_size / 2 {
+            let mirror = fft_size - b
+            re[mirror] = re[mirror] * g
+            im[mirror] = im[mirror] * g
+        }
+    }
+    ifft_radix2(mut re, mut im)
+    re
+}
+
+priv fn stft_synth_parallel(
+    specs: [StftFrame],
+    all_gains: [Vec<f64>],
+    total_frames: u64,
+    fft_size: u64,
+    bins: u64,
+) -> Vec<Vec<f64>> needs { std.tasks.Tasks } {
+    let idxs: Vec<u64> = Vec.with_capacity(total_frames)
+    for fi in 0..total_frames {
+        idxs.push(fi)
+    }
+    std.tasks.par_map(idxs, { fi =>
+        stft_synth_frame(specs[fi].re.view_of(), specs[fi].im.view_of(), all_gains[fi].view_of(), fft_size, bins)
+    })
+}
+
+/// Multi-core parallel 512-sample Hann-windowed 50%-overlap STFT/ISTFT Wiener spectral denoiser.
+/// Parallelizes per-frame FFT analysis and per-frame IFFT synthesis via `std.tasks.par_map`,
+/// preserving exact sequential Wiener temporal smoothing and deterministic COLA overlap-add.
+/// Bit-exact with `apply_spectral_denoise(buf, amount, -36.0)`.
+pub fn apply_spectral_denoise_parallel(
+    buf: AudioBuffer,
+    amount: f64,
+) -> AudioBuffer needs { std.tasks.Tasks } {
+    if buf.sample_rate == 0 || buf.channels == 0 || buf.samples.is_empty() {
+        return AudioBuffer {
+            sample_rate: buf.sample_rate,
+            channels: buf.channels,
+            samples: buf.samples.clone(),
+        }
+    }
+    let ch = buf.channels.to_u64()
+    if buf.samples.len() % ch != 0 {
+        return AudioBuffer {
+            sample_rate: buf.sample_rate,
+            channels: buf.channels,
+            samples: buf.samples.clone(),
+        }
+    }
+    let eff_strength = std.f64.clamp(if amount == amount { amount } else { 1.0 }, 0.0, 4.0)
+    if eff_strength <= 0.0 {
+        return AudioBuffer {
+            sample_rate: buf.sample_rate,
+            channels: buf.channels,
+            samples: buf.samples.clone(),
+        }
+    }
+    let frames = buf.samples.len() / ch
+    let fft_size: u64 = 512
+    let hop: u64 = 256
+    let bins = fft_size / 2 + 1
+    if frames < fft_size || std.tasks.Tasks.width() <= 1 {
+        return apply_spectral_denoise(buf, amount, -36.0)
+    }
+
+    let floor_gain = db_to_lin(-36.0)
+    let win: Vec<f64> = Vec.with_capacity(fft_size)
+    for k in 0..fft_size {
+        win.push(0.5 * (1.0 - std.f64.cos(std.f64.TAU * k.to_f64() / fft_size.to_f64())))
+    }
+
+    let total_frames = (frames + hop - 1) / hop + 2
+    let out: Vec<f32> = Vec.filled(buf.samples.len(), 0.0)
+
+    for c in 0..ch {
+        // 1. Parallel STFT analysis across all frames
+        let specs = stft_analyze_parallel(
+            buf.samples.view_of(), ch, frames, c, win.view_of(), total_frames, fft_size, hop, bins,
+        )
+        let interior_indices: Vec<u64> = Vec.with_capacity(total_frames)
+        let frame_energies: Vec<f64> = Vec.with_capacity(total_frames)
+        for fi in 0..total_frames {
+            frame_energies.push(specs[fi].energy)
+            if specs[fi].is_interior {
+                interior_indices.push(fi)
+            }
+        }
+
+        // 2. Exact sequential stationary noise PSD estimation
+        let noise_psd: Vec<f64> = Vec.filled(bins, 0.0)
+        let n_int = interior_indices.len()
+        if n_int > 0 {
+            sort_frame_indices_by_energy(mut interior_indices, frame_energies)
+            let q_count = std.num.max((n_int * 15) / 100, 1)
+            let quiet_e = frame_energies[interior_indices[q_count - 1]]
+            let loud_idx = std.num.min((n_int * 85) / 100, n_int - 1)
+            let loud_e = frame_energies[interior_indices[loud_idx]]
+
+            if loud_e > 1e-18 && quiet_e < loud_e * 0.45 {
+                let inv_q = 1.0 / q_count.to_f64()
+                for b in 0..bins {
+                    let sum: f64 = 0.0
+                    for qi in 0..q_count {
+                        let fi = interior_indices[qi]
+                        let r = specs[fi].re[b]
+                        let im_v = specs[fi].im[b]
+                        sum += r * r + im_v * im_v
+                    }
+                    noise_psd[b] = sum * inv_q
+                }
+            } else {
+                let bin_p15: Vec<f64> = Vec.filled(bins, 0.0)
+                let col: Vec<f64> = Vec.filled(n_int, 0.0)
+                let p_idx = (n_int - 1) * 15 / 100
+                for b in 0..bins {
+                    for k in 0..n_int {
+                        let fi = interior_indices[k]
+                        let r = specs[fi].re[b]
+                        let im_v = specs[fi].im[b]
+                        col[k] = r * r + im_v * im_v
+                    }
+                    sort_f64(mut col)
+                    bin_p15[b] = col[p_idx]
+                }
+                let sorted_bins: Vec<f64> = Vec.with_capacity(bins - 1)
+                for b in 1..bins {
+                    sorted_bins.push(bin_p15[b])
+                }
+                sort_f64(mut sorted_bins)
+                let med = if sorted_bins.is_empty() { 0.0 } else { sorted_bins[sorted_bins.len() / 2] }
+                let cap = med * 1.5
+                for b in 0..bins {
+                    noise_psd[b] = std.f64.min(bin_p15[b], cap)
+                }
+            }
+        }
+
+        // 3. Exact sequential Wiener temporal gain smoothing
+        let prev_gain: Vec<f64> = Vec.filled(bins, 1.0)
+        let all_gains: Vec<Vec<f64>> = Vec.with_capacity(total_frames)
+        for fi in 0..total_frames {
+            let fg: Vec<f64> = Vec.with_capacity(bins)
+            for b in 0..bins {
+                let r = specs[fi].re[b]
+                let im_v = specs[fi].im[b]
+                let mag2 = r * r + im_v * im_v
+                let raw_gain = std.f64.max(
+                    floor_gain,
+                    1.0 - (eff_strength * noise_psd[b]) / std.f64.max(mag2, 1e-18),
+                )
+                let g = if fi == 0 {
+                    raw_gain
+                } else {
+                    0.65 * prev_gain[b] + 0.35 * raw_gain
+                }
+                prev_gain[b] = g
+                fg.push(g)
+            }
+            all_gains.push(fg)
+        }
+
+        // 4. Parallel ISTFT synthesis across all frames
+        let time_frames = stft_synth_parallel(specs.view_of(), all_gains.view_of(), total_frames, fft_size, bins)
+
+        // 5. Deterministic sequential COLA overlap-add
+        let out_acc: Vec<f64> = Vec.filled(frames, 0.0)
+        let win_acc: Vec<f64> = Vec.filled(frames, 0.0)
+        for fi in 0..total_frames {
+            let start_i64 = fi.to_i64() * hop.to_i64() - hop.to_i64()
+            for k in 0..fft_size {
+                let s_idx = start_i64 + k.to_i64()
+                if s_idx >= 0 && s_idx < frames.to_i64() {
+                    let ui = s_idx.to_u64()
+                    let w = win[k]
+                    out_acc[ui] += time_frames[fi][k] * w
+                    win_acc[ui] += w * w
+                }
+            }
+        }
+
+        for i in 0..frames {
+            let norm = win_acc[i]
+            let sample = if norm > 1e-9 { out_acc[i] / norm } else { 0.0 }
+            out[i * ch + c] = sanitize_f64(sample).to_f32()
+        }
+    }
+
+    AudioBuffer { sample_rate: buf.sample_rate, channels: buf.channels, samples: out }
+}

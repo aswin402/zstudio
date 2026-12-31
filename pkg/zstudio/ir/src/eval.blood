@@ -4258,12 +4258,12 @@ pub fn SequenceAudioCache.mixed_audio(cache: SequenceAudioCache) -> Option<zmedi
 
 /// Precompute the mixed audio buffer and beat timestamps for `comp_name` once before rendering a sequence.
 /// Returns an empty cache if `comp_name` is missing or has no audio-reactive consumers.
-pub fn prepare_sequence_audio(doc: Document, comp_name: str) -> SequenceAudioCache {
+pub fn prepare_sequence_audio(doc: Document, comp_name: str) -> SequenceAudioCache needs { std.tasks.Tasks } {
     let .Some(ci) = find_comp_index(doc, comp_name) else {
         return SequenceAudioCache { inner: .None }
     }
     let (comp, _) = resolve_effective_comp(doc, doc.comps[ci])
-    SequenceAudioCache { inner: prepare_audio_react_state(comp) }
+    SequenceAudioCache { inner: prepare_audio_react_state_parallel(comp) }
 }
 
 /// Cached static precomp and static offscreen plate images reused across frames in a sequence render.
@@ -4399,6 +4399,48 @@ priv fn apply_audio_master_fx(move buf: zmedia.AudioBuffer, fx_opt: Option<Audio
         out = zmedia.normalize_lufs(out, target, fx.limiter_db ?? -1.0)
     } else if fx.limiter_db is .Some(ceil_db) {
         out = zmedia.apply_soft_limiter(out, ceil_db)
+    }
+    out
+}
+
+priv fn apply_audio_master_fx_parallel(
+    move buf: zmedia.AudioBuffer,
+    fx_opt: Option<AudioMasterFx>,
+) -> zmedia.AudioBuffer needs { std.tasks.Tasks } {
+    let .Some(fx) = fx_opt else {
+        return buf
+    }
+    let out = buf
+    if std.f64.abs(fx.eq_low_db) > 1e-6 || std.f64.abs(fx.eq_mid_db) > 1e-6 || std.f64.abs(fx.eq_high_db) > 1e-6 {
+        out = zmedia.apply_eq3_parallel(out, fx.eq_low_db, fx.eq_mid_db, fx.eq_high_db)
+    }
+    if fx.comp_threshold_db is .Some(thr) {
+        out = zmedia.apply_compressor(out, thr, fx.comp_ratio, fx.comp_knee_db, 0.01, 0.12, fx.comp_makeup_db) catch {
+            zmedia.Error { .. } => out
+        }
+    }
+    if fx.lowpass_hz is .Some(lp) && lp > 0.0 {
+        out = zmedia.apply_biquad_filter(out, .LowPass, lp, 0.707)
+    }
+    if fx.highpass_hz is .Some(hp) && hp > 0.0 {
+        out = zmedia.apply_biquad_filter(out, .HighPass, hp, 0.707)
+    }
+    if fx.reverb_mix > 0.0 {
+        out = zmedia.apply_stereo_reverb_parallel(out, fx.reverb_mix.to_f64(), fx.reverb_decay.to_f64())
+    }
+    if fx.denoise > 0.0 {
+        out = zmedia.apply_spectral_denoise_parallel(out, fx.denoise)
+    }
+    if fx.gate_db > -119.0 {
+        out = zmedia.apply_noise_gate(out, fx.gate_db, -40.0, 5.0, 80.0)
+    }
+    if fx.deess > 0.0 {
+        out = zmedia.apply_deesser_parallel(out, fx.deess, 6500.0)
+    }
+    if fx.normalize_lufs is .Some(target) {
+        out = zmedia.normalize_lufs_parallel(out, target, fx.limiter_db ?? -1.0)
+    } else if fx.limiter_db is .Some(ceil_db) {
+        out = zmedia.apply_soft_limiter_parallel(out, ceil_db)
     }
     out
 }
@@ -4623,6 +4665,10 @@ priv fn prepare_audio_react_state(comp: Composition) -> Option<AudioReactState> 
         Error { .. } => return .None
     }
     let mixed = apply_audio_master_fx(move raw, comp.audio_fx)
+    finalize_audio_react_state(comp, move mixed)
+}
+
+priv fn finalize_audio_react_state(comp: Composition, move mixed: zmedia.AudioBuffer) -> Option<AudioReactState> {
     let need_beats = comp_exprs_use_beat(comp.exprs.view_of())
     if !need_beats {
         for i in 0..comp.reactions.len() {
@@ -4651,6 +4697,29 @@ priv fn prepare_audio_react_state(comp: Composition) -> Option<AudioReactState> 
         []
     }
     .Some(AudioReactState { mixed, beat_times })
+}
+
+priv fn prepare_audio_react_state_parallel(comp: Composition) -> Option<AudioReactState> needs { std.tasks.Tasks } {
+    if comp.audio_tracks.is_empty() {
+        return .None
+    }
+    let need_audio = comp_has_audio_bars(comp)
+        || comp_has_particle_burst(comp)
+        || !comp.reactions.is_empty()
+        || comp_exprs_use_audio(comp.exprs.view_of())
+    if !need_audio {
+        return .None
+    }
+    let sr: u32 = comp.audio_tracks[0].buffer.sample_rate
+    if sr == 0 {
+        return .None
+    }
+    let total_samples = (zmotion.Tick { value: comp.duration_ticks }.to_seconds() * sr.to_f64()).to_u64()
+    let raw = mix_comp_audio_with_ducking(comp, sr, total_samples) catch {
+        Error { .. } => return .None
+    }
+    let mixed = apply_audio_master_fx_parallel(move raw, comp.audio_fx)
+    finalize_audio_react_state(comp, move mixed)
 }
 
 priv fn clone_audio_spectrum(sp: zmedia.AudioSpectrum) -> zmedia.AudioSpectrum {
@@ -4858,7 +4927,6 @@ pub fn render_audio(doc: Document, comp_name: str) -> zmedia.AudioBuffer fails {
     for i in 0..src.audio_tracks.len() {
         eff_tracks.push(clone_audio_track(src.audio_tracks[i]))
     }
-    apply_audio_mixer_overrides(doc, src.name, src.audio_meta.view_of(), mut eff_tracks)
     let sr: u32 = if eff_tracks.len() > 0 {
         eff_tracks[0].buffer.sample_rate
     } else {
@@ -4880,6 +4948,40 @@ pub fn render_audio(doc: Document, comp_name: str) -> zmedia.AudioBuffer fails {
     let total_samples = (zmotion.Tick { value: eff_comp.duration_ticks }.to_seconds() * sr.to_f64()).to_u64()
     let mixed = mix_comp_audio_with_ducking(eff_comp, sr, total_samples)?
     apply_audio_master_fx(move mixed, eff_comp.audio_fx)
+}
+
+/// Multi-core parallel variant of `render_audio` applying mastering DSP via `std.tasks.Tasks`.
+/// Returns `.None` if `comp_name` does not exist.
+pub fn render_audio_parallel(doc: Document, comp_name: str) -> Option<zmedia.AudioBuffer> needs { std.tasks.Tasks } fails { Error } {
+    let .Some(ci) = find_comp_index(doc, comp_name) else {
+        return .None
+    }
+    let (src, _) = resolve_effective_comp(doc, doc.comps[ci])
+    let eff_tracks: Vec<zmedia.AudioTrack> = Vec.with_capacity(src.audio_tracks.len())
+    for i in 0..src.audio_tracks.len() {
+        eff_tracks.push(clone_audio_track(src.audio_tracks[i]))
+    }
+    let sr: u32 = if eff_tracks.len() > 0 {
+        eff_tracks[0].buffer.sample_rate
+    } else {
+        48000
+    }
+    let eff_comp = Composition {
+        name: src.name.clone(),
+        width: src.width,
+        height: src.height,
+        fps: src.fps,
+        duration_ticks: src.duration_ticks,
+        background: src.background,
+        sequences: [],
+        layers: [],
+        audio_tracks: eff_tracks,
+        audio_meta: clone_audio_meta_vec(src.audio_meta.view_of()),
+        audio_fx: clone_opt_audio_fx(src.audio_fx),
+    }
+    let total_samples = (zmotion.Tick { value: eff_comp.duration_ticks }.to_seconds() * sr.to_f64()).to_u64()
+    let mixed = mix_comp_audio_with_ducking(eff_comp, sr, total_samples)?
+    .Some(apply_audio_master_fx_parallel(move mixed, eff_comp.audio_fx))
 }
 
 /// Return the effective rendered stereo mix and BS.1770-4 loudness report for `comp_name`.

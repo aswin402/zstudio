@@ -526,6 +526,160 @@ pub fn encode_flac(audio: AudioBuffer) -> Vec<u8> fails { Error } {
     out.into_vec()
 }
 
+priv fn flac_encode_single_frame(
+    samples: [f32],
+    ch: u64,
+    total_frames: u64,
+    block_size: u64,
+    frame_idx: u64,
+    bps: u32,
+) -> (Vec<u8>, u32) {
+    let pos = frame_idx * block_size
+    let count = std.num.min(block_size, total_frames - pos)
+    let bps_code: u8 = if bps == 16 { 4 } else { 6 }
+    let max_pos: f32 = if bps == 16 { 32767.0 } else { 8388607.0 }
+    let max_i32: i32 = if bps == 16 { 32767 } else { 8388607 }
+    let min_i32: i32 = if bps == 16 { -32768 } else { -8388608 }
+
+    let bw = flac_bw_new(16 + count * ch * ((bps / 8).to_u64()))
+    bw.out.push_u8(0xFF)
+    bw.out.push_u8(0xF8)
+    bw.out.push_u8(0x70)
+    bw.out.push_u8((((ch - 1) << 4) | (bps_code.to_u64() << 1)).to_u8())
+    flac_write_utf8_num(mut bw.out, frame_idx)
+    bw.out.push_u16_be((count - 1).to_u16())
+    let crc8 = flac_crc8(bw.out.view_of())
+    bw.out.push_u8(crc8)
+
+    let ch_samples: Vec<i64> = Vec.with_capacity(count)
+    for c in 0..ch {
+        ch_samples.clear()
+        for i in 0..count {
+            let s = std.f32.clamp(samples[(pos + i) * ch + c], -1.0, 1.0)
+            let q = std.f32.round(s * max_pos).to_i32()
+            let clamped = std.num.clamp(q, min_i32, max_i32)
+            ch_samples.push(clamped.to_i64())
+        }
+        flac_encode_subframe(mut bw, ch_samples, bps)
+    }
+    flac_bw_align(mut bw)
+    let crc16 = flac_crc16(bw.out.view_of())
+    bw.out.push_u16_be(crc16)
+    (bw.out.into_vec(), count.to_u32())
+}
+
+priv fn flac_encode_frames_parallel_raw(
+    samples: [f32],
+    ch: u64,
+    total_frames: u64,
+    block_size: u64,
+    num_frames: u64,
+    bps: u32,
+) -> Vec<(Vec<u8>, u32)> needs { std.tasks.Tasks } {
+    let idxs: Vec<u64> = Vec.with_capacity(num_frames)
+    for fi in 0..num_frames {
+        idxs.push(fi)
+    }
+    std.tasks.par_map(idxs, { fi =>
+        flac_encode_single_frame(samples, ch, total_frames, block_size, fi, bps)
+    })
+}
+
+priv fn flac_make_streaminfo(
+    sample_rate: u32,
+    ch: u64,
+    total_frames: u64,
+    block_size: u64,
+    bps: u32,
+    min_frame_sz: u64,
+    max_frame_sz: u64,
+) -> Vec<u8> {
+    let si = std.bytes.Writer.with_capacity(34)
+    let min_blk = std.num.min(total_frames, block_size).to_u16()
+    let max_blk = std.num.min(std.num.max(total_frames, 1), block_size).to_u16()
+    let si_blk = if min_blk < 16 { 16u16 } else { min_blk }
+    let si_max = if max_blk < 16 { 16u16 } else { max_blk }
+    si.push_u16_be(si_blk)
+    si.push_u16_be(si_max)
+    si.push_u8(((min_frame_sz >> 16) & 0xFF).to_u8())
+    si.push_u8(((min_frame_sz >> 8) & 0xFF).to_u8())
+    si.push_u8((min_frame_sz & 0xFF).to_u8())
+    si.push_u8(((max_frame_sz >> 16) & 0xFF).to_u8())
+    si.push_u8(((max_frame_sz >> 8) & 0xFF).to_u8())
+    si.push_u8((max_frame_sz & 0xFF).to_u8())
+    let sr = (sample_rate.to_u64()) & 0xFFFFF
+    let packed: u64 = (sr << 44)
+        | (((ch - 1) & 0x07) << 41)
+        | (((bps.to_u64() - 1) & 0x1F) << 36)
+        | (total_frames & 0xFFFFFFFFF)
+    si.push_u64_be(packed)
+    for _ in 0..16 {
+        si.push_u8(0)
+    }
+    si.into_vec()
+}
+
+priv fn flac_build_streaminfo_and_frames_parallel(
+    buf: AudioBuffer,
+    bps: u32,
+) -> (Vec<u8>, Vec<(Vec<u8>, u32)>) needs { std.tasks.Tasks } fails { Error } {
+    validate_audio(buf)?
+    if buf.channels > 8 {
+        fail make_error(.UnsupportedFormat, "FLAC supports 1..8 channels")
+    }
+    let ch = buf.channels.to_u64()
+    let total_frames = buf.samples.len() / ch
+    let block_size: u64 = 4096
+    let num_frames = if total_frames == 0 { 0 } else { (total_frames + block_size - 1) / block_size }
+    if num_frames <= 1 || std.tasks.Tasks.width() <= 1 {
+        return flac_build_streaminfo_and_frames(buf, bps)?
+    }
+    let packets = flac_encode_frames_parallel_raw(
+        buf.samples.view_of(), ch, total_frames, block_size, num_frames, bps,
+    )
+    let min_frame_sz: u64 = std.u64.MAX
+    let max_frame_sz: u64 = 0
+    for i in 0..packets.len() {
+        let psz = packets[i].0.len()
+        if psz < min_frame_sz {
+            min_frame_sz = psz
+        }
+        if psz > max_frame_sz {
+            max_frame_sz = psz
+        }
+    }
+    if min_frame_sz == std.u64.MAX {
+        min_frame_sz = 0
+    }
+    let si = flac_make_streaminfo(buf.sample_rate, ch, total_frames, block_size, bps, min_frame_sz, max_frame_sz)
+    (si, packets)
+}
+
+/// Multi-core parallel 16-bit lossless FLAC frame packet + `STREAMINFO` encoder for MP4 muxing.
+/// Produces output byte-for-byte identical to `encode_flac_frames_for_mp4`.
+pub fn encode_flac_frames_for_mp4_parallel(
+    buf: AudioBuffer,
+) -> (Vec<u8>, Vec<(Vec<u8>, u32)>) needs { std.tasks.Tasks } fails { Error } {
+    flac_build_streaminfo_and_frames_parallel(buf, 16)?
+}
+
+/// Multi-core parallel 24-bit lossless FLAC encoder distributing 4096-sample frames across `std.tasks.Tasks`.
+/// Produces output byte-for-byte identical to `encode_flac`.
+pub fn encode_flac_parallel(buf: AudioBuffer) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
+    let (streaminfo, packets) = flac_build_streaminfo_and_frames_parallel(buf, 24)?
+    let out = std.bytes.Writer.with_capacity(42 + buf.samples.len() * 2)
+    out.push_bytes(b"fLaC")
+    out.push_u8(0x80)
+    out.push_u8(0x00)
+    out.push_u8(0x00)
+    out.push_u8(34)
+    out.push_bytes(streaminfo)
+    for (pkt, _) in packets {
+        out.push_bytes(pkt)
+    }
+    out.into_vec()
+}
+
 priv fn flac_decode_block_size(code: u8, bytes: [u8], mut pos: u64) -> Option<u64> {
     match code {
         1 => .Some(192),

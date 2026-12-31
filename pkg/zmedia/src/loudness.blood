@@ -312,3 +312,277 @@ pub fn measure_loudness(audio: AudioBuffer) -> LoudnessReport fails { Error } {
         pop_events: pops,
     }
 }
+
+// ============================================================================
+// Multi-core parallel ITU-R BS.1770-4 loudness & 4x true-peak analyzer
+// ============================================================================
+
+@derive(Copy)
+priv struct TpChunkStats {
+    peak: f64,
+    clipped: u64,
+}
+
+priv fn tp_chunk_stats(
+    samples: [f32],
+    ch: u64,
+    frames: u64,
+    f_start: u64,
+    f_end: u64,
+) -> TpChunkStats {
+    let tp_p0 = normalize_fir_phase_12(BS1770_TP_P0, false)
+    let tp_p1 = normalize_fir_phase_12(BS1770_TP_P1, false)
+    let tp_p2 = normalize_fir_phase_12(BS1770_TP_P1, true)
+    let tp_p3 = normalize_fir_phase_12(BS1770_TP_P0, true)
+
+    let peak: f64 = 0.0
+    let clipped: u64 = 0
+    let last_idx = (frames - 1).to_i64()
+
+    for c in 0..ch {
+        for i in f_start..f_end {
+            let raw = samples[i * ch + c].to_f64()
+            let abs_raw = std.f64.abs(raw)
+            if abs_raw > 1.0 {
+                clipped += 1
+            }
+            if abs_raw > peak {
+                peak = abs_raw
+            }
+            if frames >= 12 {
+                if i >= 11 {
+                    let v0: f64 = 0.0
+                    let v1: f64 = 0.0
+                    let v2: f64 = 0.0
+                    let v3: f64 = 0.0
+                    for k in 0..12u64 {
+                        let s = samples[(i - k) * ch + c].to_f64()
+                        v0 += tp_p0[k] * s
+                        v1 += tp_p1[k] * s
+                        v2 += tp_p2[k] * s
+                        v3 += tp_p3[k] * s
+                    }
+                    let m = std.f64.max(
+                        std.f64.max(std.f64.abs(v0), std.f64.abs(v1)),
+                        std.f64.max(std.f64.abs(v2), std.f64.abs(v3)),
+                    )
+                    if m > peak {
+                        peak = m
+                    }
+                }
+            } else {
+                let v0: f64 = 0.0
+                let v1: f64 = 0.0
+                let v2: f64 = 0.0
+                let v3: f64 = 0.0
+                for k in 0..12u64 {
+                    let idx = std.num.clamp(i.to_i64() - k.to_i64(), 0, last_idx).to_u64()
+                    let s = samples[idx * ch + c].to_f64()
+                    v0 += tp_p0[k] * s
+                    v1 += tp_p1[k] * s
+                    v2 += tp_p2[k] * s
+                    v3 += tp_p3[k] * s
+                }
+                let m = std.f64.max(
+                    std.f64.max(std.f64.abs(v0), std.f64.abs(v1)),
+                    std.f64.max(std.f64.abs(v2), std.f64.abs(v3)),
+                )
+                if m > peak {
+                    peak = m
+                }
+            }
+        }
+    }
+    TpChunkStats { peak, clipped }
+}
+
+priv fn tp_chunks_parallel(
+    samples: [f32],
+    ch: u64,
+    frames: u64,
+) -> Vec<TpChunkStats> needs { std.tasks.Tasks } {
+    let workers = std.num.max(std.tasks.Tasks.width(), 1)
+    let target_chunks = workers * 4
+    let chunk_frames = std.num.max((frames + target_chunks - 1) / target_chunks, 256)
+    let starts: Vec<u64> = []
+    let pos: u64 = 0
+    while pos < frames {
+        starts.push(pos)
+        pos += chunk_frames
+    }
+    std.tasks.par_map(starts, { s =>
+        let e = std.num.min(s + chunk_frames, frames)
+        tp_chunk_stats(samples, ch, frames, s, e)
+    })
+}
+
+priv struct KWeightChannelOut {
+    energy: Vec<f64>,
+    pops: u64,
+}
+
+priv fn kweight_channel_pass(
+    samples: [f32],
+    ch: u64,
+    frames: u64,
+    c: u64,
+    sample_rate: u32,
+) -> KWeightChannelOut {
+    let s1 = kweight_stage1(sample_rate)
+    let s2 = kweight_stage2(sample_rate)
+    let energy: Vec<f64> = Vec.with_capacity(frames)
+    let last_raw: f64 = 0.0
+    let pop_cooldown: u64 = 0
+    let pops: u64 = 0
+    let cooldown_len = std.num.max(sample_rate.to_u64() / 200, 1)
+    for i in 0..frames {
+        let raw = samples[i * ch + c].to_f64()
+        if i > 0 {
+            let delta = std.f64.abs(raw - last_raw)
+            if pop_cooldown > 0 {
+                pop_cooldown -= 1
+            } else if delta > 0.65 {
+                pops += 1
+                pop_cooldown = cooldown_len
+            }
+        }
+        last_raw = raw
+        let y = biquad_step(mut s1, raw)
+        let z = biquad_step(mut s2, y)
+        energy.push(z * z)
+    }
+    KWeightChannelOut { energy, pops }
+}
+
+priv fn kweight_channels_parallel(
+    samples: [f32],
+    ch: u64,
+    frames: u64,
+    sample_rate: u32,
+) -> Vec<KWeightChannelOut> needs { std.tasks.Tasks } {
+    let idxs: Vec<u64> = Vec.with_capacity(ch)
+    for c in 0..ch {
+        idxs.push(c)
+    }
+    std.tasks.par_map(idxs, { c => kweight_channel_pass(samples, ch, frames, c, sample_rate) })
+}
+
+/// Multi-core parallel ITU-R BS.1770-4 loudness & 4x oversampled 48-tap true-peak analyzer.
+/// Parallelizes the stateless 48-tap polyphase FIR + clip scan across frame chunks,
+/// parallelizes per-channel K-weighting biquads & pop detection, and computes gating block
+/// means in O(`frames`) via a prefix sum.
+pub fn measure_loudness_parallel(buf: AudioBuffer) -> LoudnessReport needs { std.tasks.Tasks } {
+    if buf.sample_rate == 0 || buf.channels == 0 || buf.samples.is_empty() {
+        return LoudnessReport {
+            integrated_lufs: -70.0,
+            true_peak_dbtp: -120.0,
+            clipped_samples: 0,
+            pop_events: 0,
+        }
+    }
+    let ch = buf.channels.to_u64()
+    if buf.samples.len() % ch != 0 {
+        return LoudnessReport {
+            integrated_lufs: -70.0,
+            true_peak_dbtp: -120.0,
+            clipped_samples: 0,
+            pop_events: 0,
+        }
+    }
+    let frames = buf.samples.len() / ch
+    if frames < 512 || std.tasks.Tasks.width() <= 1 {
+        return measure_loudness(buf) catch {
+            Error { .. } => LoudnessReport {
+                integrated_lufs: -70.0,
+                true_peak_dbtp: -120.0,
+                clipped_samples: 0,
+                pop_events: 0,
+            },
+        }
+    }
+
+    let tp_parts = tp_chunks_parallel(buf.samples.view_of(), ch, frames)
+    let peak: f64 = 0.0
+    let clipped: u64 = 0
+    for tp in tp_parts {
+        if tp.peak > peak {
+            peak = tp.peak
+        }
+        clipped += tp.clipped
+    }
+    let true_peak_dbtp = 20.0 * std.f64.log10(std.f64.max(peak, 1e-12))
+
+    let kw_parts = kweight_channels_parallel(buf.samples.view_of(), ch, frames, buf.sample_rate)
+    let pops: u64 = 0
+    let filtered_energy: Vec<f64> = Vec.filled(frames, 0.0)
+    for c in 0..ch {
+        pops += kw_parts[c].pops
+        for i in 0..frames {
+            filtered_energy[i] += kw_parts[c].energy[i]
+        }
+    }
+
+    // O(frames) prefix sum for 400 ms gating blocks, 100 ms hop (75% overlap)
+    let prefix: Vec<f64> = Vec.with_capacity(frames + 1)
+    prefix.push(0.0)
+    let acc: f64 = 0.0
+    for i in 0..frames {
+        acc += filtered_energy[i]
+        prefix.push(acc)
+    }
+
+    let block_len = std.num.max((buf.sample_rate.to_u64() * 4) / 10, 1)
+    let hop_len = std.num.max(buf.sample_rate.to_u64() / 10, 1)
+
+    let block_means: Vec<f64> = []
+    if frames < block_len {
+        block_means.push(prefix[frames] / frames.to_f64())
+    } else {
+        let pos: u64 = 0
+        while pos + block_len <= frames {
+            block_means.push((prefix[pos + block_len] - prefix[pos]) / block_len.to_f64())
+            pos += hop_len
+        }
+    }
+
+    let abs_thresh = std.f64.pow(10.0, (-70.0 + 0.691) / 10.0)
+    let ungated_sum: f64 = 0.0
+    let ungated_cnt: u64 = 0
+    for m in block_means {
+        if m > abs_thresh {
+            ungated_sum += m
+            ungated_cnt += 1
+        }
+    }
+    if ungated_cnt == 0 {
+        return LoudnessReport {
+            integrated_lufs: -70.0,
+            true_peak_dbtp: true_peak_dbtp,
+            clipped_samples: clipped,
+            pop_events: pops,
+        }
+    }
+
+    let ungated_lufs = -0.691 + 10.0 * std.f64.log10(ungated_sum / ungated_cnt.to_f64())
+    let rel_thresh = std.f64.pow(10.0, (ungated_lufs - 10.0 + 0.691) / 10.0)
+    let gated_sum: f64 = 0.0
+    let gated_cnt: u64 = 0
+    for m in block_means {
+        if m > abs_thresh && m > rel_thresh {
+            gated_sum += m
+            gated_cnt += 1
+        }
+    }
+    let integrated_lufs = if gated_cnt > 0 {
+        -0.691 + 10.0 * std.f64.log10(gated_sum / gated_cnt.to_f64())
+    } else {
+        ungated_lufs
+    }
+
+    LoudnessReport {
+        integrated_lufs: integrated_lufs,
+        true_peak_dbtp: true_peak_dbtp,
+        clipped_samples: clipped,
+        pop_events: pops,
+    }
+}

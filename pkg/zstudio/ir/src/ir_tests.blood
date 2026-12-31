@@ -4437,3 +4437,133 @@ test "cycle4 sequence frame cache matches uncached render pixel-for-pixel for st
     }
 }
 
+test "cycle5: solid shader override and audio piano-roll notes/patch override round-trip" {
+    // 1. ShaderGraph JSON encode/decode + solid(<name>).shader override
+    let sg = zcad.ShaderGraph {
+        nodes: [
+            zcad.ZslNode { kind: .ConstColor, in0: 0, in1: 0, in2: 0, a: 0.2, b: 0.6, c: 0.9 },
+            zcad.ZslNode { kind: .ConstScalar, in0: 0, in1: 0, in2: 0, a: 0.35, b: 0.0, c: 0.0 },
+        ],
+        color_out: .Some(0),
+        roughness_out: .Some(1),
+        metallic_out: .None,
+        emissive_out: .None,
+        emissive_strength: 1.5,
+        bump_out: .None,
+        bump_strength: 0.25,
+    }
+    let sg_json = encode_shader_graph_override(sg)
+    let .Some(sg_dec) = decode_shader_graph_override(sg_json) else {
+        assert false
+        return ()
+    }
+    assert sg_dec.nodes.len() == 2
+    assert sg_dec.color_out is .Some(cid) && cid == 0
+    assert sg_dec.roughness_out is .Some(rid) && rid == 1
+    assert std.f32.abs(sg_dec.emissive_strength - 1.5) < 1e-4
+    assert std.f32.abs(sg_dec.bump_strength - 0.25) < 1e-4
+
+    // 2. NoteEvent semicolon override encode/decode (skipping malformed entries)
+    let notes: Vec<zmedia.NoteEvent> = [
+        zmedia.NoteEvent { midi_note: 60, start_sec: 0.0, dur_sec: 0.5, velocity: 0.85 },
+        zmedia.NoteEvent { midi_note: 64, start_sec: 0.5, dur_sec: 0.5, velocity: 0.75 },
+    ]
+    let encoded_notes = encode_note_events_override(notes.view_of())
+    let decoded_notes = decode_note_events_override("${encoded_notes};bad,entry;1.0,0.0,72,0.5")
+    assert decoded_notes.len() == 2
+    assert decoded_notes[0].midi_note == 60 && std.f64.abs(decoded_notes[0].start_sec - 0.0) < 1e-6
+    assert decoded_notes[1].midi_note == 64 && std.f64.abs(decoded_notes[1].dur_sec - 0.5) < 1e-6
+
+    // 3. Apply both solid(<name>).shader and comp(<c>).audio(<t>).notes + .patch overrides
+    let doc = empty_document()
+    let cube = zcad.box_solid(10.0, 10.0, 10.0)?
+    doc.solids.parts.push(("cube", cube))
+    doc.solids.materials.push(zcad.Material {
+        name: "base",
+        color: [0.8, 0.8, 0.8, 1.0],
+        metallic: 0.0,
+        roughness: 0.5,
+    })
+
+    let base_notes: Vec<zmedia.NoteEvent> = [
+        zmedia.NoteEvent { midi_note: 48, start_sec: 0.0, dur_sec: 0.25, velocity: 0.6 },
+    ]
+    let base_buf = zmedia.render_poly_notes(base_notes.view_of(), .SubBass, 48000, 0.9, 1.0)?
+    doc.comps.push(Composition {
+        name: "main",
+        width: 32,
+        height: 32,
+        fps: zmotion.FrameRate.fps_24(),
+        duration_ticks: zmotion.TICKS_PER_SEC * 2,
+        background: zvector.Color.rgba(0.0, 0.0, 0.0, 1.0),
+        sequences: [],
+        layers: [],
+        audio_tracks: [
+            zmedia.AudioTrack {
+                start_sample: 0,
+                gain: 0.8,
+                pan: 0.0,
+                fade_in_samples: 0,
+                fade_out_samples: 0,
+                buffer: base_buf,
+            },
+        ],
+        audio_meta: [
+            AudioTrackMeta {
+                name: "lead",
+                notes: base_notes,
+                synth_patch: .Some(.SubBass),
+                score_bpm: 128.0,
+                start_sec: 0.25,
+            },
+        ],
+    })
+
+    // Verify JSON round-trip preserves AudioTrackMeta piano-roll fields
+    let jw = std.json.Writer.new()
+    write_document(mut jw, doc)
+    let doc_json = jw.finish()
+    let parsed_doc = std.json.Doc.parse(doc_json) catch {
+        std.json.Bad { .. } => { assert false; return () }
+    }
+    let doc_rt = read_document(parsed_doc.root())?
+    assert doc_rt.comps[0].audio_meta.len() == 1
+    assert doc_rt.comps[0].audio_meta[0].notes.len() == 1
+    assert doc_rt.comps[0].audio_meta[0].notes[0].midi_note == 48
+    assert doc_rt.comps[0].audio_meta[0].synth_patch is .Some(sp0) && sp0 == .SubBass
+    assert std.f64.abs(doc_rt.comps[0].audio_meta[0].score_bpm - 128.0) < 1e-6
+    assert std.f64.abs(doc_rt.comps[0].audio_meta[0].start_sec - 0.25) < 1e-6
+
+    doc.overrides.entries.insert("solid(cube).shader", .Text(sg_json))
+    doc.overrides.entries.insert("comp(main).audio(lead).notes", .Text(encoded_notes))
+    doc.overrides.entries.insert("comp(main).audio(lead).patch", .Text("pluck"))
+
+    let eff_scene = resolve_effective_scene(doc)?
+    let eff_mi = eff_scene.parts[0].1.fmat[0].to_u64()
+    assert eff_scene.materials[eff_mi].shader is .Some(eff_sg) && eff_sg.nodes.len() == 2
+
+    let (eff_comp, _) = resolve_effective_comp(doc, doc.comps[0])
+    assert eff_comp.audio_meta[0].notes.len() == 2
+    assert eff_comp.audio_meta[0].synth_patch is .Some(eff_p) && eff_p == .Pluck
+    let re_buf = eff_comp.audio_tracks[0].buffer
+    let base_len = doc.comps[0].audio_tracks[0].buffer.samples.len()
+    assert re_buf.samples.len() != base_len
+    let peak: f32 = 0.0
+    for i in 0..re_buf.samples.len() {
+        let av = std.f32.abs(re_buf.samples[i])
+        if av > peak { peak = av }
+    }
+    assert peak > 0.05
+
+    // Verify render_audio_parallel matches render_audio
+    let a_seq = render_audio(doc, "main")?
+    let .Some(a_par) = (provide { std.tasks.PoolTasks } { render_audio_parallel(doc, "main")? }) else {
+        assert false
+        return ()
+    }
+    assert a_par.samples.len() == a_seq.samples.len()
+    for i in 0..a_seq.samples.len() {
+        assert std.f32.abs(a_par.samples[i] - a_seq.samples[i]) <= 1e-5
+    }
+}
+

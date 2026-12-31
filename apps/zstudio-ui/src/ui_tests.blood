@@ -2592,3 +2592,221 @@ block = box(12, 10, 8) | mat("steel", metallic=0.8, roughness=0.3)
     let m4 = parse_args(["--at"])
     assert m4.error is .Some(e4) && e4.contains("missing value for '--at'")
 }
+
+test "cycle5 visual zsl node graph drawer opens on 1-frame 3d cad edits shader override and undoes cleanly" {
+    // 1) CLI flags parse cleanly (--nodes, --piano, --cpu, --gpu)
+    let o_nodes = parse_args(["--nodes", "--cpu"])
+    assert o_nodes.error.is_none()
+    assert o_nodes.node_graph_open
+    assert o_nodes.gpu_vk_enabled == .Some(false)
+
+    let o_gpu = parse_args(["--gpu", "--piano"])
+    assert o_gpu.error.is_none()
+    assert o_gpu.piano_roll_open
+    assert o_gpu.gpu_vk_enabled == .Some(true)
+
+    // 2) Opens on a 1-frame pure 3D CAD scene
+    let src_3d = """
+    units("mm")
+    hero = box(24, 24, 12) | bevel(vertical, 0.8) | mat("titanium", metallic=0.82, roughness=0.28)
+    """
+    let st = open_from_source(src_3d, .None, false)
+    st.proxy_half = true
+    assert st.total_frames == 1
+    assert !st.node_graph_open
+    assert st.gpu_vk_enabled
+
+    // Shift+N opens Node Graph even when total_frames == 1
+    let sc = ui.Scene.open<StudioMsg>(4096, 1180.0, 740.0)
+    defer sc.close()
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let _k0 = sc.step_outline_with(st, mut shell, text, draw_studio)
+    sc.input_with(mut st, ui.Input.Key { key: .Char { ch: 78u32 }, mods: ui.Mods { shift: true } }, draw_studio, |mut s: StudioState, move msg: StudioMsg, move cmds: ui.Cmds<StudioMsg>| -> ui.Cmds<StudioMsg> {
+        apply_msg(mut s, move msg)
+        cmds
+    })
+    assert st.node_graph_open
+    assert !st.piano_roll_open
+    step_headless_studio(st)
+
+    // Shift+V toggles gpu_vk_enabled
+    sc.input_with(mut st, ui.Input.Key { key: .Char { ch: 86u32 }, mods: ui.Mods { shift: true } }, draw_studio, |mut s: StudioState, move msg: StudioMsg, move cmds: ui.Cmds<StudioMsg>| -> ui.Cmds<StudioMsg> {
+        apply_msg(mut s, move msg)
+        cmds
+    })
+    assert !st.gpu_vk_enabled
+    apply_msg(mut st, .ToggleGpuViewport)
+    assert st.gpu_vk_enabled
+
+    // 3) Apply MarbleVein preset -> commits solid(hero).shader override & updates viewport
+    let px_before = copy_pixels(st.viewport_rgba.pixels.view_of())
+    apply_msg(mut st, .ApplyZslPreset(0u8))
+    assert st.undo_count == 1
+    let sg_ov = active_solid_shader_graph(st.session.doc_view(), "hero")
+    assert sg_ov.nodes.len() >= 5
+    assert sg_ov.color_out.is_some()
+    assert st.session.doc_view().overrides.entries.get_view("solid(hero).shader").is_some()
+    assert bytes_differ(px_before.view_of(), st.viewport_rgba.pixels.view_of())
+    step_headless_studio(st)
+
+    // 4) Add a Voronoi node, edit its scale param, drag node position smoothly
+    let n_before = sg_ov.nodes.len()
+    apply_msg(mut st, .AddZslNode(.Voronoi3D))
+    let sg_after_add = active_solid_shader_graph(st.session.doc_view(), "hero")
+    assert sg_after_add.nodes.len() == n_before + 1
+    let added_idx = (sg_after_add.nodes.len() - 1).to_u32()
+    apply_msg(mut st, .SetZslNodeParam { node: added_idx, param_idx: 0u8, val: 0.42 })
+    let sg_after_param = active_solid_shader_graph(st.session.doc_view(), "hero")
+    assert std.f32.abs(sg_after_param.nodes[added_idx.to_u64()].a - 0.42) < 0.01
+
+    apply_msg(mut st, .DragZslNodeStart { node: 0u32, x: 40.0, y: 40.0 })
+    apply_msg(mut st, .DragZslNodeMove { x: 110.0, y: 85.0 })
+    apply_msg(mut st, .DragZslNodeEnd)
+    assert st.zsl_drag_node.is_none()
+    assert st.zsl_node_positions.len() == sg_after_param.nodes.len()
+    step_headless_studio(st)
+
+    // 5) Undo reverts param edit cleanly, and ResetZslShader clears the override
+    apply_msg(mut st, .Undo)
+    let sg_after_undo = active_solid_shader_graph(st.session.doc_view(), "hero")
+    assert std.f32.abs(sg_after_undo.nodes[added_idx.to_u64()].a - 0.42) > 0.05
+
+    apply_msg(mut st, .ResetZslShader)
+    assert st.session.doc_view().overrides.entries.get_view("solid(hero).shader").is_none()
+    assert active_solid_shader_graph(st.session.doc_view(), "hero").nodes.len() == 0
+}
+
+test "cycle5 piano roll midi composer adds deletes edits notes exports valid smf mid and switches synth patch" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("zstudio_ui_midi_")?
+        defer td.close_quiet()
+
+        let src = """
+        units("mm")
+        comp "film" 320x180 @15fps 2s {
+          bg("#09090b")
+          seq "intro" 2.0s {
+            rect(name="card", x=40, y=40, w=240, h=100, rx=8, fill="#18181b", z=5)
+          }
+        }
+        """
+        let zs_path = std.path.join(td.path(), "score_scene.zs")
+        let mid_path = std.path.join(td.path(), "score_scene.mid")
+        let bytes = std.bytes.Bytes.with_capacity(src.len())
+        bytes.push_str(src)
+        std.sys.Fs.write_atomic(zs_path, bytes.view_of())?
+
+        let st = open_from_source(src, .Some(zs_path), false)
+        st.proxy_half = true
+        // Open Node Graph first, then Shift+K should open Piano Roll & close Node Graph
+        apply_msg(mut st, .ToggleNodeGraph)
+        assert st.node_graph_open
+
+        let sc = ui.Scene.open<StudioMsg>(4096, 1180.0, 740.0)
+        defer sc.close()
+        let shell = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _k0 = sc.step_outline_with(st, mut shell, text, draw_studio)
+        sc.input_with(mut st, ui.Input.Key { key: .Char { ch: 75u32 }, mods: ui.Mods { shift: true } }, draw_studio, |mut s: StudioState, move msg: StudioMsg, move cmds: ui.Cmds<StudioMsg>| -> ui.Cmds<StudioMsg> {
+            apply_msg(mut s, move msg)
+            cmds
+        })
+        assert st.piano_roll_open
+        assert !st.node_graph_open
+
+        // Switch synth patch to Pluck (index 4 -> "pluck")
+        apply_msg(mut st, .PianoSetPatch(4u8))
+        let ov_patch = st.session.doc_view().overrides.entries.get_view("comp(film).audio(synth_1).patch")
+        assert ov_patch is .Some(pv) && pv is .Text(ps) && ps == "pluck"
+        assert active_piano_patch(st.session.doc_view(), "film", "synth_1") == .Pluck
+
+        // Add two quantized notes (C4 @ beat 0.0, E4 @ beat 1.25)
+        apply_msg(mut st, .PianoClickGrid { beat: 0.12, midi: 60u8 })
+        apply_msg(mut st, .PianoClickGrid { beat: 1.30, midi: 64u8 })
+        let notes = active_piano_notes(st.session.doc_view(), "film", "synth_1")
+        assert notes.len() == 2
+        assert notes[0].midi_note == 60u8
+        assert notes[1].midi_note == 64u8
+        step_headless_studio(st)
+
+        // Audition synthesizes finite stereo PCM audio buffer
+        let aud_opt = render_piano_audition_buf(st)
+        assert aud_opt is .Some(abuf) && abuf.channels == 2 && abuf.samples.len() > 0
+        apply_msg(mut st, .PianoAudition)
+        assert st.pending_piano_audition
+
+        // Export valid SMF .mid file and round-trip parse it back to 2 notes
+        apply_msg(mut st, .PianoExportMidi)
+        assert st.pending_piano_export_midi
+        let (ok, _msg) = export_piano_midi_file(st)
+        assert ok
+        assert std.sys.Fs.exists(mid_path)?
+        let raw_mid = std.sys.Fs.read(mid_path) catch {
+            _ => {
+                assert false
+                return ()
+            }
+        }
+        assert raw_mid.len() >= 14
+        assert raw_mid[0] == 77u8 && raw_mid[1] == 84u8 && raw_mid[2] == 104u8 && raw_mid[3] == 100u8 // "MThd"
+        let parsed = zmedia.parse_midi_smf(raw_mid.view_of()) catch {
+            _ => {
+                assert false
+                return ()
+            }
+        }
+        assert parsed.len() == 2
+
+        // Clicking existing C4 selects it, then PianoDeleteSelected removes it cleanly
+        apply_msg(mut st, .PianoClickGrid { beat: 0.1, midi: 60u8 })
+        assert st.piano_selected_note == .Some(0u64)
+        apply_msg(mut st, .PianoDeleteSelected)
+        let notes_after = active_piano_notes(st.session.doc_view(), "film", "synth_1")
+        assert notes_after.len() == 1
+        assert notes_after[0].midi_note == 64u8
+
+        // Octave shift clamps safely
+        apply_msg(mut st, .PianoShiftOctave(1))
+        assert st.piano_octave_offset == 1
+        apply_msg(mut st, .PianoShiftOctave(5))
+        assert st.piano_octave_offset == 2
+        step_headless_studio(st)
+    }
+}
+
+test "cycle5 vulkan gpu_vk offscreen 3d render and fallback contract" {
+    provide { GpuShim } {
+        let b = zcad.box_solid(12.0, 10.0, 8.0)?
+        let bb = b.bbox()
+        let mat = zcad.Material { name: "titanium", color: [0.78, 0.82, 0.88, 1.0], metallic: 0.88, roughness: 0.24 }
+        let scene = zcad.Scene3D {
+            units: "mm",
+            parts: [("block", b)],
+            materials: [mat],
+        }
+        let (yaw, pitch) = zcad.orbit_angles_for_preset(.Iso)
+        let (eye, target, up, fov) = zcad.orbit_camera(bb, yaw, pitch, 1.0, 0.0, 0.0)
+        let avail = gpu_vk_available()
+        let out = try_render_vulkan_3d(scene, 160, 120, eye, target, up, fov, zcad.RenderConfig {})
+        if avail {
+            if out is .Some(img) {
+                assert img.width == 160 && img.height == 120
+                assert img.pixels.len() == 160 * 120 * 4
+                let non_bg: u64 = 0
+                for pi in 0..(160u64 * 120u64) {
+                    let off = pi * 4
+                    if img.pixels[off] > 40u8 || img.pixels[off + 1] > 40u8 || img.pixels[off + 2] > 40u8 {
+                        non_bg += 1
+                    }
+                }
+                assert non_bg > 200
+            } else {
+                assert false
+            }
+        } else {
+            assert out is .None
+        }
+        gpu_vk_shutdown()
+    }
+}

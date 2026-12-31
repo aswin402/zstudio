@@ -1172,7 +1172,7 @@ pub fn pack_scene_for_gpu(scene: zcad.Scene3D) -> PackedGpuScene {
 
 /// Packs the active scene environment map as raw linear HDR IEEE 754 `Rgba16Float` (8 bytes/pixel)
 /// so PMREM IBL highlights preserve full dynamic range without Reinhard truncation.
-priv fn pack_env_rgba16f(scene: zcad.Scene3D) -> (Vec<u8>, u32, u32) {
+pub fn pack_env_rgba16f(scene: zcad.Scene3D) -> (Vec<u8>, u32, u32) {
     let active_env: zcad.EnvMap = match scene.custom_env {
         .Some(ref_env) => zcad.clone_env_map(ref_env),
         .None => zcad.build_preset_env(scene.env_preset, scene.env_intensity, scene.env_rotation_deg),
@@ -1204,11 +1204,16 @@ priv fn pack_env_rgba16f(scene: zcad.Scene3D) -> (Vec<u8>, u32, u32) {
     (out, env_w, env_h)
 }
 
-priv fn build_camera_uniform_bytes(
+/// Packs the 192-byte `StudioCameraUniforms` buffer for an explicit right-handed camera
+/// (`view_proj`, `inv_view_proj`, `camera_pos_env_intensity`, `env_params`, `fog_color_density`, `fog_range_counts`).
+/// `zcad.Mat4.perspective` already maps depth to `[0, 1]` for Vulkan/WebGPU.
+pub fn build_camera_uniform_bytes_from_cam(
     scene: zcad.Scene3D,
     width: u32,
     height: u32,
-    view: zcad.ViewPreset,
+    eye: zcad.Vec3,
+    target: zcad.Vec3,
+    up: zcad.Vec3,
     fov_deg: f64,
     exposure: f32,
 ) -> Vec<u8> {
@@ -1226,28 +1231,18 @@ priv fn build_camera_uniform_bytes(
             max: zcad.Vec3 { x: 1.0, y: 1.0, z: 1.0 },
         }
     }
-    let dir = match view {
-        .Front => zcad.Vec3 { x: 0.0, y: -1.0, z: 0.0 },
-        .Back => zcad.Vec3 { x: 0.0, y: 1.0, z: 0.0 },
-        .Left => zcad.Vec3 { x: -1.0, y: 0.0, z: 0.0 },
-        .Right => zcad.Vec3 { x: 1.0, y: 0.0, z: 0.0 },
-        .Top => zcad.Vec3 { x: 0.0, y: -0.001, z: 1.0 },
-        .Bottom => zcad.Vec3 { x: 0.0, y: 0.001, z: -1.0 },
-        _ => zcad.Vec3 { x: 0.68, y: -0.72, z: 0.55 },
-    }
-    let up = if view is .Top || view is .Bottom { zcad.Vec3 { x: 0.0, y: 1.0, z: 0.0 } } else { zcad.Vec3 { x: 0.0, y: 0.0, z: 1.0 } }
-    let dist = zcad.fit_bbox_camera_dist(bb, dir, up, safe_fov, aspect, 0.78)
-    let c = bb.center()
-    let dlen = std.f64.max(std.f64.sqrt(dir.x * dir.x + dir.y * dir.y + dir.z * dir.z), 1e-9)
-    let eye = zcad.Vec3 {
-        x: c.x + (dir.x / dlen) * dist,
-        y: c.y + (dir.y / dlen) * dist,
-        z: c.z + (dir.z / dlen) * dist,
-    }
+    let dx = eye.x - target.x
+    let dy = eye.y - target.y
+    let dz = eye.z - target.z
+    let dist = std.f64.max(std.f64.sqrt(dx * dx + dy * dy + dz * dz), 0.01)
     let rad = std.f64.max(0.5, bb.diagonal() * 0.5)
-    let near = std.f64.max(0.01, rad * 0.05)
+    let near = if dist >= rad * 2.5 {
+        std.f64.max(0.01, rad * 0.05)
+    } else {
+        std.f64.max(0.01, std.f64.min(rad * 0.05, dist * 0.02))
+    }
     let far = std.f64.max(near + 10.0, dist + rad * 6.0)
-    let vm = zcad.Mat4.look_at(eye, c, up)
+    let vm = zcad.Mat4.look_at(eye, target, up)
     let pm = zcad.Mat4.perspective(safe_fov * (std.f64.PI / 180.0), aspect, near, far)
     let vp = zcad.Mat4.mul(pm, vm)
     let inv_vp = mat4_inverse(vp.m)
@@ -1285,7 +1280,48 @@ priv fn build_camera_uniform_bytes(
     out
 }
 
-priv fn build_post_uniform_bytes(config: zcad.RenderConfig, hdr_reinhard_encoded: bool) -> Vec<u8> {
+pub fn build_camera_uniform_bytes(
+    scene: zcad.Scene3D,
+    width: u32,
+    height: u32,
+    view: zcad.ViewPreset,
+    fov_deg: f64,
+    exposure: f32,
+) -> Vec<u8> {
+    let safe_fov = std.f64.clamp(fov_deg, 5.0, 120.0)
+    let aspect = std.f64.max(width.to_f64() / std.f64.max(height.to_f64(), 1.0), 0.1)
+    let bb = zcad.BBox3.empty()
+    for i in 0..scene.parts.len() {
+        bb = bb.union(scene.parts[i].1.bbox())
+    }
+    if !bb.is_valid() {
+        bb = zcad.BBox3 {
+            min: zcad.Vec3 { x: -1.0, y: -1.0, z: -1.0 },
+            max: zcad.Vec3 { x: 1.0, y: 1.0, z: 1.0 },
+        }
+    }
+    let dir = match view {
+        .Front => zcad.Vec3 { x: 0.0, y: -1.0, z: 0.0 },
+        .Back => zcad.Vec3 { x: 0.0, y: 1.0, z: 0.0 },
+        .Left => zcad.Vec3 { x: -1.0, y: 0.0, z: 0.0 },
+        .Right => zcad.Vec3 { x: 1.0, y: 0.0, z: 0.0 },
+        .Top => zcad.Vec3 { x: 0.0, y: -0.001, z: 1.0 },
+        .Bottom => zcad.Vec3 { x: 0.0, y: 0.001, z: -1.0 },
+        _ => zcad.Vec3 { x: 0.68, y: -0.72, z: 0.55 },
+    }
+    let up = if view is .Top || view is .Bottom { zcad.Vec3 { x: 0.0, y: 1.0, z: 0.0 } } else { zcad.Vec3 { x: 0.0, y: 0.0, z: 1.0 } }
+    let dist = zcad.fit_bbox_camera_dist(bb, dir, up, safe_fov, aspect, 0.78)
+    let c = bb.center()
+    let dlen = std.f64.max(std.f64.sqrt(dir.x * dir.x + dir.y * dir.y + dir.z * dir.z), 1e-9)
+    let eye = zcad.Vec3 {
+        x: c.x + (dir.x / dlen) * dist,
+        y: c.y + (dir.y / dlen) * dist,
+        z: c.z + (dir.z / dlen) * dist,
+    }
+    build_camera_uniform_bytes_from_cam(scene, width, height, eye, c, up, safe_fov, exposure)
+}
+
+pub fn build_post_uniform_bytes(config: zcad.RenderConfig, hdr_reinhard_encoded: bool) -> Vec<u8> {
     // 16 bytes matching PostUniforms in BLOOM_AGX_POST_WGSL
     let out: Vec<u8> = Vec.with_capacity(16)
     let exposure: f32 = if config.tonemap == .AgX { 1.0f32 } else { 0.92f32 }

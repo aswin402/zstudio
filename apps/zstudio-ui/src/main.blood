@@ -5,6 +5,9 @@ priv struct LaunchOpts {
     player_mode: bool,
     dopesheet_open: bool,
     graph_open: bool,
+    node_graph_open: bool,
+    piano_roll_open: bool,
+    gpu_vk_enabled: Option<bool>,
     graph_track: Option<u64>,
     gizmo_mode: Option<GizmoMode>,
     layer_name: Option<str>,
@@ -34,7 +37,7 @@ priv fn usage_text() -> str {
     """
     zstudio-ui - live-reloading native desktop Studio & read-only Player
     Usage:
-      zstudio-ui [file.zs] [--player] [--dopesheet] [--graph] [--graph-track <idx>] [--gizmo off|move|rotate|scale|pen|warp|paint] [--layer <name>] [--color] [--curve rgb|r|g|b] [--mixer] [--scope histogram|parade|waveform|vectorscope] [--proxy] [--watch] [--bridge [state.json]] [--split] [--view 2d|iso|quad|top|front|right|bottom] [--mode shaded|clay|wireframe|section|pathtrace|pt] [--channel final|albedo|normal|ao|curvature|thickness|roughness|metallic] [--samples <1..256>] [--bounces <1..12>] [--no-denoise] [--at <sec>] [--screenshot <path.png>] [--help]
+      zstudio-ui [file.zs] [--player] [--dopesheet] [--graph] [--nodes] [--piano] [--gpu|--cpu] [--graph-track <idx>] [--gizmo off|move|rotate|scale|pen|warp|paint] [--layer <name>] [--color] [--curve rgb|r|g|b] [--mixer] [--scope histogram|parade|waveform|vectorscope] [--proxy] [--watch] [--bridge [state.json]] [--split] [--view 2d|iso|quad|top|front|right|bottom] [--mode shaded|clay|wireframe|section|pathtrace|pt] [--channel final|albedo|normal|ao|curvature|thickness|roughness|metallic] [--samples <1..256>] [--bounces <1..12>] [--no-denoise] [--at <sec>] [--screenshot <path.png>] [--help]
     """
 }
 
@@ -89,6 +92,9 @@ priv fn parse_args(args: [str]) -> LaunchOpts {
         player_mode: false,
         dopesheet_open: false,
         graph_open: false,
+        node_graph_open: false,
+        piano_roll_open: false,
+        gpu_vk_enabled: .None,
         graph_track: .None,
         gizmo_mode: .None,
         layer_name: .None,
@@ -125,6 +131,14 @@ priv fn parse_args(args: [str]) -> LaunchOpts {
             opts.dopesheet_open = true
         } else if a == "--graph" {
             opts.graph_open = true
+        } else if a == "--nodes" {
+            opts.node_graph_open = true
+        } else if a == "--piano" {
+            opts.piano_roll_open = true
+        } else if a == "--gpu" {
+            opts.gpu_vk_enabled = .Some(true)
+        } else if a == "--cpu" {
+            opts.gpu_vk_enabled = .Some(false)
         } else if a == "--color" {
             opts.color_tab = true
         } else if a == "--mixer" || a == "--audio" {
@@ -361,7 +375,7 @@ priv fn frame_interval_ms(fps: zmotion.FrameRate, speed_idx: u64) -> i64 {
     std.num.clamp<i64>(scaled, 16, 2000)
 }
 
-priv fn run_app(opts: LaunchOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.tasks.Tasks, ui.WindowHost, AudioShim } {
+priv fn run_app(opts: LaunchOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.tasks.Tasks, ui.WindowHost, AudioShim, GpuShim } {
     let state = match opts.file_path {
         .Some(path) => {
             let exists = std.sys.Fs.exists(path) catch {
@@ -377,7 +391,21 @@ priv fn run_app(opts: LaunchOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
     }
 
     let need_rerender = false
-    if opts.graph_open {
+    if opts.gpu_vk_enabled is .Some(gv) {
+        state.gpu_vk_enabled = gv
+    }
+    if opts.node_graph_open {
+        state.node_graph_open = true
+        state.piano_roll_open = false
+        state.dopesheet_open = false
+        state.graph_open = false
+        ensure_zsl_solid_selected(mut state)
+    } else if opts.piano_roll_open {
+        state.piano_roll_open = true
+        state.node_graph_open = false
+        state.dopesheet_open = false
+        state.graph_open = false
+    } else if opts.graph_open {
         state.graph_open = true
         state.dopesheet_open = false
         if opts.graph_track is .Some(gi) {
@@ -508,7 +536,7 @@ priv fn run_app(opts: LaunchOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
         need_rerender = true
     }
     if need_rerender {
-        render_viewport_parallel(mut state, false)
+        render_viewport_gpu_or_cpu(mut state, false)
     }
     if state.active_tab == .Color && state.scope_mode != .Histogram {
         ensure_broadcast_scopes(mut state)
@@ -585,6 +613,7 @@ priv fn run_app(opts: LaunchOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
         if !window_opened {
             if !r.is_open(StudioWin.Main) {
                 audio_output_stop()
+    gpu_vk_shutdown()
                 std.sys.Stdio.eprintln("zstudio-ui: failed to open native window (on Linux install wgpu-native v29 into /usr/local/{include/webgpu,lib} via scripts/build-ui-linux.sh, or pass --screenshot <out.png>)")
                 return 2
             }
@@ -623,9 +652,25 @@ priv fn run_app(opts: LaunchOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
         }
         if state.pending_export {
             state.pending_export = false
-            let (_ok, msg) = export_active_format_parallel(state)
-            state.status_text = msg.clone()
-            state.toast_text = .Some(msg)
+            let (_ok, exp_msg) = export_active_format_parallel(state)
+            state.status_text = exp_msg.clone()
+            state.toast_text = .Some(exp_msg)
+            r.invalidate(StudioWin.Main)
+        }
+        if state.pending_piano_audition {
+            state.pending_piano_audition = false
+            if !state.audio_muted && audio_output_available() {
+                if render_piano_audition_buf(state) is .Some(abuf) {
+                    let _ = audio_output_play_from_frame(abuf, 0u64, state.fps)
+                }
+            }
+            r.invalidate(StudioWin.Main)
+        }
+        if state.pending_piano_export_midi {
+            state.pending_piano_export_midi = false
+            let (_ok, midi_msg) = export_piano_midi_file(state)
+            state.status_text = midi_msg.clone()
+            state.toast_text = .Some(midi_msg)
             r.invalidate(StudioWin.Main)
         }
         if state.watch_tick_pending {
@@ -655,7 +700,7 @@ priv fn run_app(opts: LaunchOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
         if state.bridge_path.is_some() {
             let _ = flush_bridge_state_if_needed(mut state)
         }
-        let _did_render = flush_pending_render_parallel(mut state)
+        let _did_render = flush_pending_render_gpu_or_cpu(mut state)
         if state.viewport_dirty {
             let cur_img = state.viewport_img
             let pixels = state.viewport_rgba.pixels.view_of()
@@ -680,6 +725,7 @@ priv fn run_app(opts: LaunchOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
         }
     }
     audio_output_stop()
+    gpu_vk_shutdown()
     let final_img = state.viewport_img
     if !final_img.is_none() {
         let _ = r.with_window(StudioWin.Main, |mut w: ui.Window| {
@@ -696,17 +742,19 @@ pub fn main() -> u8 {
             provide { std.tasks.PoolTasks } {
                 provide { ui.WindowHost } {
                     provide { AudioShim } {
-                        let args = std.os.args()
-                        let opts = parse_args(args.view_of())
-                        if opts.show_help {
-                            let _ = write_stdout_line(usage_text())
-                            return 0
+                        provide { GpuShim } {
+                            let args = std.os.args()
+                            let opts = parse_args(args.view_of())
+                            if opts.show_help {
+                                let _ = write_stdout_line(usage_text())
+                                return 0
+                            }
+                            if opts.error is .Some(err) {
+                                std.sys.Stdio.eprintln("zstudio-ui: $err")
+                                return 1
+                            }
+                            run_app(opts)
                         }
-                        if opts.error is .Some(err) {
-                            std.sys.Stdio.eprintln("zstudio-ui: $err")
-                            return 1
-                        }
-                        run_app(opts)
                     }
                 }
             }

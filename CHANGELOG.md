@@ -6,6 +6,38 @@ The format follows user-facing release notes organized by capability, highlighti
 
 ---
 
+## [0.5.0] — 2026-12-31
+
+**Live Hardware Vulkan 3D PBR Viewport, ReSTIR-DI + Emissive NEE Path Tracing, Visual ZSL Shader Node Graph, Multi-Track Piano-Roll MIDI Composer & 16-Core Parallel Audio Mastering/FLAC** — Cycle 5 studio milestone (`415/415` passing tests, `0` lint warnings, `0` external runtime binaries, `caps: []` across all 9 `pkg/` libraries).
+
+### ✨ New Features
+
+- **Live Hardware Vulkan `wgpu-native v29` 3D PBR Viewport (`apps/zstudio-ui/src/{gpu_shim.c,gpu_vk.blood}`, `pkg/zstudio/gpu/src/pipeline.blood`):**
+  - Added an offscreen Vulkan 3D PBR renderer over `wgpu-native v29` (loaded dynamically via `dlsym` / `dlopen("libwgpu_native.so")` with automatic CPU fallback) executing Pass 1 `MESH_PHYSICAL_PMREM_WGSL` into `RGBA16Float` with a hardware `Depth32Float` Z-buffer and Pass 2 `BLOOM_AGX_POST_WGSL` into `RGBA8Unorm` with 256-byte-aligned readback and `mesh_hash` GPU vertex/index caching.
+  - Added `Shift+V` live GPU/CPU viewport toggling and `--gpu` / `--cpu` CLI flags in `zstudio-ui`, seamlessly falling back to CPU `zcad` when solids use refractive transmission, procedural ZSL shaders, or custom UV textures.
+- **Bitterli et al. (SIGGRAPH 2020) ReSTIR-DI & Power-Weighted Emissive Triangle CDF NEE (`pkg/zcad/src/pathtrace.blood`):**
+  - Added 32-byte `PtReservoir` Weighted Reservoir Sampling (`pt_reservoir_empty/update/finalize/merge_unbiased`), power-weighted light CDF importance sampling, `O(1)` shadow-ray multi-light RIS (`M = min(n_lights, 8)` for scenes with `>= 4` lights), and parallel unbiased spatial neighbor reuse (`pt_restir_spatial_reuse_parallel`) — rendering a 16-light + emissive-mesh scene at 16 spp + SVGF in **`2.38 s`**.
+  - Added `PtEmissiveTable` power-weighted emissive mesh triangle CDF sampling with Owen-Sobol QMC next-event estimation and Power Heuristic MIS against BSDF bounces, improving raw path-trace noise Laplacian (`6.660 → 6.553`).
+- **Interactive Visual ZSL Shader Node-Graph Editor (`Shift+N` / `--nodes`, `apps/zstudio-ui` & `pkg/zstudio/ir`):**
+  - Full visual DAG editor for procedural 3D ZSL shaders (works on both 1-frame CAD solids and animated comps) with architectural grid, typed cubic-Bézier wire noodles, circular port sockets, native hardware-AA rounded node cards with automatic sub-column wrapping for 20+ node graphs, draggable node layout, `+ Noise / + Worley / + Checker / + Ramp / + Fresnel / + Mix` node insertion, 4 curated PBR presets (`Marble`, `Metal`, `Plasma`, `Carbon`), live Param A/B/C sliders, automatic selection of the first shaded solid on open, and non-destructive `solid(<name>).shader` override persistence with full undo/redo.
+- **Interactive Multi-Track Piano-Roll MIDI & Score Composer (`Shift+K` / `--piano`, `apps/zstudio-ui`, `pkg/zstudio/ir`, `pkg/zstudio/dsl`):**
+  - Full DAW-grade multi-track Piano Roll spanning 3 octaves (`C3..C6`) with `-Oct`/`+Oct` shift, dimmed multi-track ghost notes for harmonic context, velocity-shaded active note bars, live red playhead synced to the timeline, track selector pills, 7 synth patch selector chips (`Sub / Saw / EPiano / Pad / Pluck / Bell / 808`), click-to-add/select quantized MIDI editing, `Del`, live `Audition` synthesis, standard SMF `Export .mid`, and non-destructive `comp(<c>).audio(<t>).{notes,patch}` IR overrides with automatic re-synthesis.
+
+### 🔧 Performance & Parallel Audio DSP (`pkg/zmedia`, `pkg/zstudio/ir`, `apps/zstudio-cli`)
+
+- **16-Core Parallel Audio Mastering DSP, BS.1770-4 True-Peak & Frame-Parallel FLAC:**
+  - Parallelized mastering EQ3, de-esser, spectral denoise, stereo reverb, soft limiter, LUFS normalization, chunk-parallel 48-tap BS.1770-4 True-Peak + O(N) prefix-sum loudness measurement (`measure_loudness_parallel`), and frame-parallel FLAC encoding (`encode_flac_parallel` / `encode_flac_frames_for_mp4_parallel`).
+  - **`audio_flac` (3s 4-track polyphonic synth + STFT master + FLAC):** cut from `846.5 ms` (`v0.4.0`) / `1,567.0 ms` (`v0.3.1`) down to **`558.6 ms`** (**`2.81×` faster / `-64.4%` vs `v0.3.1`**, byte-exact `803,527 B`).
+  - **`master_mp4_12f` (12-frame H.264 + FLAC MP4):** cut further from `3,975.3 ms` down to **`3,787.3 ms`** (**`8.66×` faster / `-88.5%` vs `v0.3.1`**).
+- Expanded the pure-Blood test suite from `407` to **`415 / 415` passing tests** (`+8` new tests covering live Vulkan offscreen 3D rendering, ReSTIR-DI WRS/spatial reuse, Emissive CDF NEE, parallel audio mastering/FLAC bit-parity, IR shader/note overrides, Visual ZSL Node Graph, and Piano-Roll MIDI editing + `.mid` export).
+
+### 🐛 Bug Fixes
+
+- Eliminated `ui.canvas.Ctx` `128`-triangle cap truncation in both the ZSL Node-Graph and Piano-Roll drawers by moving grids/wires/ports to zero-triangle canvas strokes, rendering node cards as native hardware-AA UI boxes, and splitting Piano Roll background (`64 <= 128` tris) and note/ghost layers.
+- Fixed bottom `C3` octave label clipping in the Piano Roll keyboard gutter and dense column-0 stacking on complex 20+ node procedural shaders (e.g., `examples/cyber-shader-studio/cyber.zs`).
+
+---
+
 ## [0.4.0] — 2026-12-31
 
 **SOTA Rendering, Geometry, Codec, Audio & 1.85×–8.48× Studio-Wide Performance Leap** — 4 measured research-and-benchmark cycles grounding every subsystem of ZStudio in SIGGRAPH, JCGT, EGSR, HPG, and IEEE algorithms (`407/407` passing tests, `0` warnings, `0` external runtime binaries, `caps: []` across all 9 `pkg/` libraries).

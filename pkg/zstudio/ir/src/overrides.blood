@@ -213,7 +213,7 @@ priv fn is_known_comp_grade_prop(field: str) -> bool {
 }
 
 priv fn is_known_audio_prop(prop: str) -> bool {
-    prop == "gain" || prop == "pan" || prop == "mute" || prop == "solo"
+    prop == "gain" || prop == "pan" || prop == "mute" || prop == "solo" || prop == "notes" || prop == "patch"
 }
 
 priv fn audio_track_matches(audio_meta: [AudioTrackMeta], idx: u64, key: str) -> bool {
@@ -232,10 +232,102 @@ priv fn find_audio_track_index(comp: Composition, key: str) -> Option<u64> {
     .None
 }
 
+/// Encode `zmedia.NoteEvent` items into semicolon-separated `"start,dur,midi,vel"` text
+/// (matching `NoteEvent`'s `start_sec`, `dur_sec`, `midi_note`, `velocity` fields).
+pub fn encode_note_events_override(notes: [zmedia.NoteEvent]) -> str {
+    let parts: Vec<str> = Vec.with_capacity(notes.len())
+    for i in 0..notes.len() {
+        let n = notes[i]
+        let s = "${n.start_sec},${n.dur_sec},${n.midi_note},${n.velocity}"
+        parts.push(s)
+    }
+    std.text.join(parts, ";")
+}
+
+/// Decode semicolon-separated `"start,dur,midi,vel"` note event override text.
+/// Malformed entries are skipped safely.
+pub fn decode_note_events_override(s: str) -> Vec<zmedia.NoteEvent> {
+    let out: Vec<zmedia.NoteEvent> = []
+    let trimmed = s.trim()
+    if trimmed.is_empty() {
+        return out
+    }
+    let items = trimmed.split(";")
+    for i in 0..items.len() {
+        let entry = items[i].trim()
+        if entry.is_empty() {
+            continue
+        }
+        let cols = entry.split(",")
+        if cols.len() < 3 {
+            continue
+        }
+        let start_s = std.num.parse_f64(cols[0].trim()) catch {
+            std.Malformed { .. } => continue,
+        }
+        let dur_s = std.num.parse_f64(cols[1].trim()) catch {
+            std.Malformed { .. } => continue,
+        }
+        let midi_f = std.num.parse_f64(cols[2].trim()) catch {
+            std.Malformed { .. } => continue,
+        }
+        let vel_f: f64 = if cols.len() >= 4 {
+            std.num.parse_f64(cols[3].trim()) catch {
+                std.Malformed { .. } => 0.8,
+            }
+        } else {
+            0.8
+        }
+        if !std.f64.is_finite(start_s) || !std.f64.is_finite(dur_s) || !std.f64.is_finite(midi_f) || !std.f64.is_finite(vel_f) {
+            continue
+        }
+        if dur_s <= 0.0 {
+            continue
+        }
+        let midi_u = std.num.clamp(std.f64.round(midi_f).to_i64(), 0, 127).to_u8()
+        out.push(zmedia.NoteEvent {
+            midi_note: midi_u,
+            start_sec: std.f64.max(0.0, start_s),
+            dur_sec: dur_s,
+            velocity: clamp_f32(vel_f.to_f32(), 0.0, 1.0),
+        })
+    }
+    out
+}
+
+/// Encode a `zcad.ShaderGraph` to compact JSON matching `doc.blood`'s `"shader"` format.
+pub fn encode_shader_graph_override(g: zcad.ShaderGraph) -> str {
+    let w = std.json.Writer.new()
+    write_shader_graph(mut w, g)
+    w.finish()
+}
+
+/// Decode compact JSON produced by `encode_shader_graph_override` back into a `zcad.ShaderGraph`.
+pub fn decode_shader_graph_override(s: str) -> Option<zcad.ShaderGraph> {
+    let parsed = std.json.Doc.parse(s) catch {
+        std.json.Bad { .. } => return .None,
+    }
+    let root = parsed.root()
+    if !root.is_object() {
+        return .None
+    }
+    .Some(read_shader_graph(root))
+}
+
 priv fn apply_audio_mixer_overrides(
     doc: Document,
     comp_name: str,
     audio_meta: [AudioTrackMeta],
+    mut tracks: Vec<zmedia.AudioTrack>,
+) {
+    let meta_copy = clone_audio_meta_vec(audio_meta)
+    apply_audio_mixer_and_notes_overrides(doc, comp_name, mut meta_copy, mut tracks)
+}
+
+priv fn apply_audio_mixer_and_notes_overrides(
+    doc: Document,
+    comp_name: str,
+    mut audio_meta: Vec<AudioTrackMeta>,
     mut tracks: Vec<zmedia.AudioTrack>,
 ) {
     let n = tracks.len()
@@ -246,6 +338,7 @@ priv fn apply_audio_mixer_overrides(
     let pans: Vec<f32> = Vec.with_capacity(n)
     let muted: Vec<bool> = Vec.filled(n, false)
     let soloed: Vec<bool> = Vec.filled(n, false)
+    let resynth: Vec<bool> = Vec.filled(n, false)
     for i in 0..n {
         gains.push(tracks[i].gain)
         pans.push(tracks[i].pan)
@@ -264,7 +357,7 @@ priv fn apply_audio_mixer_overrides(
         }
         if target is .CompAudio { comp: tc, track, prop } && tc == comp_name {
             for ti in 0..n {
-                if !audio_track_matches(audio_meta, ti, track) {
+                if !audio_track_matches(audio_meta.view_of(), ti, track) {
                     continue
                 }
                 if prop == "gain" {
@@ -282,6 +375,32 @@ priv fn apply_audio_mixer_overrides(
                 } else if prop == "solo" {
                     if val is .Bool(b) {
                         soloed[ti] = b
+                    }
+                } else if prop == "notes" {
+                    if val is .Text(s) {
+                        let need = ti + 1
+                        if audio_meta.len() < need {
+                            audio_meta.reserve(need - audio_meta.len())
+                            while audio_meta.len() < need {
+                                audio_meta.push(AudioTrackMeta {})
+                            }
+                        }
+                        audio_meta[ti].notes = decode_note_events_override(s)
+                        resynth[ti] = true
+                    }
+                } else if prop == "patch" {
+                    if val is .Text(patch_name) {
+                        if zmedia.parse_synth_patch(patch_name) is .Some(sp) {
+                            let need = ti + 1
+                            if audio_meta.len() < need {
+                                audio_meta.reserve(need - audio_meta.len())
+                                while audio_meta.len() < need {
+                                    audio_meta.push(AudioTrackMeta {})
+                                }
+                            }
+                            audio_meta[ti].synth_patch = .Some(sp)
+                            resynth[ti] = true
+                        }
                     }
                 }
             }
@@ -301,6 +420,22 @@ priv fn apply_audio_mixer_overrides(
             tracks[i].gain = 0.0
         } else {
             tracks[i].gain = gains[i]
+        }
+        if resynth[i] && i < audio_meta.len() {
+            let sr: u32 = if tracks[i].buffer.sample_rate > 0 { tracks[i].buffer.sample_rate } else { 48000 }
+            let patch = audio_meta[i].synth_patch ?? .ElectricPiano
+            let max_end: f64 = 0.0
+            for ni in 0..audio_meta[i].notes.len() {
+                let n_ev = audio_meta[i].notes[ni]
+                let e = std.f64.max(0.0, n_ev.start_sec) + std.f64.max(0.0, n_ev.dur_sec)
+                if e > max_end {
+                    max_end = e
+                }
+            }
+            let total_sec = std.f64.clamp(max_end + 0.65, 0.25, 600.0)
+            if (try zmedia.render_poly_notes(audio_meta[i].notes.view_of(), patch, sr, total_sec, 1.0)) is .Ok(buf) {
+                tracks[i].buffer = buf
+            }
         }
     }
 }
@@ -443,6 +578,7 @@ priv fn is_known_solid_prop(prop: str) -> bool {
         || prop == "dust"
         || prop == "thin_glow"
         || prop == "paint_strokes"
+        || prop == "shader"
 }
 
 /// Encode a slice of 3D brush strokes into compact JSON arrays:
@@ -1163,7 +1299,7 @@ priv fn resolve_effective_comp(doc: Document, comp: Composition) -> (Composition
             _ => {}
         }
     }
-    apply_audio_mixer_overrides(doc, eff.name, eff.audio_meta.view_of(), mut eff.audio_tracks)
+    apply_audio_mixer_and_notes_overrides(doc, eff.name, mut eff.audio_meta, mut eff.audio_tracks)
     (eff, visible)
 }
 
@@ -1344,6 +1480,7 @@ priv fn resolve_effective_stage_scene(
         let opt_dust: Option<f32> = .None
         let opt_thin_glow: Option<f32> = .None
         let opt_paint_json: Option<str> = .None
+        let opt_shader_json: Option<str> = .None
         let ov_mx: f64 = 0.0
         let ov_my: f64 = 0.0
         let ov_mz: f64 = 0.0
@@ -1423,6 +1560,10 @@ priv fn resolve_effective_stage_scene(
                     if val is .Text(ps) {
                         opt_paint_json = .Some(ps.clone())
                     }
+                } else if prop == "shader" {
+                    if val is .Text(sj) {
+                        opt_shader_json = .Some(sj.clone())
+                    }
                 }
             }
         }
@@ -1448,8 +1589,12 @@ priv fn resolve_effective_stage_scene(
             .Some(raw) => parse_paint_strokes_json(raw),
             .None => [],
         }
+        let opt_shader: Option<zcad.ShaderGraph> = match opt_shader_json {
+            .Some(sj) => decode_shader_graph_override(sj),
+            .None => .None,
+        }
         let has_paint_ov = strokes.len() > 0
-        if opt_color.is_some() || opt_metallic.is_some() || opt_roughness.is_some() || opt_clearcoat.is_some() || has_smart_ov || has_paint_ov {
+        if opt_color.is_some() || opt_metallic.is_some() || opt_roughness.is_some() || opt_clearcoat.is_some() || has_smart_ov || has_paint_ov || opt_shader.is_some() {
             let remap: std.OrderedMap<u32, u32> = std.OrderedMap.new()
             for fi in 0..s.fmat.len() {
                 let orig_mi = s.fmat[fi]
@@ -1473,6 +1618,9 @@ priv fn resolve_effective_stage_scene(
                         }
                         if opt_clearcoat is .Some(cc) {
                             cloned.clearcoat = cc
+                        }
+                        if opt_shader is .Some(sg) {
+                            cloned.shader = .Some(zcad.clone_shader_graph(sg))
                         }
                         if has_smart_ov {
                             if find_smart_mat_recipe_idx(doc.smart_mats.view_of(), name, orig_name) is .Some(ri) {

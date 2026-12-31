@@ -4819,3 +4819,241 @@ test "cycle4: Haines last-occluder shadow cache in volumetric marching matches u
     )
     assert gc.0 == gu.0 && gc.1 == gu.1 && gc.2 == gu.2
 }
+
+test "cycle5: emissive triangle CDF NEE directly illuminates matte receiver without fireflies" {
+    // Matte floor quad at z = 0 spanning [-8, 8] x [-8, 8]
+    let floor = PolySolid.new()
+    let f0 = solid_push_v(mut floor, Vec3 { x: -8.0, y: -8.0, z: 0.0 })
+    let f1 = solid_push_v(mut floor, Vec3 { x: 8.0, y: -8.0, z: 0.0 })
+    let f2 = solid_push_v(mut floor, Vec3 { x: 8.0, y: 8.0, z: 0.0 })
+    let f3 = solid_push_v(mut floor, Vec3 { x: -8.0, y: 8.0, z: 0.0 })
+    solid_push_f(mut floor, f0, f1, f2, 0)
+    solid_push_f(mut floor, f0, f2, f3, 0)
+
+    // Small bright emissive quad (2 triangles) centered at (0, 0, 2.5) facing -Z
+    let em_quad = PolySolid.new()
+    let e0 = solid_push_v(mut em_quad, Vec3 { x: -0.75, y: -0.75, z: 2.5 })
+    let e1 = solid_push_v(mut em_quad, Vec3 { x: 0.75, y: -0.75, z: 2.5 })
+    let e2 = solid_push_v(mut em_quad, Vec3 { x: 0.75, y: 0.75, z: 2.5 })
+    let e3 = solid_push_v(mut em_quad, Vec3 { x: -0.75, y: 0.75, z: 2.5 })
+    solid_push_f(mut em_quad, e0, e2, e1, 1)
+    solid_push_f(mut em_quad, e0, e3, e2, 1)
+
+    let scene = Scene3D {
+        units: "mm",
+        parts: [("floor", floor), ("em_quad", em_quad)],
+        materials: [
+            Material.matte("receiver", 0.85, 0.85, 0.85),
+            Material {
+                name: "emitter",
+                color: [0.0, 0.0, 0.0, 1.0],
+                emissive: [1.0, 0.95, 0.85],
+                emissive_strength: 12.0,
+                roughness: 1.0,
+            },
+        ],
+        lights: [],
+        env_intensity: 0.0,
+        env_show_bg: false,
+    }
+    let cfg = RenderConfig { mode: .Pathtrace, pt_samples: 8, pt_bounces: 2, pt_denoise: false, bloom_strength: 0.0 }
+    let pt_scene = pathtrace_build_scene(scene, cfg)
+    assert pt_scene.emissive.tri_indices.len() == 2
+    assert pt_scene.emissive.cdf.len() == 2
+    assert pt_scene.emissive.total_power > 0.0
+    assert std.f32.abs(pt_scene.emissive.cdf[1] - 1.0) < 1e-5
+
+    let zero_env = EnvMap { width: 0, height: 0, mips: [], mip_dims: [], irradiance: [], irr_w: 0, irr_h: 0, intensity: 0.0, rotation_rad: 0.0 }
+    let w: u32 = 32
+    let h: u32 = 24
+    let buf = PathtraceBuffer.new(w, h)
+    let img = provide { std.tasks.PoolTasks } {
+        pathtrace_step_parallel(
+            mut buf,
+            pt_scene,
+            Vec3 { x: 0.0, y: -6.5, z: 3.2 },
+            Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+            Vec3 { x: 0.0, y: 0.0, z: 1.0 },
+            42.0,
+            cfg,
+            zero_env,
+            8,
+        )
+        pathtrace_resolve_image_parallel(buf, cfg)
+    }
+
+    assert img.width == w && img.height == h
+    assert img.pixels.len() == w.to_u64() * h.to_u64() * 4
+    // Verify every accumulated HDR channel is finite and non-negative (zero NaN/Inf)
+    let total = w.to_u64() * h.to_u64()
+    for i in 0..(total * 3) {
+        assert std.f32.is_finite(buf.accum_rgb[i])
+        assert buf.accum_rgb[i] >= 0.0
+    }
+    // Check central matte floor patch directly beneath the emissive quad (no sky/emitter direct hit)
+    let inv_spp = 1.0 / buf.total_spp.to_f32()
+    let center_sum: f32 = 0.0
+    let center_cnt: f32 = 0.0
+    let max_lum: f32 = 0.0
+    for py in 12..18u32 {
+        for px in 12..20u32 {
+            let p3 = (py.to_u64() * w.to_u64() + px.to_u64()) * 3
+            let lum = pt_luma(buf.accum_rgb[p3], buf.accum_rgb[p3 + 1], buf.accum_rgb[p3 + 2]) * inv_spp
+            center_sum += lum
+            center_cnt += 1.0
+            if lum > max_lum { max_lum = lum }
+        }
+    }
+    let center_avg = center_sum / center_cnt
+    assert center_avg > 0.15
+    // Ensure smooth output without extreme firefly spikes
+    assert max_lum < center_avg * 6.0 && max_lum < 18.0
+}
+
+test "cycle5: ReSTIR-DI WRS reservoir and unbiased spatial reuse match ground truth on 16-light scene" {
+    let f_vals: [f32; 16] = [
+        0.2, 1.5, 0.8, 3.2, 0.4, 2.1, 0.1, 4.5,
+        0.6, 1.1, 2.8, 0.3, 1.9, 0.7, 3.6, 0.5,
+    ]
+    let exact_sum: f32 = 0.0
+    for i in 0..16u64 { exact_sum += f_vals[i] }
+    let src_pdf: f32 = 1.0 / 16.0
+
+    let n_trials: u32 = 4096
+    let rng = pt_rng_seed(17, 42, 99)
+    let sum_ris: f32 = 0.0
+    let sum_merge: f32 = 0.0
+    for _t in 0..n_trials {
+        let ra = pt_reservoir_empty()
+        for _k in 0..8u32 {
+            let li = std.num.min((pt_rand(mut rng) * 16.0).to_u64(), 15u64)
+            let fv = f_vals[li]
+            let w = fv / src_pdf
+            let _rep = pt_reservoir_update(mut ra, li.to_i32(), 0.0, 0.0, fv, w, pt_rand(mut rng))
+        }
+        pt_reservoir_finalize(mut ra)
+        assert ra.light_idx >= 0
+        sum_ris += f_vals[ra.light_idx.to_u64()] * ra.w_final
+
+        let rb = pt_reservoir_empty()
+        for _k in 0..4u32 {
+            let li = std.num.min((pt_rand(mut rng) * 16.0).to_u64(), 15u64)
+            let fv = f_vals[li]
+            let w = fv / src_pdf
+            let _rep = pt_reservoir_update(mut rb, li.to_i32(), 0.0, 0.0, fv, w, pt_rand(mut rng))
+        }
+        pt_reservoir_finalize(mut rb)
+        let p_hat_n = if rb.light_idx >= 0 { f_vals[rb.light_idx.to_u64()] } else { 0.0 }
+        let merged = pt_reservoir_merge_unbiased(ra, rb, p_hat_n, 0.5, pt_rand(mut rng))
+        if merged.light_idx >= 0 {
+            sum_merge += f_vals[merged.light_idx.to_u64()] * merged.w_final
+        }
+    }
+    let ris_mean = sum_ris / n_trials.to_f32()
+    let merge_mean = sum_merge / n_trials.to_f32()
+    assert std.f32.abs(ris_mean - exact_sum) / exact_sum < 0.05
+    assert std.f32.abs(merge_mean - exact_sum) / exact_sum < 0.05
+
+    // Verify parallel spatial reuse merges matching plane pixels and isolates discontinuous edge row
+    let gw: u32 = 16
+    let gh: u32 = 16
+    let gtot = gw.to_u64() * gh.to_u64()
+    let g_res: Vec<PtReservoir> = Vec.with_capacity(gtot)
+    let g_pos: Vec<f32> = Vec.filled(gtot * 3, 0.0)
+    let g_norm: Vec<f32> = Vec.filled(gtot * 3, 0.0)
+    let g_depth: Vec<f32> = Vec.filled(gtot, 5.0)
+    for py in 0..gh {
+        for px in 0..gw {
+            let idx = py.to_u64() * gw.to_u64() + px.to_u64()
+            let i3 = idx * 3
+            g_pos[i3] = px.to_f32() * 0.2
+            g_pos[i3 + 1] = py.to_f32() * 0.2
+            g_pos[i3 + 2] = 0.0
+            let r = pt_reservoir_empty()
+            if py == 0 {
+                // Discontinuous geometry row (different normal & depth)
+                g_norm[i3] = 1.0; g_norm[i3 + 1] = 0.0; g_norm[i3 + 2] = 0.0
+                g_depth[idx] = 20.0
+                let _rep = pt_reservoir_update(mut r, 15, 0.0, 0.0, 2.0, 32.0, 0.0)
+            } else {
+                g_norm[i3] = 0.0; g_norm[i3 + 1] = 0.0; g_norm[i3 + 2] = 1.0
+                g_depth[idx] = 5.0
+                let li = ((px + py) % 15).to_i32()
+                let fv = f_vals[li.to_u64()]
+                let _rep = pt_reservoir_update(mut r, li, 0.0, 0.0, fv, fv * 16.0, 0.0)
+            }
+            pt_reservoir_finalize(mut r)
+            g_res.push(r)
+        }
+    }
+    let reused = provide { std.tasks.PoolTasks } {
+        pt_restir_spatial_reuse_parallel(
+            g_res.view_of(), g_pos.view_of(), g_norm.view_of(), g_depth.view_of(), gw, gh, 3, 7,
+        )
+    }
+    assert reused.len() == gtot
+    // Plane interior pixel combines with matching neighbors -> m_count increases
+    let mid_idx = 8u64 * gw.to_u64() + 8
+    assert reused[mid_idx].m_count > g_res[mid_idx].m_count
+    assert std.f32.is_finite(reused[mid_idx].w_final)
+    // Edge row (py == 0) never receives light 15 leakage into plane (py == 1)
+    for px in 0..gw {
+        assert reused[gw.to_u64() + px.to_u64()].light_idx != 15
+    }
+
+    // Build and path-trace a 16-point-light scene using ReSTIR-DI RIS (1 shadow ray / bounce)
+    let floor = PolySolid.new()
+    let f0 = solid_push_v(mut floor, Vec3 { x: -8.0, y: -8.0, z: 0.0 })
+    let f1 = solid_push_v(mut floor, Vec3 { x: 8.0, y: -8.0, z: 0.0 })
+    let f2 = solid_push_v(mut floor, Vec3 { x: 8.0, y: 8.0, z: 0.0 })
+    let f3 = solid_push_v(mut floor, Vec3 { x: -8.0, y: 8.0, z: 0.0 })
+    solid_push_f(mut floor, f0, f1, f2, 0)
+    solid_push_f(mut floor, f0, f2, f3, 0)
+    let lights16: Vec<SceneLight> = []
+    for i in 0..16u32 {
+        let ang = i.to_f64() * (std.f64.TAU / 16.0)
+        let rad_l = 4.0
+        lights16.push(SceneLight {
+            kind: .Point,
+            position: Vec3 { x: std.f64.cos(ang) * rad_l, y: std.f64.sin(ang) * rad_l, z: 3.0 },
+            color: [1.0, 0.92, 0.85],
+            intensity: 2.0,
+            range: 20.0,
+        })
+    }
+    let scene16 = Scene3D {
+        units: "mm",
+        parts: [("floor", floor)],
+        materials: [Material.matte("floor_mat", 0.8, 0.8, 0.8)],
+        lights: lights16,
+        env_intensity: 0.0,
+        env_show_bg: false,
+    }
+    let cfg16 = RenderConfig { mode: .Pathtrace, pt_samples: 8, pt_bounces: 1, pt_denoise: false, bloom_strength: 0.0 }
+    let pt16 = pathtrace_build_scene(scene16, cfg16)
+    assert pt16.light_cdf.len() == 16
+    assert pt16.light_total_power > 0.0
+    assert std.f32.abs(pt16.light_cdf[15] - 1.0) < 1e-5
+
+    let zero_env = EnvMap { width: 0, height: 0, mips: [], mip_dims: [], irradiance: [], irr_w: 0, irr_h: 0, intensity: 0.0, rotation_rad: 0.0 }
+    let img16 = provide { std.tasks.PoolTasks } {
+        render_pathtrace_parallel(
+            scene16, 32, 24,
+            Vec3 { x: 0.0, y: -7.0, z: 4.0 },
+            Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+            Vec3 { x: 0.0, y: 0.0, z: 1.0 },
+            42.0,
+            cfg16,
+            zero_env,
+        )
+    }
+    assert img16.width == 32 && img16.height == 24
+    let sum_px: u64 = 0
+    for py in 10..18u32 {
+        for px in 10..22u32 {
+            let p4 = (py.to_u64() * 32 + px.to_u64()) * 4
+            sum_px += img16.pixels[p4].to_u64() + img16.pixels[p4 + 1].to_u64() + img16.pixels[p4 + 2].to_u64()
+        }
+    }
+    assert sum_px > 1000
+}

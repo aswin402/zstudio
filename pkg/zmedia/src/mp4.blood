@@ -686,7 +686,141 @@ pub fn encode_mp4_h264(
     mux_mp4_h264_stream(width, height, stream, audio, options)?
 }
 
-/// Parallel H.264/AVC MP4 encoder distributing GOP encoding across worker tasks.
+priv fn mp4_mux_audio_into_mdat_parallel(
+    mut out: std.bytes.Writer,
+    audio: Option<AudioBuffer>,
+    audio_codec: Mp4AudioCodec,
+) -> Mp4MuxedAudio needs { std.tasks.Tasks } fails { Error } {
+    let .Some(a) = audio else {
+        return Mp4MuxedAudio {
+            has_audio: false,
+            audio_offset: 0,
+            sample_rate: 0,
+            channels: 0,
+            audio_frames: 0,
+            flac: .None,
+        }
+    }
+    if audio_codec is .Flac {
+        let audio_frames = (a.samples.len() / a.channels.to_u64()).to_u32()
+        let (si, pkts) = encode_flac_frames_for_mp4_parallel(a)?
+        let flac_sizes: Vec<u32> = Vec.with_capacity(pkts.len())
+        let flac_offsets: Vec<u32> = Vec.with_capacity(pkts.len())
+        let flac_counts: Vec<u32> = Vec.with_capacity(pkts.len())
+        for (pkt, cnt) in pkts {
+            flac_offsets.push(out.len().to_u32())
+            flac_sizes.push(pkt.len().to_u32())
+            flac_counts.push(cnt)
+            out.push_bytes(pkt)
+        }
+        return Mp4MuxedAudio {
+            has_audio: true,
+            audio_offset: 0,
+            sample_rate: a.sample_rate,
+            channels: a.channels,
+            audio_frames,
+            flac: .Some(Mp4FlacTrackMeta {
+                streaminfo_34: si,
+                pkt_sizes: flac_sizes,
+                pkt_offsets: flac_offsets,
+                pkt_sample_counts: flac_counts,
+            }),
+        }
+    }
+    let audio_frames = (a.samples.len() / a.channels.to_u64()).to_u32()
+    let audio_offset = out.len().to_u32()
+    for s in a.samples {
+        let c = std.f32.clamp(s, -1.0, 1.0)
+        let q = std.f32.round(c * 32767.0).to_i32()
+        let clamped = std.num.clamp(q, -32768, 32767).to_i16()
+        out.push_u16_le(clamped.to_u16())
+    }
+    Mp4MuxedAudio {
+        has_audio: true,
+        audio_offset,
+        sample_rate: a.sample_rate,
+        channels: a.channels,
+        audio_frames,
+        flac: .None,
+    }
+}
+
+priv fn mux_mp4_h264_stream_parallel(
+    width: u32,
+    height: u32,
+    stream: H264Stream,
+    audio: Option<AudioBuffer>,
+    options: Mp4Options,
+) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
+    let audio_bytes_est: u64 = 0
+    if audio is .Some(a) {
+        audio_bytes_est = match options.audio_codec {
+            .Pcm16 => a.samples.len() * 2,
+            .Flac => a.samples.len(),
+        }
+    }
+    let out = std.bytes.Writer.with_capacity(4096 + stream.frames.len() * width.to_u64() * height.to_u64() / 4 + audio_bytes_est)
+
+    let ftyp = mp4_begin_box(mut out, b"ftyp")
+    out.push_bytes(b"isom")
+    out.push_u32_be(512)
+    out.push_bytes(b"isom")
+    out.push_bytes(b"iso2")
+    out.push_bytes(b"avc1")
+    out.push_bytes(b"mp41")
+    mp4_end_box(mut out, ftyp)
+
+    let mdat = mp4_begin_box(mut out, b"mdat")
+    let frame_sizes: Vec<u32> = Vec.with_capacity(stream.frames.len())
+    let frame_offsets: Vec<u32> = Vec.with_capacity(stream.frames.len())
+    let sync_samples: Vec<u32> = []
+    for i in 0..stream.frames.len() {
+        let nal = stream.frames[i]
+        if !nal.is_empty() && (nal[0] & 0x1F) == 5 {
+            sync_samples.push((i + 1).to_u32())
+        }
+        frame_offsets.push(out.len().to_u32())
+        let nal_len = nal.len().to_u32()
+        out.push_u32_be(nal_len)
+        out.push_bytes(nal)
+        frame_sizes.push(nal_len + 4)
+    }
+
+    let muxed = mp4_mux_audio_into_mdat_parallel(mut out, audio, options.audio_codec)?
+    mp4_end_box(mut out, mdat)
+
+    let movie_timescale: u32 = 1000
+    let video_timescale = options.fps_num
+    let video_delta = options.fps_den
+    let movie_duration = mp4_compute_movie_duration_ms(stream.frames.len(), video_timescale, video_delta, muxed, movie_timescale)
+
+    let moov = mp4_begin_box(mut out, b"moov")
+    mp4_write_mvhd(mut out, movie_timescale, movie_duration, muxed.has_audio)
+
+    let avcc = build_avcc_box_payload(stream.sps, stream.pps)
+    mp4_write_video_trak(
+        mut out,
+        1,
+        width,
+        height,
+        video_timescale,
+        video_delta,
+        movie_duration,
+        frame_sizes,
+        frame_offsets,
+        .Some(avcc),
+        sync_samples,
+    )
+
+    if muxed.has_audio {
+        mp4_write_audio_trak_common(mut out, 2, movie_duration, muxed)
+    }
+
+    mp4_end_box(mut out, moov)
+    out.into_vec()
+}
+
+/// Parallel H.264/AVC MP4 encoder distributing GOP encoding and FLAC audio frame encoding across worker tasks.
 pub fn encode_mp4_h264_parallel(
     frames: [ImageRgba],
     audio: Option<AudioBuffer>,
@@ -716,5 +850,5 @@ pub fn encode_mp4_h264_parallel(
         gop_size: 24,
     }
     let stream = encode_h264_stream_parallel(frames, cfg)?
-    mux_mp4_h264_stream(width, height, stream, audio, options)?
+    mux_mp4_h264_stream_parallel(width, height, stream, audio, options)?
 }

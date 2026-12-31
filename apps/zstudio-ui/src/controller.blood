@@ -2955,6 +2955,93 @@ priv fn finish_render_pass(mut state: StudioState, t0: u64, rendered: bool) {
     }
 }
 
+priv fn scene_needs_cpu_pbr_or_shader(scene: zcad.Scene3D) -> bool {
+    for mi in 0..scene.materials.len() {
+        let m = scene.materials[mi]
+        if m.shader.is_some() || m.pbr_maps.is_some() || m.baked_maps.is_some() || m.transmission > 0.05 {
+            return true
+        }
+    }
+    false
+}
+
+/// Attempt hardware Vulkan 3D PBR rendering via `wgpu-native v29` (`gpu_shim.c`) for shaded CAD/metallic scenes.
+/// Returns `true` if Vulkan rendered and presented the frame; returns `false` to fall back cleanly to 16-core CPU `zcad`.
+pub fn try_render_viewport_vulkan(mut state: StudioState, force_fast: bool) -> bool needs { GpuShim } {
+    if !state.gpu_vk_enabled
+        || state.viewport_mode == .Comp2D
+        || state.viewport_mode == .Quad
+        || state.render_mode != .Shaded
+        || state.channel_inspect != .Final
+        || state.gizmo_mode == .Paint3D
+    {
+        return false
+    }
+    let doc = state.session.doc_view()
+    if doc.solids.parts.len() == 0 {
+        return false
+    }
+    let t0 = std.perf.now_ns()
+    let (fast, eff_fast, foc_name) = prepare_render_pass(mut state, force_fast)
+    if state.cached_eff_scene is .Some(eff_scene) {
+        if scene_needs_cpu_pbr_or_shader(eff_scene) {
+            return false
+        }
+        let (preset, cam_bb, _sec_z, rw, rh, _pt_spp, cfg) = build_3d_render_params(state, eff_scene, foc_name, fast, eff_fast)
+        let (eye, target, up, fov) = if state.orbit_active {
+            zcad.orbit_camera(cam_bb, state.orbit_yaw, state.orbit_pitch, state.orbit_zoom, state.orbit_pan_x, state.orbit_pan_y)
+        } else {
+            let (yaw, pitch) = zcad.orbit_angles_for_preset(preset)
+            zcad.orbit_camera(cam_bb, yaw, pitch, 1.0, 0.0, 0.0)
+        }
+        if try_render_vulkan_3d(eff_scene, rw, rh, eye, target, up, fov, cfg) is .Some(img) {
+            state.viewport_stage_rect = .None
+            state.viewport_raw_rgba = .None
+            state.viewport_graded_rgba = .None
+            state.pt_current_spp = 0
+            state.pt_cam_sig = 0
+            let hist_copy = clone_image_rgba(img)
+            finalize_presented_frame(mut state, hist_copy, move img)
+            finish_render_pass(mut state, t0, true)
+            return true
+        }
+    }
+    false
+}
+
+/// Render viewport via hardware Vulkan `wgpu-native v29` when eligible, otherwise 16-core CPU `zcad`.
+pub fn render_viewport_gpu_or_cpu(mut state: StudioState, force_fast: bool) needs { std.tasks.Tasks, GpuShim } {
+    if !try_render_viewport_vulkan(mut state, force_fast) {
+        render_viewport_parallel(mut state, force_fast)
+    }
+}
+
+/// Flush pending interactive/HD render using Vulkan `wgpu-native v29` when eligible, falling back to 16-core CPU.
+pub fn flush_pending_render_gpu_or_cpu(mut state: StudioState) -> bool needs { std.tasks.Tasks, GpuShim } {
+    if state.needs_fast_render {
+        state.needs_fast_render = false
+        state.pt_step_pending = false
+        render_viewport_gpu_or_cpu(mut state, true)
+        return true
+    }
+    if state.needs_hd_render
+        && !state.dragging_cam
+        && !state.scrubbing_timeline
+        && !state.camera_animating
+        && !state.playing
+        && !state.turntable_playing
+    {
+        if std.perf.now_ns() >= state.hd_settle_deadline_ns && state.render_mode == .Shaded {
+            if try_render_viewport_vulkan(mut state, false) {
+                state.needs_hd_render = false
+                state.pt_step_pending = false
+                return true
+            }
+        }
+    }
+    flush_pending_render_parallel(mut state)
+}
+
 /// Re-render `state.viewport_rgba` on all available CPU cores using pre-cached Scene3D and PMREM EnvMap.
 pub fn render_viewport_parallel(mut state: StudioState, force_fast: bool) needs { std.tasks.Tasks } {
     let t0 = std.perf.now_ns()
@@ -5643,6 +5730,8 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
                 state.dopesheet_open = !state.dopesheet_open
                 if state.dopesheet_open {
                     state.graph_open = false
+                    state.node_graph_open = false
+                    state.piano_roll_open = false
                 }
                 state.status_text = if state.dopesheet_open { "Dopesheet open" } else { "Dopesheet closed" }
             }
@@ -5652,6 +5741,8 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
                 state.graph_open = !state.graph_open
                 if state.graph_open {
                     state.dopesheet_open = false
+                    state.node_graph_open = false
+                    state.piano_roll_open = false
                 }
                 state.status_text = if state.graph_open { "Graph Editor open" } else { "Graph Editor closed" }
             }
@@ -6653,6 +6744,11 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
             state.warp_drag_started = false
         }
         .SelectSolid(idx) => {
+            if state.selected_solid != idx {
+                state.selected_zsl_node = 0
+                state.zsl_node_positions = []
+                state.zsl_drag_node = .None
+            }
             state.selected_solid = idx
             state.outliner_kind = .Solids
         }
@@ -7451,6 +7547,289 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
                 }
             }
         }
+        .ToggleNodeGraph => {
+            state.node_graph_open = !state.node_graph_open
+            if state.node_graph_open {
+                state.piano_roll_open = false
+                state.dopesheet_open = false
+                state.graph_open = false
+                ensure_zsl_solid_selected(mut state)
+            }
+            state.zsl_drag_node = .None
+            state.status_text = if state.node_graph_open { "Shader Node Graph open" } else { "Shader Node Graph closed" }
+        }
+        .SelectZslNode(idx) => {
+            state.selected_zsl_node = idx
+        }
+        .DragZslNodeStart { node, x, y } => {
+            let doc = state.session.doc_view()
+            let sname = active_solid_name_opt(state)
+            let sg = match sname {
+                .Some(sn) => active_solid_shader_graph(doc, sn),
+                .None => zcad.ShaderGraph { nodes: [] },
+            }
+            if state.zsl_node_positions.len() != sg.nodes.len() {
+                state.zsl_node_positions = zsl_node_layout(sg, state.zsl_node_positions.view_of(), 720.0, 176.0)
+            }
+            let ni = node.to_u64()
+            if ni < state.zsl_node_positions.len() {
+                let (nx, ny) = state.zsl_node_positions[ni]
+                state.selected_zsl_node = node
+                state.zsl_drag_node = .Some(node)
+                state.zsl_drag_offset = (x - nx, y - ny)
+            }
+        }
+        .DragZslNodeMove { x, y } => {
+            if state.zsl_drag_node is .Some(node) {
+                let ni = node.to_u64()
+                if ni < state.zsl_node_positions.len() {
+                    let (ox, oy) = state.zsl_drag_offset
+                    let nx = std.f32.clamp(x - ox, 6.0, 960.0)
+                    let ny = std.f32.clamp(y - oy, 6.0, 240.0)
+                    state.zsl_node_positions[ni] = (nx, ny)
+                }
+            }
+        }
+        .DragZslNodeEnd => {
+            state.zsl_drag_node = .None
+        }
+        .AddZslNode(kind) => {
+            if state.read_only {
+                return ()
+            }
+            let .Some(sname) = active_solid_name_opt(state) else {
+                state.status_text = "No solid selected for Shader Graph"
+                return ()
+            }
+            let doc = state.session.doc_view()
+            let sg = active_solid_shader_graph(doc, sname)
+            let new_idx = sg.nodes.len().to_u32()
+            let sel = if state.selected_zsl_node < new_idx { state.selected_zsl_node } else { 0u32 }
+            let n = default_zsl_node_for_kind(kind, sel, new_idx)
+            sg.nodes.push(n)
+            // Wire output cleanly when adding color/mix/pattern node so live viewport updates immediately.
+            match kind {
+                .Mix | .ConstColor => {
+                    sg.color_out = .Some(new_idx)
+                }
+                .Fresnel => {
+                    sg.emissive_out = .Some(new_idx)
+                }
+                .Noise3D | .Voronoi3D | .Checker3D | .Stripes | .Wave => {
+                    if sg.color_out.is_none() {
+                        sg.color_out = .Some(new_idx)
+                    } else if sg.roughness_out.is_none() {
+                        sg.roughness_out = .Some(new_idx)
+                    }
+                }
+                _ => {
+                    if sg.color_out.is_none() {
+                        sg.color_out = .Some(new_idx)
+                    }
+                }
+            }
+            let path = "solid(${sname}).shader"
+            let encoded = zstudio.ir.encode_shader_graph_override(sg)
+            let cmd = zstudio.ir.Command.SetOverride { path, value: .Text(encoded) }
+            if apply_override_cmds_batch(mut state, [cmd], false) {
+                state.selected_zsl_node = new_idx
+                state.zsl_node_positions = []
+                state.status_text = "Added ZSL ${zsl_node_short_name(kind)}"
+            }
+        }
+        .SetZslNodeParam { node, param_idx, val } => {
+            if state.read_only || !std.f32.is_finite(val) {
+                return ()
+            }
+            let .Some(sname) = active_solid_name_opt(state) else {
+                return ()
+            }
+            let doc = state.session.doc_view()
+            let sg = active_solid_shader_graph(doc, sname)
+            let ni = node.to_u64()
+            if ni >= sg.nodes.len() {
+                return ()
+            }
+            let cur = sg.nodes[ni]
+            if param_idx == 0 {
+                cur.a = val
+            } else if param_idx == 1 {
+                cur.b = val
+            } else {
+                cur.c = val
+            }
+            sg.nodes[ni] = cur
+            let path = "solid(${sname}).shader"
+            let encoded = zstudio.ir.encode_shader_graph_override(sg)
+            let cmd = zstudio.ir.Command.SetOverride { path, value: .Text(encoded) }
+            if apply_override_cmds_batch(mut state, [cmd], false) {
+                state.status_text = "${zsl_node_short_name(cur.kind)} param -> ${format_fixed2(val.to_f64())}"
+            }
+        }
+        .ApplyZslPreset(preset_idx) => {
+            if state.read_only {
+                return ()
+            }
+            let .Some(sname) = active_solid_name_opt(state) else {
+                state.status_text = "No solid selected for Shader preset"
+                return ()
+            }
+            let (pname, sg) = zsl_preset_graph(preset_idx)
+            let path = "solid(${sname}).shader"
+            let encoded = zstudio.ir.encode_shader_graph_override(sg)
+            let cmd = zstudio.ir.Command.SetOverride { path, value: .Text(encoded) }
+            if apply_override_cmds_batch(mut state, [cmd], false) {
+                state.selected_zsl_node = if sg.nodes.len() > 0 { (sg.nodes.len() - 1).to_u32() } else { 0u32 }
+                state.zsl_node_positions = []
+                state.zsl_drag_node = .None
+                state.toast_text = .Some("Shader: $pname")
+                state.status_text = "Applied ZSL preset: $pname"
+            }
+        }
+        .ResetZslShader => {
+            if state.read_only {
+                return ()
+            }
+            let .Some(sname) = active_solid_name_opt(state) else {
+                return ()
+            }
+            let path = "solid(${sname}).shader"
+            let cmd = zstudio.ir.Command.ClearOverride { path }
+            if apply_override_cmds_batch(mut state, [cmd], false) {
+                state.selected_zsl_node = 0
+                state.zsl_node_positions = []
+                state.zsl_drag_node = .None
+                state.toast_text = .Some("Shader reset")
+                state.status_text = "Cleared shader override on $sname"
+            }
+        }
+        .TogglePianoRoll => {
+            state.piano_roll_open = !state.piano_roll_open
+            if state.piano_roll_open {
+                state.node_graph_open = false
+                state.dopesheet_open = false
+                state.graph_open = false
+            }
+            state.status_text = if state.piano_roll_open { "Piano Roll open" } else { "Piano Roll closed" }
+        }
+        .PianoSelectTrack(idx) => {
+            state.piano_selected_track = idx
+            state.piano_selected_note = .None
+        }
+        .PianoSetPatch(pidx) => {
+            if state.read_only {
+                return ()
+            }
+            let doc = state.session.doc_view()
+            let comp_name = active_piano_comp_name(doc)
+            let tracks = piano_track_keys(doc)
+            let ti = if state.piano_selected_track < tracks.len() { state.piano_selected_track } else { 0u64 }
+            let tkey = tracks[ti]
+            let patch = synth_patch_from_idx(pidx)
+            let pstr = synth_patch_override_str(patch)
+            let path = "comp(${comp_name}).audio(${tkey}).patch"
+            let cmd = zstudio.ir.Command.SetOverride { path, value: .Text(pstr) }
+            if apply_override_cmds_batch(mut state, [cmd], false) {
+                state.cached_audio_sig = 0
+                state.status_text = "${tkey} patch -> ${synth_patch_short_label(pidx)}"
+            }
+        }
+        .PianoClickGrid { beat, midi } => {
+            if state.read_only || !std.f64.is_finite(beat) {
+                return ()
+            }
+            let doc = state.session.doc_view()
+            let comp_name = active_piano_comp_name(doc)
+            let tracks = piano_track_keys(doc)
+            let ti = if state.piano_selected_track < tracks.len() { state.piano_selected_track } else { 0u64 }
+            let tkey = tracks[ti]
+            let bpm = active_piano_bpm(doc, tkey)
+            let sec_per_beat = 60.0 / std.f64.max(bpm, 20.0)
+            let qbeat = std.f64.max(0.0, std.f64.floor(beat * 4.0) * 0.25)
+            let click_sec = qbeat * sec_per_beat
+            let notes = active_piano_notes(doc, comp_name, tkey)
+            // Select existing note if click lands on its pitch/time bar.
+            let hit_idx: Option<u64> = for ni in 0..notes.len() {
+                let ev = notes[ni]
+                if ev.midi_note == midi && click_sec >= ev.start_sec - 0.01 && click_sec < ev.start_sec + ev.dur_sec - 0.005 {
+                    break .Some(ni)
+                }
+            } else {
+                .None
+            }
+            if hit_idx is .Some(hi) {
+                state.piano_selected_note = .Some(hi)
+                state.status_text = "Selected ${midi_note_name(midi)}"
+                return ()
+            }
+            let clamped_midi = std.num.clamp<u8>(midi, 12u8, 108u8)
+            notes.push(zmedia.NoteEvent {
+                midi_note: clamped_midi,
+                start_sec: click_sec,
+                dur_sec: sec_per_beat,
+                velocity: 0.85,
+            })
+            let new_sel = notes.len() - 1
+            let path = "comp(${comp_name}).audio(${tkey}).notes"
+            let encoded = zstudio.ir.encode_note_events_override(notes.view_of())
+            let cmd = zstudio.ir.Command.SetOverride { path, value: .Text(encoded) }
+            if apply_override_cmds_batch(mut state, [cmd], false) {
+                state.piano_selected_note = .Some(new_sel)
+                state.cached_audio_sig = 0
+                state.status_text = "Added ${midi_note_name(clamped_midi)} @ ${format_fixed2(qbeat)}"
+            }
+        }
+        .PianoDeleteSelected => {
+            if state.read_only {
+                return ()
+            }
+            let .Some(sel) = state.piano_selected_note else {
+                return ()
+            }
+            let doc = state.session.doc_view()
+            let comp_name = active_piano_comp_name(doc)
+            let tracks = piano_track_keys(doc)
+            let ti = if state.piano_selected_track < tracks.len() { state.piano_selected_track } else { 0u64 }
+            let tkey = tracks[ti]
+            let notes = active_piano_notes(doc, comp_name, tkey)
+            if sel >= notes.len() {
+                state.piano_selected_note = .None
+                return ()
+            }
+            let kept: Vec<zmedia.NoteEvent> = Vec.with_capacity(notes.len())
+            for ni in 0..notes.len() {
+                if ni != sel {
+                    kept.push(notes[ni])
+                }
+            }
+            let path = "comp(${comp_name}).audio(${tkey}).notes"
+            let encoded = zstudio.ir.encode_note_events_override(kept.view_of())
+            let cmd = zstudio.ir.Command.SetOverride { path, value: .Text(encoded) }
+            if apply_override_cmds_batch(mut state, [cmd], false) {
+                state.piano_selected_note = .None
+                state.cached_audio_sig = 0
+                state.status_text = "Deleted note"
+            }
+        }
+        .PianoShiftOctave(delta) => {
+            state.piano_octave_offset = std.num.clamp<i32>(state.piano_octave_offset + delta, -2, 2)
+            state.status_text = "Piano octave offset: ${state.piano_octave_offset}"
+        }
+        .PianoAudition => {
+            state.pending_piano_audition = true
+            state.status_text = "Auditioning MIDI track..."
+        }
+        .PianoExportMidi => {
+            state.pending_piano_export_midi = true
+            state.status_text = "Exporting MIDI..."
+        }
+        .ToggleGpuViewport => {
+            state.gpu_vk_enabled = !state.gpu_vk_enabled
+            let lbl = if state.gpu_vk_enabled { "Viewport: GPU Vulkan" } else { "Viewport: CPU Software" }
+            state.toast_text = .Some(lbl.clone())
+            state.status_text = lbl
+            schedule_hd_render(mut state)
+        }
         .WatchTick => {
             state.watch_tick_pending = true
         }
@@ -7458,4 +7837,664 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
             state.quit_requested = true
         }
     }
+}
+
+// ============================================================================
+// Cycle 5: Visual ZSL/PBR Node-Graph Editor & Multi-Track Piano-Roll Helpers
+// ============================================================================
+
+/// Return the name of the currently selected 3D solid, if any.
+pub fn active_solid_name_opt(state: StudioState) -> Option<str> {
+    let doc = state.session.doc_view()
+    if doc.solids.parts.is_empty() {
+        return .None
+    }
+    let si = if state.selected_solid < doc.solids.parts.len() { state.selected_solid } else { 0u64 }
+    .Some(doc.solids.parts[si].0.clone())
+}
+
+/// If the currently selected solid has no ZSL shader graph, auto-select the first solid that has one.
+pub fn ensure_zsl_solid_selected(mut state: StudioState) {
+    let cur_empty = match active_solid_name_opt(state) {
+        .Some(sn) => active_solid_shader_graph(state.session.doc_view(), sn).nodes.is_empty(),
+        .None => true,
+    }
+    if !cur_empty {
+        return ()
+    }
+    let doc = state.session.doc_view()
+    let found_idx: Option<u64> = for i in 0..doc.solids.parts.len() {
+        let name = doc.solids.parts[i].0.clone()
+        if !active_solid_shader_graph(doc, name).nodes.is_empty() {
+            break .Some(i)
+        }
+    } else {
+        .None
+    }
+    if found_idx is .Some(fi) {
+        state.selected_solid = fi
+        state.selected_zsl_node = 0u32
+        state.zsl_node_positions = []
+    }
+}
+
+/// Resolve the active `zcad.ShaderGraph` for `solid_name` (override > base material > empty).
+pub fn active_solid_shader_graph(doc: zstudio.ir.Document, solid_name: str) -> zcad.ShaderGraph {
+    let ov_path = "solid(${solid_name}).shader"
+    if find_override_text(doc, ov_path) is .Some(enc) {
+        if zstudio.ir.decode_shader_graph_override(enc) is .Some(sg) {
+            return sg
+        }
+    }
+    for i in 0..doc.solids.parts.len() {
+        if doc.solids.parts[i].0 == solid_name {
+            let fmat = doc.solids.parts[i].1.fmat.view_of()
+            let mat_idx: u64 = if fmat.len() > 0 { fmat[0].to_u64() } else { 0u64 }
+            if mat_idx < doc.solids.materials.len() {
+                if doc.solids.materials[mat_idx].shader is .Some(base_sg) {
+                    return zcad.clone_shader_graph(base_sg)
+                }
+            }
+            break
+        }
+    }
+    zcad.ShaderGraph { nodes: [] }
+}
+
+/// Concise UI title for a `zcad.ZslNodeKind`.
+pub fn zsl_node_short_name(k: zcad.ZslNodeKind) -> str {
+    match k {
+        .ConstScalar => "Scalar",
+        .ConstColor => "Color",
+        .Pos => "Pos",
+        .Normal => "Normal",
+        .Fresnel => "Fresnel",
+        .AxisGrad => "AxisGrad",
+        .Time => "Time",
+        .Noise3D => "Noise",
+        .Voronoi3D => "Worley",
+        .Stripes => "Stripes",
+        .Checker3D => "Checker",
+        .Wave => "Ramp/Wave",
+        .Mix => "Mix",
+        .Add => "Add",
+        .Mul => "Mul",
+        .Smoothstep => "Smoothstep",
+        .Pow => "Pow",
+        .Sin => "Sin",
+        .Invert => "Invert",
+    }
+}
+
+/// Number of upstream wire inputs (`in0..in2`) consumed by `k`.
+pub fn zsl_node_input_count(k: zcad.ZslNodeKind) -> u32 {
+    match k {
+        .Mix => 3u32,
+        .Add | .Mul => 2u32,
+        .Smoothstep | .Pow | .Sin | .Invert => 1u32,
+        _ => 0u32,
+    }
+}
+
+/// Output wire type code (`0` = Float/cyan, `1` = Color/amber, `2` = Vec3/indigo).
+pub fn zsl_node_output_type(k: zcad.ZslNodeKind) -> u8 {
+    match k {
+        .ConstColor | .Mix => 1u8,
+        .Pos | .Normal => 2u8,
+        _ => 0u8,
+    }
+}
+
+/// Human-friendly `(Param A, Param B, Param C)` labels for the selected ZSL node kind.
+pub fn zsl_node_param_labels(k: zcad.ZslNodeKind) -> (str, str, str) {
+    match k {
+        .ConstScalar => ("Value", "B", "C"),
+        .ConstColor => ("Red", "Green", "Blue"),
+        .Fresnel => ("Power", "B", "C"),
+        .AxisGrad => ("Axis 0-2", "Low", "High"),
+        .Time => ("Speed", "B", "C"),
+        .Noise3D => ("Scale", "Octaves", "C"),
+        .Voronoi3D => ("Scale", "Edges 0/1", "C"),
+        .Stripes => ("Axis 0-2", "Freq", "Sharp"),
+        .Checker3D => ("Scale", "B", "C"),
+        .Wave => ("Axis 0-2", "Freq", "Speed"),
+        .Smoothstep => ("Edge 0", "Edge 1", "C"),
+        .Pow => ("Exp", "B", "C"),
+        _ => ("Param A", "Param B", "Param C"),
+    }
+}
+
+/// Slider `(min, max)` bounds for a ZSL node parameter index (`0..2`).
+pub fn zsl_node_param_range(k: zcad.ZslNodeKind, param_idx: u8) -> (f32, f32) {
+    match k {
+        .ConstColor => (0.0, 1.0),
+        .Noise3D => if param_idx == 0 { (0.02, 2.0) } else if param_idx == 1 { (1.0, 6.0) } else { (0.0, 1.0) },
+        .Voronoi3D => if param_idx == 0 { (0.02, 2.0) } else { (0.0, 1.0) },
+        .Stripes => if param_idx == 0 { (0.0, 2.0) } else if param_idx == 1 { (0.1, 40.0) } else { (0.0, 0.98) },
+        .Wave => if param_idx == 0 { (0.0, 2.0) } else if param_idx == 1 { (0.1, 24.0) } else { (0.0, 8.0) },
+        .Checker3D => if param_idx == 0 { (0.05, 4.0) } else { (0.0, 1.0) },
+        .Fresnel => if param_idx == 0 { (0.2, 8.0) } else { (0.0, 1.0) },
+        .AxisGrad => if param_idx == 0 { (0.0, 2.0) } else { (-40.0, 40.0) },
+        .Pow => if param_idx == 0 { (0.1, 6.0) } else { (0.0, 1.0) },
+        .Time => if param_idx == 0 { (0.0, 8.0) } else { (0.0, 1.0) },
+        _ => (0.0, 1.0),
+    }
+}
+
+priv fn default_zsl_node_for_kind(kind: zcad.ZslNodeKind, sel_idx: u32, cur_len: u32) -> zcad.ZslNode {
+    let safe_in = if sel_idx < cur_len { sel_idx } else { 0u32 }
+    match kind {
+        .Noise3D => zcad.ZslNode { kind, a: 0.16, b: 3.0, c: 0.0 },
+        .Voronoi3D => zcad.ZslNode { kind, a: 0.20, b: 1.0, c: 0.0 },
+        .Checker3D => zcad.ZslNode { kind, a: 0.45, b: 0.0, c: 0.0 },
+        .Wave => zcad.ZslNode { kind, a: 2.0, b: 0.55, c: 1.0 },
+        .Stripes => zcad.ZslNode { kind, a: 1.0, b: 0.65, c: 0.55 },
+        .Fresnel => zcad.ZslNode { kind, a: 2.6, b: 0.0, c: 0.0 },
+        .Mix => zcad.ZslNode { kind, in0: safe_in, in1: 0u32, in2: safe_in, a: 0.5, b: 0.0, c: 0.0 },
+        .Smoothstep => zcad.ZslNode { kind, in0: safe_in, a: 0.25, b: 0.75, c: 0.0 },
+        .ConstColor => zcad.ZslNode { kind, a: 0.22, b: 0.74, c: 0.97 },
+        .ConstScalar => zcad.ZslNode { kind, a: 0.5, b: 0.0, c: 0.0 },
+        .Pow => zcad.ZslNode { kind, in0: safe_in, a: 2.0, b: 0.0, c: 0.0 },
+        .Add | .Mul => zcad.ZslNode { kind, in0: safe_in, in1: 0u32, a: 0.0, b: 0.0, c: 0.0 },
+        _ => zcad.ZslNode { kind, in0: safe_in, a: 0.0, b: 0.0, c: 0.0 },
+    }
+}
+
+/// Curated procedural PBR shader presets (`0=MarbleVein`, `1=BrushedMetal`, `2=PlasmaRim`, `3=CarbonWeave`).
+pub fn zsl_preset_graph(preset_idx: u8) -> (str, zcad.ShaderGraph) {
+    if preset_idx == 1 {
+        let nodes: Vec<zcad.ZslNode> = [
+            zcad.ZslNode { kind: .Stripes, a: 1.0, b: 2.4, c: 0.35 },
+            zcad.ZslNode { kind: .Noise3D, a: 0.45, b: 2.0, c: 0.0 },
+            zcad.ZslNode { kind: .Mul, in0: 0u32, in1: 1u32 },
+            zcad.ZslNode { kind: .Smoothstep, in0: 2u32, a: 0.12, b: 0.72 },
+            zcad.ZslNode { kind: .ConstColor, a: 0.46, b: 0.49, c: 0.54 },
+            zcad.ZslNode { kind: .ConstColor, a: 0.84, b: 0.87, c: 0.91 },
+            zcad.ZslNode { kind: .Mix, in0: 3u32, in1: 4u32, in2: 5u32 },
+        ]
+        return ("BrushedMetal", zcad.ShaderGraph {
+            nodes,
+            color_out: .Some(6u32),
+            roughness_out: .Some(3u32),
+            metallic_out: .Some(5u32),
+            emissive_out: .None,
+            emissive_strength: 0.0,
+            bump_out: .Some(0u32),
+            bump_strength: 0.18,
+        })
+    }
+    if preset_idx == 2 {
+        let nodes: Vec<zcad.ZslNode> = [
+            zcad.ZslNode { kind: .Voronoi3D, a: 0.22, b: 1.0, c: 0.0 },
+            zcad.ZslNode { kind: .Fresnel, a: 2.4, b: 0.0, c: 0.0 },
+            zcad.ZslNode { kind: .Add, in0: 0u32, in1: 1u32 },
+            zcad.ZslNode { kind: .ConstColor, a: 0.08, b: 0.11, c: 0.24 },
+            zcad.ZslNode { kind: .ConstColor, a: 0.18, b: 0.83, c: 0.98 },
+            zcad.ZslNode { kind: .Mix, in0: 2u32, in1: 3u32, in2: 4u32 },
+        ]
+        return ("PlasmaRim", zcad.ShaderGraph {
+            nodes,
+            color_out: .Some(5u32),
+            roughness_out: .Some(1u32),
+            metallic_out: .None,
+            emissive_out: .Some(5u32),
+            emissive_strength: 1.4,
+            bump_out: .Some(0u32),
+            bump_strength: 0.25,
+        })
+    }
+    if preset_idx == 3 {
+        let nodes: Vec<zcad.ZslNode> = [
+            zcad.ZslNode { kind: .Checker3D, a: 0.85, b: 0.0, c: 0.0 },
+            zcad.ZslNode { kind: .Stripes, a: 0.0, b: 1.7, c: 0.65 },
+            zcad.ZslNode { kind: .Mul, in0: 0u32, in1: 1u32 },
+            zcad.ZslNode { kind: .ConstColor, a: 0.07, b: 0.08, c: 0.09 },
+            zcad.ZslNode { kind: .ConstColor, a: 0.24, b: 0.26, c: 0.29 },
+            zcad.ZslNode { kind: .Mix, in0: 2u32, in1: 3u32, in2: 4u32 },
+        ]
+        return ("CarbonWeave", zcad.ShaderGraph {
+            nodes,
+            color_out: .Some(5u32),
+            roughness_out: .Some(2u32),
+            metallic_out: .None,
+            emissive_out: .None,
+            emissive_strength: 0.0,
+            bump_out: .Some(2u32),
+            bump_strength: 0.30,
+        })
+    }
+    // Default (0): MarbleVein
+    let nodes: Vec<zcad.ZslNode> = [
+        zcad.ZslNode { kind: .Noise3D, a: 0.14, b: 4.0, c: 0.0 },
+        zcad.ZslNode { kind: .Wave, a: 2.0, b: 0.45, c: 0.0 },
+        zcad.ZslNode { kind: .Add, in0: 0u32, in1: 1u32 },
+        zcad.ZslNode { kind: .Smoothstep, in0: 2u32, a: 0.65, b: 1.15 },
+        zcad.ZslNode { kind: .ConstColor, a: 0.91, b: 0.90, c: 0.87 },
+        zcad.ZslNode { kind: .ConstColor, a: 0.18, b: 0.20, c: 0.24 },
+        zcad.ZslNode { kind: .Mix, in0: 3u32, in1: 4u32, in2: 5u32 },
+    ]
+    ("MarbleVein", zcad.ShaderGraph {
+        nodes,
+        color_out: .Some(6u32),
+        roughness_out: .Some(3u32),
+        metallic_out: .None,
+        emissive_out: .None,
+        emissive_strength: 0.0,
+        bump_out: .Some(3u32),
+        bump_strength: 0.22,
+    })
+}
+
+/// Adaptive ZSL node card dimensions (`(w, h)`) so both compact presets and dense 20+ node graphs stay overlap-free.
+pub fn zsl_card_size(n_nodes: u64) -> (f32, f32) {
+    if n_nodes > 10u64 {
+        (76.0, 34.0)
+    } else {
+        (104.0, 46.0)
+    }
+}
+
+/// Auto-layout ZSL shader nodes left-to-right by topological depth while respecting user drags.
+/// Dense columns (`> max_rows` nodes) automatically wrap into clean side-by-side sub-columns.
+pub fn zsl_node_layout(
+    g: zcad.ShaderGraph,
+    user_pos: [(f32, f32)],
+    area_w: f32,
+    area_h: f32,
+) -> Vec<(f32, f32)> {
+    let n = g.nodes.len()
+    let out: Vec<(f32, f32)> = Vec.with_capacity(n)
+    if n == 0 {
+        return out
+    }
+    let depths: Vec<u32> = Vec.filled(n, 0u32)
+    let max_d: u32 = 0u32
+    for i in 0..n {
+        let nd = g.nodes[i]
+        let ic = zsl_node_input_count(nd.kind)
+        let d: u32 = 0u32
+        if ic >= 1u32 && nd.in0.to_u64() < i {
+            d = std.num.max<u32>(d, depths[nd.in0.to_u64()] + 1u32)
+        }
+        if ic >= 2u32 && nd.in1.to_u64() < i {
+            d = std.num.max<u32>(d, depths[nd.in1.to_u64()] + 1u32)
+        }
+        if ic >= 3u32 && nd.in2.to_u64() < i {
+            d = std.num.max<u32>(d, depths[nd.in2.to_u64()] + 1u32)
+        }
+        depths[i] = d
+        if d > max_d {
+            max_d = d
+        }
+    }
+    let (card_w, card_h) = zsl_card_size(n)
+    let max_rows: u64 = if n > 10u64 { 4u64 } else { 3u64 }
+    let cols = (max_d + 1u32).to_u64()
+    let col_counts: Vec<u64> = Vec.filled(cols, 0u64)
+    for i in 0..n {
+        let ci = depths[i].to_u64()
+        col_counts[ci] += 1u64
+    }
+    // Expand any dense depth column (> max_rows) into side-by-side visual sub-columns.
+    let col_base_vcol: Vec<u64> = Vec.filled(cols, 0u64)
+    let total_vcols: u64 = 0u64
+    for ci in 0..cols {
+        col_base_vcol[ci] = total_vcols
+        let cnt = col_counts[ci]
+        let subs = if cnt == 0u64 { 1u64 } else { (cnt + max_rows - 1u64) / max_rows }
+        total_vcols += subs
+    }
+    let vcol_counts: Vec<u64> = Vec.filled(std.num.max<u64>(1u64, total_vcols), 0u64)
+    let col_seen: Vec<u64> = Vec.filled(cols, 0u64)
+    let node_vcol: Vec<u64> = Vec.filled(n, 0u64)
+    let node_vrow: Vec<u64> = Vec.filled(n, 0u64)
+    for i in 0..n {
+        let ci = depths[i].to_u64()
+        let ri = col_seen[ci]
+        col_seen[ci] += 1u64
+        let sub_c = ri / max_rows
+        let sub_r = ri % max_rows
+        let vc = col_base_vcol[ci] + sub_c
+        node_vcol[i] = vc
+        node_vrow[i] = sub_r
+        if vc < vcol_counts.len() {
+            vcol_counts[vc] += 1u64
+        }
+    }
+
+    let usable_w = std.num.max<f32>(160.0, area_w - 98.0)
+    let usable_h = std.num.max<f32>(84.0, area_h - 10.0)
+    let col_step = if total_vcols > 1 {
+        std.f32.clamp((usable_w - card_w - 10.0) / (total_vcols - 1).to_f32(), card_w + 4.0, 152.0)
+    } else {
+        140.0
+    }
+    let vgap: f32 = if n > 10u64 { 6.0 } else { 8.0 }
+    for i in 0..n {
+        if i < user_pos.len() {
+            let (ux, uy) = user_pos[i]
+            if std.f32.is_finite(ux) && std.f32.is_finite(uy) {
+                out.push((ux, uy))
+                continue
+            }
+        }
+        let vc = node_vcol[i]
+        let vr = node_vrow[i]
+        let cnt = std.num.max<u64>(1u64, if vc < vcol_counts.len() { vcol_counts[vc] } else { 1u64 })
+        let x = std.f32.clamp(10.0 + vc.to_f32() * col_step, 6.0, std.f32.max(6.0, usable_w - card_w))
+        let row_step = if cnt > 1 {
+            std.f32.min(card_h + vgap, (usable_h - card_h) / (cnt - 1).to_f32())
+        } else {
+            card_h + vgap
+        }
+        let total_h = card_h + (cnt - 1u64).to_f32() * row_step
+        let y0 = std.num.max<f32>(5.0, (usable_h - total_h) * 0.5)
+        let y = std.f32.clamp(y0 + vr.to_f32() * row_step, 4.0, std.f32.max(4.0, area_h - card_h - 4.0))
+        out.push((x, y))
+    }
+    out
+}
+
+/// Convert patch chip index (`0..6`) into `zmedia.SynthPatch`.
+pub fn synth_patch_from_idx(idx: u8) -> zmedia.SynthPatch {
+    if idx == 1 {
+        .SuperSaw
+    } else if idx == 2 {
+        .ElectricPiano
+    } else if idx == 3 {
+        .WarmPad
+    } else if idx == 4 {
+        .Pluck
+    } else if idx == 5 {
+        .BellFm
+    } else if idx == 6 {
+        .Bass808
+    } else {
+        .SubBass
+    }
+}
+
+/// Convert `zmedia.SynthPatch` into patch chip index (`0..6`).
+pub fn synth_patch_idx(p: zmedia.SynthPatch) -> u8 {
+    match p {
+        .SubBass => 0u8,
+        .SuperSaw => 1u8,
+        .ElectricPiano => 2u8,
+        .WarmPad => 3u8,
+        .Pluck => 4u8,
+        .BellFm => 5u8,
+        .Bass808 => 6u8,
+    }
+}
+
+/// Canonical override string expected by `zstudio.ir` for a `zmedia.SynthPatch`.
+pub fn synth_patch_override_str(p: zmedia.SynthPatch) -> str {
+    match p {
+        .SubBass => "sub",
+        .SuperSaw => "saw",
+        .ElectricPiano => "epiano",
+        .WarmPad => "pad",
+        .Pluck => "pluck",
+        .BellFm => "bell",
+        .Bass808 => "808",
+    }
+}
+
+/// Short UI pill label for synth patch index (`0..6`).
+pub fn synth_patch_short_label(idx: u8) -> str {
+    if idx == 1 {
+        "Saw"
+    } else if idx == 2 {
+        "EPiano"
+    } else if idx == 3 {
+        "Pad"
+    } else if idx == 4 {
+        "Pluck"
+    } else if idx == 5 {
+        "Bell"
+    } else if idx == 6 {
+        "808"
+    } else {
+        "Sub"
+    }
+}
+
+/// Active composition name used for Piano-Roll override paths.
+pub fn active_piano_comp_name(doc: zstudio.ir.Document) -> str {
+    if doc.comps.len() > 0 && !doc.comps[0].name.is_empty() {
+        doc.comps[0].name.clone()
+    } else {
+        "main"
+    }
+}
+
+priv fn str_vec_has(items: [str], needle: str) -> bool {
+    for i in 0..items.len() {
+        if items[i] == needle {
+            break true
+        }
+    } else {
+        false
+    }
+}
+
+/// Collect MIDI / synth track keys from `comp.audio_meta` and active note/patch overrides.
+/// Falls back to `["synth_1"]` when no synth tracks exist yet.
+pub fn piano_track_keys(doc: zstudio.ir.Document) -> Vec<str> {
+    let out: Vec<str> = []
+    if doc.comps.len() > 0 {
+        let comp = doc.comps[0]
+        for i in 0..comp.audio_meta.len() {
+            let meta = comp.audio_meta[i]
+            if !meta.notes.is_empty() || meta.synth_patch.is_some() {
+                let nm = if meta.name.is_empty() { "synth_${i + 1}" } else { meta.name.clone() }
+                if !str_vec_has(out.view_of(), nm) {
+                    out.push(nm)
+                }
+            }
+        }
+    }
+    let prefix = "comp(${active_piano_comp_name(doc)}).audio("
+    let entries = doc.overrides.entries
+    for i in 0..entries.len() {
+        let .Some(path) = entries.key_view_at(i) else { continue }
+        if path.starts_with(prefix) && (path.ends_with(").notes") || path.ends_with(").patch")) {
+            let rest = path[prefix.len()..path.len()]
+            match try rest.find(").") {
+                .Ok(end_i) => {
+                    let tname = rest[0..end_i].clone()
+                    if !tname.is_empty() && !str_vec_has(out.view_of(), tname) {
+                        out.push(tname)
+                    }
+                }
+                .Err(_) => {}
+            }
+        }
+    }
+    if out.is_empty() {
+        out.push("synth_1")
+    }
+    out
+}
+
+/// Effective BPM for `track_key` (`audio_meta.score_bpm > doc.brand.bpm > 120.0`).
+pub fn active_piano_bpm(doc: zstudio.ir.Document, track_key: str) -> f64 {
+    if doc.comps.len() > 0 {
+        let comp = doc.comps[0]
+        for i in 0..comp.audio_meta.len() {
+            let meta = comp.audio_meta[i]
+            if meta.name == track_key && std.f64.is_finite(meta.score_bpm) && meta.score_bpm > 20.0 {
+                return meta.score_bpm
+            }
+        }
+    }
+    if std.f64.is_finite(doc.brand.bpm) && doc.brand.bpm > 20.0 {
+        doc.brand.bpm
+    } else {
+        120.0
+    }
+}
+
+/// Effective `zmedia.SynthPatch` for `track_key` (override > `audio_meta.synth_patch` > `.ElectricPiano`).
+pub fn active_piano_patch(doc: zstudio.ir.Document, comp_name: str, track_key: str) -> zmedia.SynthPatch {
+    let ov_path = "comp(${comp_name}).audio(${track_key}).patch"
+    if find_override_text(doc, ov_path) is .Some(ps) {
+        if zmedia.parse_synth_patch(ps) is .Some(p) {
+            return p
+        }
+    }
+    if doc.comps.len() > 0 {
+        let comp = doc.comps[0]
+        for i in 0..comp.audio_meta.len() {
+            let meta = comp.audio_meta[i]
+            if meta.name == track_key {
+                if meta.synth_patch is .Some(p) {
+                    return p
+                }
+                break
+            }
+        }
+    }
+    .ElectricPiano
+}
+
+/// Effective MIDI `NoteEvent` list for `track_key` (override > `audio_meta.notes` > empty).
+pub fn active_piano_notes(doc: zstudio.ir.Document, comp_name: str, track_key: str) -> Vec<zmedia.NoteEvent> {
+    let ov_path = "comp(${comp_name}).audio(${track_key}).notes"
+    if find_override_text(doc, ov_path) is .Some(enc) {
+        return zstudio.ir.decode_note_events_override(enc)
+    }
+    if doc.comps.len() > 0 {
+        let comp = doc.comps[0]
+        for i in 0..comp.audio_meta.len() {
+            let meta = comp.audio_meta[i]
+            if meta.name == track_key {
+                let copy: Vec<zmedia.NoteEvent> = Vec.with_capacity(meta.notes.len())
+                for ni in 0..meta.notes.len() {
+                    copy.push(meta.notes[ni])
+                }
+                return copy
+            }
+        }
+    }
+    []
+}
+
+/// Accent color for Piano-Roll MIDI track index (cyan / amber / violet / emerald).
+pub fn piano_track_color(idx: u64) -> ui.Color {
+    let m = idx % 4u64
+    if m == 1 {
+        ui.Color.from_rgb(0xf59e0bu32, 1.0)
+    } else if m == 2 {
+        ui.Color.from_rgb(0xa78bfau32, 1.0)
+    } else if m == 3 {
+        ui.Color.from_rgb(0x34d399u32, 1.0)
+    } else {
+        ui.Color.from_rgb(0x38bdf8u32, 1.0)
+    }
+}
+
+/// Returns `true` for black/accidental piano keys (`C#, D#, F#, G#, A#`).
+pub fn midi_is_black_key(midi: u8) -> bool {
+    let pc = midi % 12u8
+    pc == 1 || pc == 3 || pc == 6 || pc == 8 || pc == 10
+}
+
+/// Scientific pitch label for a MIDI note number (e.g. `60` -> `"C4"`).
+pub fn midi_note_name(midi: u8) -> str {
+    let pc = midi % 12u8
+    let oct = (midi / 12u8).to_i32() - 1
+    let nm = if pc == 0 {
+        "C"
+    } else if pc == 1 {
+        "C#"
+    } else if pc == 2 {
+        "D"
+    } else if pc == 3 {
+        "D#"
+    } else if pc == 4 {
+        "E"
+    } else if pc == 5 {
+        "F"
+    } else if pc == 6 {
+        "F#"
+    } else if pc == 7 {
+        "G"
+    } else if pc == 8 {
+        "G#"
+    } else if pc == 9 {
+        "A"
+    } else if pc == 10 {
+        "A#"
+    } else {
+        "B"
+    }
+    "${nm}${oct}"
+}
+
+/// Synthesize selected note (or active track clip up to 6s) for immediate audio audition.
+pub fn render_piano_audition_buf(state: StudioState) -> Option<zmedia.AudioBuffer> {
+    let doc = state.session.doc_view()
+    let comp_name = active_piano_comp_name(doc)
+    let tracks = piano_track_keys(doc)
+    let ti = if state.piano_selected_track < tracks.len() { state.piano_selected_track } else { 0u64 }
+    let tkey = tracks[ti]
+    let patch = active_piano_patch(doc, comp_name, tkey)
+    let notes = active_piano_notes(doc, comp_name, tkey)
+    if notes.is_empty() {
+        let preview: Vec<zmedia.NoteEvent> = [zmedia.NoteEvent {
+            midi_note: std.num.clamp<i32>(60 + state.piano_octave_offset * 12, 24, 96).to_u8(),
+            start_sec: 0.0,
+            dur_sec: 0.55,
+            velocity: 0.85,
+        }]
+        let buf = zmedia.render_poly_notes(preview.view_of(), patch, 48000u32, 1.0, 0.75) catch {
+            zmedia.Error { .. } => return .None,
+        }
+        return .Some(buf)
+    }
+    let play_notes: Vec<zmedia.NoteEvent> = if state.piano_selected_note is .Some(si) && si < notes.len() {
+        let sel = notes[si]
+        [zmedia.NoteEvent { midi_note: sel.midi_note, start_sec: 0.0, dur_sec: std.f64.clamp(sel.dur_sec, 0.15, 2.0), velocity: sel.velocity }]
+    } else {
+        notes
+    }
+    let max_end: f64 = 0.8
+    for i in 0..play_notes.len() {
+        let e = play_notes[i].start_sec + play_notes[i].dur_sec
+        if std.f64.is_finite(e) && e > max_end {
+            max_end = e
+        }
+    }
+    let total_sec = std.f64.clamp(max_end + 0.35, 0.8, 6.0)
+    let buf = zmedia.render_poly_notes(play_notes.view_of(), patch, 48000u32, total_sec, 0.75) catch {
+        zmedia.Error { .. } => return .None,
+    }
+    .Some(buf)
+}
+
+/// Export active Piano-Roll track to a valid Standard MIDI File (`<project>.mid`).
+pub fn export_piano_midi_file(state: StudioState) -> (bool, str) needs { std.sys.Fs } {
+    let doc = state.session.doc_view()
+    let comp_name = active_piano_comp_name(doc)
+    let tracks = piano_track_keys(doc)
+    let ti = if state.piano_selected_track < tracks.len() { state.piano_selected_track } else { 0u64 }
+    let tkey = tracks[ti]
+    let bpm = active_piano_bpm(doc, tkey)
+    let notes = active_piano_notes(doc, comp_name, tkey)
+    let smf = zmedia.encode_midi_smf(notes.view_of(), bpm) catch {
+        zmedia.Error { detail, .. } => return (false, "MIDI export error: $detail"),
+    }
+    let out_path = match state.project_path {
+        .Some(pp) => if pp.ends_with(".zs") {
+            "${pp[0..pp.len() - 3]}.mid"
+        } else {
+            "${pp}.mid"
+        },
+        .None => "zstudio_score.mid",
+    }
+    std.sys.Fs.write_atomic(out_path, smf.view_of()) catch {
+        std.sys.IoError { .. } => return (false, "Failed to write '$out_path'"),
+    }
+    (true, "Exported MIDI -> $out_path (${notes.len()} notes)")
 }

@@ -754,3 +754,213 @@ pub fn compute_waveform_peaks(audio: AudioBuffer, num_buckets: u32 = 128) -> Wav
     }
     WaveformPeaks { buckets, max_peak }
 }
+
+// ============================================================================
+// Multi-core parallel mastering reverb, limiter, and LUFS normalizer
+// ============================================================================
+
+priv fn run_reverb_comb(mono_in: [f64], delay_len: u64, feedback: f64, damp: f64) -> Vec<f64> {
+    let line = make_comb(delay_len, feedback, damp)
+    let out: Vec<f64> = Vec.with_capacity(mono_in.len())
+    for i in 0..mono_in.len() {
+        out.push(comb_step(mut line, mono_in[i]))
+    }
+    out
+}
+
+priv fn reverb_combs_parallel(
+    mono_in: [f64],
+    d1: u64,
+    d2: u64,
+    d3: u64,
+    d4: u64,
+    sp: u64,
+    fb: f64,
+) -> Vec<Vec<f64>> needs { std.tasks.Tasks } {
+    let idxs: Vec<u64> = [0, 1, 2, 3, 4, 5, 6, 7]
+    std.tasks.par_map(idxs, { ci =>
+        let is_r = ci >= 4
+        let base = ci % 4
+        let d_base = match base {
+            0 => d1,
+            1 => d2,
+            2 => d3,
+            _ => d4,
+        }
+        let damp = match base {
+            0 => 0.25,
+            1 => 0.28,
+            2 => 0.30,
+            _ => 0.32,
+        }
+        let d = if is_r { d_base + sp } else { d_base }
+        run_reverb_comb(mono_in, d, fb, damp)
+    })
+}
+
+priv fn run_reverb_allpass_pair(wet_in: [f64], ap1: u64, ap2: u64) -> Vec<f64> {
+    let a1 = make_allpass(ap1, 0.5)
+    let a2 = make_allpass(ap2, 0.5)
+    let out: Vec<f64> = Vec.with_capacity(wet_in.len())
+    for i in 0..wet_in.len() {
+        let v = allpass_step(mut a1, wet_in[i])
+        out.push(allpass_step(mut a2, v))
+    }
+    out
+}
+
+priv fn reverb_allpass_parallel(
+    wet_l: [f64],
+    wet_r: [f64],
+    ap1: u64,
+    ap2: u64,
+    ap_sp: u64,
+) -> Vec<Vec<f64>> needs { std.tasks.Tasks } {
+    let idxs: Vec<u64> = [0, 1]
+    std.tasks.par_map(idxs, { side =>
+        if side == 0 {
+            run_reverb_allpass_pair(wet_l, ap1, ap2)
+        } else {
+            run_reverb_allpass_pair(wet_r, ap1 + ap_sp, ap2 + ap_sp)
+        }
+    })
+}
+
+/// Multi-core parallel 4-comb + 2-allpass Schroeder stereo reverb.
+/// Runs all 8 independent `CombLine` filters in parallel, sums L/R, then runs the
+/// 2 independent L/R 2-stage allpass cascades in parallel (bit-exact with `apply_stereo_reverb`).
+pub fn apply_stereo_reverb_parallel(
+    buf: AudioBuffer,
+    mix: f64,
+    decay: f64,
+) -> AudioBuffer needs { std.tasks.Tasks } {
+    let ch = buf.channels.to_u64()
+    if buf.sample_rate == 0 || ch == 0 || buf.samples.is_empty() {
+        return AudioBuffer {
+            sample_rate: buf.sample_rate,
+            channels: buf.channels,
+            samples: buf.samples.clone(),
+        }
+    }
+    let frames = buf.samples.len() / ch
+    if frames < 256 || std.tasks.Tasks.width() <= 1 {
+        return apply_stereo_reverb(buf, mix.to_f32(), decay.to_f32())
+    }
+    let wet_mix = std.f64.clamp(mix, 0.0, 1.0)
+    let dry_mix = 1.0 - wet_mix
+    let dec = std.f64.clamp(decay, 0.0, 0.92)
+    let fb = 0.35 + dec * 0.50
+    let scale = buf.sample_rate.to_f64() / 44100.0
+    let d1 = std.num.max(std.f64.round(1117.0 * scale).to_u64(), 16)
+    let d2 = std.num.max(std.f64.round(1327.0 * scale).to_u64(), 16)
+    let d3 = std.num.max(std.f64.round(1553.0 * scale).to_u64(), 16)
+    let d4 = std.num.max(std.f64.round(1777.0 * scale).to_u64(), 16)
+    let sp = std.num.max(std.f64.round(23.0 * scale).to_u64(), 3)
+    let ap1 = std.num.max(std.f64.round(223.0 * scale).to_u64(), 8)
+    let ap2 = std.num.max(std.f64.round(347.0 * scale).to_u64(), 8)
+    let ap_sp = std.num.max(std.f64.round(17.0 * scale).to_u64(), 2)
+
+    let mono_in: Vec<f64> = Vec.with_capacity(frames)
+    for i in 0..frames {
+        let in_l = buf.samples[i * ch].to_f64()
+        let in_r = if ch >= 2 { buf.samples[i * ch + 1].to_f64() } else { in_l }
+        mono_in.push((in_l + in_r) * 0.25)
+    }
+
+    let combs = reverb_combs_parallel(mono_in.view_of(), d1, d2, d3, d4, sp, fb)
+    let wet_l: Vec<f64> = Vec.with_capacity(frames)
+    let wet_r: Vec<f64> = Vec.with_capacity(frames)
+    for i in 0..frames {
+        wet_l.push(combs[0][i] + combs[1][i] + combs[2][i] + combs[3][i])
+        wet_r.push(combs[4][i] + combs[5][i] + combs[6][i] + combs[7][i])
+    }
+
+    let ap_out = reverb_allpass_parallel(wet_l.view_of(), wet_r.view_of(), ap1, ap2, ap_sp)
+    let out: Vec<f32> = Vec.with_capacity(frames * 2)
+    for i in 0..frames {
+        let in_l = buf.samples[i * ch].to_f64()
+        let in_r = if ch >= 2 { buf.samples[i * ch + 1].to_f64() } else { in_l }
+        let ol = in_l * dry_mix + ap_out[0][i] * wet_mix
+        let or_v = in_r * dry_mix + ap_out[1][i] * wet_mix
+        out.push(sanitize_f64(ol).to_f32())
+        out.push(sanitize_f64(or_v).to_f32())
+    }
+    AudioBuffer { sample_rate: buf.sample_rate, channels: 2, samples: out }
+}
+
+priv fn soft_limit_chunks_parallel(
+    src: [f32],
+    eff_ceil: f64,
+    inv_ceil: f64,
+) -> Vec<f32> needs { std.tasks.Tasks } {
+    let n = src.len()
+    let workers = std.num.max(std.tasks.Tasks.width(), 1)
+    let target_chunks = workers * 4
+    let chunk_len = std.num.max((n + target_chunks - 1) / target_chunks, 256)
+    let out: Vec<f32> = Vec.filled(n, 0.0)
+    std.tasks.par_for_chunks_mut(mut out.items.slice_mut(0, n), chunk_len, { ci, mut chunk =>
+        let base = ci * chunk_len
+        for k in 0..chunk.len() {
+            let x = sanitize_f64(src[base + k].to_f64())
+            chunk[k] = (eff_ceil * tanh_f64(x * inv_ceil)).to_f32()
+        }
+    })
+    out
+}
+
+/// Multi-core parallel `tanh` soft-knee brickwall limiter (bit-exact with `apply_soft_limiter`).
+pub fn apply_soft_limiter_parallel(
+    buf: AudioBuffer,
+    ceiling_db: f64,
+) -> AudioBuffer needs { std.tasks.Tasks } {
+    if buf.samples.len() < 4096 || std.tasks.Tasks.width() <= 1 {
+        return apply_soft_limiter(buf, ceiling_db)
+    }
+    let raw_ceil = std.f64.pow(10.0, std.f64.clamp(ceiling_db, -60.0, 0.0) / 20.0)
+    let eff_ceil = std.f64.clamp(raw_ceil * 0.97, 1e-4, 0.999)
+    let inv_ceil = 1.0 / eff_ceil
+    let out = soft_limit_chunks_parallel(buf.samples.view_of(), eff_ceil, inv_ceil)
+    AudioBuffer { sample_rate: buf.sample_rate, channels: buf.channels, samples: out }
+}
+
+priv fn scale_audio_gain_parallel(audio: AudioBuffer, gain: f64) -> AudioBuffer needs { std.tasks.Tasks } {
+    let n = audio.samples.len()
+    if n < 4096 || std.tasks.Tasks.width() <= 1 {
+        return scale_audio_gain(audio, gain)
+    }
+    let src = audio.samples.view_of()
+    let workers = std.num.max(std.tasks.Tasks.width(), 1)
+    let chunk_len = std.num.max((n + workers * 4 - 1) / (workers * 4), 256)
+    let out: Vec<f32> = Vec.filled(n, 0.0)
+    std.tasks.par_for_chunks_mut(mut out.items.slice_mut(0, n), chunk_len, { ci, mut chunk =>
+        let base = ci * chunk_len
+        for k in 0..chunk.len() {
+            chunk[k] = sanitize_f64(src[base + k].to_f64() * gain).to_f32()
+        }
+    })
+    AudioBuffer { sample_rate: audio.sample_rate, channels: audio.channels, samples: out }
+}
+
+/// Multi-core parallel integrated LUFS normalizer + soft limiter using `measure_loudness_parallel`.
+pub fn normalize_lufs_parallel(
+    buf: AudioBuffer,
+    target_lufs: f64,
+    true_peak_ceiling_dbtp: f64,
+) -> AudioBuffer needs { std.tasks.Tasks } {
+    let report = measure_loudness_parallel(buf)
+    if report.integrated_lufs <= -69.5 {
+        return apply_soft_limiter_parallel(buf, true_peak_ceiling_dbtp)
+    }
+    let gain_db = std.f64.clamp(target_lufs - report.integrated_lufs, -40.0, 40.0)
+    let scaled = scale_audio_gain_parallel(buf, std.f64.pow(10.0, gain_db / 20.0))
+    let limited = apply_soft_limiter_parallel(scaled, true_peak_ceiling_dbtp)
+    let post = measure_loudness_parallel(limited)
+    if post.integrated_lufs > -69.5 && std.f64.abs(target_lufs - post.integrated_lufs) > 0.6 {
+        let trim_db = std.f64.clamp((target_lufs - post.integrated_lufs) * 0.85, -18.0, 18.0)
+        return apply_soft_limiter_parallel(
+            scale_audio_gain_parallel(limited, std.f64.pow(10.0, trim_db / 20.0)),
+            true_peak_ceiling_dbtp,
+        )
+    }
+    limited
+}
