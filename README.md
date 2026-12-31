@@ -33,12 +33,12 @@
 <table>
   <tr>
     <td width="50%" valign="top">
-      <h3>Hardware Vulkan Compute Path Tracing (<code>VK-PT</code> v2), ZSL-to-WGSL &amp; CLI <code>--gpu</code></h3>
-      <p>Real-time 3-pass <code>wgpu-native v29</code> 3D PBR viewport (<code>1024x1024</code> PCF shadow maps, 19-node ZSL-to-WGSL, UV PBR <code>texture_2d_array</code>) paired with <code>VK-PT</code> v2 — a hardware Vulkan Compute SAH-BVH path tracer featuring 3-pass AOV-guided À-Trous SVGF denoising, Emissive Triangle CDF NEE + MIS, Equi-Angular Volumetric God Rays, live compute ZSL, and CLI <code>--gpu</code> acceleration (<code>2.58x–6.41x</code> faster than 16-core CPU).</p>
+      <h3>Hardware Vulkan Compute Path Tracing (<code>VK-PT</code> v3), UV PBR, Temporal SVGF &amp; CLI <code>--gpu</code></h3>
+      <p>Real-time 3-pass <code>wgpu-native v29</code> 3D PBR viewport (<code>1024x1024</code> PCF shadow maps, 19-node ZSL-to-WGSL, UV PBR <code>texture_2d_array</code>) paired with <code>VK-PT</code> v3 — a hardware Vulkan Compute SAH-BVH path tracer featuring GPU UV PBR texture arrays with analytic triangle tangents, zero-race Temporal SVGF reprojection for live orbiting, 3-pass slope-aware À-Trous SVGF, Emissive CDF NEE + MIS, Equi-Angular Volumetric God Rays, live compute ZSL, and CLI <code>--gpu</code> multi-frame video acceleration (<code>1.56x–6.41x</code> faster than 16-core CPU).</p>
     </td>
     <td width="50%" valign="top">
-      <h3>Native Studio UI: Node Graph, Piano Roll, MaterialCraft PBR &amp; Audio Scrub</h3>
-      <p>Native Vulkan desktop Studio UI (<code>zstudio-ui</code>) with live <code>VK</code> / <code>VK-PT</code> / <code>CPU</code> backend toggle, port-to-port Bezier wiring &amp; PBR-out routing in the Visual ZSL Node Graph (<code>Shift+N</code>), drag/resize &amp; key-audition Multi-Track Piano Roll (<code>Shift+K</code>), non-destructive 2x4 MaterialCraft PBR preset card, low-latency PulseAudio timeline scrubbing (<code>Scrub</code>), 3D Surface Paint Brush (<code>Shift+P</code>), and 8-mode Channel Inspector.</p>
+      <h3>Native Studio UI: 3D Sculpt Brush, Node Graph, Piano Roll, MaterialCraft PBR &amp; Audio Scrub</h3>
+      <p>Native Vulkan desktop Studio UI (<code>zstudio-ui</code>) with live <code>VK</code> / <code>VK-PT</code> / <code>CPU</code> backend toggle, Interactive 3D Sculpt Brush (<code>Shift+S</code>: Inflate, Flatten, Smooth, Crease + Symmetry X), Visual ZSL Node Graph (<code>Shift+N</code>), drag/resize &amp; key-audition Multi-Track Piano Roll (<code>Shift+K</code>), non-destructive 2x4 MaterialCraft PBR preset card, low-latency PulseAudio timeline scrubbing (<code>Scrub</code>), 3D Surface Paint Brush (<code>Shift+P</code>), and 8-mode Channel Inspector.</p>
     </td>
   </tr>
   <tr>
@@ -57,28 +57,28 @@
   <table>
     <tr>
       <td align="center" width="50%">
-        <img src="docs/images/studio-vk-pt-volumetric-ui.png" alt="ZStudio VK-PT v2 Live Hardware Vulkan Volumetric God Rays and Audio Scrub UI" width="100%" /><br />
-        <sub><strong>Live Vulkan Volumetric God Rays &amp; Audio Scrub (<code>VK-PT</code> v2)</strong> — Twin cyan + golden-amber Equi-Angular god-ray shafts live in <code>zstudio-ui</code> (<code>2.58x</code> vs 16-core CPU) with PulseAudio <code>Scrub</code> pill (<a href="examples/volumetric-music-world/world.zs"><code>world.zs</code></a>)</sub>
+        <img src="docs/images/studio-vk-pt-forge-ui.png" alt="ZStudio VK-PT v3 Live Hardware Vulkan UV PBR Texture Arrays and 3D Surface Paint Path Tracing" width="100%" /><br />
+        <sub><strong>Live Vulkan UV PBR &amp; 3D Paint Path Tracing (<code>VK-PT</code> v3)</strong> — Full UV PBR <code>texture_2d_array</code> + analytic triangle tangents + 3D surface paint live in <code>zstudio-ui</code> (<code>24 spp</code>, <code>3.0 s</code>) with slope-aware SVGF (<a href="examples/material-texture-studio/forge.zs"><code>forge.zs</code></a>)</sub>
       </td>
       <td align="center" width="50%">
-        <img src="docs/images/studio-vk-pt-cyber-ui.png" alt="ZStudio VK-PT v2 Live Compute ZSL-to-WGSL Voronoi Shader and Glass Refraction" width="100%" /><br />
-        <sub><strong>Live Compute ZSL-to-WGSL &amp; 3-Pass AOV SVGF (<code>VK-PT</code> v2)</strong> — 22-node Voronoi ZSL shader compiled directly into Vulkan compute path tracing with glass torus refraction (<a href="examples/cyber-shader-studio/cyber.zs"><code>cyber.zs</code></a>)</sub>
+        <img src="docs/images/studio-sculpt-brush-ui.png" alt="ZStudio Interactive 3D Sculpt Brush Gizmo with Inflate Flatten Smooth Crease and Symmetry X" width="100%" /><br />
+        <sub><strong>Interactive 3D Sculpt Brush (<code>Shift+S</code> / <code>--gizmo sculpt</code>)</strong> — Manifold-preserving Inflate / Flatten / Smooth / Crease + Symmetry X live on hardware Vulkan (<code>31.3k tris</code> in <code>188.4 ms</code>, <a href="examples/organic-sculpt-studio/sculpt.zs"><code>sculpt.zs</code></a>)</sub>
+      </td>
+    </tr>
+    <tr>
+      <td align="center" width="50%">
+        <img src="docs/images/studio-vk-pt-volumetric-ui.png" alt="ZStudio VK-PT v3 Live Hardware Vulkan Volumetric God Rays and Audio Scrub UI" width="100%" /><br />
+        <sub><strong>Live Vulkan Volumetric God Rays &amp; Multi-Frame Video (<code>VK-PT</code> v3)</strong> — Twin cyan + golden-amber Equi-Angular god-ray shafts (<code>3.97x</code> faster 4-frame PT MP4 via <code>--gpu</code>) &amp; PulseAudio <code>Scrub</code> (<a href="examples/volumetric-music-world/world.zs"><code>world.zs</code></a>)</sub>
+      </td>
+      <td align="center" width="50%">
+        <img src="docs/images/studio-vk-pt-cyber-ui.png" alt="ZStudio VK-PT v3 Live Compute ZSL-to-WGSL Voronoi Shader and Glass Refraction" width="100%" /><br />
+        <sub><strong>Live Compute ZSL-to-WGSL &amp; 3-Pass AOV SVGF (<code>VK-PT</code> v3)</strong> — 22-node Voronoi ZSL shader compiled directly into Vulkan compute path tracing with glass torus refraction (<a href="examples/cyber-shader-studio/cyber.zs"><code>cyber.zs</code></a>)</sub>
       </td>
     </tr>
     <tr>
       <td align="center" width="50%">
         <img src="docs/images/showcase-vk-pt32-restir16.png" alt="ZStudio Hardware Vulkan Compute Path Trace 16-Light and Emissive Triangle CDF NEE with 3-Pass SVGF" width="100%" /><br />
         <sub><strong>16-Light + Emissive CDF NEE &amp; 3-Pass SVGF (<code>zstudio render --gpu</code>)</strong> — <code>2.30 s</code> at 32 spp (<code>2.94 s</code> @ 64 spp, <code>6.41x</code> vs CPU) with zero-extra-buffer Emissive MIS &amp; AOV SVGF</sub>
-      </td>
-      <td align="center" width="50%">
-        <img src="docs/images/studio-materialcraft-pbr-ui.png" alt="ZStudio Non-Destructive MaterialCraft PBR Preset Card and Live Vulkan Viewport" width="100%" /><br />
-        <sub><strong>MaterialCraft PBR Inspector &amp; Live Vulkan Shadows (<code>VK</code>)</strong> — Non-destructive 2x4 procedural PBR preset card with auto UV unwrap, height-blend &amp; live Scale/Seed/Blend sliders (<a href="examples/cad-gearbox/gearbox.zs"><code>gearbox.zs</code></a>)</sub>
-      </td>
-    </tr>
-    <tr>
-      <td align="center" width="50%">
-        <img src="docs/images/studio-node-graph-ui.png" alt="ZStudio Live Vulkan ZSL-to-WGSL 22-Node Voronoi Shader Graph Editor" width="100%" /><br />
-        <sub><strong>Visual ZSL Shader Node Graph (<code>Shift+N</code> / <code>--nodes</code>)</strong> — Live 22-node Voronoi/Fresnel/Wave DAG editor with port-to-port Bezier wiring &amp; <code>Col/Rgh/Met/Emi/Bmp</code> PBR-out routing</sub>
       </td>
       <td align="center" width="50%">
         <img src="docs/images/studio-piano-roll-ui.png" alt="ZStudio Interactive Multi-Track Piano-Roll MIDI Composer with Drag Resize and Key Audition" width="100%" /><br />
@@ -102,11 +102,13 @@ blood build apps/zstudio-cli --release -o target/zstudio
 blood build apps/zstudio-mcp --release -o target/zstudio-mcp
 ./scripts/build-ui-linux.sh
 
-# Hardware Vulkan path-traced CLI render (volumetric god rays, ZSL shaders, or CAD)
-./target/zstudio render --gpu --view iso --mode pathtrace --samples 32 --out out/world.png examples/volumetric-music-world/world.zs
+# Hardware Vulkan path-traced CLI render & multi-frame GPU video (UV PBR, volumetric god rays, or CAD)
+./target/zstudio render --gpu --view iso --mode pathtrace --samples 32 --out out/forge.png examples/material-texture-studio/forge.zs
+./target/zstudio eval --gpu --mode pathtrace --samples 8 --frames 0..12 --out out/world.mp4 examples/volumetric-music-world/world.zs
 
-# Launch the native Vulkan Studio UI with live GPU 3D, ZSL Node Graph, or Piano Roll
-./target/zstudio-ui examples/volumetric-music-world/world.zs --gpu --view iso
+# Launch the native Vulkan Studio UI with live GPU 3D, 3D Sculpt Brush, ZSL Node Graph, or Piano Roll
+./target/zstudio-ui examples/organic-sculpt-studio/sculpt.zs --gpu --gizmo sculpt --view iso
+./target/zstudio-ui examples/material-texture-studio/forge.zs --gpu --mode pathtrace --view iso
 ./target/zstudio-ui examples/cyber-shader-studio/cyber.zs --nodes --view iso
 ./target/zstudio-ui examples/all-features-demo/master_studio.zs --piano
 ```
@@ -171,20 +173,26 @@ v0.5.0 (Cycle 5 Parallel Audio)                      █████████
 v0.3.1 (Baseline)                                    ████████████████████████████████████████ 1,567.0 ms  (1.00x)
 ```
 
-### Hardware Vulkan Compute Path Tracer (`VK-PT` v2 via `zstudio render --gpu`) vs 16-Core CPU
+### Hardware Vulkan Compute Path Tracer (`VK-PT` v3) &amp; Multi-Frame `--gpu` Video vs 16-Core CPU
 
 ```text
-16-Light PT (1280x720, 64 spp)   Vulkan GPU (VK-PT)  ██████                                    2,935.8 ms  (6.41x vs CPU)
-16-Light PT (1280x720, 64 spp)   16-Core CPU         ████████████████████████████████████████ 18,804.8 ms  (1.00x)
+16-Light PT (1280x720, 64 spp)    Vulkan GPU (VK-PT)  ██████                                    2,935.8 ms  (6.41x vs CPU)
+16-Light PT (1280x720, 64 spp)    16-Core CPU         ████████████████████████████████████████ 18,804.8 ms  (1.00x)
 
-world.zs VolFog (1280x720, 16)   Vulkan GPU (VK-PT)  ███████████████                           2,909.4 ms  (2.58x vs CPU)
-world.zs VolFog (1280x720, 16)   16-Core CPU         ████████████████████████████████████████  7,507.5 ms  (1.00x)
+world.zs PT MP4 (4f, 8 spp)       CLI --gpu stage3d   ██████████                                9,305.7 ms  (3.97x vs CPU)
+world.zs PT MP4 (4f, 8 spp)       16-Core CPU         ████████████████████████████████████████ 36,914.9 ms  (1.00x)
 
-watch.zs Crystal (1280x720, 16)  Vulkan GPU (VK-PT)  ███████████████                           1,703.0 ms  (2.57x vs CPU)
-watch.zs Crystal (1280x720, 16)  16-Core CPU         ████████████████████████████████████████  4,380.3 ms  (1.00x)
+watch.zs Crystal (1280x720, 16)   Vulkan GPU (VK-PT)  ████████████████                          1,790.9 ms  (2.45x vs CPU)
+watch.zs Crystal (1280x720, 16)   16-Core CPU         ████████████████████████████████████████  4,380.3 ms  (1.00x)
 
-cyber.zs ZSL (1280x720, 16 spp)  Vulkan GPU (VK-PT)  ██████████████████████████                2,493.1 ms  (1.54x vs CPU)
-cyber.zs ZSL (1280x720, 16 spp)  16-Core CPU         ████████████████████████████████████████  3,827.0 ms  (1.00x)
+world.zs VolFog (1280x720, 16)    Vulkan GPU (VK-PT)  █████████████████                         3,160.3 ms  (2.38x vs CPU)
+world.zs VolFog (1280x720, 16)    16-Core CPU         ████████████████████████████████████████  7,507.5 ms  (1.00x)
+
+forge.zs UV-PBR (1280x720, 16)    Vulkan GPU (VK-PT)  ██████████████████████████                4,567.9 ms  (1.56x vs CPU)
+forge.zs UV-PBR (1280x720, 16)    16-Core CPU         ████████████████████████████████████████  7,105.9 ms  (1.00x)
+
+forge.zs Shaded MP4 (12f)         CLI --gpu stage3d   ███████████████████████████████████       2,358.6 ms  (1.13x vs CPU)
+forge.zs Shaded MP4 (12f)         16-Core CPU         ████████████████████████████████████████  2,660.2 ms  (1.00x)
 ```
 
 ---
@@ -223,7 +231,7 @@ flowchart LR
 | `BLOOD_TEST_ALL_REACHING` | `bool` | `0` | No | Set `1` or pass `--all-reaching` when running `>500` tests |
 | `XDG_RUNTIME_DIR` | `path` | OS session | No | Wayland/PulseAudio runtime socket directory for live desktop audio &amp; windowing |
 | `--journal <path>` | `path` | in-memory | No | Persistent transactional JSON journal path for `zstudio-mcp` |
-| `--gpu` / `--cpu` | `flag` | UI `--gpu` / CLI `--cpu` | No | Enables live Vulkan `wgpu-native v29` 3D &amp; `VK-PT` v2 compute path tracing in `zstudio-ui` and `zstudio render/eval/bench` |
+| `--gpu` / `--cpu` | `flag` | UI `--gpu` / CLI `--cpu` | No | Enables live Vulkan `wgpu-native v29` 3D, `VK-PT` v3 compute path tracing &amp; multi-frame `.Stage3D` video acceleration |
 | `--strict` | `flag` | `false` | No | Fails CLI/MCP evaluation on any static lint warning or CAD manifold error |
 
 ---
@@ -256,14 +264,16 @@ armor_core = box(13.2, 13.2, 8.6) | move(0, 0, 7.9)
 | :--- | :--- |
 | `./target/zstudio lint --strict <file.zs>` | Run 4-state CAD manifold, broadcast-safe &amp; audio-loudness static checks |
 | `./target/zstudio eval --strict --out a.png --out a.glb --out a.step <file.zs>` | Multi-format pure-Blood render &amp; CAD/video/audio export in one pass |
-| `./target/zstudio render --gpu <file.zs> --mode pathtrace --samples 32 --out out.png` | Hardware Vulkan `VK-PT` v2 compute path trace (3-pass SVGF, volumetrics, ZSL, Emissive NEE) with CPU fallback |
-| `./target/zstudio bench [--gpu] <file.zs> [--view iso] [--mode pathtrace] [--json]` | Measure per-stage `dsl_eval_ms`, `render_ms`, `encode_ms`, `total_ms` &amp; active backend |
+| `./target/zstudio render --gpu <file.zs> --mode pathtrace --samples 32 --out out.png` | Hardware Vulkan `VK-PT` v3 compute path trace (UV PBR arrays, 3-pass SVGF, volumetrics, ZSL, Emissive NEE) with CPU fallback |
+| `./target/zstudio eval --gpu --frames 0..12 --out out.mp4 <file.zs>` | Multi-frame GPU-accelerated `.Stage3D` + 2D H.264/FLAC MP4 export |
+| `./target/zstudio bench [--gpu] <file.zs> [--view iso] [--mode pathtrace] [--frames 0..12] [--json]` | Measure per-stage `dsl_eval_ms`, `render_ms`, `encode_ms`, `total_ms` &amp; active backend |
 | `./target/zstudio audit --strict <file.zs>` | Perceptual framing, contrast, manifold &amp; LUFS quality audit |
 | `./target/zstudio diff a.png b.png --heatmap diff.png --threshold 0.98` | SSIM visual regression diff with heatmap output |
 | `./target/zstudio new commercial my-project` | Scaffold a turnkey `.zs` project from built-in templates |
 | `./target/zstudio-ui <file.zs> --nodes` | Open Visual ZSL Shader Node-Graph Editor (`Shift+N`) |
 | `./target/zstudio-ui <file.zs> --piano` | Open Multi-Track Piano-Roll MIDI Composer (`Shift+K`) |
 | `./target/zstudio-ui <file.zs> --gpu --view iso` | Open live hardware Vulkan `wgpu-native v29` 3D PBR viewport (`Shift+V`) |
+| `./target/zstudio-ui <file.zs> --gizmo sculpt` | Open Interactive 3D Sculpt Brush (`Shift+S`: Inflate, Flatten, Smooth, Crease + Symmetry X) live on Vulkan |
 | `./target/zstudio-ui <file.zs> --gizmo paint` | Open interactive 3D Surface Paint Brush (`Shift+P`) &amp; Channel Inspector (`Shift+C`) |
 | `./target/zstudio-ui <file.zs> --color --curve r --dopesheet` | Open PhotoCraft R/G/B Curves, Levels, Scopes &amp; NLE Dopesheet |
 | `./target/zstudio-ui <file.zs> --mixer` | Open Broadcast Audio Mixer (`A`) with live BS.1770-4 LUFS/dBTP meter |
@@ -277,12 +287,12 @@ armor_core = box(13.2, 13.2, 8.6) | move(0, 0, 7.9)
 Install any of the 6 zero-capability (`caps: []`) pure-Blood libraries directly into your own Blood `0.0.24` project:
 
 ```sh
-blood pkg add github:aswin402/zstudio@v0.7.0 --path pkg/zcad
-blood pkg add github:aswin402/zstudio@v0.7.0 --path pkg/zvector
-blood pkg add github:aswin402/zstudio@v0.7.0 --path pkg/zmedia
-blood pkg add github:aswin402/zstudio@v0.7.0 --path pkg/zfont
-blood pkg add github:aswin402/zstudio@v0.7.0 --path pkg/zlayout
-blood pkg add github:aswin402/zstudio@v0.7.0 --path pkg/zmotion
+blood pkg add github:aswin402/zstudio@v0.8.0 --path pkg/zcad
+blood pkg add github:aswin402/zstudio@v0.8.0 --path pkg/zvector
+blood pkg add github:aswin402/zstudio@v0.8.0 --path pkg/zmedia
+blood pkg add github:aswin402/zstudio@v0.8.0 --path pkg/zfont
+blood pkg add github:aswin402/zstudio@v0.8.0 --path pkg/zlayout
+blood pkg add github:aswin402/zstudio@v0.8.0 --path pkg/zmotion
 ```
 
 | Layer | Package | Path | Capabilities | Highlights |
@@ -348,7 +358,8 @@ blood pkg add github:aswin402/zstudio@v0.7.0 --path pkg/zmotion
 - [x] **v0.5.0** — Live hardware Vulkan `wgpu-native v29` 3D PBR viewport (`gpu_shim.c`), Bitterli ReSTIR-DI + Power-Weighted Emissive Triangle CDF NEE, 16-core parallel audio mastering DSP &amp; frame-parallel FLAC, Visual ZSL Shader Node-Graph Editor (`Shift+N`), and Multi-Track Piano-Roll MIDI Composer (`Shift+K`) (`415/415` tests)
 - [x] **v0.6.0** — Hardware Vulkan WebGPU Compute SAH-BVH Path Tracer + GPU HDR Bilateral Denoiser (`6.41x` faster than 16-core CPU at 64 spp), 3-pass Vulkan `1024x1024` PCF Shadow Maps + live 19-node ZSL-to-WGSL compiler + UV PBR `texture_2d_array`, live `VK`/`VK-PT`/`CPU` HUD toggle, interactive Piano-Roll drag/resize/key-audition &amp; Node-Graph port-to-port wiring/PBR-out routing, plus pure-CPU BVH/Raster3D/ZVector/H.264 speedups (`10.02x` 2D poster, `9.32x` MP4, `3.97x` FLAC, `427/427` tests)
 - [x] **v0.7.0** — `VK-PT` v2 hardware Vulkan compute path tracer (3-pass AOV-guided À-Trous SVGF + through-glass opaque AOVs, zero-extra-buffer Emissive Triangle CDF NEE + MIS, Kulla–Fajardo Equi-Angular Volumetric God Rays with cone clamping, and compute-safe live ZSL-to-WGSL), CLI `--gpu` Vulkan acceleration (`2.57x–2.58x` faster on `watch.zs`/`world.zs`), multi-core parallel DSL/polyphonic synth/PBR/bake/atlas/terrain (`1.71x` faster `master_studio.zs` DSL), MCP `TexOps.Parallel`, non-destructive 2x4 MaterialCraft PBR Inspector card, and low-latency PulseAudio timeline audio scrubbing (`439/439` tests)
-- [ ] **v0.8.0** — Zero-copy GPU viewport presentation, live Vulkan compute UV PBR texture sampling &amp; temporal SVGF reprojection, interactive 3D gizmo mesh sculpting, and macOS/Windows native `zstudio-ui` release builds
+- [x] **v0.8.0** — `VK-PT` v3 GPU UV PBR `texture_2d_array<f32>` + analytic triangle tangents + grazing-angle SVGF slope depth scaling (`forge.zs` `1.56x` vs CPU), zero-race `3x` `denoise_buf` Temporal SVGF reprojection &amp; live Vulkan path-traced orbiting, CLI `--gpu` multi-frame `.Stage3D` video acceleration (`3.97x` faster volumetric PT MP4 on `world.zs`, `1.13x` faster shaded UV-PBR MP4 on `forge.zs`), Interactive 3D Sculpt Brush (`Shift+S`: Inflate/Flatten/Smooth/Crease + Symmetry X) with non-destructive `sculpt_strokes` IR &amp; CLI/MCP export parity, and `sample_preset_env_base` + flat-CSR fast paths (`453/453` tests)
+- [ ] **v0.9.0** — Zero-copy GPU viewport presentation, GPU-resident interactive BVH refit for sculpting/animation, hardware GPU H.264/2D compositor acceleration, and macOS/Windows native `zstudio-ui` release builds
 
 Full release notes live in [`CHANGELOG.md`](CHANGELOG.md).
 
@@ -390,11 +401,11 @@ Inspired by [Blood](https://github.com/blood-lang), [Sculta](https://github.com/
 </div>
 
 <!-- MARKDOWN LINKS & IMAGES -->
-[release-shield]: https://img.shields.io/badge/RELEASE-v0.7.0-ff2414?style=for-the-badge&labelColor=0d090a
+[release-shield]: https://img.shields.io/badge/RELEASE-v0.8.0-ff2414?style=for-the-badge&labelColor=0d090a
 [release-url]: ./CHANGELOG.md
 [runtime-shield]: https://img.shields.io/badge/BLOOD-0.0.24-ff8c42?style=for-the-badge&labelColor=0d090a
 [quickstart-url]: #quick-start
-[tests-shield]: https://img.shields.io/badge/TESTS-439%2F439%20PASS-ffd07b?style=for-the-badge&labelColor=0d090a
+[tests-shield]: https://img.shields.io/badge/TESTS-453%2F453%20PASS-ffd07b?style=for-the-badge&labelColor=0d090a
 [ci-shield]: https://img.shields.io/github/actions/workflow/status/aswin402/zstudio/ci.yml?branch=main&style=for-the-badge&labelColor=0d090a&color=5ee6b0&label=CI
 [ci-url]: https://github.com/aswin402/zstudio/actions/workflows/ci.yml
 [license-shield]: https://img.shields.io/github/license/aswin402/zstudio?style=for-the-badge&labelColor=0d090a&color=78dcff

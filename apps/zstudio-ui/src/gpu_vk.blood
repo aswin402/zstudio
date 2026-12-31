@@ -97,6 +97,39 @@ extern service GpuShim {
         @ptr mut out_rgba: [u8],
         out_rgba_len: u64,
     ) -> i32 = "zstudio_gpu_pathtrace_3d"
+    fn pathtrace_3d_pbr(
+        @ptr pt_wgsl: [u8],
+        pt_wgsl_len: u64,
+        scene_hash: u64,
+        @ptr pt_ubo: [u8],
+        pt_ubo_len: u64,
+        @ptr bvh_nodes: [u8],
+        bvh_len: u64,
+        @ptr tris: [u8],
+        tris_len: u64,
+        @ptr mats: [u8],
+        mats_len: u64,
+        @ptr lights: [u8],
+        lights_len: u64,
+        @ptr env_rgba16f: [u8],
+        env_w: u32,
+        env_h: u32,
+        pbr_hash: u64,
+        pbr_size: u32,
+        pbr_layers: u32,
+        @ptr pbr_albedo: [u8],
+        pbr_albedo_len: u64,
+        @ptr pbr_normal: [u8],
+        pbr_normal_len: u64,
+        @ptr pbr_orm: [u8],
+        pbr_orm_len: u64,
+        @ptr pbr_emissive: [u8],
+        pbr_emissive_len: u64,
+        width: u32,
+        height: u32,
+        @ptr mut out_rgba: [u8],
+        out_rgba_len: u64,
+    ) -> i32 = "zstudio_gpu_pathtrace_3d_pbr"
     fn shutdown() = "zstudio_gpu_shutdown"
 }
 
@@ -276,10 +309,167 @@ pub fn try_render_vulkan_3d(
     )
 }
 
-/// Dispatch one progressive batch of the hardware Vulkan WebGPU compute SAH-BVH path tracer v2
-/// using an explicit compute WGSL shader (e.g. `build_scene_pt_wgsl(scene)` with ZSL shaders)
-/// and the 192-byte v2 uniform buffer (fog + emissive NEE + 3-pass AOV SVGF).
+priv fn identity_mat4_f32() -> [f32; 16] {
+    [
+        1.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 1.0f32,
+    ]
+}
+
+/// Dispatch one progressive batch of the hardware Vulkan WebGPU compute SAH-BVH path tracer v3
+/// using pre-hashed PBR `texture_2d_array` buffers and a 256-byte temporal SVGF uniform buffer.
+pub fn try_pathtrace_vulkan_3d_pbr_hashed(
+    packed: zstudio.gpu.PackedPtGpuScene,
+    pbr: zstudio.gpu.PackedPbrArrays,
+    pbr_hash: u64,
+    env_bytes: [u8],
+    env_w: u32,
+    env_h: u32,
+    pt_wgsl: str,
+    scene: zcad.Scene3D,
+    eye: zcad.Vec3,
+    target: zcad.Vec3,
+    up: zcad.Vec3,
+    fov_deg: f64,
+    config: zcad.RenderConfig,
+    width: u32,
+    height: u32,
+    sample_idx: u32,
+    spp_batch: u32,
+    prev_view_proj: [f32; 16],
+    temporal_reproj: bool,
+) -> Option<zmedia.ImageRgba> needs { GpuShim } {
+    if width == 0 || height == 0 {
+        return .None
+    }
+    if !gpu_vk_available() {
+        return .None
+    }
+
+    let pt_ubo = zstudio.gpu.build_pt_uniform_bytes_temporal(
+        eye,
+        target,
+        up,
+        fov_deg,
+        scene,
+        config,
+        width,
+        height,
+        sample_idx,
+        spp_batch,
+        packed.n_nodes,
+        packed.n_tris,
+        packed.n_mats,
+        packed.n_std_lights,
+        packed.n_emissive,
+        prev_view_proj,
+        temporal_reproj,
+    )
+    let pt_src = std.bytes.of_str(pt_wgsl)
+    let out_len = width.to_u64() * height.to_u64() * 4u64
+    let out_px: Vec<u8> = Vec.filled(out_len, 0u8)
+
+    let ok = GpuShim.pathtrace_3d_pbr(
+        pt_src.view_of(),
+        pt_src.len(),
+        packed.scene_hash,
+        pt_ubo.view_of(),
+        pt_ubo.len(),
+        packed.bvh_bytes.view_of(),
+        packed.bvh_bytes.len(),
+        packed.tri_bytes.view_of(),
+        packed.tri_bytes.len(),
+        packed.mat_bytes.view_of(),
+        packed.mat_bytes.len(),
+        packed.light_bytes.view_of(),
+        packed.light_bytes.len(),
+        env_bytes,
+        env_w,
+        env_h,
+        pbr_hash,
+        pbr.tex_size,
+        pbr.layers,
+        pbr.albedo_rgba.view_of(),
+        pbr.albedo_rgba.len(),
+        pbr.normal_rgba.view_of(),
+        pbr.normal_rgba.len(),
+        pbr.orm_rgba.view_of(),
+        pbr.orm_rgba.len(),
+        pbr.emissive_rgba.view_of(),
+        pbr.emissive_rgba.len(),
+        width,
+        height,
+        mut out_px.items.slice_mut(0u64, out_len),
+        out_len,
+    )
+    if ok == 0 {
+        return .None
+    }
+    .Some(zmedia.ImageRgba {
+        width,
+        height,
+        pixels: out_px,
+    })
+}
+
+/// Dispatch one progressive batch of the hardware Vulkan WebGPU compute SAH-BVH path tracer v3
+/// with PBR `texture_2d_array` binding (`albedo`, `normal`, `orm`, `emissive`) and temporal SVGF reprojection.
 /// Returns `.None` if Vulkan compute is unavailable, dimensions are invalid, or dispatch fails.
+pub fn try_pathtrace_vulkan_3d_pbr(
+    packed: zstudio.gpu.PackedPtGpuScene,
+    pbr: zstudio.gpu.PackedPbrArrays,
+    env_bytes: [u8],
+    env_w: u32,
+    env_h: u32,
+    pt_wgsl: str,
+    scene: zcad.Scene3D,
+    eye: zcad.Vec3,
+    target: zcad.Vec3,
+    up: zcad.Vec3,
+    fov_deg: f64,
+    config: zcad.RenderConfig,
+    width: u32,
+    height: u32,
+    sample_idx: u32,
+    spp_batch: u32,
+    prev_view_proj: [f32; 16],
+    temporal_reproj: bool,
+) -> Option<zmedia.ImageRgba> needs { GpuShim } {
+    if width == 0 || height == 0 {
+        return .None
+    }
+    if !gpu_vk_available() {
+        return .None
+    }
+    let pbr_hash = hash_pbr_arrays(pbr)
+    try_pathtrace_vulkan_3d_pbr_hashed(
+        packed,
+        pbr,
+        pbr_hash,
+        env_bytes,
+        env_w,
+        env_h,
+        pt_wgsl,
+        scene,
+        eye,
+        target,
+        up,
+        fov_deg,
+        config,
+        width,
+        height,
+        sample_idx,
+        spp_batch,
+        prev_view_proj,
+        temporal_reproj,
+    )
+}
+
+/// Dispatch one progressive batch of the hardware Vulkan WebGPU compute SAH-BVH path tracer v2
+/// using an explicit compute WGSL shader (e.g. `build_scene_pt_wgsl(scene)` with ZSL shaders).
+/// Delegates to `try_pathtrace_vulkan_3d_pbr` with temporal reprojection disabled.
 pub fn try_pathtrace_vulkan_3d_with_wgsl(
     packed: zstudio.gpu.PackedPtGpuScene,
     env_bytes: [u8],
@@ -303,58 +493,27 @@ pub fn try_pathtrace_vulkan_3d_with_wgsl(
     if !gpu_vk_available() {
         return .None
     }
-
-    let pt_ubo = zstudio.gpu.build_pt_uniform_bytes_ext(
+    let pbr = zstudio.gpu.pack_pbr_texture_arrays(scene, 512u32)
+    try_pathtrace_vulkan_3d_pbr(
+        packed,
+        pbr,
+        env_bytes,
+        env_w,
+        env_h,
+        pt_wgsl,
+        scene,
         eye,
         target,
         up,
         fov_deg,
-        scene,
         config,
         width,
         height,
         sample_idx,
         spp_batch,
-        packed.n_nodes,
-        packed.n_tris,
-        packed.n_mats,
-        packed.n_std_lights,
-        packed.n_emissive,
+        identity_mat4_f32(),
+        false,
     )
-    let pt_src = std.bytes.of_str(pt_wgsl)
-    let out_len = width.to_u64() * height.to_u64() * 4u64
-    let out_px: Vec<u8> = Vec.filled(out_len, 0u8)
-
-    let ok = GpuShim.pathtrace_3d(
-        pt_src.view_of(),
-        pt_src.len(),
-        packed.scene_hash,
-        pt_ubo.view_of(),
-        pt_ubo.len(),
-        packed.bvh_bytes.view_of(),
-        packed.bvh_bytes.len(),
-        packed.tri_bytes.view_of(),
-        packed.tri_bytes.len(),
-        packed.mat_bytes.view_of(),
-        packed.mat_bytes.len(),
-        packed.light_bytes.view_of(),
-        packed.light_bytes.len(),
-        env_bytes,
-        env_w,
-        env_h,
-        width,
-        height,
-        mut out_px.items.slice_mut(0u64, out_len),
-        out_len,
-    )
-    if ok == 0 {
-        return .None
-    }
-    .Some(zmedia.ImageRgba {
-        width,
-        height,
-        pixels: out_px,
-    })
 }
 
 /// Dispatch one progressive batch of the hardware Vulkan WebGPU compute SAH-BVH path tracer.

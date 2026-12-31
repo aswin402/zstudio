@@ -2156,12 +2156,14 @@ pub fn assign_face_material(s: PolySolid, sel: Selector, mat_idx: u32) -> PolySo
     out
 }
 
-/// Apply one explicit umbrella Laplacian displacement step `p_i <- p_i + w * (avg(N(i)) - p_i)`.
-priv fn taubin_step(
+/// Apply one explicit umbrella Laplacian displacement step `p_i <- p_i + w * (avg(N(i)) - p_i)`
+/// using flat CSR vertex adjacency `(csr_off, csr_nbrs)` (unique deduplicated 1-ring neighbors).
+priv fn taubin_step_csr(
     mut vx: Vec<f64>,
     mut vy: Vec<f64>,
     mut vz: Vec<f64>,
-    adj: [Vec<u32>],
+    csr_off: [u64],
+    csr_nbrs: [u32],
     weight: f64,
 ) {
     let nv = vx.len()
@@ -2169,8 +2171,9 @@ priv fn taubin_step(
     let ny: Vec<f64> = Vec.with_capacity(nv)
     let nz: Vec<f64> = Vec.with_capacity(nv)
     for i in 0..nv {
-        let nbs = adj[i].view_of()
-        let deg = nbs.len()
+        let start = csr_off[i]
+        let end = csr_off[i + 1]
+        let deg = end - start
         if deg == 0 {
             nx.push(vx[i])
             ny.push(vy[i])
@@ -2180,8 +2183,8 @@ priv fn taubin_step(
         let sx: f64 = 0.0
         let sy: f64 = 0.0
         let sz: f64 = 0.0
-        for j in 0..deg {
-            let nb = nbs[j].to_u64()
+        for j in start..end {
+            let nb = csr_nbrs[j].to_u64()
             sx += vx[nb]
             sy += vy[nb]
             sz += vz[nb]
@@ -2201,6 +2204,73 @@ priv fn taubin_step(
     }
 }
 
+/// Build deduplicated flat CSR 1-ring vertex adjacency `(off, nbrs)` in 2 allocations (`O(V + F)`).
+priv fn build_vertex_csr_adj(nv: u64, fa: [u32], fb: [u32], fc: [u32]) -> (Vec<u64>, Vec<u32>) {
+    let nf = fa.len()
+    let deg: Vec<u64> = Vec.filled(nv, 0u64)
+    for fi in 0..nf {
+        let a = fa[fi].to_u64()
+        let b = fb[fi].to_u64()
+        let c = fc[fi].to_u64()
+        if a < nv && b < nv && a != b { deg[a] += 1; deg[b] += 1 }
+        if b < nv && c < nv && b != c { deg[b] += 1; deg[c] += 1 }
+        if c < nv && a < nv && c != a { deg[c] += 1; deg[a] += 1 }
+    }
+    let raw_off: Vec<u64> = Vec.filled(nv + 1, 0u64)
+    for i in 0..nv {
+        raw_off[i + 1] = raw_off[i] + deg[i]
+    }
+    let total = raw_off[nv]
+    let raw_nbrs: Vec<u32> = Vec.filled(total, 0u32)
+    let cur: Vec<u64> = Vec.with_capacity(nv)
+    for i in 0..nv {
+        cur.push(raw_off[i])
+    }
+    for fi in 0..nf {
+        let a = fa[fi]
+        let b = fb[fi]
+        let c = fc[fi]
+        let au = a.to_u64()
+        let bu = b.to_u64()
+        let cu = c.to_u64()
+        if au < nv && bu < nv && au != bu {
+            raw_nbrs[cur[au]] = b; cur[au] += 1
+            raw_nbrs[cur[bu]] = a; cur[bu] += 1
+        }
+        if bu < nv && cu < nv && bu != cu {
+            raw_nbrs[cur[bu]] = c; cur[bu] += 1
+            raw_nbrs[cur[cu]] = b; cur[cu] += 1
+        }
+        if cu < nv && au < nv && cu != au {
+            raw_nbrs[cur[cu]] = a; cur[cu] += 1
+            raw_nbrs[cur[au]] = c; cur[au] += 1
+        }
+    }
+    // Compact unique neighbors in-place so each undirected edge counts once.
+    let out_off: Vec<u64> = Vec.filled(nv + 1, 0u64)
+    let out_nbrs: Vec<u32> = Vec.with_capacity(total)
+    for i in 0..nv {
+        let s = raw_off[i]
+        let e = raw_off[i + 1]
+        let out_start = out_nbrs.len()
+        for j in s..e {
+            let nb = raw_nbrs[j]
+            let dup = for k in out_start..out_nbrs.len() {
+                if out_nbrs[k] == nb {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !dup {
+                out_nbrs.push(nb)
+            }
+        }
+        out_off[i + 1] = out_nbrs.len()
+    }
+    (out_off, out_nbrs)
+}
+
 /// Gabriel Taubin (SIGGRAPH 1995) λ|μ volume-preserving fairing filter.
 /// Alternates shrink (`+lambda`) and inflate (`+mu`, typically `-0.53`) umbrella Laplacian steps,
 /// attenuating high-frequency mesh noise while preserving topology, watertightness, and volume.
@@ -2211,28 +2281,12 @@ pub fn taubin_smooth(s: PolySolid, iterations: u32 = 10, lambda: f64 = 0.5, mu: 
     if iterations == 0 || nv == 0 || nf == 0 {
         return out
     }
-    let adj: Vec<Vec<u32>> = Vec.filled(nv, [])
-    for fi in 0..nf {
-        let a = out.fa[fi]
-        let b = out.fb[fi]
-        let c = out.fc[fi]
-        let pairs: [(u32, u32); 6] = [(a, b), (b, a), (b, c), (c, b), (c, a), (a, c)]
-        for k in 0..6u64 {
-            let u = pairs[k].0.to_u64()
-            let v = pairs[k].1
-            if u < nv && v.to_u64() < nv && u != v.to_u64() {
-                let list = adj[u].clone()
-                if !list.contains(v) {
-                    list.push(v)
-                }
-                adj[u] = list
-            }
-        }
-    }
-    let adj_v = adj.view_of()
+    let (csr_off, csr_nbrs) = build_vertex_csr_adj(nv, out.fa.view_of(), out.fb.view_of(), out.fc.view_of())
+    let off_v = csr_off.view_of()
+    let nbr_v = csr_nbrs.view_of()
     for _iter in 0..iterations {
-        taubin_step(mut out.vx, mut out.vy, mut out.vz, adj_v, lambda)
-        taubin_step(mut out.vx, mut out.vy, mut out.vz, adj_v, mu)
+        taubin_step_csr(mut out.vx, mut out.vy, mut out.vz, off_v, nbr_v, lambda)
+        taubin_step_csr(mut out.vx, mut out.vy, mut out.vz, off_v, nbr_v, mu)
     }
     out.analytic = .Faceted
     out.extrude_spec = .None

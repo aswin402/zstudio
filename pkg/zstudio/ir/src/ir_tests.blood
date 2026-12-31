@@ -4722,3 +4722,264 @@ test "cycle7: MaterialCraft PBR solid overrides, height blend, UV auto-unwrap, c
     assert std.f32.abs(bad_scene.materials[0].color[0] - 0.55) < 1e-5
 }
 
+priv fn make_solid_color_img(w: u32, h: u32, r: u8, g: u8, b: u8, a: u8) -> zmedia.ImageRgba {
+    let n = w.to_u64() * h.to_u64()
+    let px: Vec<u8> = Vec.with_capacity(n * 4)
+    for _i in 0..n {
+        px.push(r)
+        px.push(g)
+        px.push(b)
+        px.push(a)
+    }
+    zmedia.ImageRgba { width: w, height: h, pixels: px }
+}
+
+priv layer GpuStage3D.MockMagenta: GpuStage3D {
+    fn render_studio(
+        _scene: zcad.Scene3D, width: u32, height: u32,
+        _view: zcad.ViewPreset, _config: zcad.RenderConfig,
+    ) -> Option<zmedia.ImageRgba> {
+        .Some(make_solid_color_img(width, height, 255, 0, 255, 255))
+    }
+    fn render_camera(
+        _scene: zcad.Scene3D, width: u32, height: u32,
+        _eye: zcad.Vec3, _target: zcad.Vec3, _up: zcad.Vec3,
+        _fov_deg: f64, _config: zcad.RenderConfig,
+    ) -> Option<zmedia.ImageRgba> {
+        .Some(make_solid_color_img(width, height, 0, 255, 255, 255))
+    }
+}
+
+test "cycle8: sculpt_strokes JSON roundtrip, tx override, watertightness, and non-destructive base" {
+    let s0 = zcad.SculptStroke3D {
+        kind: .Inflate,
+        center: zcad.Vec3 { x: 1.5, y: -0.5, z: 3.0 },
+        normal: zcad.Vec3 { x: 0.0, y: 0.0, z: 1.0 },
+        radius: 2.4,
+        strength: 0.55,
+        symmetry_x: true,
+    }
+    let s1 = zcad.SculptStroke3D {
+        kind: .Crease,
+        center: zcad.Vec3 { x: 0.0, y: 2.0, z: 1.0 },
+        normal: zcad.Vec3 { x: 0.0, y: 1.0, z: 0.0 },
+        radius: 1.8,
+        strength: 0.4,
+        symmetry_x: false,
+    }
+    let encoded = encode_sculpt_strokes_json([s0, s1])
+    let decoded = parse_sculpt_strokes_json(encoded)
+    assert decoded.len() == 2
+    assert decoded[0].kind == .Inflate
+    assert std.f64.abs(decoded[0].center.x - 1.5) < 1e-6
+    assert std.f64.abs(decoded[0].center.y + 0.5) < 1e-6
+    assert std.f64.abs(decoded[0].center.z - 3.0) < 1e-6
+    assert std.f64.abs(decoded[0].radius - 2.4) < 1e-6
+    assert std.f64.abs(decoded[0].strength - 0.55) < 1e-6
+    assert decoded[0].symmetry_x
+    assert decoded[1].kind == .Crease
+    assert !decoded[1].symmetry_x
+
+    // Whitespace & missing trailing fields tolerance, invalid JSON yields empty.
+    let partial = parse_sculpt_strokes_json(" [ [ 2 , 0.0 , 1.0 , 2.0 ] , [ 1 ] ] ")
+    assert partial.len() == 1
+    assert partial[0].kind == .Smooth
+    assert std.f64.abs(partial[0].normal.z - 1.0) < 1e-6
+    assert parse_sculpt_strokes_json("not json").is_empty()
+
+    let hero = zcad.icosphere(3.0, 2)?
+    assert hero.analytic is .Sphere { .. }
+    let base_vx = hero.vx.clone()
+    let doc = Document {
+        brand: empty_brand(),
+        params: std.OrderedMap.new(),
+        solids: zcad.Scene3D {
+            units: "mm",
+            parts: [("hero", hero)],
+            materials: [zcad.Material.matte("clay", 0.72, 0.72, 0.72)],
+        },
+        comps: [],
+        overrides: OverridePatch.new(),
+        revision: 0,
+    }
+
+    let stroke = zcad.SculptStroke3D {
+        kind: .Inflate,
+        center: zcad.Vec3 { x: 0.0, y: 0.0, z: 3.0 },
+        normal: zcad.Vec3 { x: 0.0, y: 0.0, z: 1.0 },
+        radius: 2.2,
+        strength: 0.6,
+        symmetry_x: false,
+    }
+    let sc_json = encode_sculpt_strokes_json([stroke])
+    let session = TxSession.new(doc)
+    let _ = session.apply(
+        .SetOverride { path: "solid(hero).sculpt_strokes", value: .Text(sc_json.clone()) },
+        false,
+    )?
+
+    let eff_scene = resolve_effective_scene(session.doc_view())?
+    let eff_hero = eff_scene.parts[0].1
+    assert eff_hero.analytic is .Faceted
+    let rm = zcad.verify_manifold(eff_hero)
+    assert rm.watertight
+    assert rm.open_edges == 0
+    assert rm.non_manifold_edges == 0
+    assert rm.genus == 0
+
+    let moved: u64 = 0
+    for i in 0..base_vx.len() {
+        if std.f64.abs(eff_hero.vx[i] - base_vx[i]) > 1e-6
+            || std.f64.abs(eff_hero.vy[i] - session.doc_view().solids.parts[0].1.vy[i]) > 1e-6
+            || std.f64.abs(eff_hero.vz[i] - session.doc_view().solids.parts[0].1.vz[i]) > 1e-6
+        {
+            moved += 1
+        }
+    }
+    assert moved > 0
+
+    // Base doc.solids remains completely untouched (non-destructive).
+    assert session.doc_view().solids.parts[0].1.analytic is .Sphere { .. }
+    for i in 0..base_vx.len() {
+        assert session.doc_view().solids.parts[0].1.vx[i] == base_vx[i]
+    }
+
+    // OverridePatch JSON round-trip preserves sculpt_strokes cleanly.
+    let ov_json = OverridePatch.to_json(session.doc_view().overrides)
+    let ov_back = OverridePatch.from_json(ov_json)?
+    let .Some(.Text(sc_back)) = ov_back.entries.get_cloned("solid(hero).sculpt_strokes") else {
+        assert false
+        return ()
+    }
+    assert sc_back == sc_json
+}
+
+test "cycle8: GpuStage3D intercepts Stage3D layers and CpuOnly falls back to CPU zcad" {
+    let doc = make_hybrid_doc()
+    let tick = zmotion.Tick { value: 0 }
+    let opts = FrameRenderOptions {}
+
+    // Camera view (.None) intercepted by MockMagenta -> cyan (0, 255, 255, 255).
+    let gpu_cam = provide { std.tasks.PoolTasks, GpuStage3D.MockMagenta } {
+        render_frame_parallel_gpu(doc, "main", tick, opts)?
+    }
+    let idx = (90u64 * 160u64 + 120u64) * 4u64
+    assert gpu_cam.rgba.pixels[idx] == 0
+    assert gpu_cam.rgba.pixels[idx + 1] == 255
+    assert gpu_cam.rgba.pixels[idx + 2] == 255
+    assert gpu_cam.rgba.pixels[idx + 3] == 255
+    let .Some(gmrt) = gpu_cam.mrt else {
+        assert false
+        return ()
+    }
+    assert gmrt.depth.is_empty()
+
+    // CpuOnly matches render_frame_parallel pixel-for-pixel and populates CPU MRT depth.
+    let cpu_via_gpu = provide { std.tasks.PoolTasks, GpuStage3D.CpuOnly } {
+        render_frame_parallel_gpu(doc, "main", tick, opts)?
+    }
+    let cpu_ref = provide { std.tasks.PoolTasks } {
+        render_frame_parallel(doc, "main", tick, opts)?
+    }
+    assert pixels_equal(cpu_via_gpu.rgba.pixels.view_of(), cpu_ref.rgba.pixels.view_of())
+    assert !pixels_equal(gpu_cam.rgba.pixels.view_of(), cpu_ref.rgba.pixels.view_of())
+    let .Some(cmrt) = cpu_via_gpu.mrt else {
+        assert false
+        return ()
+    }
+    assert !cmrt.depth.is_empty()
+
+    // Studio view preset (.Some(.Iso)) intercepted by MockMagenta -> magenta (255, 0, 255, 255).
+    doc.comps[0].layers[0].kind = .Stage3D {
+        solid_names: ["hero_box"],
+        camera_eye: zcad.Vec3.new(4.2, -4.4, 3.0),
+        camera_target: zcad.Vec3.new(0.0, 0.0, 0.0),
+        fov_deg: 38.0,
+        view: .Some(.Iso),
+    }
+    let gpu_studio = provide { std.tasks.PoolTasks, GpuStage3D.MockMagenta } {
+        render_frame_parallel_gpu(doc, "main", tick, opts)?
+    }
+    assert gpu_studio.rgba.pixels[idx] == 255
+    assert gpu_studio.rgba.pixels[idx + 1] == 0
+    assert gpu_studio.rgba.pixels[idx + 2] == 255
+    assert gpu_studio.rgba.pixels[idx + 3] == 255
+}
+
+test "cycle8: cached parallel render matches uncached pixel-for-pixel on animated 3D scene with audio and invalidates on revision" {
+    let doc = make_hybrid_doc()
+    // Add an animated orbit track on the Stage3D layer so every frame renders a fresh pose.
+    doc.comps[0].layers[0].tracks.push(zmotion.Track {
+        property: "rotation_y",
+        keyframes: [
+            zmotion.Keyframe { tick: zmotion.Tick { value: 0 }, value: 0.0, easing: .Linear },
+            zmotion.Keyframe { tick: zmotion.Tick { value: zmotion.TICKS_PER_SEC }, value: 90.0, easing: .Linear },
+        ],
+    })
+    // Add an audio track + AudioBars layer so audio reactivity is exercised end-to-end.
+    let n_samp: u64 = 4800
+    let samples: Vec<f32> = Vec.with_capacity(n_samp)
+    for i in 0..n_samp {
+        let t = i.to_f64() / 48000.0
+        samples.push((std.f64.sin(t * 2.0 * std.f64.PI * 110.0) * 0.65).to_f32())
+    }
+    doc.comps[0].audio_tracks.push(zmedia.AudioTrack {
+        start_sample: 0,
+        gain: 1.0,
+        pan: 0.0,
+        fade_in_samples: 0,
+        fade_out_samples: 0,
+        buffer: zmedia.AudioBuffer {
+            sample_rate: 48000,
+            channels: 1,
+            samples,
+        },
+    })
+    doc.comps[0].layers.push(Layer {
+        name: "bars",
+        layout: zlayout.Style {
+            position: .Absolute,
+            inset: zlayout.Edges { top: 82.0, right: 0.0, bottom: 0.0, left: 10.0 },
+            width: .Px(140.0),
+            height: .Px(28.0),
+            z_index: 20,
+        },
+        kind: .AudioBars { bands: 8, gap: 4.0, rx: 2.0, mirror: false, gain: 1.0 },
+        fill: .Some(.Solid(zvector.Color.rgb(0.2, 0.85, 1.0))),
+        stroke: .None,
+        opacity: 0.9,
+        blend: .Normal,
+        tracks: [],
+        children: [],
+    })
+
+    // Visual-only effective comp skips cloning audio_tracks.
+    let (vis_comp, _vis_flags) = resolve_effective_comp_visual(doc, doc.comps[0])
+    assert vis_comp.audio_tracks.is_empty()
+    assert doc.comps[0].audio_tracks.len() == 1
+
+    provide { std.tasks.PoolTasks } {
+        let audio_cache = prepare_sequence_audio(doc, "main")
+        let frame_cache = SequenceFrameCache.new()
+        let opts = FrameRenderOptions {}
+
+        for f in 0u64..3u64 {
+            let tick = zmotion.Tick.from_frame(f * 5, zmotion.FrameRate.fps_30())
+            let uncached = render_frame_parallel(doc, "main", tick, opts)?
+            let cached = render_frame_parallel_with_cache(doc, "main", tick, opts, audio_cache, mut frame_cache)?
+            assert cached.rgba.width == uncached.rgba.width && cached.rgba.height == uncached.rgba.height
+            assert pixels_equal(cached.rgba.pixels.view_of(), uncached.rgba.pixels.view_of())
+        }
+        assert frame_cache.stage_scenes.len() == 1
+
+        // Updating solid via command bumps doc.revision and invalidates the cached base Stage3D scene.
+        let _ = apply_command(mut doc, .SetOverride { path: "solid(hero_box).color", value: .Color(zvector.Color.rgb(0.1, 0.9, 0.2)) })?
+        let t0 = zmotion.Tick { value: 0 }
+        let uncached_after = render_frame_parallel(doc, "main", t0, opts)?
+        let cached_after = render_frame_parallel_with_cache(doc, "main", t0, opts, audio_cache, mut frame_cache)?
+        assert pixels_equal(cached_after.rgba.pixels.view_of(), uncached_after.rgba.pixels.view_of())
+        assert frame_cache.doc_revision == doc.revision
+        assert frame_cache.stage_scenes.len() == 1
+    }
+}
+

@@ -51,12 +51,16 @@ priv struct PtSrcTri {
     u0: f32,
     v0: f32,
     u1: f32,
+    v1: f32,
+    u2: f32,
+    v2: f32,
+    has_uv: f32,
     mat_idx: u32,
     obj_id: u32,
     flags: u32,
 }
 
-priv fn pack_pt_material_entry(mut dst: Vec<u8>, m: zcad.Material) {
+priv fn pack_pt_material_entry(mut dst: Vec<u8>, m: zcad.Material, pbr_layer: f32) {
     // 96 bytes (6 x vec4<f32>) matching PtMat in PATHTRACE_COMPUTE_WGSL
     push_f32_le(mut dst, srgb_to_linear_f32(m.color[0]))
     push_f32_le(mut dst, srgb_to_linear_f32(m.color[1]))
@@ -86,11 +90,11 @@ priv fn pack_pt_material_entry(mut dst: Vec<u8>, m: zcad.Material) {
     push_f32_le(mut dst, m.anisotropy)
     push_f32_le(mut dst, m.iridescence)
     push_f32_le(mut dst, m.sheen)
-    push_f32_le(mut dst, 0.0f32)
+    push_f32_le(mut dst, pbr_layer)
 }
 
-priv fn pack_pt_tri_96(mut dst: Vec<u8>, t: PtSrcTri) {
-    // 96 bytes (6 x vec4<f32>) matching PtTri in PATHTRACE_COMPUTE_WGSL
+priv fn pack_pt_tri_112(mut dst: Vec<u8>, t: PtSrcTri, flags: u32) {
+    // 112 bytes (7 x vec4<f32>) matching PtTri in PATHTRACE_COMPUTE_WGSL
     push_f32_le(mut dst, t.v0x)
     push_f32_le(mut dst, t.v0y)
     push_f32_le(mut dst, t.v0z)
@@ -104,7 +108,7 @@ priv fn pack_pt_tri_96(mut dst: Vec<u8>, t: PtSrcTri) {
     push_f32_le(mut dst, t.e2x)
     push_f32_le(mut dst, t.e2y)
     push_f32_le(mut dst, t.e2z)
-    push_u32_le(mut dst, t.flags)
+    push_u32_le(mut dst, flags)
 
     push_f32_le(mut dst, t.n0x)
     push_f32_le(mut dst, t.n0y)
@@ -120,21 +124,33 @@ priv fn pack_pt_tri_96(mut dst: Vec<u8>, t: PtSrcTri) {
     push_f32_le(mut dst, t.n2y)
     push_f32_le(mut dst, t.n2z)
     push_f32_le(mut dst, t.u1)
+
+    push_f32_le(mut dst, t.v1)
+    push_f32_le(mut dst, t.u2)
+    push_f32_le(mut dst, t.v2)
+    push_f32_le(mut dst, t.has_uv)
 }
 
 /// Extracts all scene triangles with angle-respecting smooth normals, builds an 8-bin SAH-BVH
 /// via `zcad.build_sah_bvh_nodes`, reorders triangles by BVH leaf order, and packs all GPU buffers.
 pub fn pack_pt_scene_for_gpu(scene: zcad.Scene3D) -> PackedPtGpuScene {
-    let src_tris: Vec<PtSrcTri> = []
-    let tri_min_x: Vec<f32> = []
-    let tri_min_y: Vec<f32> = []
-    let tri_min_z: Vec<f32> = []
-    let tri_max_x: Vec<f32> = []
-    let tri_max_y: Vec<f32> = []
-    let tri_max_z: Vec<f32> = []
-    let tri_cx: Vec<f32> = []
-    let tri_cy: Vec<f32> = []
-    let tri_cz: Vec<f32> = []
+    let total_nf: u64 = 0u64
+    for pi in 0..scene.parts.len() {
+        let s = scene.parts[pi].1
+        if s.vx.len() > 0 && s.fa.len() > 0 {
+            total_nf += s.fa.len()
+        }
+    }
+    let src_tris: Vec<PtSrcTri> = Vec.with_capacity(total_nf)
+    let tri_min_x: Vec<f32> = Vec.with_capacity(total_nf)
+    let tri_min_y: Vec<f32> = Vec.with_capacity(total_nf)
+    let tri_min_z: Vec<f32> = Vec.with_capacity(total_nf)
+    let tri_max_x: Vec<f32> = Vec.with_capacity(total_nf)
+    let tri_max_y: Vec<f32> = Vec.with_capacity(total_nf)
+    let tri_max_z: Vec<f32> = Vec.with_capacity(total_nf)
+    let tri_cx: Vec<f32> = Vec.with_capacity(total_nf)
+    let tri_cy: Vec<f32> = Vec.with_capacity(total_nf)
+    let tri_cz: Vec<f32> = Vec.with_capacity(total_nf)
     let n_scene_mats = scene.materials.len()
 
     for pi in 0..scene.parts.len() {
@@ -146,17 +162,21 @@ pub fn pack_pt_scene_for_gpu(scene: zcad.Scene3D) -> PackedPtGpuScene {
         }
         let obj_id = (pi + 1).to_u32()
         let use_smooth = s.smooth_angle_deg > 0.0
-        let cos_crease = if use_smooth {
+        let use_full_smooth = use_smooth && s.smooth_angle_deg >= 179.9
+        let use_crease_csr = use_smooth && !use_full_smooth
+        let cos_crease = if use_crease_csr {
             std.f64.cos(std.f64.clamp(s.smooth_angle_deg, 0.0, 180.0) * (std.f64.PI / 180.0))
         } else {
             1.0
         }
         let has_fuv = s.fuv_a.len() == nf && s.fuv_b.len() == nf && s.fuv_c.len() == nf
         let has_uvs = s.uvs.len() == nv
+        let part_has_uv: f32 = if has_fuv || has_uvs { 1.0f32 } else { 0.0f32 }
 
         let face_raw: Vec<zcad.Vec3> = Vec.with_capacity(nf)
         let face_n: Vec<zcad.Vec3> = Vec.with_capacity(nf)
-        let v_faces: Vec<Vec<u64>> = if use_smooth { Vec.filled(nv, []) } else { [] }
+        let v_sum_n: Vec<zcad.Vec3> = if use_full_smooth { Vec.filled(nv, zcad.Vec3.zero()) } else { [] }
+        let v_off: Vec<u64> = if use_crease_csr { Vec.filled(nv + 1u64, 0u64) } else { [] }
         for fi in 0..nf {
             let ia = s.fa[fi].to_u64()
             let ib = s.fb[fi].to_u64()
@@ -178,12 +198,51 @@ pub fn pack_pt_scene_for_gpu(scene: zcad.Scene3D) -> PackedPtGpuScene {
                 let inv = 1.0 / std.f64.sqrt(len_sq)
                 face_raw.push(zcad.Vec3 { x: rx, y: ry, z: rz })
                 face_n.push(zcad.Vec3 { x: rx * inv, y: ry * inv, z: rz * inv })
-                if use_smooth {
-                    v_faces[ia].push(fi)
-                    v_faces[ib].push(fi)
-                    v_faces[ic].push(fi)
+                if use_full_smooth {
+                    v_sum_n[ia] = zcad.Vec3 { x: v_sum_n[ia].x + rx, y: v_sum_n[ia].y + ry, z: v_sum_n[ia].z + rz }
+                    v_sum_n[ib] = zcad.Vec3 { x: v_sum_n[ib].x + rx, y: v_sum_n[ib].y + ry, z: v_sum_n[ib].z + rz }
+                    v_sum_n[ic] = zcad.Vec3 { x: v_sum_n[ic].x + rx, y: v_sum_n[ic].y + ry, z: v_sum_n[ic].z + rz }
+                } else if use_crease_csr {
+                    v_off[ia + 1u64] += 1u64
+                    v_off[ib + 1u64] += 1u64
+                    v_off[ic + 1u64] += 1u64
                 }
             }
+        }
+
+        let v_adj: Vec<u64> = []
+        if use_full_smooth {
+            for vi in 0..nv {
+                v_sum_n[vi] = vec3_norm_safe(v_sum_n[vi], zcad.Vec3 { x: 0.0, y: 0.0, z: 1.0 })
+            }
+        } else if use_crease_csr {
+            for vi in 0..nv {
+                v_off[vi + 1u64] += v_off[vi]
+            }
+            v_adj = Vec.filled(v_off[nv], 0u64)
+            for fi in 0..nf {
+                let rw = face_raw[fi]
+                if rw.x != 0.0 || rw.y != 0.0 || rw.z != 0.0 {
+                    let ia = s.fa[fi].to_u64()
+                    let ib = s.fb[fi].to_u64()
+                    let ic = s.fc[fi].to_u64()
+                    let pa = v_off[ia]
+                    v_adj[pa] = fi
+                    v_off[ia] = pa + 1u64
+                    let pb = v_off[ib]
+                    v_adj[pb] = fi
+                    v_off[ib] = pb + 1u64
+                    let pc = v_off[ic]
+                    v_adj[pc] = fi
+                    v_off[ic] = pc + 1u64
+                }
+            }
+            let si = nv
+            while si > 0u64 {
+                v_off[si] = v_off[si - 1u64]
+                si -= 1u64
+            }
+            v_off[0] = 0u64
         }
 
         for fi in 0..nf {
@@ -204,12 +263,13 @@ pub fn pack_pt_scene_for_gpu(scene: zcad.Scene3D) -> PackedPtGpuScene {
             let p2z = s.vz[i2].to_f32()
 
             let fn_i = face_n[fi]
-            let n0 = if use_smooth { pack_corner_normal(ia, fn_i, cos_crease, v_faces.view_of(), face_n.view_of(), face_raw.view_of()) } else { fn_i }
-            let n1 = if use_smooth { pack_corner_normal(ib, fn_i, cos_crease, v_faces.view_of(), face_n.view_of(), face_raw.view_of()) } else { fn_i }
-            let n2 = if use_smooth { pack_corner_normal(ic, fn_i, cos_crease, v_faces.view_of(), face_n.view_of(), face_raw.view_of()) } else { fn_i }
+            let n0 = if use_full_smooth { v_sum_n[i0] } else if use_crease_csr { pack_corner_normal_csr(ia, fn_i, cos_crease, v_off.view_of(), v_adj.view_of(), face_n.view_of(), face_raw.view_of()) } else { fn_i }
+            let n1 = if use_full_smooth { v_sum_n[i1] } else if use_crease_csr { pack_corner_normal_csr(ib, fn_i, cos_crease, v_off.view_of(), v_adj.view_of(), face_n.view_of(), face_raw.view_of()) } else { fn_i }
+            let n2 = if use_full_smooth { v_sum_n[i2] } else if use_crease_csr { pack_corner_normal_csr(ic, fn_i, cos_crease, v_off.view_of(), v_adj.view_of(), face_n.view_of(), face_raw.view_of()) } else { fn_i }
 
             let uv0: (f32, f32) = if has_fuv { s.fuv_a[fi] } else if has_uvs { s.uvs[i0] } else { (0.0f32, 0.0f32) }
             let uv1: (f32, f32) = if has_fuv { s.fuv_b[fi] } else if has_uvs { s.uvs[i1] } else { (0.0f32, 0.0f32) }
+            let uv2: (f32, f32) = if has_fuv { s.fuv_c[fi] } else if has_uvs { s.uvs[i2] } else { (0.0f32, 0.0f32) }
             let raw_mi = if fi < s.fmat.len() { s.fmat[fi] } else { 0u32 }
             let mat_idx = if n_scene_mats > 0 && raw_mi.to_u64() < n_scene_mats { raw_mi } else { 0u32 }
             let flags = if n_scene_mats > 0 && scene.materials[mat_idx.to_u64()].double_sided { 1u32 } else { 0u32 }
@@ -221,7 +281,10 @@ pub fn pack_pt_scene_for_gpu(scene: zcad.Scene3D) -> PackedPtGpuScene {
                 n0x: n0.x.to_f32(), n0y: n0.y.to_f32(), n0z: n0.z.to_f32(),
                 n1x: n1.x.to_f32(), n1y: n1.y.to_f32(), n1z: n1.z.to_f32(),
                 n2x: n2.x.to_f32(), n2y: n2.y.to_f32(), n2z: n2.z.to_f32(),
-                u0: uv0.0, v0: uv0.1, u1: uv1.0,
+                u0: uv0.0, v0: uv0.1,
+                u1: uv1.0, v1: uv1.1,
+                u2: uv2.0, v2: uv2.1,
+                has_uv: part_has_uv,
                 mat_idx, obj_id, flags,
             })
             tri_min_x.push(std.f32.min(p0x, std.f32.min(p1x, p2x)))
@@ -246,7 +309,7 @@ pub fn pack_pt_scene_for_gpu(scene: zcad.Scene3D) -> PackedPtGpuScene {
     if n_tris == 0u32 {
         // Guarantee non-empty storage buffers for WebGPU while keeping n_nodes == 0 and n_tris == 0.
         bvh_bytes = Vec.filled(32u64, 0u8)
-        tri_bytes = Vec.filled(96u64, 0u8)
+        tri_bytes = Vec.filled(112u64, 0u8)
     } else {
         let (nodes, order) = zcad.build_sah_bvh_nodes(
             tri_min_x.view_of(),
@@ -273,15 +336,11 @@ pub fn pack_pt_scene_for_gpu(scene: zcad.Scene3D) -> PackedPtGpuScene {
             push_u32_le(mut bvh_bytes, nd.count)
         }
 
-        // Reorder triangles by BVH leaf order first so emissive CDF indices match GPU buffer indices.
-        let ordered_tris: Vec<PtSrcTri> = Vec.with_capacity(order.len())
-        for oi in 0..order.len() {
-            ordered_tris.push(src_tris[order[oi].to_u64()].clone())
-        }
-
-        // Scan ordered triangles for emissive mesh emitters and stamp reverse slot (em_idx + 1) << 1.
-        for ti in 0..ordered_tris.len() {
-            let t = ordered_tris[ti]
+        // Single-pass scan in BVH leaf order: collect emissive emitters, stamp reverse slot, stream 112B PtTri.
+        tri_bytes = Vec.with_capacity(order.len() * 112u64)
+        for ti in 0..order.len() {
+            let t = src_tris[order[ti].to_u64()]
+            let tri_flags = t.flags
             let mi = t.mat_idx.to_u64()
             if mi < n_scene_mats {
                 let m = scene.materials[mi]
@@ -312,26 +371,31 @@ pub fn pack_pt_scene_for_gpu(scene: zcad.Scene3D) -> PackedPtGpuScene {
                             power,
                         })
                         total_em_power += power
-                        ordered_tris[ti].flags = ordered_tris[ti].flags | ((em_idx + 1u32) << 1u32)
+                        tri_flags = tri_flags | ((em_idx + 1u32) << 1u32)
                     }
                 }
             }
-        }
-
-        tri_bytes = Vec.with_capacity(ordered_tris.len() * 96u64)
-        for oi in 0..ordered_tris.len() {
-            pack_pt_tri_96(mut tri_bytes, ordered_tris[oi])
+            pack_pt_tri_112(mut tri_bytes, t, tri_flags)
         }
     }
 
     let mat_bytes: Vec<u8> = []
     let n_mats: u32 = 0u32
     if scene.materials.is_empty() {
-        pack_pt_material_entry(mut mat_bytes, zcad.Material.default_metal())
+        pack_pt_material_entry(mut mat_bytes, zcad.Material.default_metal(), -1.0f32)
         n_mats = 1u32
     } else {
+        let next_pbr_layer: i32 = 0
         for mi in 0..scene.materials.len() {
-            pack_pt_material_entry(mut mat_bytes, scene.materials[mi])
+            let m = scene.materials[mi]
+            let pbr_layer: f32 = if m.pbr_maps is .Some(pm) && pm.width > 0u32 && pm.height > 0u32 {
+                let lf = next_pbr_layer.to_f32()
+                next_pbr_layer += 1
+                lf
+            } else {
+                -1.0f32
+            }
+            pack_pt_material_entry(mut mat_bytes, m, pbr_layer)
         }
         n_mats = scene.materials.len().to_u32()
     }
@@ -581,6 +645,82 @@ pub fn build_pt_uniform_bytes_ext(
     out
 }
 
+/// Computes the column-major `view_proj` matrix (`Mat4.perspective * Mat4.look_at`) as `[f32; 16]`
+/// matching the exact camera basis used in `build_pt_uniform_bytes` and WGSL `mat4x4<f32>`.
+pub fn compute_pt_view_proj_f32(
+    eye: zcad.Vec3,
+    target: zcad.Vec3,
+    up: zcad.Vec3,
+    fov_deg: f64,
+    width: u32,
+    height: u32,
+) -> [f32; 16] {
+    let to_t = zcad.Vec3 { x: target.x - eye.x, y: target.y - eye.y, z: target.z - eye.z }
+    let fwd = vec3_norm_safe(to_t, zcad.Vec3 { x: 0.0, y: 1.0, z: 0.0 })
+    let fallback_up = if std.f64.abs(fwd.z) > 0.99 {
+        zcad.Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    } else {
+        zcad.Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+    }
+    let right = vec3_norm_safe(
+        vec3_cross(fwd, up),
+        vec3_norm_safe(vec3_cross(fwd, fallback_up), zcad.Vec3 { x: 1.0, y: 0.0, z: 0.0 }),
+    )
+    let up_cam = vec3_norm_safe(vec3_cross(right, fwd), fallback_up)
+    let safe_fov = std.f64.clamp(fov_deg, 5.0, 120.0)
+    let aspect = std.f64.max(width.to_f64() / std.f64.max(height.to_f64(), 1.0), 0.1)
+    let vm = zcad.Mat4.look_at(eye, target, up_cam)
+    let pm = zcad.Mat4.perspective(safe_fov * (std.f64.PI / 180.0), aspect, 0.05, 10000.0)
+    let vp = zcad.Mat4.mul(pm, vm)
+    [
+        vp.m[0].to_f32(), vp.m[1].to_f32(), vp.m[2].to_f32(), vp.m[3].to_f32(),
+        vp.m[4].to_f32(), vp.m[5].to_f32(), vp.m[6].to_f32(), vp.m[7].to_f32(),
+        vp.m[8].to_f32(), vp.m[9].to_f32(), vp.m[10].to_f32(), vp.m[11].to_f32(),
+        vp.m[12].to_f32(), vp.m[13].to_f32(), vp.m[14].to_f32(), vp.m[15].to_f32(),
+    ]
+}
+
+/// Packs the full 256-byte (`16 x vec4`) `PtUniforms` buffer with `prev_view_proj` for zero-race
+/// temporal SVGF reprojection. Sets `counts.w` bit 2 (`4u32`) when `temporal_reproj` is true.
+pub fn build_pt_uniform_bytes_temporal(
+    eye: zcad.Vec3,
+    target: zcad.Vec3,
+    up: zcad.Vec3,
+    fov_deg: f64,
+    scene: zcad.Scene3D,
+    config: zcad.RenderConfig,
+    width: u32,
+    height: u32,
+    sample_idx: u32,
+    spp_batch: u32,
+    n_nodes: u32,
+    n_tris: u32,
+    n_mats: u32,
+    n_std_lights: u32,
+    n_emissive: u32,
+    prev_view_proj: [f32; 16],
+    temporal_reproj: bool,
+) -> Vec<u8> {
+    let out = build_pt_uniform_bytes_ext(
+        eye, target, up, fov_deg, scene, config,
+        width, height, sample_idx, spp_batch,
+        n_nodes, n_tris, n_mats, n_std_lights, n_emissive,
+    )
+    if temporal_reproj {
+        let pt_flags: u32 = (if config.transparent_bg { 1u32 } else { 0u32 })
+            | (if config.pt_denoise { 2u32 } else { 0u32 })
+            | 4u32
+        out[140] = (pt_flags & 0xFFu32).to_u8()
+        out[141] = ((pt_flags >> 8u32) & 0xFFu32).to_u8()
+        out[142] = ((pt_flags >> 16u32) & 0xFFu32).to_u8()
+        out[143] = ((pt_flags >> 24u32) & 0xFFu32).to_u8()
+    }
+    for ci in 0..16u64 {
+        push_f32_le(mut out, prev_view_proj[ci])
+    }
+    out
+}
+
 /// Returns `PATHTRACE_COMPUTE_WGSL` when no material has a ZSL shader graph, or splices the
 /// scene's compiled compute-safe `eval_scene_zsl` evaluator in place of the default stub.
 pub fn build_scene_pt_wgsl(scene: zcad.Scene3D) -> str {
@@ -630,6 +770,7 @@ struct PtUniforms {
     fog_col_dens: vec4<f32>,
     fog_params: vec4<f32>,
     ext_counts: vec4<u32>,
+    prev_view_proj: mat4x4<f32>,
 }
 
 struct BvhNode {
@@ -644,6 +785,7 @@ struct PtTri {
     n0_u0: vec4<f32>,
     n1_v0: vec4<f32>,
     n2_u1: vec4<f32>,
+    uv_ext: vec4<f32>,
 }
 
 struct PtMat {
@@ -672,6 +814,10 @@ struct LightEntry {
 @group(0) @binding(7) var<storage, read_write> out_rgba: array<u32>;
 @group(0) @binding(8) var<storage, read_write> gbuf_aov: array<vec4<f32>>;
 @group(0) @binding(9) var<storage, read_write> denoise_buf: array<vec4<f32>>;
+@group(0) @binding(10) var pbr_albedo_arr: texture_2d_array<f32>;
+@group(0) @binding(11) var pbr_normal_arr: texture_2d_array<f32>;
+@group(0) @binding(12) var pbr_orm_arr: texture_2d_array<f32>;
+@group(0) @binding(13) var pbr_emissive_arr: texture_2d_array<f32>;
 
 struct HitInfo {
     hit: bool,
@@ -683,6 +829,37 @@ struct HitInfo {
     mat_idx: u32,
     tri_idx: u32,
     is_floor: bool,
+    uv_bary: vec2<f32>,
+}
+
+fn sample_pt_pbr_bilinear(tex: texture_2d_array<f32>, layer: i32, uv: vec2<f32>) -> vec4<f32> {
+    let dims = textureDimensions(tex);
+    let w = max(i32(dims.x), 1);
+    let h = max(i32(dims.y), 1);
+    let fx = fract(uv.x) * f32(w) - 0.5;
+    let fy = fract(uv.y) * f32(h) - 0.5;
+    let ix = i32(floor(fx));
+    let iy = i32(floor(fy));
+    let tx = fx - floor(fx);
+    let ty = fy - floor(fy);
+    let x0 = ((ix % w) + w) % w;
+    let x1 = (x0 + 1) % w;
+    let y0 = ((iy % h) + h) % h;
+    let y1 = (y0 + 1) % h;
+    let c00 = textureLoad(tex, vec2<i32>(x0, y0), layer, 0);
+    let c10 = textureLoad(tex, vec2<i32>(x1, y0), layer, 0);
+    let c01 = textureLoad(tex, vec2<i32>(x0, y1), layer, 0);
+    let c11 = textureLoad(tex, vec2<i32>(x1, y1), layer, 0);
+    return mix(mix(c00, c10, tx), mix(c01, c11, tx), ty);
+}
+
+fn sample_pt_pbr_nearest(tex: texture_2d_array<f32>, layer: i32, uv: vec2<f32>) -> vec4<f32> {
+    let dims = textureDimensions(tex);
+    let w = max(i32(dims.x), 1);
+    let h = max(i32(dims.y), 1);
+    let ix = clamp(i32(fract(uv.x) * f32(w)), 0, w - 1);
+    let iy = clamp(i32(fract(uv.y) * f32(h)), 0, h - 1);
+    return textureLoad(tex, vec2<i32>(ix, iy), layer, 0);
 }
 
 fn srgb_to_linear_vec3(c: vec3<f32>) -> vec3<f32> {
@@ -768,6 +945,7 @@ fn intersect_scene(ro: vec3<f32>, rd: vec3<f32>, t_min: f32, t_max: f32) -> HitI
     best.mat_idx = 0u;
     best.tri_idx = 0u;
     best.is_floor = false;
+    best.uv_bary = vec2<f32>(0.0);
 
     let n_nodes = u_pt.counts.x;
     let n_tris = u_pt.counts.y;
@@ -834,6 +1012,7 @@ fn intersect_scene(ro: vec3<f32>, rd: vec3<f32>, t_min: f32, t_max: f32) -> HitI
                             best.mat_idx = min(bitcast<u32>(tri.v0_mat.w), max(u_pt.counts.z, 1u) - 1u);
                             best.tri_idx = ti;
                             best.is_floor = false;
+                            best.uv_bary = vec2<f32>(u, v);
                         }
                     }
                 } else if (lof + 1u < n_nodes) {
@@ -879,6 +1058,7 @@ fn intersect_scene(ro: vec3<f32>, rd: vec3<f32>, t_min: f32, t_max: f32) -> HitI
             best.mat_idx = 0u;
             best.tri_idx = 0u;
             best.is_floor = true;
+            best.uv_bary = vec2<f32>(0.0);
         }
     }
     return best;
@@ -1598,6 +1778,9 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var rad_sum = vec3<f32>(0.0);
     var alpha_sum: f32 = 0.0;
     var luma_sq_sum: f32 = 0.0;
+    var first_hit_pos = vec3<f32>(0.0);
+    var first_hit_n = vec3<f32>(0.0);
+    var hit_any_first = false;
 
     for (var si: u32 = 0u; si < spp_batch; si = si + 1u) {
         var rng = owen_hash(px * 1973u ^ py * 9277u ^ (sample_idx + si) * 26699u ^ 0x9E3779B9u);
@@ -1686,6 +1869,65 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 emissive = max(mat.emissive_str.rgb, vec3<f32>(0.0));
                 att_col = clamp(mat.attenuation_dbl.rgb, vec3<f32>(0.01), vec3<f32>(1.0));
 
+                if (mat.extra.w >= -0.5) {
+                    let tri_hit = tris[hit.tri_idx];
+                    if (tri_hit.uv_ext.w > 0.5) {
+                        let bu = hit.uv_bary.x;
+                        let bv = hit.uv_bary.y;
+                        let bw = 1.0 - bu - bv;
+                        let uv0 = vec2<f32>(tri_hit.n0_u0.w, tri_hit.n1_v0.w);
+                        let uv1 = vec2<f32>(tri_hit.n2_u1.w, tri_hit.uv_ext.x);
+                        let uv2 = vec2<f32>(tri_hit.uv_ext.y, tri_hit.uv_ext.z);
+                        let uv = uv0 * bw + uv1 * bu + uv2 * bv;
+                        let layer = i32(round(mat.extra.w));
+                        if (bi == 0u) {
+                            let alb_s = sample_pt_pbr_bilinear(pbr_albedo_arr, layer, uv);
+                            let nrm_s = sample_pt_pbr_bilinear(pbr_normal_arr, layer, uv);
+                            let orm_s = sample_pt_pbr_bilinear(pbr_orm_arr, layer, uv);
+                            albedo = srgb_to_linear_vec3(alb_s.rgb);
+                            rough = clamp(orm_s.g, 0.04, 1.0);
+                            metallic = clamp(orm_s.b, 0.0, 1.0);
+                            if (orm_s.a > 0.5) {
+                                let em_s = sample_pt_pbr_bilinear(pbr_emissive_arr, layer, uv);
+                                emissive = emissive + srgb_to_linear_vec3(em_s.rgb);
+                            }
+                            let e1 = tri_hit.e1_obj.xyz;
+                            let e2 = tri_hit.e2_flags.xyz;
+                            let duv1 = uv1 - uv0;
+                            let duv2 = uv2 - uv0;
+                            let det_uv = duv1.x * duv2.y - duv1.y * duv2.x;
+                            if (abs(det_uv) > 0.0000001) {
+                                let inv_det = 1.0 / det_uv;
+                                let t_raw = (e1 * duv2.y - e2 * duv1.y) * inv_det;
+                                let b_raw = (e2 * duv1.x - e1 * duv2.x) * inv_det;
+                                let t_orth = t_raw - n * dot(n, t_raw);
+                                let b_orth = b_raw - n * dot(n, b_raw);
+                                if (dot(t_orth, t_orth) > 0.00000001 && dot(b_orth, b_orth) > 0.00000001) {
+                                    let t_n = normalize(t_orth);
+                                    let b_n = normalize(b_orth);
+                                    let nm = nrm_s.rgb * 2.0 - vec3<f32>(1.0);
+                                    let p_n = t_n * nm.x + b_n * nm.y + n * max(nm.z, 0.05);
+                                    let p_len = length(p_n);
+                                    if (p_len > 0.000001) {
+                                        let cand_n = p_n / p_len;
+                                        n = select(hit.normal, cand_n, dot(cand_n, hit.geom_normal) >= 0.0);
+                                    }
+                                }
+                            }
+                        } else {
+                            let alb_s = sample_pt_pbr_nearest(pbr_albedo_arr, layer, uv);
+                            let orm_s = sample_pt_pbr_nearest(pbr_orm_arr, layer, uv);
+                            albedo = srgb_to_linear_vec3(alb_s.rgb);
+                            rough = clamp(orm_s.g, 0.04, 1.0);
+                            metallic = clamp(orm_s.b, 0.0, 1.0);
+                            if (orm_s.a > 0.5) {
+                                let em_s = sample_pt_pbr_nearest(pbr_emissive_arr, layer, uv);
+                                emissive = emissive + srgb_to_linear_vec3(em_s.rgb);
+                            }
+                        }
+                    }
+                }
+
                 let zsl = eval_scene_zsl(hit.mat_idx, hit.pos, n, v, u_pt.dof_p.w);
                 if ((zsl.mask & 1u) != 0u) {
                     albedo = srgb_to_linear_vec3(zsl.color);
@@ -1707,6 +1949,9 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
             if (si == 0u && !aov_recorded && sample_idx == 0u && (transmission <= 0.25 || bi + 1u == max_steps)) {
                 gbuf_aov[pix_idx] = vec4<f32>(n, hit.t);
                 gbuf_aov[n_pix + pix_idx] = vec4<f32>(albedo, 0.0);
+                first_hit_pos = hit.pos;
+                first_hit_n = n;
+                hit_any_first = true;
                 aov_recorded = true;
             }
 
@@ -1837,6 +2082,34 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var acc: vec4<f32>;
     if (sample_idx == 0u) {
         acc = sample_batch;
+        if ((u_pt.counts.w & 4u) != 0u && hit_any_first) {
+            let prev_clip = u_pt.prev_view_proj * vec4<f32>(first_hit_pos, 1.0);
+            if (prev_clip.w > 0.001) {
+                let prev_uv = vec2<f32>(
+                    (prev_clip.x / prev_clip.w) * 0.5 + 0.5,
+                    0.5 - (prev_clip.y / prev_clip.w) * 0.5
+                );
+                if (prev_uv.x >= 0.0 && prev_uv.x <= 1.0 && prev_uv.y >= 0.0 && prev_uv.y <= 1.0) {
+                    let wi = i32(w);
+                    let hi = i32(h);
+                    let prev_px = clamp(i32(prev_uv.x * f32(w)), 0, wi - 1);
+                    let prev_py = clamp(i32(prev_uv.y * f32(h)), 0, hi - 1);
+                    let prev_idx = u32(prev_py * wi + prev_px);
+                    let pg = denoise_buf[2u * n_pix + prev_idx];
+                    if (dot(pg.xyz, pg.xyz) > 0.1
+                        && dot(pg.xyz, first_hit_n) >= 0.85
+                        && abs(prev_clip.w - pg.w) / max(prev_clip.w, 0.01) <= 0.06) {
+                        let ph = denoise_buf[prev_idx];
+                        if (all(ph.rgb >= vec3<f32>(0.0)) && all(ph.rgb <= vec3<f32>(1000.0))) {
+                            let ph_clamped = clamp(ph.rgb, vec3<f32>(0.0), vec3<f32>(24.0));
+                            let curr_avg = rad_sum / f32(spp_batch);
+                            let blended = mix(ph_clamped, curr_avg, 0.22);
+                            acc = vec4<f32>(blended * f32(spp_batch), alpha_sum);
+                        }
+                    }
+                }
+            }
+        }
         gbuf_aov[n_pix + pix_idx].w = luma_sq_sum;
     } else {
         acc = accum_buf[pix_idx] + sample_batch;
@@ -1886,7 +2159,15 @@ fn atrous_svgf_tap(px: i32, py: i32, w: i32, h: i32, step_sz: i32, src_mode: u32
     let c_scale = clamp(1.15 * log_std, 0.0, 0.35) + 0.025;
     let inv_c = 1.0 / c_scale;
     let c0_log = hdr_log_compress(c0.rgb);
-    let z_denom = max(z0, 0.01) * 0.08 + 0.01;
+    let ndc_x0 = ((f32(px) + 0.5) / f32(w)) * 2.0 - 1.0;
+    let ndc_y0 = 1.0 - ((f32(py) + 0.5) / f32(h)) * 2.0;
+    let rd0 = normalize(
+        u_pt.fwd_h.xyz
+        + u_pt.right_tanx.xyz * (ndc_x0 * u_pt.right_tanx.w)
+        + u_pt.up_tany.xyz * (ndc_y0 * u_pt.up_tany.w)
+    );
+    let cos_g = max(abs(dot(rd0, n0)), 0.06);
+    let z_denom = (max(z0, 0.01) * 0.08 / cos_g) + 0.01;
     let inv_z = 1.0 / z_denom;
     var h_wt = array<f32, 5>(0.0625, 0.25, 0.375, 0.25, 0.0625);
 
@@ -1985,11 +2266,24 @@ fn cs_denoise_p2(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (px >= w || py >= h) {
         return;
     }
+    let n_pix = u32(w * h);
+    let pix_idx = u32(py * w + px);
     let filt = atrous_svgf_tap(px, py, w, h, 4, 2u);
-    let filt_lin = filt.rgb * max(u_pt.params1.w, 0.001);
     let filt_a = clamp(filt.a, 0.0, 1.0);
+    let gn0 = gbuf_aov[pix_idx];
+    let c_ndc_x = ((f32(px) + 0.5) / max(f32(w), 1.0)) * 2.0 - 1.0;
+    let c_ndc_y = 1.0 - ((f32(py) + 0.5) / max(f32(h), 1.0)) * 2.0;
+    let cam_rd = normalize(
+        u_pt.fwd_h.xyz
+        + u_pt.right_tanx.xyz * (c_ndc_x * u_pt.right_tanx.w)
+        + u_pt.up_tany.xyz * (c_ndc_y * u_pt.up_tany.w)
+    );
+    let view_z = gn0.w * dot(cam_rd, u_pt.fwd_h.xyz);
+    denoise_buf[pix_idx] = vec4<f32>(filt.rgb, filt_a);
+    denoise_buf[2u * n_pix + pix_idx] = vec4<f32>(gn0.xyz, view_z);
+    let filt_lin = filt.rgb * max(u_pt.params1.w, 0.001);
     let mapped = select(agx_tonemap(filt_lin), aces_tonemap(filt_lin), u_pt.floor_p.w > 0.5);
     let srgb = linear_to_srgb_exact(mapped);
-    out_rgba[u32(py * w + px)] = pack_rgba8(vec4<f32>(srgb, filt_a));
+    out_rgba[pix_idx] = pack_rgba8(vec4<f32>(srgb, filt_a));
 }
 """

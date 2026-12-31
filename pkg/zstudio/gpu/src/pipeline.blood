@@ -869,20 +869,23 @@ priv fn light_kind_id(k: zcad.LightKind) -> f32 {
     }
 }
 
-priv fn pack_corner_normal(
+priv fn pack_corner_normal_csr(
     v_idx: u32,
     base_n: zcad.Vec3,
     cos_crease: f64,
-    v_faces: [Vec<u64>],
+    v_off: [u64],
+    v_adj: [u64],
     face_n: [zcad.Vec3],
     face_raw: [zcad.Vec3],
 ) -> zcad.Vec3 {
-    let adj = v_faces[v_idx.to_u64()].view_of()
+    let vi = v_idx.to_u64()
+    let start = v_off[vi]
+    let end = v_off[vi + 1u64]
     let sx: f64 = 0.0
     let sy: f64 = 0.0
     let sz: f64 = 0.0
-    for i in 0..adj.len() {
-        let fi = adj[i]
+    for i in start..end {
+        let fi = v_adj[i]
         let fn_i = face_n[fi]
         let dot_v = base_n.x * fn_i.x + base_n.y * fn_i.y + base_n.z * fn_i.z
         if dot_v >= cos_crease {
@@ -898,6 +901,30 @@ priv fn pack_corner_normal(
         zcad.Vec3 { x: sx * inv, y: sy * inv, z: sz * inv }
     } else {
         base_n
+    }
+}
+
+priv fn active_env_mip0(scene: zcad.Scene3D) -> (Vec<f32>, u32, u32) {
+    match scene.custom_env {
+        .Some(ref_env) => {
+            let (ew, eh): (u32, u32) = if ref_env.mip_dims.len() > 0 {
+                ref_env.mip_dims[0]
+            } else {
+                (1u32, 1u32)
+            }
+            let buf: Vec<f32> = if ref_env.mips.len() > 0 {
+                let s = ref_env.mips[0].view_of()
+                let dst: Vec<f32> = Vec.with_capacity(s.len())
+                for i in 0..s.len() {
+                    dst.push(s[i])
+                }
+                dst
+            } else {
+                []
+            }
+            (buf, ew, eh)
+        },
+        .None => zcad.sample_preset_env_base(scene.env_preset),
     }
 }
 
@@ -990,8 +1017,15 @@ priv fn pack_light_entry(mut dst: Vec<u8>, l: zcad.SceneLight) {
 /// Flattens every solid in `scene` into ONE BatchedMesh interleaved 56-byte VBO + `u32` IBO
 /// + packed material/light tables + packed PMREM RGBA8 equirectangular texture bytes + deterministic FNV-1a `mesh_hash`.
 pub fn pack_scene_for_gpu(scene: zcad.Scene3D) -> PackedGpuScene {
-    let vertex_bytes: Vec<u8> = []
-    let index_bytes: Vec<u8> = []
+    let total_nf: u64 = 0u64
+    for pi in 0..scene.parts.len() {
+        let s = scene.parts[pi].1
+        if s.vx.len() > 0 && s.fa.len() > 0 {
+            total_nf += s.fa.len()
+        }
+    }
+    let vertex_bytes: Vec<u8> = Vec.with_capacity(total_nf * 3u64 * 56u64)
+    let index_bytes: Vec<u8> = Vec.with_capacity(total_nf * 3u64 * 4u64)
     let vertex_count: u32 = 0
     let index_count: u32 = 0
 
@@ -1004,7 +1038,9 @@ pub fn pack_scene_for_gpu(scene: zcad.Scene3D) -> PackedGpuScene {
         }
         let obj_id = (pi + 1).to_u32()
         let use_smooth = s.smooth_angle_deg > 0.0
-        let cos_crease = if use_smooth {
+        let use_full_smooth = use_smooth && s.smooth_angle_deg >= 179.9
+        let use_crease_csr = use_smooth && !use_full_smooth
+        let cos_crease = if use_crease_csr {
             std.f64.cos(std.f64.clamp(s.smooth_angle_deg, 0.0, 180.0) * (std.f64.PI / 180.0))
         } else {
             1.0
@@ -1015,7 +1051,8 @@ pub fn pack_scene_for_gpu(scene: zcad.Scene3D) -> PackedGpuScene {
 
         let face_raw: Vec<zcad.Vec3> = Vec.with_capacity(nf)
         let face_n: Vec<zcad.Vec3> = Vec.with_capacity(nf)
-        let v_faces: Vec<Vec<u64>> = if use_smooth { Vec.filled(nv, []) } else { [] }
+        let v_sum_n: Vec<zcad.Vec3> = if use_full_smooth { Vec.filled(nv, zcad.Vec3.zero()) } else { [] }
+        let v_off: Vec<u64> = if use_crease_csr { Vec.filled(nv + 1u64, 0u64) } else { [] }
         for fi in 0..nf {
             let ia = s.fa[fi].to_u64()
             let ib = s.fb[fi].to_u64()
@@ -1037,12 +1074,51 @@ pub fn pack_scene_for_gpu(scene: zcad.Scene3D) -> PackedGpuScene {
                 let inv = 1.0 / std.f64.sqrt(len_sq)
                 face_raw.push(zcad.Vec3 { x: rx, y: ry, z: rz })
                 face_n.push(zcad.Vec3 { x: rx * inv, y: ry * inv, z: rz * inv })
-                if use_smooth {
-                    v_faces[ia].push(fi)
-                    v_faces[ib].push(fi)
-                    v_faces[ic].push(fi)
+                if use_full_smooth {
+                    v_sum_n[ia] = zcad.Vec3 { x: v_sum_n[ia].x + rx, y: v_sum_n[ia].y + ry, z: v_sum_n[ia].z + rz }
+                    v_sum_n[ib] = zcad.Vec3 { x: v_sum_n[ib].x + rx, y: v_sum_n[ib].y + ry, z: v_sum_n[ib].z + rz }
+                    v_sum_n[ic] = zcad.Vec3 { x: v_sum_n[ic].x + rx, y: v_sum_n[ic].y + ry, z: v_sum_n[ic].z + rz }
+                } else if use_crease_csr {
+                    v_off[ia + 1u64] += 1u64
+                    v_off[ib + 1u64] += 1u64
+                    v_off[ic + 1u64] += 1u64
                 }
             }
+        }
+
+        let v_adj: Vec<u64> = []
+        if use_full_smooth {
+            for vi in 0..nv {
+                v_sum_n[vi] = vec3_norm_safe(v_sum_n[vi], zcad.Vec3 { x: 0.0, y: 0.0, z: 1.0 })
+            }
+        } else if use_crease_csr {
+            for vi in 0..nv {
+                v_off[vi + 1u64] += v_off[vi]
+            }
+            v_adj = Vec.filled(v_off[nv], 0u64)
+            for fi in 0..nf {
+                let rw = face_raw[fi]
+                if rw.x != 0.0 || rw.y != 0.0 || rw.z != 0.0 {
+                    let ia = s.fa[fi].to_u64()
+                    let ib = s.fb[fi].to_u64()
+                    let ic = s.fc[fi].to_u64()
+                    let pa = v_off[ia]
+                    v_adj[pa] = fi
+                    v_off[ia] = pa + 1u64
+                    let pb = v_off[ib]
+                    v_adj[pb] = fi
+                    v_off[ib] = pb + 1u64
+                    let pc = v_off[ic]
+                    v_adj[pc] = fi
+                    v_off[ic] = pc + 1u64
+                }
+            }
+            let si = nv
+            while si > 0u64 {
+                v_off[si] = v_off[si - 1u64]
+                si -= 1u64
+            }
+            v_off[0] = 0u64
         }
 
         for fi in 0..nf {
@@ -1059,9 +1135,9 @@ pub fn pack_scene_for_gpu(scene: zcad.Scene3D) -> PackedGpuScene {
             let p1 = zcad.Vec3 { x: s.vx[i1], y: s.vy[i1], z: s.vz[i1] }
             let p2 = zcad.Vec3 { x: s.vx[i2], y: s.vy[i2], z: s.vz[i2] }
 
-            let n0 = if use_smooth { pack_corner_normal(ia, fn_i, cos_crease, v_faces.view_of(), face_n.view_of(), face_raw.view_of()) } else { fn_i }
-            let n1 = if use_smooth { pack_corner_normal(ib, fn_i, cos_crease, v_faces.view_of(), face_n.view_of(), face_raw.view_of()) } else { fn_i }
-            let n2 = if use_smooth { pack_corner_normal(ic, fn_i, cos_crease, v_faces.view_of(), face_n.view_of(), face_raw.view_of()) } else { fn_i }
+            let n0 = if use_full_smooth { v_sum_n[i0] } else if use_crease_csr { pack_corner_normal_csr(ia, fn_i, cos_crease, v_off.view_of(), v_adj.view_of(), face_n.view_of(), face_raw.view_of()) } else { fn_i }
+            let n1 = if use_full_smooth { v_sum_n[i1] } else if use_crease_csr { pack_corner_normal_csr(ib, fn_i, cos_crease, v_off.view_of(), v_adj.view_of(), face_n.view_of(), face_raw.view_of()) } else { fn_i }
+            let n2 = if use_full_smooth { v_sum_n[i2] } else if use_crease_csr { pack_corner_normal_csr(ic, fn_i, cos_crease, v_off.view_of(), v_adj.view_of(), face_n.view_of(), face_raw.view_of()) } else { fn_i }
 
             let uv0: (f32, f32) = if has_fuv { s.fuv_a[fi] } else if has_uvs { s.uvs[i0] } else { (0.0f32, 0.0f32) }
             let uv1: (f32, f32) = if has_fuv { s.fuv_b[fi] } else if has_uvs { s.uvs[i1] } else { (0.0f32, 0.0f32) }
@@ -1120,19 +1196,11 @@ pub fn pack_scene_for_gpu(scene: zcad.Scene3D) -> PackedGpuScene {
         }
     }
 
-    let active_env: zcad.EnvMap = match scene.custom_env {
-        .Some(ref_env) => zcad.clone_env_map(ref_env),
-        .None => zcad.build_preset_env(scene.env_preset, scene.env_intensity, scene.env_rotation_deg),
-    }
-    let (env_width, env_height): (u32, u32) = if active_env.mip_dims.len() > 0 {
-        active_env.mip_dims[0]
-    } else {
-        (1u32, 1u32)
-    }
+    let (env_src, env_width, env_height) = active_env_mip0(scene)
     let env_px_count = env_width.to_u64() * env_height.to_u64()
     let env_rgba_bytes: Vec<u8> = Vec.with_capacity(env_px_count * 4)
-    if active_env.mips.len() > 0 && active_env.mips[0].len() >= env_px_count * 3 {
-        let src = active_env.mips[0].view_of()
+    if env_src.len() >= env_px_count * 3 {
+        let src = env_src.view_of()
         for i in 0..env_px_count {
             let si = i * 3
             // Reinhard-compress HDR environment into [0, 1] RGBA8 preserving highlights
@@ -1178,19 +1246,11 @@ pub fn pack_scene_for_gpu(scene: zcad.Scene3D) -> PackedGpuScene {
 /// Packs the active scene environment map as raw linear HDR IEEE 754 `Rgba16Float` (8 bytes/pixel)
 /// so PMREM IBL highlights preserve full dynamic range without Reinhard truncation.
 pub fn pack_env_rgba16f(scene: zcad.Scene3D) -> (Vec<u8>, u32, u32) {
-    let active_env: zcad.EnvMap = match scene.custom_env {
-        .Some(ref_env) => zcad.clone_env_map(ref_env),
-        .None => zcad.build_preset_env(scene.env_preset, scene.env_intensity, scene.env_rotation_deg),
-    }
-    let (env_w, env_h): (u32, u32) = if active_env.mip_dims.len() > 0 {
-        active_env.mip_dims[0]
-    } else {
-        (1u32, 1u32)
-    }
+    let (env_src, env_w, env_h) = active_env_mip0(scene)
     let px_count = env_w.to_u64() * env_h.to_u64()
     let out: Vec<u8> = Vec.with_capacity(px_count * 8)
-    if active_env.mips.len() > 0 && active_env.mips[0].len() >= px_count * 3 {
-        let src = active_env.mips[0].view_of()
+    if env_src.len() >= px_count * 3 {
+        let src = env_src.view_of()
         for i in 0..px_count {
             let si = i * 3
             push_f16_le(mut out, std.f32.max(src[si], 0.0))

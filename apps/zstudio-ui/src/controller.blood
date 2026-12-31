@@ -1147,6 +1147,27 @@ pub fn active_solid_paint_strokes(doc: zstudio.ir.Document, solid_name: str) -> 
     }
 }
 
+/// Parse persisted 3D sculpt strokes for `solid_name` from `solid(<name>).sculpt_strokes`.
+pub fn active_solid_sculpt_strokes(doc: zstudio.ir.Document, solid_name: str) -> Vec<zcad.SculptStroke3D> {
+    let path = "solid(${solid_name}).sculpt_strokes"
+    match find_override_text(doc, path) {
+        .Some(raw) => zstudio.ir.parse_sculpt_strokes_json(raw),
+        .None => [],
+    }
+}
+
+/// Ensure a valid 3D solid is selected for sculpting. Returns `true` when at least one 3D solid exists.
+pub fn ensure_sculpt_solid_selected(mut state: StudioState) -> bool {
+    let doc = state.session.doc_view()
+    if doc.solids.parts.is_empty() {
+        return false
+    }
+    let cur_idx = if state.selected_solid < doc.solids.parts.len() { state.selected_solid } else { 0 }
+    state.selected_solid = cur_idx
+    state.outliner_kind = .Solids
+    true
+}
+
 /// Auto-select the first 3D solid with a `SmartMatRecipe` or `pbr_maps` (falling back to solid 0).
 /// Returns `true` when at least one 3D solid exists.
 pub fn ensure_paint_solid_selected(mut state: StudioState) -> bool {
@@ -1308,12 +1329,20 @@ priv fn ray_triangle_hit(
 }
 
 priv fn ray_solid_closest_t(orig: zcad.Vec3, dir: zcad.Vec3, s: zcad.PolySolid) -> Option<f64> {
+    match ray_solid_closest_hit(orig, dir, s) {
+        .Some((t, _n)) => .Some(t),
+        .None => .None,
+    }
+}
+
+priv fn ray_solid_closest_hit(orig: zcad.Vec3, dir: zcad.Vec3, s: zcad.PolySolid) -> Option<(f64, zcad.Vec3)> {
     let nf = s.fa.len()
     if nf == 0 || s.fb.len() < nf || s.fc.len() < nf {
         return .None
     }
     let nv = s.vx.len()
     let best_t: f64 = 1.0e30
+    let best_n = zcad.Vec3 { x: 0.0, y: 0.0, z: 1.0 }
     let hit = false
     for fi in 0..nf {
         let ia = s.fa[fi].to_u64()
@@ -1328,22 +1357,44 @@ priv fn ray_solid_closest_t(orig: zcad.Vec3, dir: zcad.Vec3, s: zcad.PolySolid) 
         if ray_triangle_hit(orig, dir, va, vb, vc) is .Some(t) {
             if t < best_t {
                 best_t = t
+                let e1x = vb.x - va.x
+                let e1y = vb.y - va.y
+                let e1z = vb.z - va.z
+                let e2x = vc.x - va.x
+                let e2y = vc.y - va.y
+                let e2z = vc.z - va.z
+                let nx = e1y * e2z - e1z * e2y
+                let ny = e1z * e2x - e1x * e2z
+                let nz = e1x * e2y - e1y * e2x
+                let nlen2 = nx * nx + ny * ny + nz * nz
+                let n_unit = if nlen2 > 1e-18 {
+                    let inv = 1.0 / std.f64.sqrt(nlen2)
+                    let un = zcad.Vec3 { x: nx * inv, y: ny * inv, z: nz * inv }
+                    if un.x * dir.x + un.y * dir.y + un.z * dir.z > 0.0 {
+                        zcad.Vec3 { x: -un.x, y: -un.y, z: -un.z }
+                    } else {
+                        un
+                    }
+                } else {
+                    zcad.Vec3 { x: -dir.x, y: -dir.y, z: -dir.z }
+                }
+                best_n = n_unit
                 hit = true
             }
         }
     }
-    if hit { .Some(best_t) } else { .None }
+    if hit { .Some((best_t, best_n)) } else { .None }
 }
 
 /// Raycast the viewport pointer `(disp_x, disp_y)` against effective 3D solids.
-/// Returns `(solid_idx, solid_name, world_hit_pos, ray_dir)`.
-pub fn pick_solid_surface_hit(
+/// Returns `(solid_idx, solid_name, world_hit_pos, outward_normal, ray_dir)`.
+pub fn pick_solid_surface_hit_with_normal(
     state: StudioState,
     disp_x: f32,
     disp_y: f32,
     disp_w: f32,
     disp_h: f32,
-) -> Option<(u64, str, zcad.Vec3, zcad.Vec3)> {
+) -> Option<(u64, str, zcad.Vec3, zcad.Vec3, zcad.Vec3)> {
     let .Some((orig, dir)) = ray_from_viewport(state, disp_x, disp_y, disp_w, disp_h) else {
         return .None
     }
@@ -1355,13 +1406,15 @@ pub fn pick_solid_surface_hit(
     let best_t: f64 = 1.0e30
     let best_idx: u64 = 0
     let best_name = ""
+    let best_normal = zcad.Vec3 { x: 0.0, y: 0.0, z: 1.0 }
     let found = false
     for i in 0..eff_scene.parts.len() {
         let pname = eff_scene.parts[i].0
         let solid = eff_scene.parts[i].1
-        if ray_solid_closest_t(orig, dir, solid) is .Some(t) {
+        if ray_solid_closest_hit(orig, dir, solid) is .Some((t, n_dir)) {
             if t < best_t {
                 best_t = t
+                best_normal = n_dir
                 best_name = pname.clone()
                 best_idx = match find_solid_index_by_name(doc, pname) {
                     .Some(ri) => ri,
@@ -1379,7 +1432,22 @@ pub fn pick_solid_surface_hit(
         y: orig.y + dir.y * best_t,
         z: orig.z + dir.z * best_t,
     }
-    .Some((best_idx, best_name, hit_pos, dir))
+    .Some((best_idx, best_name, hit_pos, best_normal, dir))
+}
+
+/// Raycast the viewport pointer `(disp_x, disp_y)` against effective 3D solids.
+/// Returns `(solid_idx, solid_name, world_hit_pos, ray_dir)`.
+pub fn pick_solid_surface_hit(
+    state: StudioState,
+    disp_x: f32,
+    disp_y: f32,
+    disp_w: f32,
+    disp_h: f32,
+) -> Option<(u64, str, zcad.Vec3, zcad.Vec3)> {
+    match pick_solid_surface_hit_with_normal(state, disp_x, disp_y, disp_w, disp_h) {
+        .Some((idx, name, pos, _n, dir)) => .Some((idx, name, pos, dir)),
+        .None => .None,
+    }
 }
 
 priv fn stamp_paint_dab(
@@ -1438,6 +1506,76 @@ priv fn stamp_paint_dab(
         state.paint_drag_solid_name = .Some(target_name.clone())
         state.paint_last_hit = .Some(hit_pos)
         state.status_text = "Painted ${target_name} (${strokes.len()} strokes)"
+        true
+    } else {
+        false
+    }
+}
+
+priv fn stamp_sculpt_dab(
+    mut state: StudioState,
+    disp_x: f32,
+    disp_y: f32,
+    disp_w: f32,
+    disp_h: f32,
+    is_drag_move: bool,
+) -> bool {
+    if state.read_only {
+        return false
+    }
+    ensure_render_caches(mut state)
+    let .Some((hit_idx, hit_name, hit_pos, hit_normal, _ray_dir)) = pick_solid_surface_hit_with_normal(state, disp_x, disp_y, disp_w, disp_h) else {
+        return false
+    }
+    let target_name = if is_drag_move {
+        match state.sculpt_drag_solid_name {
+            .Some(sn) => {
+                if hit_name != sn {
+                    return false
+                }
+                sn.clone()
+            }
+            .None => hit_name.clone(),
+        }
+    } else {
+        state.selected_solid = hit_idx
+        state.outliner_kind = .Solids
+        hit_name.clone()
+    }
+    if is_drag_move {
+        if state.sculpt_last_hit is .Some(prev) {
+            let dx = hit_pos.x - prev.x
+            let dy = hit_pos.y - prev.y
+            let dz = hit_pos.z - prev.z
+            let min_step = std.f64.max(0.25, state.sculpt_radius.to_f64() * 0.35)
+            if dx * dx + dy * dy + dz * dz < min_step * min_step {
+                return false
+            }
+        }
+    }
+    let doc = state.session.doc_view()
+    let strokes = active_solid_sculpt_strokes(doc, target_name)
+    let dab = zcad.SculptStroke3D {
+        kind: state.sculpt_brush,
+        center: hit_pos,
+        normal: hit_normal,
+        radius: state.sculpt_radius.to_f64(),
+        strength: state.sculpt_strength.to_f64(),
+        symmetry_x: state.sculpt_symmetry_x,
+    }
+    strokes.push(move dab)
+    let stroke_count = strokes.len()
+    let next_json = zstudio.ir.encode_sculpt_strokes_json(strokes.view_of())
+    let cmd = zstudio.ir.Command.SetOverride {
+        path: "solid(${target_name}).sculpt_strokes",
+        value: .Text(next_json),
+    }
+    let replace = is_drag_move && state.sculpt_drag_started
+    if apply_override_cmds_batch(mut state, [cmd], replace) {
+        state.sculpt_drag_started = true
+        state.sculpt_drag_solid_name = .Some(target_name.clone())
+        state.sculpt_last_hit = .Some(hit_pos)
+        state.status_text = "Sculpted ${target_name} (${stroke_count} strokes)"
         true
     } else {
         false
@@ -3054,17 +3192,8 @@ pub fn scene_needs_cpu_pbr_or_shader(scene: zcad.Scene3D) -> bool {
     false
 }
 
-priv fn scene_needs_cpu_pt(scene: zcad.Scene3D, state: StudioState) -> bool {
-    if state.render_mode == .Section {
-        return true
-    }
-    for mi in 0..scene.materials.len() {
-        let m = scene.materials[mi]
-        if m.pbr_maps.is_some() {
-            return true
-        }
-    }
-    false
+priv fn scene_needs_cpu_pt(_scene: zcad.Scene3D, state: StudioState) -> bool {
+    state.render_mode == .Section
 }
 
 priv fn fnv1a_mix_ui(h: u64, bytes: [u8]) -> u64 {
@@ -3192,9 +3321,10 @@ pub fn try_render_viewport_vulkan(mut state: StudioState, force_fast: bool) -> b
     false
 }
 
-/// Dispatch one progressive batch of the hardware Vulkan WebGPU compute SAH-BVH path tracer.
+/// Dispatch one progressive batch of the hardware Vulkan WebGPU compute SAH-BVH path tracer v3
+/// with PBR texture arrays and temporal SVGF reprojection.
 /// Returns `true` if Vulkan rendered and presented the frame; returns `false` to fall back cleanly to CPU `zcad.pathtrace`.
-pub fn try_pathtrace_viewport_vulkan(mut state: StudioState, spp_batch: u32) -> bool needs { GpuShim } {
+priv fn try_pathtrace_viewport_vulkan_ex(mut state: StudioState, spp_batch: u32, force_fast: bool) -> bool needs { GpuShim } {
     if !state.gpu_vk_enabled
         || state.render_mode != .Pathtrace
         || state.viewport_mode == .Comp2D
@@ -3210,7 +3340,7 @@ pub fn try_pathtrace_viewport_vulkan(mut state: StudioState, spp_batch: u32) -> 
         return false
     }
     let t0 = std.perf.now_ns()
-    let (fast, eff_fast, foc_name) = prepare_render_pass(mut state, false)
+    let (fast, eff_fast, foc_name) = prepare_render_pass(mut state, force_fast)
     let pt_key = compute_vk_scene_key(state, doc)
     let eff_scene_opt: Option<zcad.Scene3D> = state.cached_eff_scene
     if eff_scene_opt is .Some(eff_scene) {
@@ -3227,6 +3357,7 @@ pub fn try_pathtrace_viewport_vulkan(mut state: StudioState, spp_batch: u32) -> 
             let (yaw, pitch) = zcad.orbit_angles_for_preset(preset)
             zcad.orbit_camera(cam_bb, yaw, pitch, 1.0, 0.0, 0.0)
         }
+        let pt_rebuilt = false
         if pt_key != state.cached_vk_pt_key || state.cached_vk_pt_packed.is_none() {
             let packed_pt = zstudio.gpu.pack_pt_scene_for_gpu(eff_scene)
             state.cached_vk_pt_packed = .Some(packed_pt)
@@ -3234,6 +3365,13 @@ pub fn try_pathtrace_viewport_vulkan(mut state: StudioState, spp_batch: u32) -> 
             state.cached_vk_pt_key = pt_key
             state.pt_current_spp = 0
             state.pt_cam_sig = 0
+            pt_rebuilt = true
+        }
+        if state.cached_vk_pbr.is_none() || (pt_rebuilt && state.cached_vk_scene_key != pt_key) {
+            let pbr = zstudio.gpu.pack_pbr_texture_arrays(eff_scene, 512u32)
+            let pbr_hash = hash_pbr_arrays_ui(pbr)
+            state.cached_vk_pbr = .Some(pbr)
+            state.cached_vk_pbr_hash = pbr_hash
         }
         ensure_vk_env_cache(mut state, eff_scene)
         let env_preset = active_env_preset(state)
@@ -3256,10 +3394,16 @@ pub fn try_pathtrace_viewport_vulkan(mut state: StudioState, spp_batch: u32) -> 
             .None => 0u32,
         }
         let is_vol_pt = eff_scene.fog.enabled && eff_scene.fog.volumetric
+        let has_pbr_pt = match state.cached_vk_pbr {
+            .Some(pb) => pb.tex_size > 1u32,
+            .None => false,
+        }
         let safe_cap: u32 = if is_vol_pt && n_tris_pt > 8000u32 {
             1u32
-        } else if is_vol_pt || n_tris_pt > 12000u32 {
+        } else if is_vol_pt || n_tris_pt > 12000u32 || (has_pbr_pt && n_tris_pt > 6000u32) {
             2u32
+        } else if has_pbr_pt {
+            4u32
         } else if n_tris_pt > 4000u32 {
             8u32
         } else {
@@ -3268,6 +3412,12 @@ pub fn try_pathtrace_viewport_vulkan(mut state: StudioState, spp_batch: u32) -> 
         let eff_batch = std.num.min<u32>(safe_cap, std.num.min<u32>(spp_batch, std.num.max<u32>(1u32, rem)))
         let start_spp = state.pt_current_spp
         let run_denoise = cfg.pt_denoise && (!state.headless_render_mode || (start_spp + eff_batch) >= state.pt_target_spp)
+        let temporal_reproj = (start_spp == 0u32)
+            && state.pt_prev_valid
+            && state.pt_prev_w == rw
+            && state.pt_prev_h == rh
+            && state.pt_prev_scene_key == pt_key
+            && run_denoise
         let eff_cfg = zcad.RenderConfig {
             mode: cfg.mode,
             transparent_bg: cfg.transparent_bg,
@@ -3284,10 +3434,12 @@ pub fn try_pathtrace_viewport_vulkan(mut state: StudioState, spp_batch: u32) -> 
             pt_denoise: run_denoise,
             channel_inspect: cfg.channel_inspect,
         }
-        let rendered_img: Option<zmedia.ImageRgba> = match state.cached_vk_pt_packed {
-            .Some(pt_packed) => if !state.cached_vk_pt_wgsl.is_empty() {
-                try_pathtrace_vulkan_3d_with_wgsl(
+        let rendered_img: Option<zmedia.ImageRgba> = match (state.cached_vk_pt_packed, state.cached_vk_pbr) {
+            (.Some(pt_packed), .Some(pbr)) => if !state.cached_vk_pt_wgsl.is_empty() {
+                try_pathtrace_vulkan_3d_pbr_hashed(
                     pt_packed,
+                    pbr,
+                    state.cached_vk_pbr_hash,
                     state.cached_vk_env_bytes.view_of(),
                     state.cached_vk_env_w,
                     state.cached_vk_env_h,
@@ -3302,6 +3454,8 @@ pub fn try_pathtrace_viewport_vulkan(mut state: StudioState, spp_batch: u32) -> 
                     rh,
                     start_spp,
                     eff_batch,
+                    state.pt_prev_vp,
+                    temporal_reproj,
                 )
             } else {
                 try_pathtrace_vulkan_3d(
@@ -3321,12 +3475,19 @@ pub fn try_pathtrace_viewport_vulkan(mut state: StudioState, spp_batch: u32) -> 
                     eff_batch,
                 )
             }
-            .None => .None,
+            _ => .None,
         }
         if rendered_img is .Some(img) {
             state.pt_current_spp = start_spp + eff_batch
             state.pt_cam_sig = cam_sig
-            state.showing_fast_preview = false
+            if run_denoise {
+                state.pt_prev_vp = zstudio.gpu.compute_pt_view_proj_f32(eye, target, up, fov, rw, rh)
+                state.pt_prev_w = rw
+                state.pt_prev_h = rh
+                state.pt_prev_scene_key = pt_key
+                state.pt_prev_valid = true
+            }
+            state.showing_fast_preview = force_fast
             state.last_render_backend = .VkPathtrace
             state.viewport_mrt_w = 0
             state.viewport_mrt_h = 0
@@ -3343,30 +3504,42 @@ pub fn try_pathtrace_viewport_vulkan(mut state: StudioState, spp_batch: u32) -> 
     false
 }
 
+/// Dispatch one progressive batch of the hardware Vulkan WebGPU compute SAH-BVH path tracer.
+/// Returns `true` if Vulkan rendered and presented the frame; returns `false` to fall back cleanly to CPU `zcad.pathtrace`.
+pub fn try_pathtrace_viewport_vulkan(mut state: StudioState, spp_batch: u32) -> bool needs { GpuShim } {
+    try_pathtrace_viewport_vulkan_ex(mut state, spp_batch, false)
+}
+
 /// Render viewport via hardware Vulkan `wgpu-native v29` (raster PBR/ZSL or compute PT) when eligible, otherwise 16-core CPU `zcad`.
 pub fn render_viewport_gpu_or_cpu(mut state: StudioState, force_fast: bool) needs { std.tasks.Tasks, GpuShim } {
-    if state.render_mode == .Pathtrace && !force_fast {
-        let target = std.num.max<u32>(1u32, state.pt_target_spp)
+    if state.render_mode == .Pathtrace {
         state.pt_current_spp = 0
         state.pt_cam_sig = 0
-        if state.headless_render_mode {
-            let t0 = std.perf.now_ns()
-            let ran_vk = false
-            while state.pt_current_spp < target {
-                let step = std.num.min<u32>(16u32, target - state.pt_current_spp)
-                if !try_pathtrace_viewport_vulkan(mut state, step) {
-                    break
-                }
-                ran_vk = true
-            }
-            if ran_vk && state.pt_current_spp >= target {
-                state.last_render_ms = (std.perf.now_ns() - t0).to_f64() / 1000000.0
+        if force_fast {
+            if try_pathtrace_viewport_vulkan_ex(mut state, 1u32, true) {
                 return ()
             }
         } else {
-            let batch = std.num.min<u32>(4u32, target)
-            if try_pathtrace_viewport_vulkan(mut state, batch) {
-                return ()
+            let target = std.num.max<u32>(1u32, state.pt_target_spp)
+            if state.headless_render_mode {
+                let t0 = std.perf.now_ns()
+                let ran_vk = false
+                while state.pt_current_spp < target {
+                    let step = std.num.min<u32>(16u32, target - state.pt_current_spp)
+                    if !try_pathtrace_viewport_vulkan_ex(mut state, step, false) {
+                        break
+                    }
+                    ran_vk = true
+                }
+                if ran_vk && state.pt_current_spp >= target {
+                    state.last_render_ms = (std.perf.now_ns() - t0).to_f64() / 1000000.0
+                    return ()
+                }
+            } else {
+                let batch = std.num.min<u32>(4u32, target)
+                if try_pathtrace_viewport_vulkan_ex(mut state, batch, false) {
+                    return ()
+                }
             }
         }
     }
@@ -4172,6 +4345,7 @@ priv fn commit_reloaded_session(
     state.pt_scene_rev = 0
     state.pt_buf = .None
     reset_pt_accumulation(mut state)
+    state.pt_prev_valid = false
     state.cached_scopes = .None
     state.cached_scopes_rev = std.u64.MAX
     state.viewport_raw_rgba = .None
@@ -5308,6 +5482,7 @@ pub fn hit_test_transform_gizmo(mode: GizmoMode, gm: GizmoGeom, x: f32, y: f32) 
         .Pen => .None,
         .Warp => .None,
         .Paint3D => .None,
+        .Sculpt => .None,
     }
 }
 
@@ -5854,13 +6029,20 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
             let doc = state.session.doc_view()
             if next_mode == .Comp2D && doc.comps.len() > 0 {
                 state.outliner_kind = .Layers
+                state.pt_prev_valid = false
             } else if doc.solids.parts.len() > 0 {
                 state.outliner_kind = .Solids
+                if next_mode == .Quad {
+                    state.pt_prev_valid = false
+                }
             }
             schedule_hd_render(mut state)
         }
         .SetRenderMode(idx) => {
             let next_rm = render_mode_from_index(idx)
+            if state.render_mode == .Pathtrace && next_rm != .Pathtrace {
+                state.pt_prev_valid = false
+            }
             state.render_mode = next_rm
             state.toast_text = .Some("Shading: ${render_mode_label(next_rm)}")
             state.status_text = "Shading -> ${render_mode_label(next_rm)}"
@@ -5868,6 +6050,9 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
         }
         .CycleRenderMode => {
             let next_rm = next_render_mode(state.render_mode)
+            if state.render_mode == .Pathtrace && next_rm != .Pathtrace {
+                state.pt_prev_valid = false
+            }
             state.render_mode = next_rm
             state.toast_text = .Some("Shading: ${render_mode_label(next_rm)}")
             state.status_text = "Shading -> ${render_mode_label(next_rm)}"
@@ -6504,6 +6689,10 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
             state.paint_drag_started = false
             state.paint_drag_solid_name = .None
             state.paint_last_hit = .None
+            state.sculpt_dragging = false
+            state.sculpt_drag_started = false
+            state.sculpt_drag_solid_name = .None
+            state.sculpt_last_hit = .None
             if state.gizmo_mode == .Pen {
                 if ensure_pen_path_layer_selected(mut state) {
                     if state.viewport_mode != .Comp2D {
@@ -6534,6 +6723,17 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
                     state.status_text = "Gizmo -> Paint"
                 } else {
                     state.status_text = "Paint (no 3D solid)"
+                }
+            } else if state.gizmo_mode == .Sculpt {
+                if ensure_sculpt_solid_selected(mut state) {
+                    state.active_tab = .Inspector
+                    if state.viewport_mode == .Comp2D || state.viewport_mode == .Quad {
+                        state.viewport_mode = .Iso
+                        schedule_hd_render(mut state)
+                    }
+                    state.status_text = "Gizmo -> Sculpt"
+                } else {
+                    state.status_text = "Sculpt (no 3D solid)"
                 }
             } else {
                 state.status_text = if state.gizmo_mode == .Off {
@@ -6686,6 +6886,7 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
                     .Pen => {}
                     .Warp => {}
                     .Paint3D => {}
+                    .Sculpt => {}
                 }
             } else if doc.solids.parts.len() > 0 {
                 let si = if state.selected_solid < doc.solids.parts.len() { state.selected_solid } else { 0 }
@@ -6755,6 +6956,7 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
                     .Pen => {}
                     .Warp => {}
                     .Paint3D => {}
+                    .Sculpt => {}
                 }
             }
         }
@@ -7648,6 +7850,77 @@ pub fn apply_msg(mut state: StudioState, move msg: StudioMsg) {
             if apply_override_cmds_batch(mut state, [cmd], false) {
                 state.toast_text = .Some("Cleared paint on ${sname}")
                 state.status_text = "Cleared paint on ${sname}"
+                schedule_hd_render(mut state)
+            }
+        }
+        .SculptPointerDown(x, y, disp_w, disp_h) => {
+            state.sculpt_hover_xy = .Some((x, y))
+            state.vp_disp_w = disp_w
+            state.vp_disp_h = disp_h
+            if state.read_only || state.gizmo_mode != .Sculpt {
+                return ()
+            }
+            state.sculpt_dragging = true
+            state.sculpt_drag_started = false
+            state.sculpt_drag_solid_name = .None
+            state.sculpt_last_hit = .None
+            let _ = stamp_sculpt_dab(mut state, x, y, disp_w, disp_h, false)
+        }
+        .SculptPointerMove(x, y, disp_w, disp_h) => {
+            state.sculpt_hover_xy = .Some((x, y))
+            state.vp_disp_w = disp_w
+            state.vp_disp_h = disp_h
+            if !state.sculpt_dragging || state.read_only || state.gizmo_mode != .Sculpt {
+                return ()
+            }
+            let _ = stamp_sculpt_dab(mut state, x, y, disp_w, disp_h, true)
+        }
+        .SculptPointerUp => {
+            let was_sculpting = state.sculpt_dragging && state.sculpt_drag_started
+            state.sculpt_dragging = false
+            state.sculpt_drag_started = false
+            state.sculpt_drag_solid_name = .None
+            state.sculpt_last_hit = .None
+            if was_sculpting {
+                schedule_hd_render(mut state)
+            }
+        }
+        .SetSculptBrush(kind) => {
+            state.sculpt_brush = kind
+            state.status_text = "Sculpt -> ${zcad.sculpt_brush_label(kind)}"
+        }
+        .SetSculptRadius(val) => {
+            let r = std.f32.clamp(if std.f32.is_finite(val) { val } else { 3.0 }, 0.5, 16.0)
+            state.sculpt_radius = r
+            state.status_text = "Sculpt radius -> ${format_fixed1(r.to_f64())}"
+        }
+        .SetSculptStrength(val) => {
+            let s = std.f32.clamp(if std.f32.is_finite(val) { val } else { 0.35 }, 0.05, 1.0)
+            state.sculpt_strength = s
+            state.status_text = "Sculpt strength -> ${format_fixed2(s.to_f64())}"
+        }
+        .ToggleSculptSymmetryX => {
+            state.sculpt_symmetry_x = !state.sculpt_symmetry_x
+            state.status_text = if state.sculpt_symmetry_x { "Sculpt symmetry X on" } else { "Sculpt symmetry X off" }
+        }
+        .ClearSolidSculpt => {
+            if state.read_only {
+                return ()
+            }
+            let doc = state.session.doc_view()
+            if doc.solids.parts.len() == 0 {
+                return ()
+            }
+            let si = if state.selected_solid < doc.solids.parts.len() { state.selected_solid } else { 0 }
+            let sname = doc.solids.parts[si].0.clone()
+            let path = "solid(${sname}).sculpt_strokes"
+            if find_override_text(doc, path).is_none() {
+                return ()
+            }
+            let cmd = zstudio.ir.Command.ClearOverride { path }
+            if apply_override_cmds_batch(mut state, [cmd], false) {
+                state.toast_text = .Some("Cleared sculpt on ${sname}")
+                state.status_text = "Cleared sculpt on ${sname}"
                 schedule_hd_render(mut state)
             }
         }

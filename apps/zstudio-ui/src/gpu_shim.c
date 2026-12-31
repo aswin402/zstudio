@@ -237,6 +237,7 @@ typedef struct {
 
     WGPUBindGroup pt_bg;
     int pt_bg_valid;
+    int pt_history_valid;
 } GpuVkState;
 
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -537,6 +538,12 @@ static void release_pbr_locked(void) {
         g_st.geo_ext_bg_v2 = NULL;
     }
     g_st.geo_ext_bg_v2_valid = 0;
+    if (g_st.pt_bg) {
+        g_st.fn.bindGroupRelease(g_st.pt_bg);
+        g_st.pt_bg = NULL;
+    }
+    g_st.pt_bg_valid = 0;
+    g_st.pt_history_valid = 0;
 
     if (g_st.pbr_albedo_view) {
         g_st.fn.textureViewRelease(g_st.pbr_albedo_view);
@@ -728,6 +735,7 @@ static void release_pt_targets_locked(void) {
         g_st.pt_bg = NULL;
     }
     g_st.pt_bg_valid = 0;
+    g_st.pt_history_valid = 0;
     if (g_st.pt_readback_buf) {
         g_st.fn.bufferRelease(g_st.pt_readback_buf);
         g_st.pt_readback_buf = NULL;
@@ -759,6 +767,7 @@ static void release_pt_scene_locked(void) {
         g_st.pt_bg = NULL;
     }
     g_st.pt_bg_valid = 0;
+    g_st.pt_history_valid = 0;
     if (g_st.pt_env_view) {
         g_st.fn.textureViewRelease(g_st.pt_env_view);
         g_st.pt_env_view = NULL;
@@ -889,6 +898,7 @@ static void shutdown_locked(void) {
         dlclose(g_st.fn.dl_handle);
     }
     memset(&g_st, 0, sizeof(g_st));
+    g_st.pt_history_valid = 0;
     atomic_store(&g_device_error, 0);
     atomic_store(&g_device_lost, 0);
     atomic_store(&g_error_logged, 0);
@@ -1476,7 +1486,7 @@ static int ensure_pt_pipeline_locked(const uint8_t *pt_wgsl, uint64_t pt_wgsl_le
         return 0;
     }
 
-    WGPUBindGroupLayoutEntry entries[10];
+    WGPUBindGroupLayoutEntry entries[14];
     // b0: u_pt uniform
     entries[0] = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
     entries[0].binding = 0;
@@ -1513,8 +1523,18 @@ static int ensure_pt_pipeline_locked(const uint8_t *pt_wgsl, uint64_t pt_wgsl_le
         entries[bi].buffer.minBindingSize = 0;
     }
 
+    // b10..b13: pbr_{albedo,normal,orm,emissive}_arr (texture_2d_array<f32>)
+    for (uint32_t bi = 10; bi <= 13; ++bi) {
+        entries[bi] = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+        entries[bi].binding = bi;
+        entries[bi].visibility = WGPUShaderStage_Compute;
+        entries[bi].texture.sampleType = WGPUTextureSampleType_UnfilterableFloat;
+        entries[bi].texture.viewDimension = WGPUTextureViewDimension_2DArray;
+        entries[bi].texture.multisampled = WGPU_FALSE;
+    }
+
     WGPUBindGroupLayoutDescriptor bgl_desc = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
-    bgl_desc.entryCount = 10;
+    bgl_desc.entryCount = 14;
     bgl_desc.entries = entries;
     g_st.pt_bgl = g_st.fn.deviceCreateBindGroupLayout(g_st.device, &bgl_desc);
     if (!g_st.pt_bgl) {
@@ -2024,18 +2044,34 @@ static int ensure_pbr_arrays_locked(
 ) {
     uint32_t sz = pbr_size > 0 ? pbr_size : 1u;
     uint32_t ly = pbr_layers > 0 ? pbr_layers : 1u;
+    int ml_match = (mat_layer_bytes == NULL && mat_layer_len == 0)
+        ? (g_st.mat_layer_ssbo != NULL)
+        : (g_st.cached_mat_layer_len == mat_layer_len && g_st.mat_layer_ssbo != NULL);
     if (g_st.pbr_valid &&
         g_st.pbr_hash == pbr_hash &&
         g_st.cached_pbr_size == sz &&
         g_st.cached_pbr_layers == ly &&
-        g_st.cached_mat_layer_len == mat_layer_len &&
+        ml_match &&
         g_st.pbr_albedo_view && g_st.pbr_normal_view &&
-        g_st.pbr_orm_view && g_st.pbr_emissive_view &&
-        g_st.mat_layer_ssbo) {
+        g_st.pbr_orm_view && g_st.pbr_emissive_view) {
         return 1;
     }
 
     int recreate = (g_st.cached_pbr_size != sz || g_st.cached_pbr_layers != ly);
+    if (recreate) {
+        if (g_st.geo_ext_bg_v2) {
+            g_st.fn.bindGroupRelease(g_st.geo_ext_bg_v2);
+            g_st.geo_ext_bg_v2 = NULL;
+        }
+        g_st.geo_ext_bg_v2_valid = 0;
+        if (g_st.pt_bg) {
+            g_st.fn.bindGroupRelease(g_st.pt_bg);
+            g_st.pt_bg = NULL;
+        }
+    }
+    g_st.pt_bg_valid = 0;
+    g_st.pt_history_valid = 0;
+
     if (!create_or_upload_pbr_array_tex(&g_st.pbr_albedo_tex, &g_st.pbr_albedo_view, recreate, pbr_albedo, sz, ly) ||
         !create_or_upload_pbr_array_tex(&g_st.pbr_normal_tex, &g_st.pbr_normal_view, recreate, pbr_normal, sz, ly) ||
         !create_or_upload_pbr_array_tex(&g_st.pbr_orm_tex, &g_st.pbr_orm_view, recreate, pbr_orm, sz, ly) ||
@@ -2044,24 +2080,45 @@ static int ensure_pbr_arrays_locked(
         return 0;
     }
 
-    uint64_t ml_need = mat_layer_len < 16u ? 16u : mat_layer_len;
-    if (!ensure_uniform_buffer(&g_st.mat_layer_ssbo, &g_st.mat_layer_cap, ml_need,
-            WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst, &g_st.geo_ext_bg_v2_valid)) {
-        release_pbr_locked();
-        return 0;
-    }
-    if (!upload_buffer_bytes(g_st.mat_layer_ssbo, g_st.mat_layer_cap, mat_layer_bytes, mat_layer_len)) {
-        release_pbr_locked();
-        return 0;
+    if (mat_layer_bytes != NULL || mat_layer_len > 0 || !g_st.mat_layer_ssbo) {
+        uint64_t ml_need = mat_layer_len < 16u ? 16u : mat_layer_len;
+        if (!ensure_uniform_buffer(&g_st.mat_layer_ssbo, &g_st.mat_layer_cap, ml_need,
+                WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst, &g_st.geo_ext_bg_v2_valid)) {
+            release_pbr_locked();
+            return 0;
+        }
+        if (!upload_buffer_bytes(g_st.mat_layer_ssbo, g_st.mat_layer_cap, mat_layer_bytes, mat_layer_len)) {
+            release_pbr_locked();
+            return 0;
+        }
+        g_st.cached_mat_layer_len = mat_layer_len;
     }
 
     g_st.pbr_valid = 1;
     g_st.pbr_hash = pbr_hash;
     g_st.cached_pbr_size = sz;
     g_st.cached_pbr_layers = ly;
-    g_st.cached_mat_layer_len = mat_layer_len;
     g_st.geo_ext_bg_v2_valid = 0;
+    g_st.pt_bg_valid = 0;
     return 1;
+}
+
+static int ensure_dummy_pbr_locked(void) {
+    static const uint8_t k_dummy_albedo[4] = {255u, 255u, 255u, 255u};
+    static const uint8_t k_dummy_normal[4] = {128u, 128u, 255u, 255u};
+    static const uint8_t k_dummy_orm[4] = {255u, 128u, 0u, 0u};
+    static const uint8_t k_dummy_emissive[4] = {0u, 0u, 0u, 255u};
+    return ensure_pbr_arrays_locked(
+        0u,
+        k_dummy_albedo,
+        k_dummy_normal,
+        k_dummy_orm,
+        k_dummy_emissive,
+        1u,
+        1u,
+        NULL,
+        0u
+    );
 }
 
 static int ensure_post_bind_group_locked(void) {
@@ -2375,7 +2432,7 @@ static int ensure_pt_scene_locked(
     }
 
     uint64_t bvh_need = bvh_len < 32u ? 32u : bvh_len;
-    uint64_t tri_need = tris_len < 96u ? 96u : tris_len;
+    uint64_t tri_need = tris_len < 112u ? 112u : tris_len;
     uint64_t mat_need = mats_len < 96u ? 96u : mats_len;
     uint64_t lgt_need = lights_len < 64u ? 64u : lights_len;
 
@@ -2414,6 +2471,7 @@ static int ensure_pt_scene_locked(
     g_st.pt_cached_mat_len = mats_len;
     g_st.pt_cached_light_len = lights_len;
     g_st.pt_bg_valid = 0;
+    g_st.pt_history_valid = 0;
     return 1;
 }
 
@@ -2428,6 +2486,7 @@ static int ensure_pt_targets_locked(uint32_t width, uint32_t height) {
     uint64_t out_sz = (uint64_t)width * (uint64_t)height * 4u;
     uint64_t acc_sz = (uint64_t)width * (uint64_t)height * 16u;
     uint64_t aux_sz = acc_sz * 2u;
+    uint64_t dn_sz = acc_sz * 3u;
 
     WGPUBufferDescriptor acc_desc = WGPU_BUFFER_DESCRIPTOR_INIT;
     acc_desc.size = acc_sz;
@@ -2448,7 +2507,7 @@ static int ensure_pt_targets_locked(uint32_t width, uint32_t height) {
     }
 
     WGPUBufferDescriptor dn_desc = WGPU_BUFFER_DESCRIPTOR_INIT;
-    dn_desc.size = aux_sz;
+    dn_desc.size = dn_sz;
     dn_desc.usage = WGPUBufferUsage_Storage;
     g_st.pt_denoise_ssbo = g_st.fn.deviceCreateBuffer(g_st.device, &dn_desc);
     if (!g_st.pt_denoise_ssbo) {
@@ -2490,9 +2549,17 @@ static int ensure_pt_bind_group_locked(void) {
         g_st.pt_bg = NULL;
     }
 
+    if (!g_st.pbr_albedo_view || !g_st.pbr_normal_view ||
+        !g_st.pbr_orm_view || !g_st.pbr_emissive_view) {
+        if (!ensure_dummy_pbr_locked()) {
+            return 0;
+        }
+    }
+
     uint64_t acc_sz = (uint64_t)g_st.pt_target_w * (uint64_t)g_st.pt_target_h * 16u;
     uint64_t aux_sz = acc_sz * 2u;
-    WGPUBindGroupEntry entries[10];
+    uint64_t dn_sz = acc_sz * 3u;
+    WGPUBindGroupEntry entries[14];
 
     entries[0] = WGPU_BIND_GROUP_ENTRY_INIT;
     entries[0].binding = 0;
@@ -2550,11 +2617,27 @@ static int ensure_pt_bind_group_locked(void) {
     entries[9].binding = 9;
     entries[9].buffer = g_st.pt_denoise_ssbo;
     entries[9].offset = 0;
-    entries[9].size = aux_sz;
+    entries[9].size = dn_sz;
+
+    entries[10] = WGPU_BIND_GROUP_ENTRY_INIT;
+    entries[10].binding = 10;
+    entries[10].textureView = g_st.pbr_albedo_view;
+
+    entries[11] = WGPU_BIND_GROUP_ENTRY_INIT;
+    entries[11].binding = 11;
+    entries[11].textureView = g_st.pbr_normal_view;
+
+    entries[12] = WGPU_BIND_GROUP_ENTRY_INIT;
+    entries[12].binding = 12;
+    entries[12].textureView = g_st.pbr_orm_view;
+
+    entries[13] = WGPU_BIND_GROUP_ENTRY_INIT;
+    entries[13].binding = 13;
+    entries[13].textureView = g_st.pbr_emissive_view;
 
     WGPUBindGroupDescriptor desc = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
     desc.layout = g_st.pt_bgl;
-    desc.entryCount = 10;
+    desc.entryCount = 14;
     desc.entries = entries;
     g_st.pt_bg = g_st.fn.deviceCreateBindGroup(g_st.device, &desc);
     if (!g_st.pt_bg) {
@@ -2947,7 +3030,7 @@ int32_t zstudio_gpu_render_3d_v2(
     return ok;
 }
 
-int32_t zstudio_gpu_pathtrace_3d(
+int32_t zstudio_gpu_pathtrace_3d_pbr(
     const uint8_t *pt_wgsl,
     uint64_t pt_wgsl_len,
     uint64_t scene_hash,
@@ -2964,20 +3047,44 @@ int32_t zstudio_gpu_pathtrace_3d(
     const uint8_t *env_rgba16f,
     uint32_t env_w,
     uint32_t env_h,
+    uint64_t pbr_hash,
+    uint32_t pbr_size,
+    uint32_t pbr_layers,
+    const uint8_t *pbr_albedo_ptr,
+    uint64_t pbr_albedo_len,
+    const uint8_t *pbr_normal_ptr,
+    uint64_t pbr_normal_len,
+    const uint8_t *pbr_orm_ptr,
+    uint64_t pbr_orm_len,
+    const uint8_t *pbr_emissive_ptr,
+    uint64_t pbr_emissive_len,
     uint32_t width,
     uint32_t height,
-    uint8_t *out_rgba,
+    uint8_t *out_rgba_ptr,
     uint64_t out_rgba_len
 ) {
     if (!pt_wgsl || pt_wgsl_len == 0 ||
         !pt_ubo || pt_ubo_len < 144u ||
-        !out_rgba || width == 0 || height == 0 ||
+        !out_rgba_ptr || width == 0 || height == 0 ||
         width > 16384u || height > 16384u) {
         return 0;
     }
     uint64_t required_out = (uint64_t)width * (uint64_t)height * 4u;
     if (out_rgba_len < required_out) {
         return 0;
+    }
+
+    int has_pbr = (pbr_size > 0u && pbr_layers > 0u);
+    if (has_pbr) {
+        if (pbr_size > 16384u || pbr_layers > 2048u ||
+            !pbr_albedo_ptr || !pbr_normal_ptr || !pbr_orm_ptr || !pbr_emissive_ptr) {
+            return 0;
+        }
+        uint64_t pbr_need = (uint64_t)pbr_size * (uint64_t)pbr_size * (uint64_t)pbr_layers * 4u;
+        if (pbr_albedo_len < pbr_need || pbr_normal_len < pbr_need ||
+            pbr_orm_len < pbr_need || pbr_emissive_len < pbr_need) {
+            return 0;
+        }
     }
 
     pthread_mutex_lock(&g_mu);
@@ -2988,31 +3095,60 @@ int32_t zstudio_gpu_pathtrace_3d(
 
     atomic_store(&g_device_error, 0);
 
-    uint8_t ubo192[192];
-    memset(ubo192, 0, sizeof(ubo192));
-    uint64_t copy_ubo = pt_ubo_len < 192u ? pt_ubo_len : 192u;
-    memcpy(ubo192, pt_ubo, (size_t)copy_ubo);
+    uint8_t ubo256[256];
+    memset(ubo256, 0, sizeof(ubo256));
+    uint64_t copy_ubo = pt_ubo_len < 256u ? pt_ubo_len : 256u;
+    memcpy(ubo256, pt_ubo, (size_t)copy_ubo);
     if (pt_ubo_len < 192u) {
         // Legacy 144-byte caller: copy params0.w (n_lights) into ext_counts.w (n_std_lights).
-        memcpy(ubo192 + 188, ubo192 + 76, 4);
+        memcpy(ubo256 + 188, ubo256 + 76, 4);
     }
-    uint32_t pt_flags = 0u;
-    memcpy(&pt_flags, ubo192 + 140, 4);
 
     if (!ensure_pt_pipeline_locked(pt_wgsl, pt_wgsl_len) ||
-        !ensure_uniform_buffer(&g_st.pt_ubo, &g_st.pt_ubo_cap, 192u,
+        !ensure_uniform_buffer(&g_st.pt_ubo, &g_st.pt_ubo_cap, 256u,
             WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst, &g_st.pt_bg_valid) ||
         !ensure_pt_scene_locked(
             scene_hash, bvh_nodes, bvh_len, tris, tris_len,
             mats, mats_len, lights, lights_len,
-            env_rgba16f, env_w, env_h) ||
-        !ensure_pt_targets_locked(width, height) ||
+            env_rgba16f, env_w, env_h)) {
+        pthread_mutex_unlock(&g_mu);
+        return 0;
+    }
+
+    if (has_pbr) {
+        if (!ensure_pbr_arrays_locked(
+                pbr_hash, pbr_albedo_ptr, pbr_normal_ptr, pbr_orm_ptr, pbr_emissive_ptr,
+                pbr_size, pbr_layers, NULL, 0u)) {
+            pthread_mutex_unlock(&g_mu);
+            return 0;
+        }
+    } else if (!g_st.pbr_albedo_view || !g_st.pbr_normal_view ||
+               !g_st.pbr_orm_view || !g_st.pbr_emissive_view) {
+        if (!ensure_dummy_pbr_locked()) {
+            pthread_mutex_unlock(&g_mu);
+            return 0;
+        }
+    }
+
+    if (!ensure_pt_targets_locked(width, height) ||
         !ensure_pt_bind_group_locked()) {
         pthread_mutex_unlock(&g_mu);
         return 0;
     }
 
-    if (!upload_buffer_bytes(g_st.pt_ubo, g_st.pt_ubo_cap, ubo192, 192u)) {
+    uint32_t pt_flags = (uint32_t)ubo256[140] |
+                        ((uint32_t)ubo256[141] << 8) |
+                        ((uint32_t)ubo256[142] << 16) |
+                        ((uint32_t)ubo256[143] << 24);
+    if (!g_st.pt_history_valid) {
+        pt_flags &= ~4u;
+        ubo256[140] = (uint8_t)(pt_flags & 0xFFu);
+        ubo256[141] = (uint8_t)((pt_flags >> 8) & 0xFFu);
+        ubo256[142] = (uint8_t)((pt_flags >> 16) & 0xFFu);
+        ubo256[143] = (uint8_t)((pt_flags >> 24) & 0xFFu);
+    }
+
+    if (!upload_buffer_bytes(g_st.pt_ubo, g_st.pt_ubo_cap, ubo256, 256u)) {
         pthread_mutex_unlock(&g_mu);
         return 0;
     }
@@ -3039,22 +3175,29 @@ int32_t zstudio_gpu_pathtrace_3d(
     g_st.fn.computePassEncoderEnd(cp);
     g_st.fn.computePassEncoderRelease(cp);
 
+    int ran_denoise = 0;
     if ((pt_flags & 2u) != 0u && g_st.pt_denoise_pipe && g_st.pt_denoise_p1_pipe && g_st.pt_denoise_p2_pipe) {
         WGPUComputePipeline dn_pipes[3] = {
             g_st.pt_denoise_pipe,
             g_st.pt_denoise_p1_pipe,
             g_st.pt_denoise_p2_pipe,
         };
+        int all_ok = 1;
         for (int dp = 0; dp < 3; ++dp) {
             WGPUComputePassDescriptor dn_pass_desc = WGPU_COMPUTE_PASS_DESCRIPTOR_INIT;
             WGPUComputePassEncoder cp_dn = g_st.fn.commandEncoderBeginComputePass(enc, &dn_pass_desc);
-            if (cp_dn) {
-                g_st.fn.computePassEncoderSetPipeline(cp_dn, dn_pipes[dp]);
-                g_st.fn.computePassEncoderSetBindGroup(cp_dn, 0, g_st.pt_bg, 0, NULL);
-                g_st.fn.computePassEncoderDispatchWorkgroups(cp_dn, wg_x, wg_y, 1u);
-                g_st.fn.computePassEncoderEnd(cp_dn);
-                g_st.fn.computePassEncoderRelease(cp_dn);
+            if (!cp_dn) {
+                all_ok = 0;
+                break;
             }
+            g_st.fn.computePassEncoderSetPipeline(cp_dn, dn_pipes[dp]);
+            g_st.fn.computePassEncoderSetBindGroup(cp_dn, 0, g_st.pt_bg, 0, NULL);
+            g_st.fn.computePassEncoderDispatchWorkgroups(cp_dn, wg_x, wg_y, 1u);
+            g_st.fn.computePassEncoderEnd(cp_dn);
+            g_st.fn.computePassEncoderRelease(cp_dn);
+        }
+        if (all_ok) {
+            ran_denoise = 1;
         }
     }
 
@@ -3075,6 +3218,10 @@ int32_t zstudio_gpu_pathtrace_3d(
     if (atomic_load(&g_device_error) || atomic_load(&g_device_lost)) {
         pthread_mutex_unlock(&g_mu);
         return 0;
+    }
+
+    if (ran_denoise) {
+        g_st.pt_history_valid = 1;
     }
 
     MapReqCtx map_ctx;
@@ -3113,12 +3260,53 @@ int32_t zstudio_gpu_pathtrace_3d(
         return 0;
     }
 
-    memcpy(out_rgba, mapped, (size_t)g_st.pt_out_size);
+    memcpy(out_rgba_ptr, mapped, (size_t)g_st.pt_out_size);
     g_st.fn.bufferUnmap(g_st.pt_readback_buf);
 
     int ok = (!atomic_load(&g_device_error) && !atomic_load(&g_device_lost)) ? 1 : 0;
     pthread_mutex_unlock(&g_mu);
     return ok;
+}
+
+int32_t zstudio_gpu_pathtrace_3d(
+    const uint8_t *pt_wgsl,
+    uint64_t pt_wgsl_len,
+    uint64_t scene_hash,
+    const uint8_t *pt_ubo,
+    uint64_t pt_ubo_len,
+    const uint8_t *bvh_nodes,
+    uint64_t bvh_len,
+    const uint8_t *tris,
+    uint64_t tris_len,
+    const uint8_t *mats,
+    uint64_t mats_len,
+    const uint8_t *lights,
+    uint64_t lights_len,
+    const uint8_t *env_rgba16f,
+    uint32_t env_w,
+    uint32_t env_h,
+    uint32_t width,
+    uint32_t height,
+    uint8_t *out_rgba,
+    uint64_t out_rgba_len
+) {
+    return zstudio_gpu_pathtrace_3d_pbr(
+        pt_wgsl, pt_wgsl_len,
+        scene_hash,
+        pt_ubo, pt_ubo_len,
+        bvh_nodes, bvh_len,
+        tris, tris_len,
+        mats, mats_len,
+        lights, lights_len,
+        env_rgba16f, env_w, env_h,
+        0u, 0u, 0u,
+        NULL, 0u,
+        NULL, 0u,
+        NULL, 0u,
+        NULL, 0u,
+        width, height,
+        out_rgba, out_rgba_len
+    );
 }
 
 void zstudio_gpu_shutdown(void) {
@@ -3209,6 +3397,44 @@ int32_t zstudio_gpu_render_3d_v2(
     (void)width; (void)height;
     (void)transparent_bg;
     (void)out_rgba; (void)out_rgba_len;
+    return 0;
+}
+
+int32_t zstudio_gpu_pathtrace_3d_pbr(
+    const uint8_t *pt_wgsl, uint64_t pt_wgsl_len,
+    uint64_t scene_hash,
+    const uint8_t *pt_ubo, uint64_t pt_ubo_len,
+    const uint8_t *bvh_nodes, uint64_t bvh_len,
+    const uint8_t *tris, uint64_t tris_len,
+    const uint8_t *mats, uint64_t mats_len,
+    const uint8_t *lights, uint64_t lights_len,
+    const uint8_t *env_rgba16f, uint32_t env_w, uint32_t env_h,
+    uint64_t pbr_hash,
+    uint32_t pbr_size,
+    uint32_t pbr_layers,
+    const uint8_t *pbr_albedo_ptr, uint64_t pbr_albedo_len,
+    const uint8_t *pbr_normal_ptr, uint64_t pbr_normal_len,
+    const uint8_t *pbr_orm_ptr, uint64_t pbr_orm_len,
+    const uint8_t *pbr_emissive_ptr, uint64_t pbr_emissive_len,
+    uint32_t width, uint32_t height,
+    uint8_t *out_rgba_ptr, uint64_t out_rgba_len
+) {
+    (void)pt_wgsl; (void)pt_wgsl_len;
+    (void)scene_hash;
+    (void)pt_ubo; (void)pt_ubo_len;
+    (void)bvh_nodes; (void)bvh_len;
+    (void)tris; (void)tris_len;
+    (void)mats; (void)mats_len;
+    (void)lights; (void)lights_len;
+    (void)env_rgba16f; (void)env_w; (void)env_h;
+    (void)pbr_hash;
+    (void)pbr_size; (void)pbr_layers;
+    (void)pbr_albedo_ptr; (void)pbr_albedo_len;
+    (void)pbr_normal_ptr; (void)pbr_normal_len;
+    (void)pbr_orm_ptr; (void)pbr_orm_len;
+    (void)pbr_emissive_ptr; (void)pbr_emissive_len;
+    (void)width; (void)height;
+    (void)out_rgba_ptr; (void)out_rgba_len;
     return 0;
 }
 

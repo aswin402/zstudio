@@ -742,6 +742,7 @@ test "cli pathtrace mode samples bounces and mp4 audio-codec flac pcm gop" {
             defer { let _ = try td.close() }
             let zs_3d = std.path.join(td.path(), "part.zs")
             let zs_comp = std.path.join(td.path(), "comp.zs")
+            let journal_path = std.path.join(td.path(), "tx.journal")
             let out_3d = std.path.join(td.path(), "pt3d.png")
             let out_comp = std.path.join(td.path(), "ptcomp.png")
             let out_flac = std.path.join(td.path(), "flac.mp4")
@@ -763,7 +764,7 @@ test "cli pathtrace mode samples bounces and mp4 audio-codec flac pcm gop" {
             assert r_3d.exit_code == 0
             assert std.sys.Fs.read(out_3d)?.len() > 100
 
-            let r_comp = run_cli(["eval", zs_comp.clone(), "--mode", "pt", "--samples", "2", "--bounces", "2", "--out", out_comp.clone()], "")
+            let r_comp = run_cli(["eval", "--journal", journal_path, zs_comp.clone(), "--mode", "pt", "--samples", "2", "--bounces", "2", "--out", out_comp.clone()], "")
             assert r_comp.exit_code == 0
             assert std.sys.Fs.read(out_comp)?.len() > 100
 
@@ -1045,8 +1046,10 @@ comp "main" 96x64 @24fps 1s {
             let (sess, _d) = load_source_and_prepare_session(.Some(zs_path), "", std.path.join(td.path(), "tx.journal"), false, [], false) catch {
                 CliError { .. } => { assert false; return () }
             }
-            let (frames, fps, _audio) = render_frames_seq(sess, .Some("main"), .Some("0..4"), zcad.RenderConfig {}, false) catch {
-                CliError { .. } => { assert false; return () }
+            let (frames, fps, _audio) = provide { CliGpu.CpuOnly } {
+                render_frames_seq(sess, .Some("main"), .Some("0..4"), zcad.RenderConfig {}, false) catch {
+                    CliError { .. } => { assert false; return () }
+                }
             }
             assert frames.len() == 4
             for f in 0u64..4u64 {
@@ -1092,8 +1095,10 @@ comp "main" 64x48 @24fps 1s {
             let (sess, _d) = load_source_and_prepare_session(.Some(zs_path), "", std.path.join(td.path(), "tx.journal"), false, [], false) catch {
                 CliError { .. } => { assert false; return () }
             }
-            let (frames, fps, audio_opt) = render_frames_seq(sess, .Some("main"), .Some("0..4"), zcad.RenderConfig {}, false) catch {
-                CliError { .. } => { assert false; return () }
+            let (frames, fps, audio_opt) = provide { CliGpu.CpuOnly } {
+                render_frames_seq(sess, .Some("main"), .Some("0..4"), zcad.RenderConfig {}, false) catch {
+                    CliError { .. } => { assert false; return () }
+                }
             }
             assert frames.len() == 4
             assert audio_opt.is_some()
@@ -1181,6 +1186,107 @@ part = box(10, 10, 6) | bevel(vertical, 0.3) | mat("titanium", color=[0.78, 0.82
                     }
                 }
             }
+        }
+    }
+}
+
+test "cycle8 CliGpuStage3D CpuOnly fallback sculpt override export parity and animated bench" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let td = std.r#test.TempDir.with_prefix("zstudio_cli_c8_")?
+            defer td.close_quiet()
+            let zs_path = std.path.join(td.path(), "anim3d.zs")
+            let src = """
+units("mm")
+orb = sphere(4.0, 12, 8) | mat("steel", color=[0.75, 0.78, 0.84], metallic=0.85, roughness=0.25)
+comp "main" 64x48 @24fps 1s {
+  bg("#0e131b")
+  stage3d("orb", name="hero", view="iso")
+  anim("hero", "camera_yaw", -45, -15, ease="in_out_cubic")
+}
+"""
+            std.sys.Fs.write_atomic(zs_path, std.bytes.of_str(src).view_of())?
+            let (sess, _d) = load_source_and_prepare_session(.Some(zs_path.clone()), "", std.path.join(td.path(), "tx.journal"), false, [], false) catch {
+                CliError { .. } => { assert false; return () }
+            }
+            let doc = sess.doc_view()
+
+            // 1) CliGpuStage3D with CliGpu.CpuOnly returns .None and falls back cleanly inside render_frame_parallel_gpu
+            provide { CliGpu.CpuOnly } {
+                provide { CliGpuStage3D } {
+                    let s3d_opt = zstudio.ir.GpuStage3D.render_studio(doc.solids, 64, 48, .Iso, zcad.RenderConfig { mode: .Shaded })
+                    assert s3d_opt.is_none()
+                    let cam_opt = zstudio.ir.GpuStage3D.render_camera(
+                        doc.solids, 64, 48,
+                        zcad.Vec3.new(10.0, 10.0, 10.0),
+                        zcad.Vec3.new(0.0, 0.0, 0.0),
+                        zcad.Vec3.new(0.0, 0.0, 1.0),
+                        38.0,
+                        zcad.RenderConfig { mode: .Pathtrace, pt_samples: 2 },
+                    )
+                    assert cam_opt.is_none()
+
+                    let gpu_fb = zstudio.ir.render_frame_parallel_gpu(doc, "main", zmotion.Tick { value: 0 }, zstudio.ir.FrameRenderOptions {}) catch {
+                        zstudio.ir.Error { .. } => { assert false; return () }
+                    }
+                    let cpu_ref = zstudio.ir.render_frame_parallel(doc, "main", zmotion.Tick { value: 0 }, zstudio.ir.FrameRenderOptions {}) catch {
+                        zstudio.ir.Error { .. } => { assert false; return () }
+                    }
+                    assert gpu_fb.rgba.width == cpu_ref.rgba.width
+                    assert gpu_fb.rgba.height == cpu_ref.rgba.height
+                    assert gpu_fb.rgba.pixels.len() == cpu_ref.rgba.pixels.len()
+                    for pi in 0..cpu_ref.rgba.pixels.len() {
+                        assert gpu_fb.rgba.pixels[pi] == cpu_ref.rgba.pixels[pi]
+                    }
+                }
+            }
+
+            // 2) cmd_bench --gpu and render_frames_seq with CliGpu.CpuOnly succeed cleanly on animated 3D comp
+            let r_bench_single = run_cli(["bench", zs_path.clone(), "--gpu", "--at", "0.25", "--json"], "")
+            assert r_bench_single.exit_code == 0
+            assert r_bench_single.stdout.contains("\"backend\":\"cpu\"")
+
+            let r_bench_seq = run_cli(["bench", zs_path, "--gpu", "--frames", "0..3", "--json"], "")
+            assert r_bench_seq.exit_code == 0
+            assert r_bench_seq.stdout.contains("\"backend\":\"cpu\"")
+            assert r_bench_seq.stdout.contains("\"frames\":3")
+
+            let (seq_frames, _fps, _aud) = provide { CliGpu.CpuOnly } {
+                render_frames_seq(sess, .Some("main"), .Some("0..3"), zcad.RenderConfig {}, true) catch {
+                    CliError { .. } => { assert false; return () }
+                }
+            }
+            assert seq_frames.len() == 3
+
+            // 3) select_scene_for_export applies solid(<name>).sculpt_strokes non-destructive overrides
+            let base_scene = select_scene_for_export(doc, .Some("orb")) catch {
+                CliError { .. } => { assert false; return () }
+            }
+            let base_bb = base_scene.parts[0].1.bbox()
+            let stroke = zcad.SculptStroke3D {
+                kind: .Inflate,
+                center: zcad.Vec3.new(0.0, 0.0, base_bb.max.z),
+                normal: zcad.Vec3.new(0.0, 0.0, 1.0),
+                radius: 3.5,
+                strength: 0.9,
+                symmetry_x: false,
+            }
+            let strokes_json = zstudio.ir.encode_sculpt_strokes_json([stroke])
+            let _ = sess.apply(
+                .SetOverride {
+                    path: "solid(orb).sculpt_strokes",
+                    value: .Text(strokes_json),
+                },
+                false,
+            ) catch {
+                zstudio.ir.Error { .. } => { assert false; return () }
+            }
+            let sculpted_scene = select_scene_for_export(sess.doc_view(), .Some("orb")) catch {
+                CliError { .. } => { assert false; return () }
+            }
+            let rep = zcad.verify_manifold(sculpted_scene.parts[0].1)
+            assert rep.watertight
+            assert sculpted_scene.parts[0].1.bbox().max.z > base_bb.max.z + 0.05
         }
     }
 }

@@ -6,6 +6,48 @@ The format follows user-facing release notes organized by capability, highlighti
 
 ---
 
+## [0.8.0] — 2026-12-31
+
+**`VK-PT` v3 (GPU UV PBR Texture Arrays, Analytic Triangle Tangents & Zero-Race Temporal SVGF Reprojection), CLI `--gpu` Multi-Frame `.Stage3D` Video Acceleration, Interactive 3D Sculpt Brush (`Shift+S`) & Non-Destructive `sculpt_strokes` IR** — Cycle 8 studio milestone (`453/453` passing tests, `0` warnings, `0` new lint advice, `0` external runtime binaries, `caps: []` across all 9 `pkg/` libraries).
+
+### ✨ New Features
+
+- **`VK-PT` v3 GPU UV PBR Texture Arrays & Analytic Triangle Tangents (`pkg/zstudio/gpu/src/{pt_wgsl,pipeline}.blood`, `apps/zstudio-ui/src/gpu_shim.c`):**
+  - Expanded `PtTri` to `112B` (`7 × vec4<f32>` storing all 6 exact f32 UVs + `has_uv`), packed `pbr_layer` into `PtMat.extra.w`, and bound `@binding(10..13)` (`pbr_{albedo,normal,orm,emissive}_arr: texture_2d_array<f32>`) inside `PATHTRACE_COMPUTE_WGSL` via `zstudio_gpu_pathtrace_3d_pbr` — staying strictly at `8/8` WebGPU storage buffers with `0` C11 warnings in both Vulkan and CI stub modes.
+  - Added exact analytic triangle tangent-frame normal mapping (`(e1, e2, duv1, duv2)`, zero `dpdx`/`dpdy`), fast 1-tap `sample_pt_pbr_nearest` + gated emissive loads on indirect bounces, and grazing-angle SVGF slope depth scaling (`1 / max(|dot(rd, n0)|, 0.06)`) so UV-PBR + 3D-painted scenes (`forge.zs`, MaterialCraft PBR cards) path-trace natively on hardware Vulkan (`1.56×` faster than 16-core CPU; `4.98 s` @ 32 spp 1280×720).
+- **Zero-Race Temporal SVGF Reprojection & Interactive Vulkan Orbiting (`pkg/zstudio/gpu/src/pt_wgsl.blood`, `apps/zstudio-ui`):**
+  - Expanded `PtUniforms` to `256B` (`build_pt_uniform_bytes_temporal`, `compute_pt_view_proj_f32`) and `denoise_buf` to `3 × n_pix × vec4<f32>` so `cs_denoise_p2` writes `prev_hdr` (`[0..n_pix)`) and `prev_gbuf` (`[2*n_pix..3*n_pix)`, perpendicular view-Z + normal) with zero data race and `pt_history_valid` masking in `gpu_shim.c`.
+  - Unlocked live hardware Vulkan `VK-PT` v3 during active camera orbit drags (`1` spp + EMA temporal reprojection at preview res instead of dropping back to CPU).
+- **CLI `--gpu` Multi-Frame `.Stage3D` Video Acceleration (`pkg/zstudio/ir/src/eval.blood`, `apps/zstudio-cli`):**
+  - Added zero-capability `pub service GpuStage3D` (`GpuStage3D.CpuOnly` default) in `pkg/zstudio/ir` and `CliGpuStage3D` in `apps/zstudio-cli` so `zstudio eval --gpu`, `render --gpu`, and `bench --gpu` accelerate `.Stage3D` layers across all frames of multi-frame `.mp4` compositions with warm Vulkan pipelines — rendering a 4-frame path-traced volumetric god-rays MP4 (`world.zs`, `1280×720`, 8 spp, H.264+FLAC) **`3.97×` faster (`9.31 s` vs `36.91 s` CPU)** and a 12-frame Shaded UV-PBR MP4 (`forge.zs`) **`1.13×` faster** (`2.36 s` vs `2.66 s` CPU).
+- **Interactive 3D Sculpt Brush (`Shift+S`) & Non-Destructive `sculpt_strokes` IR (`pkg/zcad/src/sculpt.blood`, `pkg/zstudio/ir/src/overrides.blood`, `apps/zstudio-ui`):**
+  - Added pure-Blood `zcad.sculpt_brush` and `apply_sculpt_strokes` supporting 4 manifold-preserving brushes (**Inflate**, **Flatten**, **Smooth** local Taubin relaxation, **Crease**) + **Symmetry X**, strictly preserving watertightness, genus, UVs, and materials while clearing stale analytic provenance.
+  - Added `solid(<name>).sculpt_strokes` `.zs.overrides.json` persistence, `GizmoMode.Sculpt` (`Shift+S`, moving `.Scale` cleanly to `Shift+X`), `--gizmo sculpt`, custom `StudioIcon.Sculpt3D`, live Vulkan surface raycasting with single-undo drag coalescing, amber brush reticle, and promoted `3D Sculpt Brush` Inspector card right at the top of the solid Inspector.
+
+### 🔧 Measured Performance Improvements (`v0.7.0` → `v0.8.0`)
+
+- **Pure-CPU Fast Paths (`pkg/zcad/src/{env,ops}.blood`, `pkg/zstudio/gpu/src/{pipeline,pt_wgsl}.blood`, `pkg/zstudio/ir/src/eval.blood`):**
+  - Added `sample_preset_env_base` to skip redundant 5-mip spherical GGX PMREM + irradiance convolution during GPU env packing, cutting `sculpt.zs` (`31.3k` tris) cold Vulkan UI render from `422.1 ms` down to **`188.4 ms`** (**`2.24×` faster**).
+  - Replaced jagged `Vec<Vec<u64>>` smooth-normal / Taubin adjacency with flat 2-allocation CSR, pre-allocated GPU packing buffers, added `resolve_effective_comp_visual` + `SequenceFrameCache` base `Stage3D` scene caching (eliminating per-frame audio/PBR clones), and added strided PBR hashing + `doc_gpu_stage3d_eligible` so 2D/CPU-fallback comps incur zero Vulkan init overhead.
+
+| Benchmark (`zstudio bench --json`) | `16-Core CPU` | `Vulkan GPU (--gpu / VK-PT v3)` | Speedup / Improvement |
+|---|---:|---:|---:|
+| **`world.zs` 4-Frame Path-Traced MP4 (`1280×720`, 8 spp, H.264+FLAC)** | `36,914.9 ms` render (`37,236.6 ms` total) | **`9,305.7 ms` render (`9,696.6 ms` total)** | **`3.97×` faster render (`3.84×` end-to-end)** |
+| **`forge.zs` UV-PBR + 3D Paint Path Trace (16 spp)** | `7,105.9 ms` render | **`4,567.9 ms` render** | **`1.56×` faster** (`4.98 s` @ 32 spp 1280×720, zero TDR) |
+| **`forge.zs` 12-Frame Shaded UV-PBR MP4** | `2,660.2 ms` render (`3,297.1 ms` total) | **`2,358.6 ms` render (`3,006.6 ms` total)** | **`1.13×` faster** via `vulkan_stage3d` |
+| **`watch.zs` Sapphire Crystal + 16T/10T Gears (16 spp)** | `4,380.3 ms` render | **`1,790.9 ms` render** | **`2.45×` faster** |
+| **`world.zs` Volumetric God Rays (16 spp)** | `7,507.5 ms` render | **`3,160.3 ms` render** | **`2.38×` faster** |
+| **`sculpt.zs` Studio UI Cold Render (`31.3k` tris, `VK`)** | — | **`188.4 ms`** | **`2.24×` faster** vs pre-CSR/base-env (`422.1 ms`) |
+
+### 🐛 Bug Fixes
+
+- Fixed CLI (`select_scene_for_export` + direct 3D renders) and MCP (`select_scene_for_export`) skipping `zstudio.ir.resolve_effective_scene(doc)` so non-destructive `sculpt_strokes`, `paint_strokes`, and `pbr_mat` overrides propagate identically across UI, CLI render/export, and MCP STL/GLB/STEP exports.
+- Fixed AMDGPU 2.0s compute submit watchdog on UV-PBR `forge.zs` path tracing via TDR-safe `<= 4`-spp PBR batch caps and 1-tap indirect PBR sampling; skipped unnecessary Vulkan device initialization on 2D-only / CPU-fallback Shaded comps (`launch.zs`, `master_studio.zs`).
+- Isolated `cli pathtrace` test from leftover workspace `.zstudio/tx.journal` files via temp `--journal`.
+- Expanded the pure-Blood automated test suite from `439` to **`453 / 453` passing tests** (`+14` tests covering `zcad` 4-brush sculpting + Symmetry X + `sample_preset_env_base`, `PtTri` 112B UV + `PtMat.extra.w` PBR + 256B temporal uniforms, `sculpt_strokes` IR overrides & `GpuStage3D`, Studio UI `GizmoMode.Sculpt` drag/undo/hotkeys & Temporal SVGF state, and CLI/MCP sculpt export parity).
+
+---
+
 ## [0.7.0] — 2026-12-31
 
 **`VK-PT` v2 (3-Pass AOV SVGF, Emissive Triangle CDF NEE, Equi-Angular Volumetric God Rays & Compute ZSL-to-WGSL), CLI `--gpu` Vulkan Acceleration, Parallel DSL/Synth/PBR/Bake/World Evaluation, MaterialCraft PBR Inspector & Low-Latency Audio Scrubbing** — Cycle 7 studio milestone (`439/439` passing tests, `0` warnings, `0` new lint advice, `0` external runtime binaries, `caps: []` across all 9 `pkg/` libraries).

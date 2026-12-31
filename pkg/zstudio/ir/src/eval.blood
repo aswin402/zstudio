@@ -1,5 +1,32 @@
 namespace zstudio.ir
 
+/// Zero-capability dispatch service allowing GPU-accelerated backends (e.g. Vulkan) to render `Stage3D` layers,
+/// falling back cleanly to CPU `zcad` parallel rendering when a call returns `.None`.
+pub service GpuStage3D {
+    fn render_studio(
+        scene: zcad.Scene3D, width: u32, height: u32,
+        view: zcad.ViewPreset, config: zcad.RenderConfig,
+    ) -> Option<zmedia.ImageRgba>;
+    fn render_camera(
+        scene: zcad.Scene3D, width: u32, height: u32,
+        eye: zcad.Vec3, target: zcad.Vec3, up: zcad.Vec3,
+        fov_deg: f64, config: zcad.RenderConfig,
+    ) -> Option<zmedia.ImageRgba>;
+}
+
+/// Default CPU-only `GpuStage3D` layer that delegates every `Stage3D` render to `zcad`.
+pub layer GpuStage3D.CpuOnly: GpuStage3D {
+    fn render_studio(
+        _scene: zcad.Scene3D, _width: u32, _height: u32,
+        _view: zcad.ViewPreset, _config: zcad.RenderConfig,
+    ) -> Option<zmedia.ImageRgba> { .None }
+    fn render_camera(
+        _scene: zcad.Scene3D, _width: u32, _height: u32,
+        _eye: zcad.Vec3, _target: zcad.Vec3, _up: zcad.Vec3,
+        _fov_deg: f64, _config: zcad.RenderConfig,
+    ) -> Option<zmedia.ImageRgba> { .None }
+}
+
 /// Interactive camera override parameters for `render_frame_with`.
 @derive(Copy)
 pub struct OrbitCamOverride {
@@ -1197,6 +1224,37 @@ priv fn prepare_stage_render(
     options: FrameRenderOptions,
 ) -> PreparedStage fails { Error } {
     let stage_scene = resolve_effective_stage_scene(doc, solid_names)?
+    prepare_stage_render_with_scene(
+        move stage_scene, comp, react, expr_map, stage_layer_name,
+        camera_eye, camera_target, fov_deg, view, transparent, mode,
+        pt_samples, pt_bounces, pt_denoise, channel_inspect, trv, eval_tick,
+        pw, ph, preview_scale, options,
+    )
+}
+
+priv fn prepare_stage_render_with_scene(
+    move stage_scene: zcad.Scene3D,
+    comp: Composition,
+    react: Option<AudioFrameMetrics>,
+    expr_map: std.OrderedMap<str, f64>,
+    stage_layer_name: str,
+    camera_eye: zcad.Vec3,
+    camera_target: zcad.Vec3,
+    fov_deg: f64,
+    view: Option<zcad.ViewPreset>,
+    transparent: bool,
+    mode: zcad.RenderMode,
+    pt_samples: u32,
+    pt_bounces: u32,
+    pt_denoise: bool,
+    channel_inspect: zcad.ChannelInspectMode,
+    trv: [zmotion.Track],
+    eval_tick: zmotion.Tick,
+    pw: f32,
+    ph: f32,
+    preview_scale: f32,
+    options: FrameRenderOptions,
+) -> PreparedStage {
     if options.isolate_part is .Some(iso_name) {
         let filtered: Vec<(str, zcad.PolySolid)> = []
         for pi in 0..stage_scene.parts.len() {
@@ -2618,6 +2676,23 @@ priv fn find_cache_entry(entries: [(str, zmedia.ImageRgba)], key: str) -> Option
     .None
 }
 
+priv fn make_stage_scene_cache_key(solid_names: [str]) -> str {
+    let parts: Vec<str> = Vec.with_capacity(solid_names.len())
+    for i in 0..solid_names.len() {
+        parts.push("${solid_names[i].len()}:${solid_names[i]}")
+    }
+    std.text.join(parts, ",")
+}
+
+priv fn find_cached_stage_scene(entries: [(str, zcad.Scene3D)], key: str) -> Option<zcad.Scene3D> {
+    for i in 0..entries.len() {
+        if entries[i].0 == key {
+            return .Some(clone_scene3d(entries[i].1))
+        }
+    }
+    .None
+}
+
 priv fn has_backdrop_blur_effect(effects: [zvector.LayerEffect]) -> bool {
     for i in 0..effects.len() {
         if effects[i] is .BackdropBlur { sigma } && sigma >= 0.1 {
@@ -2803,7 +2878,7 @@ priv fn emit_layer_into_canvas(
     mut last_stage_rect: Option<(f32, f32, f32, f32)>,
     use_frame_cache: bool,
     mut frame_cache: SequenceFrameCache,
-) needs { std.tasks.Tasks } fails { Error } {
+) needs { std.tasks.Tasks, GpuStage3D } fails { Error } {
     let seed = (eval_tick.value & 0xFFFFFFFFu64).to_u32()
     let eval_t = eval_tick.to_seconds()
     if emit_layer_nonraster_common(
@@ -2826,17 +2901,37 @@ priv fn emit_layer_into_canvas(
             if pw <= 0.0 || ph <= 0.0 {
                 return
             }
-            let ps = prepare_stage_render(
-                doc, comp, react_metrics, expr_map, layer.name, solid_names.view_of(), camera_eye, camera_target, fov_deg,
+            let base_scene = if use_frame_cache {
+                let skey = make_stage_scene_cache_key(solid_names.view_of())
+                match find_cached_stage_scene(frame_cache.stage_scenes.view_of(), skey) {
+                    .Some(hit) => hit,
+                    .None => {
+                        let built = resolve_effective_stage_scene(doc, solid_names.view_of())?
+                        frame_cache.stage_scenes.push((skey, clone_scene3d(built)))
+                        built
+                    }
+                }
+            } else {
+                resolve_effective_stage_scene(doc, solid_names.view_of())?
+            }
+            let ps = prepare_stage_render_with_scene(
+                move base_scene, comp, react_metrics, expr_map, layer.name, camera_eye, camera_target, fov_deg,
                 view, transparent, mode, pt_samples, pt_bounces, pt_denoise, channel_inspect, tracks, eval_tick,
                 pw, ph, preview_scale, options,
-            )?
-            let mrt = match ps.studio_view {
-                .Some(vp) => zcad.render_studio_parallel(ps.scene, ps.rw, ps.rh, vp, ps.rcfg) catch {
-                    zcad.Error { detail, .. } => fail make_error(.EvalFailed, detail)
-                },
-                .None => zcad.render_camera_parallel(ps.scene, ps.rw, ps.rh, ps.eye, ps.target, ps.up, ps.fov_deg, ps.rcfg) catch {
-                    zcad.Error { detail, .. } => fail make_error(.EvalFailed, detail)
+            )
+            let gpu_img: Option<zmedia.ImageRgba> = match ps.studio_view {
+                .Some(vp) => GpuStage3D.render_studio(ps.scene, ps.rw, ps.rh, vp, ps.rcfg),
+                .None => GpuStage3D.render_camera(ps.scene, ps.rw, ps.rh, ps.eye, ps.target, ps.up, ps.fov_deg, ps.rcfg),
+            }
+            let mrt = match gpu_img {
+                .Some(img) => zcad.FrameMrt { rgba: img, depth: [], normals: [], object_id: [] },
+                .None => match ps.studio_view {
+                    .Some(vp) => zcad.render_studio_parallel(ps.scene, ps.rw, ps.rh, vp, ps.rcfg) catch {
+                        zcad.Error { detail, .. } => fail make_error(.EvalFailed, detail)
+                    },
+                    .None => zcad.render_camera_parallel(ps.scene, ps.rw, ps.rh, ps.eye, ps.target, ps.up, ps.fov_deg, ps.rcfg) catch {
+                        zcad.Error { detail, .. } => fail make_error(.EvalFailed, detail)
+                    },
                 },
             }
             let plate = apply_layer_raster_fx(move clone_image_rgba(mrt.rgba), layer, seed)
@@ -3022,7 +3117,7 @@ priv fn render_matte_source_img(
     depth: u32,
     use_frame_cache: bool,
     mut frame_cache: SequenceFrameCache,
-) -> Option<zmedia.ImageRgba> needs { std.tasks.Tasks } fails { Error } {
+) -> Option<zmedia.ImageRgba> needs { std.tasks.Tasks, GpuStage3D } fails { Error } {
     for ei in 0..entries.len() {
         let entry = entries[ei]
         let li = entry.layer_idx
@@ -3083,7 +3178,7 @@ priv fn render_scene_pass_parallel(
     depth: u32,
     use_frame_cache: bool,
     mut frame_cache: SequenceFrameCache,
-) -> (zvector.Canvas2D, zmedia.ImageRgba, Option<zcad.FrameMrt>, Option<(f32, f32, f32, f32)>) needs { std.tasks.Tasks } fails { Error } {
+) -> (zvector.Canvas2D, zmedia.ImageRgba, Option<zcad.FrameMrt>, Option<(f32, f32, f32, f32)>) needs { std.tasks.Tasks, GpuStage3D } fails { Error } {
     let canvas = zvector.Canvas2D.new(cw_p, ch_p, comp.background) catch {
         zvector.Error { detail, .. } => fail make_error(.EvalFailed, detail)
     }
@@ -3464,9 +3559,10 @@ priv fn make_temporal_sub_opts(options: FrameRenderOptions, include_svg: bool) -
     }
 }
 
-priv fn render_single_tick_parallel(
+priv fn render_single_tick_parallel_resolved(
     doc: Document,
-    comp_name: str,
+    comp: Composition,
+    visible: [bool],
     tick: zmotion.Tick,
     options: FrameRenderOptions,
     depth: u32,
@@ -3474,14 +3570,10 @@ priv fn render_single_tick_parallel(
     precomputed_audio: Option<AudioReactState>,
     use_frame_cache: bool,
     mut frame_cache: SequenceFrameCache,
-) -> RenderResult needs { std.tasks.Tasks } fails { Error } {
-    let .Some(ci) = find_comp_index(doc, comp_name) else {
-        fail make_error(.UnknownComp, "unknown composition '$comp_name'")
-    }
+) -> RenderResult needs { std.tasks.Tasks, GpuStage3D } fails { Error } {
     let eff_brand = resolve_effective_brand(doc)
-    let (comp, visible) = resolve_effective_comp(doc, doc.comps[ci])
     if comp.width == 0 || comp.height == 0 {
-        fail make_error(.EvalFailed, "composition '$comp_name' has zero dimensions")
+        fail make_error(.EvalFailed, "composition '${comp.name}' has zero dimensions")
     }
     let resolved_spans: Vec<zmotion.ResolvedSpan> = if !comp.sequences.is_empty() {
         zmotion.resolve_timeline(comp.sequences.view_of(), eff_brand.bpm) catch {
@@ -3507,19 +3599,19 @@ priv fn render_single_tick_parallel(
     let cw_p = std.num.max(std.f32.round(comp.width.to_f32() * preview_scale).to_u32(), 1)
     let ch_p = std.num.max(std.f32.round(comp.height.to_f32() * preview_scale).to_u32(), 1)
     let (entries, parent_of) = compute_frame_layout_entries(comp)?
-    let expr_map = build_expr_overrides(comp, visible.view_of(), parent_of.view_of(), eff_tick, eff_brand.bpm, react_metrics)
+    let expr_map = build_expr_overrides(comp, visible, parent_of.view_of(), eff_tick, eff_brand.bpm, react_metrics)
 
     let active_tr = find_active_transition(comp, resolved_spans.view_of(), eff_tick)
     let (canvas, post_tr_rgba, last_mrt, last_stage_rect, used_transition) = match active_tr {
         .Some((tr, in_win, prev_win, progress)) => {
             let (_, from_rgba, _, _) = render_scene_pass_parallel(
-                doc, comp, visible.view_of(), entries.view_of(), parent_of.view_of(),
+                doc, comp, visible, entries.view_of(), parent_of.view_of(),
                 eff_tick, options, preview_scale, cw_p, ch_p, .Some(in_win), prev_win,
                 audio_ctx, react_metrics, cached_spec, expr_map, depth,
                 use_frame_cache, mut frame_cache,
             )?
             let (to_canvas, to_rgba, mrt_to, rect_to) = render_scene_pass_parallel(
-                doc, comp, visible.view_of(), entries.view_of(), parent_of.view_of(),
+                doc, comp, visible, entries.view_of(), parent_of.view_of(),
                 eff_tick, options, preview_scale, cw_p, ch_p, prev_win, .Some(in_win),
                 audio_ctx, react_metrics, cached_spec, expr_map, depth,
                 use_frame_cache, mut frame_cache,
@@ -3530,7 +3622,7 @@ priv fn render_single_tick_parallel(
         }
         .None => {
             let (cv, raw, mrt, rect) = render_scene_pass_parallel(
-                doc, comp, visible.view_of(), entries.view_of(), parent_of.view_of(),
+                doc, comp, visible, entries.view_of(), parent_of.view_of(),
                 eff_tick, options, preview_scale, cw_p, ch_p, .None, .None,
                 audio_ctx, react_metrics, cached_spec, expr_map, depth,
                 use_frame_cache, mut frame_cache,
@@ -3570,6 +3662,30 @@ priv fn render_single_tick_parallel(
     RenderResult { rgba, svg, mrt: last_mrt, stage_rect: last_stage_rect, pdf }
 }
 
+priv fn render_single_tick_parallel(
+    doc: Document,
+    comp_name: str,
+    tick: zmotion.Tick,
+    options: FrameRenderOptions,
+    depth: u32,
+    use_precomputed_audio: bool,
+    precomputed_audio: Option<AudioReactState>,
+    use_frame_cache: bool,
+    mut frame_cache: SequenceFrameCache,
+) -> RenderResult needs { std.tasks.Tasks, GpuStage3D } fails { Error } {
+    let .Some(ci) = find_comp_index(doc, comp_name) else {
+        fail make_error(.UnknownComp, "unknown composition '$comp_name'")
+    }
+    let (comp, visible) = if use_precomputed_audio {
+        resolve_effective_comp_visual(doc, doc.comps[ci])
+    } else {
+        resolve_effective_comp(doc, doc.comps[ci])
+    }
+    render_single_tick_parallel_resolved(
+        doc, comp, visible.view_of(), tick, options, depth, use_precomputed_audio, precomputed_audio, use_frame_cache, mut frame_cache,
+    )?
+}
+
 priv fn render_frame_with_temporal_parallel(
     doc: Document,
     comp_name: str,
@@ -3579,17 +3695,30 @@ priv fn render_frame_with_temporal_parallel(
     precomputed_audio: Option<AudioReactState>,
     use_frame_cache: bool,
     mut frame_cache: SequenceFrameCache,
-) -> RenderResult needs { std.tasks.Tasks } fails { Error } {
+) -> RenderResult needs { std.tasks.Tasks, GpuStage3D } fails { Error } {
     let .Some(ci) = find_comp_index(doc, comp_name) else {
         fail make_error(.UnknownComp, "unknown composition '$comp_name'")
     }
-    let (comp, _) = resolve_effective_comp(doc, doc.comps[ci])
+    if use_frame_cache {
+        if frame_cache.has_revision && frame_cache.doc_revision != doc.revision {
+            frame_cache.precomps = []
+            frame_cache.plates = []
+            frame_cache.stage_scenes = []
+        }
+        frame_cache.doc_revision = doc.revision
+        frame_cache.has_revision = true
+    }
+    let (comp, visible) = if use_precomputed_audio {
+        resolve_effective_comp_visual(doc, doc.comps[ci])
+    } else {
+        resolve_effective_comp(doc, doc.comps[ci])
+    }
     let use_mb = !options.fast_preview && comp.motion_blur_shutter_deg > 0.0 && comp.motion_blur_samples > 1
     let use_echo = !options.fast_preview && comp.echo_copies > 0
     let use_td = !options.fast_preview && comp.temporal_denoise > 0.0
     if !use_mb && !use_echo && !use_td {
-        return render_single_tick_parallel(
-            doc, comp_name, tick, options, 0, use_precomputed_audio, precomputed_audio, use_frame_cache, mut frame_cache,
+        return render_single_tick_parallel_resolved(
+            doc, comp, visible.view_of(), tick, options, 0, use_precomputed_audio, precomputed_audio, use_frame_cache, mut frame_cache,
         )?
     }
 
@@ -3610,8 +3739,8 @@ priv fn render_frame_with_temporal_parallel(
     let base_stage_rect: Option<(f32, f32, f32, f32)> = .None
 
     if !use_mb {
-        let base_res = render_single_tick_parallel(
-            doc, comp_name, tick, options, 0, true, audio_ctx, use_frame_cache, mut frame_cache,
+        let base_res = render_single_tick_parallel_resolved(
+            doc, comp, visible.view_of(), tick, options, 0, true, audio_ctx, use_frame_cache, mut frame_cache,
         )?
         out_rgba = base_res.rgba
         base_svg = base_res.svg
@@ -3629,8 +3758,8 @@ priv fn render_frame_with_temporal_parallel(
             let sample_t = std.f64.max(0.0, t_center - half_s + frac * shutter_s)
             let is_mid = si == mid_si
             let sub_opts = make_temporal_sub_opts(options, is_mid && options.include_svg)
-            let sres = render_single_tick_parallel(
-                doc, comp_name, zmotion.Tick.from_seconds(sample_t), sub_opts, 0, true, audio_ctx, use_frame_cache, mut frame_cache,
+            let sres = render_single_tick_parallel_resolved(
+                doc, comp, visible.view_of(), zmotion.Tick.from_seconds(sample_t), sub_opts, 0, true, audio_ctx, use_frame_cache, mut frame_cache,
             )?
             if is_mid {
                 base_svg = sres.svg
@@ -3654,8 +3783,8 @@ priv fn render_frame_with_temporal_parallel(
         for ci_rev in 0u32..copies {
             let age_idx = copies - ci_rev
             let sample_t = std.f64.max(0.0, t_center - age_idx.to_f64() * delay_s)
-            let sres = render_single_tick_parallel(
-                doc, comp_name, zmotion.Tick.from_seconds(sample_t), sub_opts, 0, true, audio_ctx, use_frame_cache, mut frame_cache,
+            let sres = render_single_tick_parallel_resolved(
+                doc, comp, visible.view_of(), zmotion.Tick.from_seconds(sample_t), sub_opts, 0, true, audio_ctx, use_frame_cache, mut frame_cache,
             )?
             echo_frames.push(sres.rgba)
         }
@@ -3672,11 +3801,11 @@ priv fn render_frame_with_temporal_parallel(
         let t_prev = std.f64.max(0.0, t_center - dt)
         let t_next = std.f64.min(dur_s, t_center + dt)
         let sub_opts = make_temporal_sub_opts(options, false)
-        let prev_res = render_single_tick_parallel(
-            doc, comp_name, zmotion.Tick.from_seconds(t_prev), sub_opts, 0, true, audio_ctx, use_frame_cache, mut frame_cache,
+        let prev_res = render_single_tick_parallel_resolved(
+            doc, comp, visible.view_of(), zmotion.Tick.from_seconds(t_prev), sub_opts, 0, true, audio_ctx, use_frame_cache, mut frame_cache,
         )?
-        let next_res = render_single_tick_parallel(
-            doc, comp_name, zmotion.Tick.from_seconds(t_next), sub_opts, 0, true, audio_ctx, use_frame_cache, mut frame_cache,
+        let next_res = render_single_tick_parallel_resolved(
+            doc, comp, visible.view_of(), zmotion.Tick.from_seconds(t_next), sub_opts, 0, true, audio_ctx, use_frame_cache, mut frame_cache,
         )?
         let denoised_px = zvector.temporal_denoise_frame(
             prev_res.rgba.pixels.view_of(),
@@ -4266,15 +4395,43 @@ pub fn prepare_sequence_audio(doc: Document, comp_name: str) -> SequenceAudioCac
     SequenceAudioCache { inner: prepare_audio_react_state_parallel(comp) }
 }
 
-/// Cached static precomp and static offscreen plate images reused across frames in a sequence render.
+/// Cached static precomp, static offscreen plates, and resolved base `Stage3D` scenes
+/// reused across frames in a sequence render (invalidated automatically when `doc.revision` changes).
 pub struct SequenceFrameCache {
     pub precomps: Vec<(str, zmedia.ImageRgba)>,
     pub plates: Vec<(str, zmedia.ImageRgba)>,
+    pub stage_scenes: Vec<(str, zcad.Scene3D)> = [],
+    pub doc_revision: u64 = 0,
+    pub has_revision: bool = false,
 }
 
 /// Construct an empty `SequenceFrameCache`.
 pub fn SequenceFrameCache.new() -> SequenceFrameCache {
-    SequenceFrameCache { precomps: [], plates: [] }
+    SequenceFrameCache { precomps: [], plates: [], stage_scenes: [], doc_revision: 0, has_revision: false }
+}
+
+/// Multi-core parallel frame evaluator with an ambient `GpuStage3D` backend,
+/// reusing both `SequenceAudioCache` and `SequenceFrameCache`.
+pub fn render_frame_parallel_with_cache_gpu(
+    doc: Document,
+    comp_name: str,
+    tick: zmotion.Tick,
+    options: FrameRenderOptions,
+    audio_cache: SequenceAudioCache,
+    mut frame_cache: SequenceFrameCache,
+) -> RenderResult needs { std.tasks.Tasks, GpuStage3D } fails { Error } {
+    render_frame_with_temporal_parallel(doc, comp_name, tick, options, true, audio_cache.inner, true, mut frame_cache)?
+}
+
+/// Multi-core parallel frame evaluator with an ambient `GpuStage3D` backend.
+pub fn render_frame_parallel_gpu(
+    doc: Document,
+    comp_name: str,
+    tick: zmotion.Tick,
+    options: FrameRenderOptions,
+) -> RenderResult needs { std.tasks.Tasks, GpuStage3D } fails { Error } {
+    let dummy_cache = SequenceFrameCache.new()
+    render_frame_with_temporal_parallel(doc, comp_name, tick, options, false, .None, false, mut dummy_cache)?
 }
 
 /// Multi-core parallel frame evaluator reusing both `SequenceAudioCache` and `SequenceFrameCache`.
@@ -4286,7 +4443,9 @@ pub fn render_frame_parallel_with_cache(
     audio_cache: SequenceAudioCache,
     mut frame_cache: SequenceFrameCache,
 ) -> RenderResult needs { std.tasks.Tasks } fails { Error } {
-    render_frame_with_temporal_parallel(doc, comp_name, tick, options, true, audio_cache.inner, true, mut frame_cache)?
+    provide { GpuStage3D.CpuOnly } {
+        render_frame_parallel_with_cache_gpu(doc, comp_name, tick, options, audio_cache, mut frame_cache)?
+    }
 }
 
 /// Multi-core parallel frame evaluator reusing a precomputed `SequenceAudioCache`.
@@ -4298,7 +4457,9 @@ pub fn render_frame_parallel_with_audio(
     cached_audio: SequenceAudioCache,
 ) -> RenderResult needs { std.tasks.Tasks } fails { Error } {
     let dummy_cache = SequenceFrameCache.new()
-    render_frame_with_temporal_parallel(doc, comp_name, tick, options, true, cached_audio.inner, false, mut dummy_cache)?
+    provide { GpuStage3D.CpuOnly } {
+        render_frame_with_temporal_parallel(doc, comp_name, tick, options, true, cached_audio.inner, false, mut dummy_cache)?
+    }
 }
 
 /// Multi-core parallel frame evaluator using `zcad.render_camera_parallel` / `zcad.render_studio_parallel`
@@ -4309,8 +4470,9 @@ pub fn render_frame_parallel(
     tick: zmotion.Tick,
     options: FrameRenderOptions,
 ) -> RenderResult needs { std.tasks.Tasks } fails { Error } {
-    let dummy_cache = SequenceFrameCache.new()
-    render_frame_with_temporal_parallel(doc, comp_name, tick, options, false, .None, false, mut dummy_cache)?
+    provide { GpuStage3D.CpuOnly } {
+        render_frame_parallel_gpu(doc, comp_name, tick, options)?
+    }
 }
 
 /// Deterministically evaluate and composite one frame of `comp_name` at `tick`.

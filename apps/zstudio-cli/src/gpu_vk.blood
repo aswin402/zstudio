@@ -97,6 +97,39 @@ extern service GpuShim {
         @ptr mut out_rgba: [u8],
         out_rgba_len: u64,
     ) -> i32 = "zstudio_gpu_pathtrace_3d"
+    fn pathtrace_3d_pbr(
+        @ptr pt_wgsl: [u8],
+        pt_wgsl_len: u64,
+        scene_hash: u64,
+        @ptr pt_ubo: [u8],
+        pt_ubo_len: u64,
+        @ptr bvh_nodes: [u8],
+        bvh_len: u64,
+        @ptr tris: [u8],
+        tris_len: u64,
+        @ptr mats: [u8],
+        mats_len: u64,
+        @ptr lights: [u8],
+        lights_len: u64,
+        @ptr env_rgba16f: [u8],
+        env_w: u32,
+        env_h: u32,
+        pbr_hash: u64,
+        pbr_size: u32,
+        pbr_layers: u32,
+        @ptr pbr_albedo: [u8],
+        pbr_albedo_len: u64,
+        @ptr pbr_normal: [u8],
+        pbr_normal_len: u64,
+        @ptr pbr_orm: [u8],
+        pbr_orm_len: u64,
+        @ptr pbr_emissive: [u8],
+        pbr_emissive_len: u64,
+        width: u32,
+        height: u32,
+        @ptr mut out_rgba: [u8],
+        out_rgba_len: u64,
+    ) -> i32 = "zstudio_gpu_pathtrace_3d_pbr"
     fn shutdown() = "zstudio_gpu_shutdown"
 }
 
@@ -105,6 +138,26 @@ pub service CliGpu {
     fn available() -> bool
     fn render_3d(scene: zcad.Scene3D, width: u32, height: u32, view: zcad.ViewPreset, config: zcad.RenderConfig) -> Option<zmedia.ImageRgba>
     fn pathtrace_3d(scene: zcad.Scene3D, width: u32, height: u32, view: zcad.ViewPreset, config: zcad.RenderConfig) -> Option<zmedia.ImageRgba>
+    fn render_3d_camera(
+        scene: zcad.Scene3D,
+        width: u32,
+        height: u32,
+        eye: zcad.Vec3,
+        target: zcad.Vec3,
+        up: zcad.Vec3,
+        fov_deg: f64,
+        config: zcad.RenderConfig,
+    ) -> Option<zmedia.ImageRgba>
+    fn pathtrace_3d_camera(
+        scene: zcad.Scene3D,
+        width: u32,
+        height: u32,
+        eye: zcad.Vec3,
+        target: zcad.Vec3,
+        up: zcad.Vec3,
+        fov_deg: f64,
+        config: zcad.RenderConfig,
+    ) -> Option<zmedia.ImageRgba>
 }
 
 priv fn fnv1a_mix(h: u64, bytes: [u8]) -> u64 {
@@ -116,14 +169,42 @@ priv fn fnv1a_mix(h: u64, bytes: [u8]) -> u64 {
     acc
 }
 
+priv fn fnv1a_mix_strided(h: u64, bytes: [u8], stride: u64) -> u64 {
+    let prime: u64 = 109951628211u64
+    let n = bytes.len()
+    let acc = (h ^ n).wrapping_mul(prime)
+    let step = if stride == 0 { 1u64 } else { stride }
+    let i: u64 = 0
+    while i < n {
+        acc = (acc ^ bytes[i].to_u64()).wrapping_mul(prime)
+        i += step
+    }
+    if n > 0 {
+        acc = (acc ^ bytes[n - 1].to_u64()).wrapping_mul(prime)
+    }
+    acc
+}
+
 priv fn hash_pbr_arrays(pbr: zstudio.gpu.PackedPbrArrays) -> u64 {
+    let prime: u64 = 109951628211u64
     let h: u64 = 14695981039346656037u64
-    h = fnv1a_mix(h, pbr.albedo_rgba.view_of())
-    h = fnv1a_mix(h, pbr.normal_rgba.view_of())
-    h = fnv1a_mix(h, pbr.orm_rgba.view_of())
-    h = fnv1a_mix(h, pbr.emissive_rgba.view_of())
+    h = (h ^ pbr.tex_size.to_u64()).wrapping_mul(prime)
+    h = (h ^ pbr.layers.to_u64()).wrapping_mul(prime)
+    h = fnv1a_mix_strided(h, pbr.albedo_rgba.view_of(), 16u64)
+    h = fnv1a_mix_strided(h, pbr.normal_rgba.view_of(), 16u64)
+    h = fnv1a_mix_strided(h, pbr.orm_rgba.view_of(), 16u64)
+    h = fnv1a_mix_strided(h, pbr.emissive_rgba.view_of(), 16u64)
     h = fnv1a_mix(h, pbr.mat_layer_bytes.view_of())
     h
+}
+
+priv fn scene_has_any_pbr_maps(scene: zcad.Scene3D) -> bool {
+    for i in 0..scene.materials.len() {
+        if scene.materials[i].pbr_maps is .Some(pm) && pm.width > 0 && pm.height > 0 {
+            return true
+        }
+    }
+    false
 }
 
 priv fn scene_bbox_for_cli(scene: zcad.Scene3D) -> zcad.BBox3 {
@@ -162,13 +243,8 @@ priv fn scene_has_transmission(scene: zcad.Scene3D) -> bool {
     false
 }
 
-priv fn scene_has_pbr_maps(scene: zcad.Scene3D) -> bool {
-    for i in 0..scene.materials.len() {
-        if scene.materials[i].pbr_maps.is_some() {
-            return true
-        }
-    }
-    false
+priv fn scene_needs_cpu_raster(scene: zcad.Scene3D) -> bool {
+    scene_has_transmission(scene) || (scene.fog.enabled && scene.fog.volumetric)
 }
 
 /// CPU-only fallback implementation of `CliGpu` requiring zero capabilities.
@@ -182,6 +258,284 @@ pub layer CliGpu.CpuOnly: CliGpu {
     fn pathtrace_3d(scene: zcad.Scene3D, width: u32, height: u32, view: zcad.ViewPreset, config: zcad.RenderConfig) -> Option<zmedia.ImageRgba> {
         .None
     }
+    fn render_3d_camera(
+        scene: zcad.Scene3D,
+        width: u32,
+        height: u32,
+        eye: zcad.Vec3,
+        target: zcad.Vec3,
+        up: zcad.Vec3,
+        fov_deg: f64,
+        config: zcad.RenderConfig,
+    ) -> Option<zmedia.ImageRgba> {
+        .None
+    }
+    fn pathtrace_3d_camera(
+        scene: zcad.Scene3D,
+        width: u32,
+        height: u32,
+        eye: zcad.Vec3,
+        target: zcad.Vec3,
+        up: zcad.Vec3,
+        fov_deg: f64,
+        config: zcad.RenderConfig,
+    ) -> Option<zmedia.ImageRgba> {
+        .None
+    }
+}
+
+priv fn vulkan_render_3d_camera(
+    scene: zcad.Scene3D,
+    width: u32,
+    height: u32,
+    eye: zcad.Vec3,
+    target: zcad.Vec3,
+    up: zcad.Vec3,
+    fov_deg: f64,
+    config: zcad.RenderConfig,
+) -> Option<zmedia.ImageRgba> needs { GpuShim } {
+    if width == 0 || height == 0 || scene.parts.is_empty() {
+        return .None
+    }
+    if config.mode != .Shaded || config.channel_inspect != .Final || config.section_z.is_some() {
+        return .None
+    }
+    if scene_needs_cpu_raster(scene) {
+        return .None
+    }
+    if GpuShim.available() == 0 {
+        return .None
+    }
+
+    let packed = zstudio.gpu.pack_scene_for_gpu(scene)
+    let pbr = zstudio.gpu.pack_pbr_texture_arrays(scene, 512u32)
+    let (env_bytes, env_w, env_h) = zstudio.gpu.pack_env_rgba16f(scene)
+    let geo_wgsl = zstudio.gpu.build_scene_mesh_wgsl(scene)
+    let pbr_hash = hash_pbr_arrays(pbr)
+
+    let exposure: f32 = if config.tonemap == .AgX { 1.0f32 } else { 0.92f32 }
+    let cam_ubo = zstudio.gpu.build_camera_uniform_bytes_from_cam(
+        scene,
+        width,
+        height,
+        eye,
+        target,
+        up,
+        fov_deg,
+        exposure,
+    )
+    let post_ubo = zstudio.gpu.build_post_uniform_bytes(config, false)
+    let (shadow_ubo, ext_ubo) = zstudio.gpu.build_shadow_and_ext_uniforms(scene, pbr.layers)
+
+    let shadow_src = std.bytes.of_str(zstudio.gpu.SHADOW_DEPTH_WGSL)
+    let geo_src = std.bytes.of_str(geo_wgsl)
+    let post_src = std.bytes.of_str(zstudio.gpu.BLOOM_AGX_POST_WGSL)
+
+    let out_len = width.to_u64() * height.to_u64() * 4u64
+    let out_px: Vec<u8> = Vec.filled(out_len, 0u8)
+    let transparent_flag: i32 = if config.transparent_bg { 1i32 } else { 0i32 }
+
+    let ok = GpuShim.render_3d_v2(
+        shadow_src.view_of(),
+        shadow_src.len(),
+        geo_src.view_of(),
+        geo_src.len(),
+        post_src.view_of(),
+        post_src.len(),
+        packed.mesh_hash,
+        pbr_hash,
+        packed.vertex_bytes.view_of(),
+        packed.vertex_bytes.len(),
+        packed.index_bytes.view_of(),
+        packed.index_bytes.len(),
+        packed.index_count,
+        packed.material_bytes.view_of(),
+        packed.material_bytes.len(),
+        packed.light_bytes.view_of(),
+        packed.light_bytes.len(),
+        env_bytes.view_of(),
+        env_w,
+        env_h,
+        pbr.albedo_rgba.view_of(),
+        pbr.normal_rgba.view_of(),
+        pbr.orm_rgba.view_of(),
+        pbr.emissive_rgba.view_of(),
+        pbr.tex_size,
+        pbr.layers,
+        pbr.mat_layer_bytes.view_of(),
+        pbr.mat_layer_bytes.len(),
+        cam_ubo.view_of(),
+        cam_ubo.len(),
+        post_ubo.view_of(),
+        post_ubo.len(),
+        shadow_ubo.view_of(),
+        shadow_ubo.len(),
+        ext_ubo.view_of(),
+        ext_ubo.len(),
+        width,
+        height,
+        transparent_flag,
+        mut out_px.items.slice_mut(0u64, out_len),
+        out_len,
+    )
+    if ok == 0 {
+        return .None
+    }
+    .Some(zmedia.ImageRgba {
+        width,
+        height,
+        pixels: out_px,
+    })
+}
+
+priv fn vulkan_pathtrace_3d_camera(
+    scene: zcad.Scene3D,
+    width: u32,
+    height: u32,
+    eye: zcad.Vec3,
+    target: zcad.Vec3,
+    up: zcad.Vec3,
+    fov_deg: f64,
+    config: zcad.RenderConfig,
+) -> Option<zmedia.ImageRgba> needs { GpuShim } {
+    if width == 0 || height == 0 || scene.parts.is_empty() {
+        return .None
+    }
+    if config.mode != .Pathtrace || config.channel_inspect != .Final || config.section_z.is_some() {
+        return .None
+    }
+    if GpuShim.available() == 0 {
+        return .None
+    }
+
+    let packed = zstudio.gpu.pack_pt_scene_for_gpu(scene)
+    let has_pbr = scene_has_any_pbr_maps(scene)
+    let pbr = if has_pbr {
+        zstudio.gpu.pack_pbr_texture_arrays(scene, 512u32)
+    } else {
+        zstudio.gpu.PackedPbrArrays {
+            tex_size: 1u32,
+            layers: 1u32,
+            albedo_rgba: [255u8, 255u8, 255u8, 255u8],
+            normal_rgba: [128u8, 128u8, 255u8, 255u8],
+            orm_rgba: [255u8, 128u8, 0u8, 0u8],
+            emissive_rgba: [0u8, 0u8, 0u8, 255u8],
+            mat_layer_bytes: [],
+        }
+    }
+    let pbr_hash = if has_pbr { hash_pbr_arrays(pbr) } else { 0u64 }
+    let (env_bytes, env_w, env_h) = zstudio.gpu.pack_env_rgba16f(scene)
+    let pt_wgsl = zstudio.gpu.build_scene_pt_wgsl(scene)
+    let pt_src = std.bytes.of_str(pt_wgsl)
+
+    let out_len = width.to_u64() * height.to_u64() * 4u64
+    let out_px: Vec<u8> = Vec.filled(out_len, 0u8)
+
+    let identity_mat4: [f32; 16] = [
+        1.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 1.0f32,
+    ]
+
+    let target_spp: u32 = std.num.max(1u32, config.pt_samples)
+    let is_vol = scene.fog.enabled && scene.fog.volumetric
+    let has_pbr = pbr.tex_size > 1u32
+    let max_batch: u32 = if is_vol && packed.n_tris > 8000u32 {
+        1u32
+    } else if is_vol || packed.n_tris > 12000u32 || (has_pbr && packed.n_tris > 6000u32) {
+        2u32
+    } else if has_pbr {
+        4u32
+    } else if packed.n_tris > 4000u32 {
+        8u32
+    } else {
+        16u32
+    }
+    let done_spp: u32 = 0u32
+    while done_spp < target_spp {
+        let rem = target_spp - done_spp
+        let batch = std.num.min(max_batch, rem)
+        let is_final = (done_spp + batch) >= target_spp
+        let batch_cfg = zcad.RenderConfig {
+            mode: config.mode,
+            transparent_bg: config.transparent_bg,
+            tonemap: config.tonemap,
+            fast_preview: config.fast_preview,
+            section_z: config.section_z,
+            bloom_strength: config.bloom_strength,
+            bloom_threshold: config.bloom_threshold,
+            floor_reflectivity: config.floor_reflectivity,
+            dof_strength: config.dof_strength,
+            dof_focus_dist: config.dof_focus_dist,
+            pt_samples: config.pt_samples,
+            pt_bounces: config.pt_bounces,
+            pt_denoise: config.pt_denoise && is_final,
+            channel_inspect: config.channel_inspect,
+        }
+        let pt_ubo = zstudio.gpu.build_pt_uniform_bytes_temporal(
+            eye,
+            target,
+            up,
+            fov_deg,
+            scene,
+            batch_cfg,
+            width,
+            height,
+            done_spp,
+            batch,
+            packed.n_nodes,
+            packed.n_tris,
+            packed.n_mats,
+            packed.n_std_lights,
+            packed.n_emissive,
+            identity_mat4,
+            false,
+        )
+        let ok = GpuShim.pathtrace_3d_pbr(
+            pt_src.view_of(),
+            pt_src.len(),
+            packed.scene_hash,
+            pt_ubo.view_of(),
+            pt_ubo.len(),
+            packed.bvh_bytes.view_of(),
+            packed.bvh_bytes.len(),
+            packed.tri_bytes.view_of(),
+            packed.tri_bytes.len(),
+            packed.mat_bytes.view_of(),
+            packed.mat_bytes.len(),
+            packed.light_bytes.view_of(),
+            packed.light_bytes.len(),
+            env_bytes.view_of(),
+            env_w,
+            env_h,
+            pbr_hash,
+            pbr.tex_size,
+            pbr.layers,
+            pbr.albedo_rgba.view_of(),
+            pbr.albedo_rgba.len(),
+            pbr.normal_rgba.view_of(),
+            pbr.normal_rgba.len(),
+            pbr.orm_rgba.view_of(),
+            pbr.orm_rgba.len(),
+            pbr.emissive_rgba.view_of(),
+            pbr.emissive_rgba.len(),
+            width,
+            height,
+            mut out_px.items.slice_mut(0u64, out_len),
+            out_len,
+        )
+        if ok == 0 {
+            return .None
+        }
+        done_spp += batch
+    }
+
+    .Some(zmedia.ImageRgba {
+        width,
+        height,
+        pixels: out_px,
+    })
 }
 
 /// Hardware Vulkan backend for `CliGpu` backed by `GpuShim` (`wgpu-native v29`).
@@ -198,99 +552,11 @@ pub layer CliGpu.Vulkan: CliGpu needs { GpuShim } {
         view: zcad.ViewPreset,
         config: zcad.RenderConfig,
     ) -> Option<zmedia.ImageRgba> {
-        if width == 0 || height == 0 || scene.parts.is_empty() {
+        if width == 0 || height == 0 || scene.parts.is_empty() || view is .Quad {
             return .None
         }
-        if config.mode != .Shaded || config.channel_inspect != .Final || view is .Quad || config.section_z.is_some() {
-            return .None
-        }
-        if scene_has_transmission(scene) {
-            return .None
-        }
-        if GpuShim.available() == 0 {
-            return .None
-        }
-
         let (eye, target, up, fov_deg) = studio_camera_for_preset(scene, width, height, view)
-        let packed = zstudio.gpu.pack_scene_for_gpu(scene)
-        let pbr = zstudio.gpu.pack_pbr_texture_arrays(scene, 512u32)
-        let (env_bytes, env_w, env_h) = zstudio.gpu.pack_env_rgba16f(scene)
-        let geo_wgsl = zstudio.gpu.build_scene_mesh_wgsl(scene)
-        let pbr_hash = hash_pbr_arrays(pbr)
-
-        let exposure: f32 = if config.tonemap == .AgX { 1.0f32 } else { 0.92f32 }
-        let cam_ubo = zstudio.gpu.build_camera_uniform_bytes_from_cam(
-            scene,
-            width,
-            height,
-            eye,
-            target,
-            up,
-            fov_deg,
-            exposure,
-        )
-        let post_ubo = zstudio.gpu.build_post_uniform_bytes(config, false)
-        let (shadow_ubo, ext_ubo) = zstudio.gpu.build_shadow_and_ext_uniforms(scene, pbr.layers)
-
-        let shadow_src = std.bytes.of_str(zstudio.gpu.SHADOW_DEPTH_WGSL)
-        let geo_src = std.bytes.of_str(geo_wgsl)
-        let post_src = std.bytes.of_str(zstudio.gpu.BLOOM_AGX_POST_WGSL)
-
-        let out_len = width.to_u64() * height.to_u64() * 4u64
-        let out_px: Vec<u8> = Vec.filled(out_len, 0u8)
-        let transparent_flag: i32 = if config.transparent_bg { 1i32 } else { 0i32 }
-
-        let ok = GpuShim.render_3d_v2(
-            shadow_src.view_of(),
-            shadow_src.len(),
-            geo_src.view_of(),
-            geo_src.len(),
-            post_src.view_of(),
-            post_src.len(),
-            packed.mesh_hash,
-            pbr_hash,
-            packed.vertex_bytes.view_of(),
-            packed.vertex_bytes.len(),
-            packed.index_bytes.view_of(),
-            packed.index_bytes.len(),
-            packed.index_count,
-            packed.material_bytes.view_of(),
-            packed.material_bytes.len(),
-            packed.light_bytes.view_of(),
-            packed.light_bytes.len(),
-            env_bytes.view_of(),
-            env_w,
-            env_h,
-            pbr.albedo_rgba.view_of(),
-            pbr.normal_rgba.view_of(),
-            pbr.orm_rgba.view_of(),
-            pbr.emissive_rgba.view_of(),
-            pbr.tex_size,
-            pbr.layers,
-            pbr.mat_layer_bytes.view_of(),
-            pbr.mat_layer_bytes.len(),
-            cam_ubo.view_of(),
-            cam_ubo.len(),
-            post_ubo.view_of(),
-            post_ubo.len(),
-            shadow_ubo.view_of(),
-            shadow_ubo.len(),
-            ext_ubo.view_of(),
-            ext_ubo.len(),
-            width,
-            height,
-            transparent_flag,
-            mut out_px.items.slice_mut(0u64, out_len),
-            out_len,
-        )
-        if ok == 0 {
-            return .None
-        }
-        .Some(zmedia.ImageRgba {
-            width,
-            height,
-            pixels: out_px,
-        })
+        vulkan_render_3d_camera(scene, width, height, eye, target, up, fov_deg, config)
     }
 
     fn pathtrace_3d(
@@ -300,109 +566,74 @@ pub layer CliGpu.Vulkan: CliGpu needs { GpuShim } {
         view: zcad.ViewPreset,
         config: zcad.RenderConfig,
     ) -> Option<zmedia.ImageRgba> {
-        if width == 0 || height == 0 || scene.parts.is_empty() {
+        if width == 0 || height == 0 || scene.parts.is_empty() || view is .Quad {
             return .None
         }
-        if config.mode != .Pathtrace || config.channel_inspect != .Final || view is .Quad || config.section_z.is_some() {
-            return .None
-        }
-        if scene_has_pbr_maps(scene) {
-            return .None
-        }
-        if GpuShim.available() == 0 {
-            return .None
-        }
-
         let (eye, target, up, fov_deg) = studio_camera_for_preset(scene, width, height, view)
-        let packed = zstudio.gpu.pack_pt_scene_for_gpu(scene)
-        let (env_bytes, env_w, env_h) = zstudio.gpu.pack_env_rgba16f(scene)
-        let pt_wgsl = zstudio.gpu.build_scene_pt_wgsl(scene)
-        let pt_src = std.bytes.of_str(pt_wgsl)
+        vulkan_pathtrace_3d_camera(scene, width, height, eye, target, up, fov_deg, config)
+    }
 
-        let out_len = width.to_u64() * height.to_u64() * 4u64
-        let out_px: Vec<u8> = Vec.filled(out_len, 0u8)
+    fn render_3d_camera(
+        scene: zcad.Scene3D,
+        width: u32,
+        height: u32,
+        eye: zcad.Vec3,
+        target: zcad.Vec3,
+        up: zcad.Vec3,
+        fov_deg: f64,
+        config: zcad.RenderConfig,
+    ) -> Option<zmedia.ImageRgba> {
+        vulkan_render_3d_camera(scene, width, height, eye, target, up, fov_deg, config)
+    }
 
-        let target_spp: u32 = std.num.max(1u32, config.pt_samples)
-        let is_vol = scene.fog.enabled && scene.fog.volumetric
-        let max_batch: u32 = if is_vol && packed.n_tris > 8000u32 {
-            1u32
-        } else if is_vol || packed.n_tris > 12000u32 {
-            2u32
-        } else if packed.n_tris > 4000u32 {
-            8u32
+    fn pathtrace_3d_camera(
+        scene: zcad.Scene3D,
+        width: u32,
+        height: u32,
+        eye: zcad.Vec3,
+        target: zcad.Vec3,
+        up: zcad.Vec3,
+        fov_deg: f64,
+        config: zcad.RenderConfig,
+    ) -> Option<zmedia.ImageRgba> {
+        vulkan_pathtrace_3d_camera(scene, width, height, eye, target, up, fov_deg, config)
+    }
+}
+
+/// Adapter layer bridging `CliGpu` into `zstudio.ir.GpuStage3D` for composition `Stage3D` rendering.
+pub layer CliGpuStage3D: zstudio.ir.GpuStage3D needs { CliGpu } {
+    fn render_studio(
+        scene: zcad.Scene3D,
+        width: u32,
+        height: u32,
+        view: zcad.ViewPreset,
+        config: zcad.RenderConfig,
+    ) -> Option<zmedia.ImageRgba> {
+        if config.mode == .Pathtrace {
+            CliGpu.pathtrace_3d(scene, width, height, view, config)
+        } else if config.mode == .Shaded {
+            CliGpu.render_3d(scene, width, height, view, config)
         } else {
-            16u32
+            .None
         }
-        let done_spp: u32 = 0u32
-        while done_spp < target_spp {
-            let rem = target_spp - done_spp
-            let batch = std.num.min(max_batch, rem)
-            let is_final = (done_spp + batch) >= target_spp
-            let batch_cfg = zcad.RenderConfig {
-                mode: config.mode,
-                transparent_bg: config.transparent_bg,
-                tonemap: config.tonemap,
-                fast_preview: config.fast_preview,
-                section_z: config.section_z,
-                bloom_strength: config.bloom_strength,
-                bloom_threshold: config.bloom_threshold,
-                floor_reflectivity: config.floor_reflectivity,
-                dof_strength: config.dof_strength,
-                dof_focus_dist: config.dof_focus_dist,
-                pt_samples: config.pt_samples,
-                pt_bounces: config.pt_bounces,
-                pt_denoise: config.pt_denoise && is_final,
-                channel_inspect: config.channel_inspect,
-            }
-            let pt_ubo = zstudio.gpu.build_pt_uniform_bytes_ext(
-                eye,
-                target,
-                up,
-                fov_deg,
-                scene,
-                batch_cfg,
-                width,
-                height,
-                done_spp,
-                batch,
-                packed.n_nodes,
-                packed.n_tris,
-                packed.n_mats,
-                packed.n_std_lights,
-                packed.n_emissive,
-            )
-            let ok = GpuShim.pathtrace_3d(
-                pt_src.view_of(),
-                pt_src.len(),
-                packed.scene_hash,
-                pt_ubo.view_of(),
-                pt_ubo.len(),
-                packed.bvh_bytes.view_of(),
-                packed.bvh_bytes.len(),
-                packed.tri_bytes.view_of(),
-                packed.tri_bytes.len(),
-                packed.mat_bytes.view_of(),
-                packed.mat_bytes.len(),
-                packed.light_bytes.view_of(),
-                packed.light_bytes.len(),
-                env_bytes.view_of(),
-                env_w,
-                env_h,
-                width,
-                height,
-                mut out_px.items.slice_mut(0u64, out_len),
-                out_len,
-            )
-            if ok == 0 {
-                return .None
-            }
-            done_spp += batch
-        }
+    }
 
-        .Some(zmedia.ImageRgba {
-            width,
-            height,
-            pixels: out_px,
-        })
+    fn render_camera(
+        scene: zcad.Scene3D,
+        width: u32,
+        height: u32,
+        eye: zcad.Vec3,
+        target: zcad.Vec3,
+        up: zcad.Vec3,
+        fov_deg: f64,
+        config: zcad.RenderConfig,
+    ) -> Option<zmedia.ImageRgba> {
+        if config.mode == .Pathtrace {
+            CliGpu.pathtrace_3d_camera(scene, width, height, eye, target, up, fov_deg, config)
+        } else if config.mode == .Shaded {
+            CliGpu.render_3d_camera(scene, width, height, eye, target, up, fov_deg, config)
+        } else {
+            .None
+        }
     }
 }

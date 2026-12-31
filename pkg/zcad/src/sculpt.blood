@@ -1,0 +1,332 @@
+namespace zcad
+
+/// Deterministic 3D surface sculpting brush modes that strictly preserve manifold topology,
+/// watertightness, face materials, and UV coordinates while clearing stale analytic provenance.
+@derive(Copy, Eq)
+pub enum SculptBrushKind {
+    Inflate,
+    Flatten,
+    Smooth,
+    Crease,
+}
+
+/// Convert `SculptBrushKind` to a compact integer code (`0..3`) for JSON / override serialization.
+pub fn sculpt_brush_to_u8(kind: SculptBrushKind) -> u8 {
+    match kind {
+        .Inflate => 0u8,
+        .Flatten => 1u8,
+        .Smooth => 2u8,
+        .Crease => 3u8,
+    }
+}
+
+/// Decode a compact integer code (`0..3`) into `SculptBrushKind` (defaults to `.Inflate`).
+pub fn sculpt_brush_from_u8(code: u8) -> SculptBrushKind {
+    match code {
+        1u8 => .Flatten,
+        2u8 => .Smooth,
+        3u8 => .Crease,
+        _ => .Inflate,
+    }
+}
+
+/// Canonical display label for a sculpting brush mode.
+pub fn sculpt_brush_label(kind: SculptBrushKind) -> str {
+    match kind {
+        .Inflate => "Inflate",
+        .Flatten => "Flatten",
+        .Smooth => "Smooth",
+        .Crease => "Crease",
+    }
+}
+
+/// Single world-space 3D sculpting dab applied non-destructively to a `PolySolid`.
+pub struct SculptStroke3D {
+    pub kind: SculptBrushKind = .Inflate,
+    pub center: Vec3,
+    pub normal: Vec3,
+    pub radius: f64 = 3.0,
+    pub strength: f64 = 0.35,
+    pub symmetry_x: bool = false,
+}
+
+priv fn sculpt_smoothstep_falloff(dist: f64, radius: f64) -> f64 {
+    if radius <= 1e-9 || dist >= radius {
+        return 0.0
+    }
+    let t = std.f64.clamp(dist / radius, 0.0, 1.0)
+    1.0 - t * t * (3.0 - 2.0 * t)
+}
+
+priv fn sculpt_clamp_step(dx: f64, dy: f64, dz: f64, max_mag: f64) -> (f64, f64, f64) {
+    let l2 = dx * dx + dy * dy + dz * dz
+    if !std.f64.is_finite(l2) || l2 <= 1e-24 {
+        return (0.0, 0.0, 0.0)
+    }
+    let max2 = max_mag * max_mag
+    if l2 > max2 {
+        let s = max_mag / std.f64.sqrt(l2)
+        return (dx * s, dy * s, dz * s)
+    }
+    (dx, dy, dz)
+}
+
+/// Apply one single-sided sculpt dab in-place onto `out` vertices (preserving topology & UVs).
+priv fn apply_single_sculpt_pass(
+    mut out: PolySolid,
+    kind: SculptBrushKind,
+    center: Vec3,
+    normal_dir: Vec3,
+    radius: f64,
+    strength: f64,
+) -> bool {
+    let nv = out.vx.len()
+    let nf = out.fa.len()
+    if nv == 0 || nf == 0 || !std.f64.is_finite(radius) || radius <= 1e-6 {
+        return false
+    }
+    if !std.f64.is_finite(strength) || std.f64.abs(strength) <= 1e-6 {
+        return false
+    }
+    let r2 = radius * radius
+    let n_unit = if v3_len_sq(normal_dir) > 1e-12 {
+        v3_norm(normal_dir)
+    } else {
+        Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+    }
+
+    // Collect weights for all vertices inside the brush sphere.
+    let weights: Vec<f64> = Vec.filled(nv, 0.0)
+    let touched_indices: Vec<u64> = []
+    for vi in 0..nv {
+        let dx = out.vx[vi] - center.x
+        let dy = out.vy[vi] - center.y
+        let dz = out.vz[vi] - center.z
+        let d2 = dx * dx + dy * dy + dz * dz
+        if d2 < r2 {
+            let w = sculpt_smoothstep_falloff(std.f64.sqrt(d2), radius)
+            if w > 1e-7 {
+                weights[vi] = w
+                touched_indices.push(vi)
+            }
+        }
+    }
+    if touched_indices.is_empty() {
+        return false
+    }
+
+    let max_step = radius * 0.48
+    let str_clamped = std.f64.clamp(strength, -2.0, 2.0)
+
+    match kind {
+        .Inflate => {
+            // Area-weighted vertex normals for touched vertices, blended with hit brush normal.
+            let vnx: Vec<f64> = Vec.filled(nv, 0.0)
+            let vny: Vec<f64> = Vec.filled(nv, 0.0)
+            let vnz: Vec<f64> = Vec.filled(nv, 0.0)
+            for fi in 0..nf {
+                let a = out.fa[fi].to_u64()
+                let b = out.fb[fi].to_u64()
+                let c = out.fc[fi].to_u64()
+                if a >= nv || b >= nv || c >= nv {
+                    continue
+                }
+                if weights[a] <= 0.0 && weights[b] <= 0.0 && weights[c] <= 0.0 {
+                    continue
+                }
+                let e1x = out.vx[b] - out.vx[a]
+                let e1y = out.vy[b] - out.vy[a]
+                let e1z = out.vz[b] - out.vz[a]
+                let e2x = out.vx[c] - out.vx[a]
+                let e2y = out.vy[c] - out.vy[a]
+                let e2z = out.vz[c] - out.vz[a]
+                let cx = e1y * e2z - e1z * e2y
+                let cy = e1z * e2x - e1x * e2z
+                let cz = e1x * e2y - e1y * e2x
+                if weights[a] > 0.0 { vnx[a] += cx; vny[a] += cy; vnz[a] += cz }
+                if weights[b] > 0.0 { vnx[b] += cx; vny[b] += cy; vnz[b] += cz }
+                if weights[c] > 0.0 { vnx[c] += cx; vny[c] += cy; vnz[c] += cz }
+            }
+            let scale = str_clamped * radius * 0.25
+            for ti in 0..touched_indices.len() {
+                let vi = touched_indices[ti]
+                let w = weights[vi]
+                let vn = Vec3 { x: vnx[vi], y: vny[vi], z: vnz[vi] }
+                let dir = if v3_len_sq(vn) > 1e-18 {
+                    let vn_u = v3_norm(vn)
+                    let blend = Vec3 {
+                        x: vn_u.x * 0.65 + n_unit.x * 0.35,
+                        y: vn_u.y * 0.65 + n_unit.y * 0.35,
+                        z: vn_u.z * 0.65 + n_unit.z * 0.35,
+                    }
+                    if v3_len_sq(blend) > 1e-12 { v3_norm(blend) } else { vn_u }
+                } else {
+                    n_unit
+                }
+                let disp = scale * w
+                let (dx, dy, dz) = sculpt_clamp_step(dir.x * disp, dir.y * disp, dir.z * disp, max_step)
+                out.vx[vi] = out.vx[vi] + dx
+                out.vy[vi] = out.vy[vi] + dy
+                out.vz[vi] = out.vz[vi] + dz
+            }
+        }
+        .Flatten => {
+            let s_unit = std.f64.clamp(std.f64.abs(str_clamped), 0.0, 1.0)
+            for ti in 0..touched_indices.len() {
+                let vi = touched_indices[ti]
+                let w = weights[vi]
+                let rx = out.vx[vi] - center.x
+                let ry = out.vy[vi] - center.y
+                let rz = out.vz[vi] - center.z
+                let signed_d = rx * n_unit.x + ry * n_unit.y + rz * n_unit.z
+                let pull = signed_d * s_unit * w
+                let (dx, dy, dz) = sculpt_clamp_step(-n_unit.x * pull, -n_unit.y * pull, -n_unit.z * pull, max_step)
+                out.vx[vi] = out.vx[vi] + dx
+                out.vy[vi] = out.vy[vi] + dy
+                out.vz[vi] = out.vz[vi] + dz
+            }
+        }
+        .Smooth => {
+            // Local volume-preserving 2-pass Taubin relaxation restricted to vertices inside brush radius.
+            let s_unit = std.f64.clamp(std.f64.abs(str_clamped), 0.0, 1.0)
+            let (csr_off, csr_nbrs) = build_vertex_csr_adj(nv, out.fa.view_of(), out.fb.view_of(), out.fc.view_of())
+            let pass_weights: [f64; 4] = [0.5, -0.53, 0.5, -0.53]
+            let n_touched = touched_indices.len()
+            let next_x: Vec<f64> = Vec.filled(n_touched, 0.0)
+            let next_y: Vec<f64> = Vec.filled(n_touched, 0.0)
+            let next_z: Vec<f64> = Vec.filled(n_touched, 0.0)
+            for pi in 0..4u64 {
+                let tw = pass_weights[pi]
+                for ti in 0..n_touched {
+                    let vi = touched_indices[ti]
+                    let start = csr_off[vi]
+                    let end = csr_off[vi + 1]
+                    let deg = end - start
+                    if deg == 0 {
+                        next_x[ti] = out.vx[vi]
+                        next_y[ti] = out.vy[vi]
+                        next_z[ti] = out.vz[vi]
+                        continue
+                    }
+                    let sx: f64 = 0.0
+                    let sy: f64 = 0.0
+                    let sz: f64 = 0.0
+                    for j in start..end {
+                        let nb = csr_nbrs[j].to_u64()
+                        sx += out.vx[nb]
+                        sy += out.vy[nb]
+                        sz += out.vz[nb]
+                    }
+                    let inv_d = 1.0 / deg.to_f64()
+                    let px = out.vx[vi]
+                    let py = out.vy[vi]
+                    let pz = out.vz[vi]
+                    let eff_w = tw * s_unit * weights[vi]
+                    let (dx, dy, dz) = sculpt_clamp_step(
+                        eff_w * (sx * inv_d - px),
+                        eff_w * (sy * inv_d - py),
+                        eff_w * (sz * inv_d - pz),
+                        max_step,
+                    )
+                    next_x[ti] = px + dx
+                    next_y[ti] = py + dy
+                    next_z[ti] = pz + dz
+                }
+                for ti in 0..n_touched {
+                    let vi = touched_indices[ti]
+                    out.vx[vi] = next_x[ti]
+                    out.vy[vi] = next_y[ti]
+                    out.vz[vi] = next_z[ti]
+                }
+            }
+        }
+        .Crease => {
+            let s_unit = std.f64.clamp(std.f64.abs(str_clamped), 0.0, 1.0)
+            let depth_scale = str_clamped * radius * 0.22
+            for ti in 0..touched_indices.len() {
+                let vi = touched_indices[ti]
+                let w = weights[vi]
+                let w2 = w * w
+                let to_cx = center.x - out.vx[vi]
+                let to_cy = center.y - out.vy[vi]
+                let to_cz = center.z - out.vz[vi]
+                let proj_n = to_cx * n_unit.x + to_cy * n_unit.y + to_cz * n_unit.z
+                let tang_x = to_cx - n_unit.x * proj_n
+                let tang_y = to_cy - n_unit.y * proj_n
+                let tang_z = to_cz - n_unit.z * proj_n
+                let pinch = s_unit * 0.35 * w
+                let indent = depth_scale * w2
+                let (dx, dy, dz) = sculpt_clamp_step(
+                    tang_x * pinch - n_unit.x * indent,
+                    tang_y * pinch - n_unit.y * indent,
+                    tang_z * pinch - n_unit.z * indent,
+                    max_step,
+                )
+                out.vx[vi] = out.vx[vi] + dx
+                out.vy[vi] = out.vy[vi] + dy
+                out.vz[vi] = out.vz[vi] + dz
+            }
+        }
+    }
+    true
+}
+
+/// Apply one 3D sculpting brush dab (`Inflate`, `Flatten`, `Smooth`, or `Crease`) to `s`,
+/// optionally mirrored across `X = 0` when `symmetry_x` is enabled.
+/// Preserves manifold topology, watertightness, UVs, and materials, and clears analytic provenance.
+pub fn sculpt_brush(
+    s: PolySolid,
+    kind: SculptBrushKind,
+    center: Vec3,
+    normal_dir: Vec3,
+    radius: f64,
+    strength: f64,
+    symmetry_x: bool = false,
+) -> PolySolid {
+    let out = s.clone()
+    let modified = apply_single_sculpt_pass(mut out, kind, center, normal_dir, radius, strength)
+    if symmetry_x && std.f64.abs(center.x) >= 1e-6 {
+        let m_center = Vec3 { x: -center.x, y: center.y, z: center.z }
+        let m_normal = Vec3 { x: -normal_dir.x, y: normal_dir.y, z: normal_dir.z }
+        let mod2 = apply_single_sculpt_pass(mut out, kind, m_center, m_normal, radius, strength)
+        if mod2 {
+            modified = true
+        }
+    }
+    if modified {
+        out.analytic = .Faceted
+        out.extrude_spec = .None
+        out.revolve_spec = .None
+    }
+    out
+}
+
+/// Replay a sequence of non-destructive 3D sculpting strokes onto `s` in order.
+pub fn apply_sculpt_strokes(s: PolySolid, strokes: [SculptStroke3D]) -> PolySolid {
+    if strokes.is_empty() {
+        return s.clone()
+    }
+    let out = s.clone()
+    let any_mod = false
+    for i in 0..strokes.len() {
+        let st = strokes[i]
+        let m1 = apply_single_sculpt_pass(mut out, st.kind, st.center, st.normal, st.radius, st.strength)
+        if m1 {
+            any_mod = true
+        }
+        if st.symmetry_x && std.f64.abs(st.center.x) >= 1e-6 {
+            let m_center = Vec3 { x: -st.center.x, y: st.center.y, z: st.center.z }
+            let m_normal = Vec3 { x: -st.normal.x, y: st.normal.y, z: st.normal.z }
+            let m2 = apply_single_sculpt_pass(mut out, st.kind, m_center, m_normal, st.radius, st.strength)
+            if m2 {
+                any_mod = true
+            }
+        }
+    }
+    if any_mod {
+        out.analytic = .Faceted
+        out.extrude_spec = .None
+        out.revolve_spec = .None
+    }
+    out
+}
